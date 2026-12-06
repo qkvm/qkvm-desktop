@@ -88,6 +88,13 @@ public:
     }
     void slowApplying(int ms) override { m_applyingMs.store(ms, std::memory_order_release); }
     int applyingMs() const noexcept { return m_applyingMs.load(std::memory_order_acquire); }
+    int applyingHeld() const override { return m_applyingHeld.load(std::memory_order_acquire); }
+    std::uint64_t packetsTaken() const override { return m_packetsTaken.load(std::memory_order_relaxed); }
+    // On the decoding thread, as a stream takes up a packet (packetsTaken).
+    void notePacketTaken() noexcept { m_packetsTaken.fetch_add(1, std::memory_order_relaxed); }
+    // On the decoding thread, as a packet is applied (slowApplying: tests only): holds it up to `ms`, or until a test
+    // asks for 0 meanwhile. No lock is asked for.
+    void holdApplying(int ms);
     std::uint64_t timesRecovered() const override;
     Stills stillsSeen() override;
     std::vector<std::string> objections() override;
@@ -167,6 +174,8 @@ private:
     std::atomic<std::uint64_t> m_decodingChanges{0};
     std::atomic<int> m_texturesToFail{0};
     std::atomic<int> m_applyingMs{0};
+    std::atomic<int> m_applyingHeld{0};
+    std::atomic<std::uint64_t> m_packetsTaken{0};
 };
 
 } // namespace qkvm::engine

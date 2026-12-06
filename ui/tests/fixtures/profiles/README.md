@@ -24,6 +24,8 @@ name, password, session, link and text was typed for these files and is used now
   * From 0.1.2 on, both: `settings.json.version` (the record of the start, as `core::profile::recordStart` wrote it
     at the first start), and the settings name the version that wrote them (`written_by`); a person's setup override
     is marked queued (the controller only queued the press's change).
+  * From 0.2.1 on, a person's: `settings.json.several-inputs`, the build server's kvmd kept as one that showed several
+    inputs (`made.json`'s `several_inputs`).
 * `secrets.json`: every secret the program kept, by the name the program gives it, with its bytes (`bytes`, base64).
 * `credentials.json`: what that version's own Windows code (`core/src/windows_secrets.cpp` at its commit) made of each
   of them, by `qkvm-test-credential-shape` (`../../credential_shape.cpp`): the record's target name, type, persistence,

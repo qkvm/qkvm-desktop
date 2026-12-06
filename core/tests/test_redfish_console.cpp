@@ -43,7 +43,7 @@ base::Result<RedfishDevice::ConsoleWay> wayOf(RedfishDevice& device)
     if (!answers->isEmpty()) {
         return base::Error{"at_once", "The answer came before the call came back."};
     }
-    if (!QTest::qWaitFor([&answers] { return !answers->isEmpty(); }, 30000)) {
+    if (!turnUntil([&answers] { return !answers->isEmpty(); }, 30000)) {
         return base::Error{"never", "The call was never answered."};
     }
     return answers->takeFirst();
@@ -72,7 +72,7 @@ base::Result<qkvm::core::Done> actedOn(RedfishDevice& device, const qkvm::core::
 {
     const auto answers = std::make_shared<QList<base::Result<qkvm::core::Done>>>();
     device.act(what, [answers](const base::Result<qkvm::core::Done>& answer) { answers->append(answer); });
-    if (!QTest::qWaitFor([&answers] { return !answers->isEmpty(); }, 30000)) {
+    if (!turnUntil([&answers] { return !answers->isEmpty(); }, 30000)) {
         return base::Error{"never", "The call was never answered."};
     }
     return answers->takeFirst();
@@ -728,16 +728,21 @@ private slots:
     void c25ItsWebPageIsOfferedThePasswordOnlyOnTheConnectionItsRootWasReadOn_data()
     {
         QTest::addColumn<bool>("encrypted");
-        QTest::newRow("over TLS, the line closed without a word") << true;
-        QTest::newRow("in the clear, the line said to be closed") << false;
+        QTest::addColumn<bool>("silently");
+        QTest::newRow("over TLS, the line closed without a word") << true << true;
+        QTest::newRow("in the clear, the line said to be closed") << false << false;
+        QTest::newRow("in the clear, the line closed without a word") << false << true;
     }
 
     void c25ItsWebPageIsOfferedThePasswordOnlyOnTheConnectionItsRootWasReadOn()
     {
         // (Outside review of 0.2.0, area 5, MEDIUM 5.4.) As the controller's own road: the password goes to its web
         // page only on the connection on which its root was read and its number compared. Where the controller closes
-        // that connection after every answer, nothing is offered there, and the card is told why.
+        // that connection after every answer, nothing is offered there, and the card is told why. (In the clear, a line
+        // closed without a word whose end is heard only a moment after the password was said on it: told "dropped". It
+        // goes on no other.)
         QFETCH(bool, encrypted);
+        QFETCH(bool, silently);
         RedfishByHand bmc(RedfishByHand::Layout::Ami, encrypted ? std::optional<Tls>(tls("first")) : std::nullopt);
         bmc.beServer(aSystem, aRoot);
         RedfishDevice::Pace pace = brisk();
@@ -748,17 +753,27 @@ private slots:
         RedfishDevice device(where, u"secret"_s, pace);
         bmc.stand->keepsLines = true;
         QCOMPARE(lookedAt(device).state, u"online"_s);
-        if (encrypted) {
+        if (silently) {
             bmc.stand->closesSilently = true;
         } else {
             bmc.stand->keepsLines = false;
         }
         const auto way = wayOf(device);
-        QCOMPARE(codeOf(way), std::string("no_picture"));
-        QVERIFY2(QString::fromStdString(way.error().message).contains(u"closes the connection after every answer"_s),
-                 way.error().message.c_str());
+        if (encrypted || !silently || codeOf(way) != "dropped") {
+            QCOMPARE(codeOf(way), std::string("no_picture"));
+            QVERIFY2(
+                QString::fromStdString(way.error().message).contains(u"closes the connection after every answer"_s),
+                way.error().message.c_str());
+        }
         QCOMPARE(bmc.webLogins, 0);
         QVERIFY(bmc.webLoginBodies.isEmpty());
+    }
+
+    void c26ItsConsolesPassIsAskedForOnlyOnTheConnectionItsRootWasReadOn_data()
+    {
+        QTest::addColumn<bool>("encrypted");
+        QTest::newRow("over TLS") << true;
+        QTest::newRow("in the clear") << false;
     }
 
     void c26ItsConsolesPassIsAskedForOnlyOnTheConnectionItsRootWasReadOn()
@@ -766,14 +781,16 @@ private slots:
         // (5.4, the pass.) Its web page signs this program in on the connection its root was read on, and from then on
         // the controller closes the connection after every answer without a word. The pass, asked for with that page's
         // session, goes only on the connection its root was read and compared on just before: none is asked for on a
-        // connection made anew, none is handed out, and the web page's session is given back.
-        RedfishByHand bmc(RedfishByHand::Layout::Ami, tls("first"));
+        // connection made anew, none is handed out, and the web page's session is given back. (In the clear, where that
+        // end is heard only a moment after the pass was asked for: told "dropped".)
+        QFETCH(bool, encrypted);
+        RedfishByHand bmc(RedfishByHand::Layout::Ami, encrypted ? std::optional<Tls>(tls("first")) : std::nullopt);
         bmc.beServer(aSystem, aRoot);
         RedfishDevice::Pace pace = brisk();
         pace.connectWithinMs = 5000; // (a TLS handshake under the address sanitizer on a busy PC)
         RedfishDevice::Where where = keptAs(bmc, markOf(aSystem) + digestOf(aRoot));
-        where.knownByCertificate = true;
-        where.certificate = sha256Of("first");
+        where.knownByCertificate = encrypted;
+        where.certificate = encrypted ? sha256Of("first") : QByteArray();
         RedfishDevice device(where, u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         bmc.whenAsked = [&bmc](const Asked& asked) {
@@ -782,9 +799,12 @@ private slots:
             }
         };
         const auto way = wayOf(device);
-        QCOMPARE(codeOf(way), std::string("no_picture"));
-        QVERIFY2(QString::fromStdString(way.error().message).contains(u"closes the connection after every answer"_s),
-                 way.error().message.c_str());
+        if (encrypted || codeOf(way) != "dropped") {
+            QCOMPARE(codeOf(way), std::string("no_picture"));
+            QVERIFY2(
+                QString::fromStdString(way.error().message).contains(u"closes the connection after every answer"_s),
+                way.error().message.c_str());
+        }
         QCOMPARE(bmc.webLogins, 1);
         QVERIFY(bmc.consolePasses.isEmpty());
         bmc.stand->closesSilently = false;

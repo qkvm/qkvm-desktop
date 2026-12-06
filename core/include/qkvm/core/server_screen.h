@@ -129,6 +129,18 @@ public:
     // live on the thread it was made on.
     static Asker oneSeatAtATime(Asker asker);
 
+    // Where a frame's reading is, off the interface thread (screen_reader.cpp), for a test (Limits::whileAFrameIsRead):
+    // as it begins; inside its decoding, every 64 blocks; as the picture is copied whole for the screen, before the
+    // lock the screen takes with; and as a card's still is made of the picture, before that lock as well. Nothing of
+    // the interface thread's waits for any of them, but for one copy, rarely: where the screen took what it was handed
+    // whole between the reading's two looks under that lock, the picture is copied whole under it (told as
+    // copyingWhole as well), and a take of the screen's waits for that copy. (Outside review of 0.2.1.) Beside
+    // them, a take waits for the hand-over itself, which no step tells: at every frame of which less than half changed
+    // (on a server's screen, most of them), what changed is copied into the hand-over under that lock, up to half the
+    // picture; and a take copies what changed since the last, by rows of eight, up to half the picture, beyond which it
+    // is handed the picture itself. (Outside review of 0.2.1, 5.12.)
+    enum class Reading { begins, decoding, copyingWhole, makingAStill };
+
     // What the console is held to, as the web's (redfish.py 141-205). A test makes the times short.
     struct Limits {
         int idleMs = 20000;  // without anybody looking, after which the console is given back
@@ -160,6 +172,10 @@ public:
         int askAgainEvery = 25;   // keys of a text between two askings whether it may still be typed
         // The most that may wait in this program to go to the console (DeviceLine::Limits::mostUnsentBytes).
         qint64 mostWaitingBytes = qint64{64} * 1024;
+        // For a test: told on the reading's own thread where a frame's reading is, at each of its steps (Reading),
+        // which it may hold there for as long as it likes (a gate: what the interface thread does meanwhile is what it
+        // does while a frame is read, however long that takes). None: nothing.
+        std::function<void(Reading)> whileAFrameIsRead;
     };
 
     ServerScreen(Asker asker, Shown shown, Limits limits, QObject* parent = nullptr);

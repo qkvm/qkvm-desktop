@@ -107,6 +107,8 @@ public:
     // What came of what was asked under this number: said by whoever speaks to the server.
     void exported(quint64 turn, const base::Result<core::WallFile>& file);
     bool awaitsExport(quint64 turn) const { return turn == m_turn && m_waits == Waits::ForTheFile; }
+    bool awaitsReading(quint64 turn) const { return turn == m_turn && m_waits == Waits::ForTheReading; }
+    bool awaitsTaking(quint64 turn) const { return turn == m_turn && m_waits == Waits::ForTheTaking; }
     void fileWasRead(quint64 turn, const base::Result<core::FileContents>& contents);
     void fileWasTaken(quint64 turn, const base::Result<core::Taken>& taken);
     // The code whoever speaks to the server gives where what was asked was never sent to it at

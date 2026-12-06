@@ -5,6 +5,7 @@
 
 #include <QList>
 #include <QObject>
+#include <QSet>
 #include <QString>
 #include <QTimer>
 #include <QVariantMap>
@@ -23,7 +24,9 @@ namespace qkvm::ui {
 // What is on its way cannot be called back; what has not been sent yet is not sent once it is
 // stopped. A machine that did not answer may have done it all the same: it is counted as that, and
 // is not among those that are offered again. Offered again are those that were refused and those
-// that were never sent.
+// that were never sent; but not one that was refused, or not sent, since the machine at its tile or
+// the computer on its screen is not the one the question was shown for (core::notAsSeen): that one
+// is asked about afresh, as the page's run has it.
 //
 // It sends nothing itself and keeps no list of what is under way where: whoever owns it hands it
 // the ways to do both (Ways), so that what goes to a machine from here and what goes to it from its
@@ -97,6 +100,8 @@ private:
     void next();
     void answered(const core::Machine& machine, const base::Result<core::Done>& answer);
     void mark(const QString& machine, const QString& state, const QString& text);
+    // Whether this machine, of those that failed, is offered again (not one of m_askAfresh).
+    bool offersAgain(const core::Machine& machine) const;
     void count();
     void finish();
 
@@ -108,6 +113,8 @@ private:
     QList<Row> m_rows;
     QList<core::Machine> m_queue;
     QList<core::Machine> m_failed;
+    // Of those that failed, by id, those that are not offered again (core::notAsSeen).
+    QSet<QString> m_askAfresh;
     QList<core::Machine> m_skipped;
     int m_total = 0;
     int m_ok = 0;

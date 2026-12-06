@@ -22,7 +22,11 @@ inline constexpr QLatin1StringView spokenApi{"v1"};
 // What a server says of itself to anybody, before anything else is asked of it: GET /healthz, which
 // needs no sign-in (SPEC.md section 6.1).
 struct Health {
-    QString version; // of the server's program, as it says it; empty: it does not say
+    QString version; // of the server's program, as it says it; empty: it does not say, or not as a line of text
+    // Whether it says one at all, in whatever shape (a number, nothing, a text cut or cleaned to be shown among them):
+    // one said and not read is no word that it is a server from before it was said (the seventh re-check of the outside
+    // review of 0.2.1, w3.1).
+    bool versionSaid = false;
     // The versions of its API that it speaks, each under "/api/<version>/": "v1", "v2".
     QStringList apis;
     // It was restarted locked and nobody has signed in since: it reaches no machine until somebody does.
@@ -76,7 +80,31 @@ struct Machine {
     // A KVM of this PC's own wall: its screen watches, in minutes (0: not watched; screen_watch.h).
     int noSignalMinutes = 0;
     int unchangedMinutes = 0;
+    // The machine the tile is at, as a qKVM server 0.4.0 marks it (`target`: 32 hex digits, of the tile, its address,
+    // its kind and what the machine is known by there; nothing in it is secret). What is asked for this machine sends
+    // it back (Action::target, a live line's pass, a PC's view): where an admin has pointed the tile at another machine
+    // by then, the server sends nothing (409 machine_changed). Empty: the wall gives none (a server before 0.4.0, this
+    // PC's own wall), and none is sent, as before; so it is this program's sign of a wall 0.4.0 or later (aimed). Given
+    // in another shape than a server makes it in: unknownMark.
+    QString target;
+    // A KVM of this PC's own wall: what its wall knows it by (its family, its address, the user it signs in as, the
+    // certificate it is known by, a guest's node and number: LocalWall::markOf; nothing secret), which an edit changes
+    // and a new driver comes with. What was opened or asked for it is held to it (Action::ownMark, as Machine::target
+    // holds a server 0.4.0's): the wall sends nothing where it knows the KVM otherwise by the time it would go
+    // (notWhereItWas), and its tile's picture of before is not shown for it (MergedWall). Empty for every other
+    // machine.
+    QString ownMark;
 };
+
+// A tile's `target` as the wall gave it in another shape than a server makes it in (32 hex digits; a later server's
+// longer mark, say): the machine is kept, with this in that place. It is no mark (isListedMark), and goes nowhere:
+// ServerClient sends nothing that would carry it (an action, a PC's view, a live line's pass) and says why
+// (unknownMarkSaid), so that only that machine's actions are refused, and never the whole wall. As a target it is still
+// the sign of a wall 0.4.0 or later.
+inline constexpr const char* unknownMark = "desktop:unknown_mark";
+inline constexpr const char* unknownMarkSaid =
+    "qKVM names the machine at this tile in a way this version of qKVM Desktop does not know, so nothing was sent to "
+    "it. Update qKVM Desktop.";
 
 // Which form of the live connection this program speaks (SPEC.md section 6.2): a server that has
 // live pictures says which form it speaks, and a pass is for a line of that form.
@@ -173,6 +201,32 @@ struct Status {
     bool opensSignedIn = false;
     QList<Port> ports;
     int shownPort = -1;
+    // A row of this PC's own wall whose input on screen (shownPort) was not read for this answer: its look ended at its
+    // patience with its switch's read still out, or it was not looked at and what is known of it is no longer fresh. It
+    // is no word of which input the KVM shows to keyboard and mouse held on it (MachineControl::inputWordCame; the
+    // review of the 0.2.1 re-check's fixes, M2). Never said by a server: its row's input is as the server gives it. Set
+    // too on a server's row kept from an earlier answer where the latest said its row was of another machine than the
+    // one the wall names at the tile (WallFeed: the third re-check of the outside review of 0.2.1, t3.6).
+    bool inputNotRead = false;
+    // The KVM has shown several inputs (a qKVM server 0.4.0's `several_inputs`), also while its switch does not say
+    // which is on screen (`ports` null then): keys and text name the one on screen, and none is named while that is not
+    // known (aimed).
+    bool severalInputs = false;
+    // Another computer came onto the screen of a KVM of this PC's own wall, and no look since has said its video: its
+    // signal and size are not known to be its own, and a power board that says "off" is no witness of its power then
+    // (KvmdDevice::noWitnessOfThePower). The card does not say "Power off" for it (the third re-check of the outside
+    // review of 0.2.1, t2.1). Never said by a server.
+    bool videoUnsure = false;
+    // A server said `ports` in a shape this program does not read (not null, and no list of two to 64 inputs with which
+    // is on screen): something of a switch was said, so the KVM is not taken for one of one input, and keys and text
+    // are not sent until a status that reads comes (aimed: the outside review of 0.2.1, 3.10).
+    bool portsUnreadable = false;
+    // The machine this was found at, as a qKVM server 0.4.0 says it with every row of its status (`target`, as its wall
+    // names the tile's machine: Machine::target). A row of another machine than the tile's, as this program has the
+    // wall, is not taken (WallFeed): its ports, its inputs and what it can do are that one's. Empty: the row says none
+    // (a server before 0.4.0, this PC's own wall), and is taken as ever. Said in another shape than a server makes it
+    // in: unknownMark.
+    QString target;
     std::optional<ServerReadings> server;
     std::optional<QStringList> capabilities;
     // Nothing: the KVM has no Fingerbot paired with it, or the server does not say.
@@ -207,6 +261,11 @@ bool isAmtView(const QString& word);
 // screen the QKVM server reads (Status::hasScreen); never of a PC with Intel AMT in health only,
 // whatever else its status says, since no KVM session is to be opened to it (the page's showsScreen).
 bool hasAScreenToShow(const Machine& machine, const Status* status);
+// Whose screen a tile's picture is of: the machine its wall names there (Machine::target), what this PC's own wall
+// knows its KVM by (Machine::ownMark), and where it is (Machine::host). Another of these is another machine's picture:
+// the tile's picture of before, and one asked for before, are not shown for it, also of a server before 0.4.0, which
+// names none, where only its address tells (the outside review of 0.2.1, 3.4).
+QString pictureOf(const Machine& machine);
 
 // A picture of a machine's screen, as GET /api/v1/devices/{id}/snapshot gives it: a JPEG or a PNG,
 // whichever the machine gave the server.
@@ -273,7 +332,68 @@ struct Action {
     // Asked from the machine's large view, as the page says it (`watching`): a PC with Intel AMT then opens a session
     // before it switches on, to show the start. (A run on several says nothing of it.)
     bool watching = false;
+    // What its question was shown for (aimed), which a qKVM server 0.4.0 holds it to, sending nothing where it is so no
+    // longer: the machine the tile was at (Machine::target; 409 machine_changed); and of keys and text the input that
+    // was on screen (`input`), or that the KVM had one (`one_input`), never both (409 input_changed). Empty, nothing
+    // and false: none is sent, as before (a server before 0.4.0; this PC's own wall, whose KVMs ask for none).
+    QString target;
+    std::optional<int> input;
+    bool oneInput = false;
+    // Of a KVM of this PC's own wall: what its wall knew it by when its question was shown (Machine::ownMark, aimed),
+    // which the wall holds it to at the moment it would go (LocalWall::act: notWhereItWas). Never sent to a server.
+    QString ownMark;
+    // Of a start into BIOS setup ("bios_setup"): the power its question was asked in, which said what is done: true, it
+    // restarts (the machine was on, or its power was not known); false, it is switched on (it was off). Whoever sends
+    // it holds it to that: where the machine's power is otherwise by then, nothing goes (MachineActions; this PC's own
+    // server's driver, which reads its power right before the change: RedfishDevice, "power_changed"). Nothing: as
+    // before, decided by the power the driver reads. Never sent to a server, which takes no such word (the outside
+    // review of 0.2.1, 4.1).
+    std::optional<bool> askedOn;
+    // Of keys and text for one input of a KVM of this PC's own wall: what its switch called that input when their
+    // question was shown (Port::name, aimed; empty where it called it nothing), which its driver holds them to beside
+    // the input's number (KvmdDevice::keysFor; the outside review of 0.2.1, 2.5: another computer put on that input,
+    // its port named anew, had them). Never sent to a server.
+    QString inputName;
 };
+
+// Whether this action sends keys to the computer on screen: keys, a text, Ctrl+Alt+Del, and a saved action (which
+// presses keys or types).
+bool sendsKeys(const Action& action);
+// The action as its question names the machine, as this program last read it (`status`; nothing: not read yet), the
+// way the web app's guide for clients asks it of a client of 0.4.0: with the machine the tile is at, and of keys and
+// text with the input on screen, or that the KVM has one where its status says neither several inputs nor any (a
+// JetKVM, a server, a PC: none to choose from). A machine its wall gives no `target` (a server before 0.4.0, which
+// knows neither field) is sent none of them, as before. A KVM of this PC's own wall (Machine::own) whose status says it
+// has several inputs is sent its keys and text with the input on screen, which its driver holds them to (KvmdDevice);
+// one with none to choose from, as before. Nothing: keys or text where which computer would take them cannot be said
+// (several inputs, and which is on screen not known; no word of a server 0.4.0's machine yet), which are not sent at
+// all (inputUnknown).
+std::optional<Action> aimed(Action action, const Machine& machine, const Status* status);
+// Whether keys aimed as for a KVM of one input name another by now (`now`, `status`: the machine as the wall says it
+// now): its tile is at the machine they were aimed at, and its status says since that it has several inputs, or which
+// is on screen, or nothing of it. They are not sent then (inputUnknown), as the page holds them (learnedSeveral). The
+// same of keys taken for a KVM of this PC's own wall that named no input, where it is said since to have several.
+bool aimedAmiss(const Action& action, const Machine& now, const Status* status);
+// Keys or text that name no computer on screen, and are not sent: this program's own finding (with a colon, as
+// ServerClient's), told in the page's words.
+inline constexpr const char* inputUnknown = "desktop:input_unknown";
+inline constexpr const char* inputUnknownSaid =
+    "qKVM could not tell which computer it shows when this was chosen (its switch did not answer, or there was no word "
+    "from it yet). Nothing was sent: look at it again.";
+// What was asked of a machine that the wall shows elsewhere by the time it would go, after a wait (for keyboard and
+// mouse to be given back, for its turn in a run): at another address than when it was asked, a KVM of this PC's own
+// known otherwise (Machine::ownMark: by the windows' wall, and by that wall itself at the moment it would go,
+// LocalWall::act), or another machine at its tile. It is not sent: this program's own finding, as inputUnknown is, of a
+// wall that names no machine (this PC's own, a server before 0.4.0) as of one that does (whose server would refuse it
+// besides).
+inline constexpr const char* notWhereItWas = "desktop:not_where_it_was";
+inline constexpr const char* notWhereItWasSaid =
+    "It is not as it was when this was asked: its address, what it is known by, or the machine at its tile changed "
+    "since. Nothing was sent: look at it again.";
+// Whether nothing was sent since the machine, or the computer on screen, is not the one the question was shown for: the
+// server's 409 machine_changed or input_changed, or inputUnknown, or notWhereItWas. The person is asked afresh about
+// the machine as it is now: never sent again by itself, nor offered again in a run.
+bool notAsSeen(const base::Error& error);
 
 // What the server answers when it was done: sometimes more than that it was ("already on").
 struct Done {
@@ -378,7 +498,10 @@ inline constexpr qsizetype longestTypedText = 2000;
 base::Result<Health> healthFrom(const QByteArray& answer);
 base::Result<Session> sessionFrom(const QByteArray& answer);
 base::Result<Account> accountFromSignIn(const QByteArray& answer);
+// The wall: GET /api/v1/wall. A machine's `target` is taken only in its shape (isListedMark); one in any other is
+// unknownMark, which refuses that machine's actions alone.
 base::Result<Wall> wallFrom(const QByteArray& answer);
+// How the machines are: GET /api/v1/status. A row's `target` (0.4.0) is read as the wall's is.
 base::Result<QHash<QString, Status>> statusFrom(const QByteArray& answer);
 // A machine's picture, from the answer, the kind the answer says it is (its Content-Type) and
 // what it says of the machine's signal (X-KVM-Signal): GET /api/v1/devices/{id}/snapshot. A
@@ -483,7 +606,8 @@ struct MediaList {
     QString listed;
 };
 
-// Whether a server's `listed` is in the one shape it makes it in: 32 hex digits, small.
+// Whether a server's mark of a machine, a list's `listed` (0.3.2) or a tile's `target` (0.4.0), is in the one shape it
+// makes them in: 32 hex digits, small.
 bool isListedMark(const QString& said);
 
 // What is asked of a machine's drive (POST .../media). `machine` is the machine's name as the question named it: the

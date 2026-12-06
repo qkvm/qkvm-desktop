@@ -213,6 +213,14 @@ function Get-ProjectVersion {
     return $line.Matches[0].Groups[1].Value
 }
 
+# A text as a PowerShell literal in single quotes, each character PowerShell takes for one doubled: pasted into a script,
+# it is the text itself, and nothing in it ($, a backtick, an apostrophe) is read as anything else (the outside review of
+# 0.2.1, 5.8: build_release.ps1 wrote its paths into the child's script between bare quotes, and a folder named with an
+# apostrophe made another script of it).
+function ConvertTo-PowerShellLiteral([string] $Text) {
+    return "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'"
+}
+
 function Get-BuildToolVersions {
     <#
     What built a release, as each tool says it, for its build record's tools (build_release.ps1 asks it in each kind's

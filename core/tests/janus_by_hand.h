@@ -13,6 +13,7 @@
 #include <QWebSocketServer>
 #include <filesystem>
 #include <memory>
+#include <qkvm/base/clock.h>
 #include <rtc/rtc.h>
 #include <span>
 #include <utility>
@@ -79,6 +80,10 @@ public:
     // Requests for a key frame heard on the track (on the library's thread), and whether they are
     // answered (fromAThread only).
     std::atomic<int> keyFrameAsks{0};
+    // When the newest of them was heard, on this PC's steady clock (base::steadyNowUs), stamped on the library's thread
+    // before it is counted: the moment the far end heard it, not the moment a test looked (outside review of 0.2.1,
+    // 5.6).
+    std::atomic<qint64> keyFrameAskHeardUs{0};
     std::atomic<bool> answersKeyFrameRequests{false};
     bool fixtureLoaded() const { return m_cuts.size() >= 30; }
     // One picture every `ms` milliseconds (67 as it comes: the clip's own 15 a second).
@@ -96,6 +101,7 @@ public:
         m_film.film(m_bytes, m_cuts);
     }
     const FilmSender& film() const { return m_film; }
+    FilmSender& film() { return m_film; }
     void noSubprotocol() { m_server.setSupportedSubprotocols({}); }
     void frame(const QByteArray& bytes)
     {
@@ -208,6 +214,7 @@ private:
                 if (rtcChainPliHandler(m_track,
                                        [](int, void* janus) {
                                            auto* self = static_cast<JanusByHand*>(janus);
+                                           self->keyFrameAskHeardUs = qkvm::base::steadyNowUs();
                                            ++self->keyFrameAsks;
                                            if (self->answersKeyFrameRequests) {
                                                self->m_film.keyFrameNext = true;

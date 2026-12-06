@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <string>
@@ -9,9 +10,11 @@
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QSignalSpy>
 #include <QSslCertificate>
 #include <QSslConfiguration>
+#include <QStringList>
 #include <QTest>
 #include <QTimer>
 
@@ -537,6 +540,79 @@ private slots:
         QCOMPARE(login, root);
     }
 
+    void b1APasswordGoesOnNoLineButTheOneItsRootWasReadOn()
+    {
+        // The controller ends the line after its root without a word of it (no "Connection: close"), as one may, or
+        // something ends it on the way: the password would go on a line made anew, on which nobody asked which
+        // controller answers. It goes nowhere: the sign-in is refused, as for a controller that says its line ends.
+        // (It went on the line Qt made anew, over plain HTTP, where nothing tells of a new line before it goes.)
+        RedfishByHand bmc;
+        bmc.beServer(aSystem, aRoot);
+        bmc.stand->closesSilently = true;
+        // (No time of the driver's is in the case's way: a call that hangs is ended by `identified`, as "never".)
+        RedfishDevice::Pace pace = quick();
+        pace.connectWithinMs = 60'000;
+        pace.quietMs = 60'000;
+        pace.transferMs = 60'000;
+        pace.rootUnsignedMs = 60'000;
+        pace.signInQuietMs = 60'000;
+        RedfishDevice device(keptAs(bmc, markOf(aSystem) + digestOf(aRoot)), u"secret"_s, pace);
+        const base::Result<RedfishDevice::Identity> said = identified(device);
+        QStringList heard;
+        for (const Asked& one : std::as_const(bmc.stand->asked)) {
+            heard.append(u"%1 %2 on line %3"_s.arg(QString::fromLatin1(one.method), QString::fromLatin1(one.path))
+                             .arg(one.line));
+        }
+        const bool posted =
+            std::ranges::any_of(bmc.stand->asked, [](const Asked& one) { return one.method == "POST"; });
+        QVERIFY2(bmc.logins == 0 && !posted, qPrintable(u"a password went: "_s + heard.join(u"; "_s)));
+        QVERIFY(!said);
+        // (Also where the line's end was heard only a moment after the password was said on that very line: it may have
+        // gone there, and on no other.)
+        QCOMPARE(said.error().code, std::string("no_sign_in"));
+    }
+
+    void b1OverHttpsTheSignInKeepsTheRootsLineAndTheSessionItsOwn()
+    {
+        // Over HTTPS, where the password goes on Qt's line and one made anew is stopped before a byte goes: a
+        // controller that keeps its lines is signed in to at the first try, on the line its root was read on, and what
+        // is asked under the session after that goes on the one line Qt keeps for it. (Where Qt let a kept line go
+        // between two questions, the password's would be stopped, and the sign-in asked again or refused: a dead end,
+        // not a leak.)
+        RedfishByHand bmc(RedfishByHand::Layout::Ami, std::optional<Tls>(tls("first")));
+        bmc.beServer(aSystem, aRoot);
+        RedfishDevice::Where where = keptAs(bmc, markOf(aSystem) + digestOf(aRoot));
+        where.knownByCertificate = true;
+        where.certificate = sha256Of("first");
+        RedfishDevice::Pace pace = quick();
+        pace.connectWithinMs = 4000; // (TLS handshakes on a loaded PC)
+        RedfishDevice device(where, u"secret"_s, pace);
+        const auto what = identified(device);
+        QStringList heard;
+        int root = 0;
+        int login = 0;
+        QSet<int> sessionLines;
+        for (const Asked& one : std::as_const(bmc.stand->asked)) {
+            const bool session = one.headers.contains("x-auth-token");
+            heard.append(u"%1 %2 on line %3%4"_s.arg(QString::fromLatin1(one.method), QString::fromLatin1(one.path))
+                             .arg(one.line)
+                             .arg(session ? u" (session)"_s : QString()));
+            if (one.method == "GET" && one.path == "/redfish/v1/" && !session) {
+                root = one.line;
+            }
+            if (one.method == "POST") {
+                login = one.line;
+            }
+            if (session) {
+                sessionLines.insert(one.line);
+            }
+        }
+        const QByteArray said = heard.join(u"; "_s).toUtf8();
+        QVERIFY2(what, what ? said.constData() : what.error().message.c_str());
+        QVERIFY2(bmc.logins == 1 && bmc.rootsUnsigned == 1 && login == root, said.constData());
+        QVERIFY2(sessionLines.size() == 1, said.constData());
+    }
+
     void b2ARootThatDoesNotAnswerSendsNothing_data()
     {
         QTest::addColumn<int>("hangsUp");
@@ -938,9 +1014,10 @@ private slots:
 
     void w6ANodeOfNoNumberIsNotTheCardsByADriverMadeAnew()
     {
-        // The triage's scenario of 5.2 across a start of the program, or a change of the card: its computer found by
-        // its number, the driver that found it gone; then its node is pulled, and another, which gives no number while
-        // it is off, is the only one listed. The driver made anew with what the one before found (as the wall keeps it
+        // A controller of two computers whose card's node is pulled, the other left as the only one listed (the outside
+        // review of 0.2.0, 5.2), across a start of the program, or a change of the card: its computer found by its
+        // number, the driver that found it gone; then its node is pulled, and another, which gives no number while it
+        // is off, is the only one listed. The driver made anew with what the one before found (as the wall keeps it
         // with the card) presses nothing there (before: what was found was the driver's own, gone with it, and any node
         // listed alone passed).
         QFETCH(bool, amongSeveral);
@@ -1113,10 +1190,11 @@ private slots:
 
     void w10ACardThatKeepsNoPlacePressesNoNodeOfNoNumberWhereItsOwnIsPulled()
     {
-        // The triage's scenario of 5.2 for a card that keeps no place (from before 0.2.0, from a file of the wall, or
-        // one that went back to 0.1.2, which drops it, and came up again: outside review of 0.2.0's Redfish fixes,
-        // round 2, L1 a). Its controller lists two computers, and the card's node A is pulled before any read under
-        // this version gave its number. Node B, left alone, off and giving no number while it is off, is the only one
+        // A controller of two computers whose card's node is pulled, the other left as the only one listed (the outside
+        // review of 0.2.0, 5.2), for a card that keeps no place (from before 0.2.0, from a file of the wall, or one
+        // that went back to 0.1.2, which drops it, and came up again: outside review of 0.2.0's Redfish fixes, round
+        // 2, L1 a). Its controller lists two computers, and the card's node A is pulled before any read under this
+        // version gave its number. Node B, left alone, off and giving no number while it is off, is the only one
         // listed: nothing is pressed there, run after run (before: listed alone, its controller's number compared, it
         // passed in every run, A never there again to give its number), and nothing of B is kept for the card.
         RedfishByHand bmc;

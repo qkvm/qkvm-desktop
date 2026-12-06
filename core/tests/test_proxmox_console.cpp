@@ -667,7 +667,7 @@ private slots:
         QVERIFY(!web.isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(capabilitiesOf(wall, web).contains(u"media"_s), 10'000);
         std::unique_ptr<Live> live;
-        wall.openLive(web, Live::Need{}, [&live](base::Result<std::unique_ptr<Live>> opened) {
+        wall.openLive(web, {}, Live::Need{}, [&live](base::Result<std::unique_ptr<Live>> opened) {
             if (opened) {
                 live = std::move(opened.value());
             }
@@ -722,7 +722,7 @@ private slots:
         QVERIFY(!web.isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(capabilitiesOf(wall, web).contains(u"media"_s), 10'000);
         std::unique_ptr<Live> live;
-        wall.openLive(web, Live::Need{}, [&live](base::Result<std::unique_ptr<Live>> opened) {
+        wall.openLive(web, {}, Live::Need{}, [&live](base::Result<std::unique_ptr<Live>> opened) {
             if (opened) {
                 live = std::move(opened.value());
             }

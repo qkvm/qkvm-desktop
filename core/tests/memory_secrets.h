@@ -68,6 +68,8 @@ public:
     }
     void forget(const QString& name) override
     {
+        if (aroundForget)
+            aroundForget(name);
         if (!forgetsNothing) {
             all.remove(name);
         }
@@ -92,8 +94,10 @@ public:
     int keeps = 0;
     int refusesTheKeep = 0;
     std::function<void()> aroundKeep;
-    // What is to be forgotten stays where it is: Windows did not take it out.
+    // What is to be forgotten stays where it is: Windows did not take it out. And what happens just before each
+    // forgetting (where a test takes what stands then as what the next start would find: the program cut off).
     bool forgetsNothing = false;
+    std::function<void(const QString&)> aroundForget;
 };
 
 // A KVM's password as this PC's own wall keeps it (local_wall.h): one secret, with the address and

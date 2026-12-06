@@ -14,7 +14,9 @@ assembled the four feeds: stable.json and stable-arm64.json (the portable copies
 prepare_update_payload.ps1 -Arch x64 or arm64) and stable-setup.json and stable-arm64-setup.json (installed
 copies', -Setup; the one setup for both kinds). First it checks, against the run's build record and the key the
 program pins: each kind's ZIP and the setup are the ones built (the setup goes up as a Windows program,
-application/vnd.microsoft.portable-executable); the FFmpeg they carry is the part this PC built and kept the record of
+application/vnd.microsoft.portable-executable), the setup the very one its maker recorded and each kind's beta audit
+checked (audit-beta-<kind>.json); every release file is the one release_files.ps1 wrote of the run
+(release-files.json), by size and SHA-256; the FFmpeg they carry is the part this PC built and kept the record of
 in -Records (build_common.ps1's Get-FFmpegKeptRefusals: the record the run names by its SHA-256 is one kept there, of the
 run's commit, and another build of the same pins kept there made the same bytes, for each kind; and x64's, where it is
 of 0.1.2's sources and toolchain, made the DLLs 0.1.2's release published, byte for byte), each ZIP's FFmpeg DLLs
@@ -28,12 +30,14 @@ version and that ZIP by size and SHA-256 at the address it is uploaded to; each 
 current, of its kind's setup platform, and names this version and the setup by size and SHA-256 at the address it is
 uploaded to (build_common.ps1's Get-SetupFeedRefusals). Only then does it say, in this order: the files' uploads to the
 bucket behind download.qkvm.com (owner, D7; Cloudflare R2 by wrangler, at the version the sites are deployed
-with); the GitHub release as a draft pre-release of the tag that is there, made as pypv (D4; release plan B11);
-the draft downloaded as pypv into a new folder beside the release files (draft-v<version>; a draft's files are
-not at its public address) and checked with the direct host's (tools/verify_release.ps1); the release published;
+with); the GitHub release as a draft of the tag that is there, made as pypv (D4; release plan B11), titled
+"qKVM Desktop for Windows <version> beta" and not a pre-release (the owner's choice since 0.1.2); the draft
+downloaded as pypv into a new folder beside the release files (draft-v<version>; a draft's files are not at its
+public address) and checked with the direct host's (tools/verify_release.ps1); the release published as Latest;
 then the four feeds, so that no copy of the program is told of a release whose page is still a draft; and the
 check of everything as published, the four feeds with it. Each versioned file is kept for good under desktop/<version>/ and
-may be cached for a year; the feeds are never cached. Nothing is uploaded, signed or published here, and
+may be cached for a year, and its line uploads it only where nothing is at its address yet; the feeds are never
+cached. Every path is said as a PowerShell literal in single quotes. Nothing is uploaded, signed or published here, and
 nothing is asked of any service.
 #>
 param(
@@ -102,6 +106,21 @@ $setup = Join-Path $Files $setupName
 if ((Get-Item -LiteralPath $setup).Length -ne $record.setup.bytes -or (Get-Sha256 $setup) -cne $record.setup.sha256) {
     throw "$setupName is not the setup the run built: name with -Files the release files release_files.ps1 made of this run, as they are."
 }
+# (And the one its maker recorded as it made it (build_setup.ps1's setup-record.json, which the build record keeps) and
+# each kind's beta audit of the run checked by its own bytes (audit-beta-<kind>.json): a setup put in its place after
+# them, with the build record written of it, is not the one audited. Outside review of 0.2.1, 5.7.)
+$madeSetup = if ($record.setup.PSObject.Properties['made'] -and $record.setup.made -and $record.setup.made.PSObject.Properties['setup']) { $record.setup.made.setup } else { $null }
+if (-not $madeSetup -or [string] $madeSetup.name -cne $setupName -or [long] $madeSetup.bytes -ne [long] $record.setup.bytes -or [string] $madeSetup.sha256 -cne [string] $record.setup.sha256) {
+    throw "$setupName is not the setup its maker recorded (the build record's setup.made, build_setup.ps1's setup-record.json): nothing of this run is published."
+}
+foreach ($kind in 'x64', 'arm64') {
+    $auditFile = Join-Path $Run "audit-beta-$kind.json"
+    $audited = if (Test-Path -LiteralPath $auditFile -PathType Leaf) { Get-Content -LiteralPath $auditFile -Raw | ConvertFrom-Json } else { $null }
+    $auditedSetup = if ($audited -and $audited.PSObject.Properties['setup'] -and $audited.setup) { $audited.setup } else { $null }
+    if (-not $auditedSetup -or [string] $auditedSetup.name -cne $setupName -or [long] $auditedSetup.bytes -ne [long] $record.setup.bytes -or [string] $auditedSetup.sha256 -cne [string] $record.setup.sha256) {
+        throw "$setupName is not the setup the $kind beta audit of the run checked (audit-beta-$kind.json): nothing of this run is published."
+    }
+}
 # The FFmpeg that ships: the FFmpeg part this PC built, twice of the same pins, and kept the records of (review armp-1
 # M1). The run took a part this PC kept, of its commit, reproduced; each ZIP's FFmpeg DLLs, read out of it, are the ones
 # that record names for its kind, and so are those its package manifest names; and that manifest is the one the run
@@ -148,6 +167,26 @@ foreach ($line in [Text.Encoding]::ASCII.GetString($sumsBytes).TrimEnd("`n").Spl
 if (-not (Test-ReleaseSignature -Data $sumsBytes -Signature ([IO.File]::ReadAllBytes((Join-Path $Files 'SHA256SUMS.sig'))) -PublicKey $publicKey)) {
     throw 'SHA256SUMS.sig is not a signature of SHA256SUMS by the key the program pins.'
 }
+# Every release file, SHA256SUMS too, as release_files.ps1 wrote it of this run (release-files.json), by size and SHA-256,
+# before any upload is said: a file put in the folder later, with SHA256SUMS made and signed again of it, agrees with the
+# signature and is not of the run. (Outside review of 0.2.1, 5.9: the sources were held to it only by the draft's check,
+# after the first upload.)
+$writtenFile = Join-Path $Run 'release-files.json'
+if (-not (Test-Path -LiteralPath $writtenFile -PathType Leaf)) { throw 'The run holds no release-files.json: name with -Run the run release_files.ps1 made the release files of.' }
+$written = Get-Content -LiteralPath $writtenFile -Raw | ConvertFrom-Json
+if ([string] $written.version -cne $version -or [string] $written.commit -cne [string] $record.source.commit) {
+    throw 'release-files.json is not of this run (its version or commit): name with -Run the run release_files.ps1 made the release files of.'
+}
+$writtenFiles = @($written.files)
+if ((@($writtenFiles | ForEach-Object { [string] $_.name } | Sort-Object -CaseSensitive) -join '|') -cne (@(Get-ReleaseFileNames $version | Sort-Object -CaseSensitive) -join '|')) {
+    throw 'release-files.json does not name exactly the release files.'
+}
+foreach ($file in $writtenFiles) {
+    $path = Join-Path $Files ([string] $file.name)
+    if ((Get-Item -LiteralPath $path).Length -ne [long] $file.bytes -or (Get-Sha256 $path) -cne [string] $file.sha256) {
+        throw "$($file.name) is not the file release_files.ps1 wrote of this run (release-files.json): name with -Files the release files it made, as they are."
+    }
+}
 # Each kind's two feeds: the portable copies', of that kind's ZIP; installed copies', of the setup; each signed by the
 # key the program pins, of this version, naming what is uploaded where it is uploaded.
 $setupAddress = "https://download.qkvm.com/desktop/$version/$setupName"
@@ -187,18 +226,40 @@ foreach ($kind in 'x64', 'arm64') {
 
 $names = Get-ReleaseFileNames $version -Signed
 $wrangler = 'npx --yes wrangler@4.152.0'
+# Every path said below, a PowerShell literal in single quotes with each character PowerShell takes for one doubled:
+# pasted, it is the path itself, and nothing in it ($, a backtick) is read as anything else. (Outside review of 0.2.1,
+# 5.8: in double quotes a folder named $v2 was another folder, or none, once pasted.)
+function ConvertTo-Literal([string] $Text) { "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'" }
 $lines = @(
-    "# qKVM Desktop $version. Run these by hand, in this order, reading each answer.",
+    "# qKVM Desktop $version. Run these by hand in PowerShell 7 (pwsh), in this order, reading each answer.",
     "# Checked here: both ZIPs and the setup are the ones the run built; their FFmpeg is the part this PC built twice of the same pins and kept in $Records$(if ($ffmpegKept.Published) { ", x64's DLLs byte for byte those $($FFmpegPublished.release)'s release published from the same sources and toolchain" }); the ARM64 ZIP's start checks passed on Windows on Arm; SHA256SUMS names the five files as they are and is signed by the key the program pins; $($said.Values -join '; ').",
     '',
-    "# 1. The files, kept for good at https://download.qkvm.com/desktop/$version/ (bucket $Bucket)."
+    "# 1. The files, kept for good at https://download.qkvm.com/desktop/$version/ (bucket $Bucket), each uploaded only where none is there yet."
 )
 foreach ($name in $names) {
     $type = if ($name -like '*.zip') { 'application/zip' } elseif ($name -like '*.exe') { 'application/vnd.microsoft.portable-executable' } elseif ($name -like '*.sig') { 'application/octet-stream' } else { 'text/plain; charset=utf-8' }
-    $lines += "$wrangler r2 object put `"$Bucket/desktop/$version/$name`" --file `"$(Join-Path $Files $name)`" --content-type `"$type`" --cache-control `"public, max-age=31536000, immutable`" --remote"
+    # (A version's file is never replaced: each line looks first that nothing is at its address, and uploads nothing
+    # where something is, or where that cannot be seen. Outside review of 0.2.1, 5.10: a second run of these lines, or
+    # of another build's of the same version, wrote over what was published before GitHub refused the release.) The
+    # upload stands in the one branch of one statement that saw a 404: a HEAD that fails (no name found, TLS, a proxy)
+    # ends that statement, the upload with it, and any other answer says why nothing was uploaded; Windows PowerShell
+    # 5.1, which has no -SkipHttpErrorCheck, is refused in words before anything is asked. (The review of the 0.2.1
+    # round, M1: the upload stood behind the `if`, after a ";", and ran wherever the HEAD failed.) A HEAD that gets no
+    # answer is given 20 seconds, and then ends the statement as any other that failed: it waited for ever (the outside
+    # re-check of 0.2.1, n5.3). Two people running these lines at once can both see a 404 and both upload: the look and
+    # the upload are two requests, and nothing here closes the window between them (desktop/SECURITY.md, known limits;
+    # the outside review of 0.2.1, 5.10). The HEAD looks at download.qkvm.com, which is the bucket named in -Bucket by
+    # the owner's own setup (D7), not at the bucket itself.
+    $address = "https://download.qkvm.com/desktop/$version/$name"
+    $notOld = "if (`$PSVersionTable.PSVersion.Major -lt 7) { throw $(ConvertTo-Literal "This line is for PowerShell 7 (pwsh), not Windows PowerShell: $name was not uploaded.") }"
+    $absent = "elseif ((Invoke-WebRequest -Method Head -TimeoutSec 20 -Uri ($(ConvertTo-Literal ($address + '?')) + [guid]::NewGuid()) -SkipHttpErrorCheck).StatusCode -eq 404)"
+    $upload = "$wrangler r2 object put `"$Bucket/desktop/$version/$name`" --file $(ConvertTo-Literal (Join-Path $Files $name)) --content-type `"$type`" --cache-control `"public, max-age=31536000, immutable`" --remote"
+    $lines += "$notOld $absent { $upload } else { throw $(ConvertTo-Literal "$name is at download.qkvm.com already, or could not be seen not to be: a version's file is uploaded once and never replaced, and this line uploaded nothing.") }"
 }
-$notesArgument = if ($Notes) { '--notes-file "' + (Resolve-Path -LiteralPath $Notes).Path + '"' } else { '--notes "qKVM Desktop ' + $version + ' beta"' }
-$assets = ($names | ForEach-Object { '"' + (Join-Path $Files $_) + '"' }) -join ' '
+# (The release's title, as 0.1.2 and 0.2.0 were published: Latest, not a pre-release, the owner's choice since 0.1.2.)
+$title = "qKVM Desktop for Windows $version beta"
+$notesArgument = if ($Notes) { '--notes-file ' + (ConvertTo-Literal (Resolve-Path -LiteralPath $Notes).Path) } else { "--notes `"$title`"" }
+$assets = ($names | ForEach-Object { ConvertTo-Literal (Join-Path $Files $_) }) -join ' '
 # Where the draft is downloaded to be checked: a folder of its own beside the release files, which must hold the
 # draft's files and nothing else (verify_release.ps1), so it must not be there yet.
 $draft = Join-Path (Split-Path -Parent $Files) "draft-v$version"
@@ -207,30 +268,30 @@ if (Test-Path -LiteralPath $draft) { throw "$draft is there already: the draft i
 # splits it at its commas: a comma or a quote in the folder's path would make other places of it.)
 if ($draft.Contains(',') -or $draft.Contains('"')) { throw "The folder for the draft ($draft) has a comma or a quote in its path: name -Files in another folder." }
 $lines += @('',
-    '# 2. The GitHub release, as pypv (by its token alone: the active login stays as it is), a draft pre-release until it is checked, of the tag already pushed (--verify-tag: never one GitHub would make).',
+    '# 2. The GitHub release, as pypv (by its token alone: the active login stays as it is), a draft until it is checked (not a pre-release), of the tag already pushed (--verify-tag: never one GitHub would make).',
     '$env:GH_TOKEN = gh auth token --user pypv',
-    "gh release create v$version --repo qkvm/qkvm-desktop --verify-tag --draft --prerelease --title `"qKVM Desktop $version beta`" $notesArgument $assets",
+    "gh release create v$version --repo qkvm/qkvm-desktop --verify-tag --draft --title `"$title`" $notesArgument $assets",
     'Remove-Item Env:GH_TOKEN',
     '',
     '# 3. The draft as GitHub holds it, downloaded as pypv (a draft''s files are not at its public address yet), checked with the files on the direct host before anything is published.',
     '$env:GH_TOKEN = gh auth token --user pypv',
-    "gh release download v$version --repo qkvm/qkvm-desktop --dir `"$draft`"",
+    "gh release download v$version --repo qkvm/qkvm-desktop --dir $(ConvertTo-Literal $draft)",
     'Remove-Item Env:GH_TOKEN',
-    "pwsh -File tools\verify_release.ps1 -Run `"$Run`" -From `"$draft,https://download.qkvm.com/desktop/$version`" -RequireSignature",
+    "pwsh -File tools\verify_release.ps1 -Run $(ConvertTo-Literal $Run) -From $(ConvertTo-Literal "$draft,https://download.qkvm.com/desktop/$version") -RequireSignature",
     '',
-    '# 4. The release published, as pypv, once the draft was checked.',
+    '# 4. The release published, as pypv, once the draft was checked, and marked Latest.',
     '$env:GH_TOKEN = gh auth token --user pypv',
-    "gh release edit v$version --repo qkvm/qkvm-desktop --verify-tag --tag v$version --draft=false",
+    "gh release edit v$version --repo qkvm/qkvm-desktop --verify-tag --tag v$version --draft=false --latest",
     'Remove-Item Env:GH_TOKEN',
     '',
     '# 5. The feeds, last and never cached, so that no copy of the program is told of a release whose page is still a draft: x64 portable copies ask for https://download.qkvm.com/desktop/stable.json, installed copies for https://download.qkvm.com/desktop/stable-setup.json; every copy on Windows on Arm asks for stable-arm64.json or stable-arm64-setup.json beside them.'
 )
 foreach ($name in $feedFiles.Keys) {
-    $lines += "$wrangler r2 object put `"$Bucket/desktop/$name`" --file `"$($feedFiles[$name])`" --content-type `"application/json`" --cache-control `"no-cache`" --remote"
+    $lines += "$wrangler r2 object put `"$Bucket/desktop/$name`" --file $(ConvertTo-Literal $feedFiles[$name]) --content-type `"application/json`" --cache-control `"no-cache`" --remote"
 }
 $lines += @(
     '',
     '# 6. What is published, against what was built: the release at its public address, the direct host, and the four feeds.',
-    "pwsh -File tools\verify_release.ps1 -Run `"$Run`" -From https://github.com/qkvm/qkvm-desktop/releases/download/v$version,https://download.qkvm.com/desktop/$version -Feed https://download.qkvm.com/desktop/stable.json -SetupFeed $SetupUpdateFeed -Arm64Feed $Arm64UpdateFeed -Arm64SetupFeed $Arm64SetupUpdateFeed -RequireSignature"
+    "pwsh -File tools\verify_release.ps1 -Run $(ConvertTo-Literal $Run) -From https://github.com/qkvm/qkvm-desktop/releases/download/v$version,https://download.qkvm.com/desktop/$version -Feed https://download.qkvm.com/desktop/stable.json -SetupFeed $SetupUpdateFeed -Arm64Feed $Arm64UpdateFeed -Arm64SetupFeed $Arm64SetupUpdateFeed -RequireSignature"
 )
 $lines

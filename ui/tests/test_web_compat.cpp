@@ -46,6 +46,35 @@
 using namespace Qt::StringLiterals;
 using namespace qkvm;
 
+namespace {
+
+// What a call answers, held where its callback keeps it too: a case that stops waiting for it (its time is up) leaves
+// no local behind for a late answer to be written to (the client may answer up to its whole time, longer than a case
+// waits: the outside review of 0.2.1, 3.13). Read as the std::optional it stands for.
+template <typename T>
+class Later {
+public:
+    // The callback for the call.
+    std::function<void(T)> to() const
+    {
+        return [kept = m_kept](T answer) { *kept = std::move(answer); };
+    }
+    void set(T answer) const { *m_kept = std::move(answer); }
+    // NOLINTNEXTLINE(readability-identifier-naming): std::optional's name, as the cases read it
+    bool has_value() const { return m_kept->has_value(); }
+    explicit operator bool() const { return has_value(); }
+    T& operator*() const { return **m_kept; }
+    T* operator->() const { return &**m_kept; }
+    T& value() const { return m_kept->value(); }
+    // Waits for another answer: one to the call before, however late, is not taken for it.
+    void reset() { m_kept = std::make_shared<std::optional<T>>(); }
+
+private:
+    std::shared_ptr<std::optional<T>> m_kept = std::make_shared<std::optional<T>>();
+};
+
+} // namespace
+
 // Run by tools/test_web_compat.py against the real Python app with disposable devices.
 // Kept separate from ctest: a normal unit run must never discover or use a user's server.
 //
@@ -89,8 +118,8 @@ private:
 
     std::optional<core::Wall> wallNow()
     {
-        std::optional<base::Result<core::Wall>> wall;
-        m_client.askWall([&](auto result) { wall = std::move(result); });
+        Later<base::Result<core::Wall>> wall;
+        m_client.askWall(wall.to());
         if (!QTest::qWaitFor([&] { return wall.has_value(); }, 15'000) || !wall || !wall->ok()) {
             return std::nullopt;
         }
@@ -121,8 +150,8 @@ private:
             if (meanwhile) {
                 meanwhile();
             }
-            std::optional<base::Result<QHash<QString, core::Status>>> status;
-            m_client.askStatus([&](auto result) { status = std::move(result); });
+            Later<base::Result<QHash<QString, core::Status>>> status;
+            m_client.askStatus(status.to());
             if (QTest::qWaitFor([&] { return status.has_value(); }, 15'000) && status && status->ok() &&
                 status->value().contains(key)) {
                 last = status->value().value(key);
@@ -136,11 +165,55 @@ private:
                    << (last && last->capabilities ? last->capabilities->join(u',') : QString());
         return std::nullopt;
     }
-    base::Result<core::Done> actNow(const QString& machine, const core::Action& action,
+    // An action as the program sends it (core::aimed): with the machine the wall names at its tile (`target`), and of
+    // keys and text the input on screen or `one_input`, by the wall and the status as they are now, so that a run
+    // against a server 0.4.0 sends what the program sends (the outside review of 0.2.1). Where the program would send
+    // nothing (keys that could name no computer on screen), the case fails, and nothing goes either: the action is
+    // marked with a mark that the server client sends nothing for (core::unknownMark). (It went as it was, with a
+    // warning, and a server 0.4.0 takes such an action as one of a client before 0.4.0, and sends it unchecked: the
+    // case could pass on a request the program refuses; the outside review of 0.2.1.)
+    core::Action aimedAt(const QString& key, const core::Action& action)
+    {
+        const std::optional<core::Machine> machine = machineOf(key);
+        if (!machine) {
+            // (Sent as it was, it went unmarked: a server 0.4.0 takes it as an older client's, for whatever machine
+            // is there. The outside review of 0.2.1, 3.12.)
+            QTest::qFail(
+                qPrintable(u"not on the wall: the program sends nothing here (%1, %2)"_s.arg(key, action.kind)),
+                __FILE__, __LINE__);
+            core::Action unsent = action;
+            unsent.target = QString::fromLatin1(core::unknownMark);
+            return unsent;
+        }
+        Later<base::Result<QHash<QString, core::Status>>> status;
+        m_client.askStatus(status.to());
+        static_cast<void>(QTest::qWaitFor([&] { return status.has_value(); }, 15'000));
+        const std::optional<core::Status> row = status && status->ok() && status->value().contains(key)
+                                                    ? std::optional<core::Status>(status->value().value(key))
+                                                    : std::nullopt;
+        const std::optional<core::Action> aimed = core::aimed(action, *machine, row ? &*row : nullptr);
+        if (!aimed) {
+            QTest::qFail(qPrintable(u"aimed at no computer on screen: the program sends nothing here (%1, %2)"_s.arg(
+                             key, action.kind)),
+                         __FILE__, __LINE__);
+            core::Action unsent = action;
+            unsent.target = QString::fromLatin1(core::unknownMark);
+            return unsent;
+        }
+        return *aimed;
+    }
+    // The machine the wall names at this tile now (Machine::target); empty where it names none.
+    QString targetOf(const QString& key)
+    {
+        const std::optional<core::Machine> machine = machineOf(key);
+        return machine ? machine->target : QString();
+    }
+    base::Result<core::Done> actNow(const QString& machine, const core::Action& asked,
                                     core::ServerClient* other = nullptr, int withinMs = 300'000)
     {
-        std::optional<base::Result<core::Done>> answer;
-        (other != nullptr ? *other : m_client).act(machine, action, [&](auto result) { answer = std::move(result); });
+        Later<base::Result<core::Done>> answer;
+        const core::Action action = aimedAt(machine, asked);
+        (other != nullptr ? *other : m_client).act(machine, action, answer.to());
         if (!QTest::qWaitFor([&] { return answer.has_value(); }, withinMs) || !answer) {
             return base::Error{"test:no_answer", "No answer within the test's time."};
         }
@@ -151,8 +224,8 @@ private:
     }
     base::Result<core::Snapshot> snapshotNow(const QString& machine, int width = 640)
     {
-        std::optional<base::Result<core::Snapshot>> answer;
-        m_client.askSnapshot(machine, width, 1, [&](auto result) { answer = std::move(result); });
+        Later<base::Result<core::Snapshot>> answer;
+        m_client.askSnapshot(machine, width, 1, targetOf(machine), answer.to());
         if (!QTest::qWaitFor([&] { return answer.has_value(); }, 20'000) || !answer) {
             return base::Error{"test:no_answer", "No answer within the test's time."};
         }
@@ -164,8 +237,8 @@ private:
         if (!client->setAddress(id("url"))) {
             return {};
         }
-        std::optional<base::Result<core::Account>> account;
-        client->signIn(name, id("password"), {}, false, [&](auto result) { account = std::move(result); });
+        Later<base::Result<core::Account>> account;
+        client->signIn(name, id("password"), {}, false, account.to());
         if (!QTest::qWaitFor([&] { return account.has_value(); }, 15'000) || !account || !account->ok()) {
             return {};
         }
@@ -211,17 +284,14 @@ private:
 
     std::unique_ptr<core::Live> open(const QString& machine, core::ServerClient* other = nullptr)
     {
-        std::unique_ptr<core::Live> result;
-        bool done = false;
-        (other != nullptr ? *other : m_client).openLive(machine, {640, 15}, [&](auto answer) {
-            if (answer) {
-                result = std::move(answer).value();
-            }
-            done = true;
+        Later<std::unique_ptr<core::Live>> made;
+        (other != nullptr ? *other : m_client).openLive(machine, targetOf(machine), {640, 15}, [made](auto answer) {
+            made.set(answer ? std::move(answer).value() : nullptr);
         });
-        if (!QTest::qWaitFor([&] { return done; }, 15'000)) {
+        if (!QTest::qWaitFor([&] { return made.has_value(); }, 15'000)) {
             return {};
         }
+        std::unique_ptr<core::Live> result = std::move(*made);
         if (result && !QTest::qWaitFor([&] { return result->isOpen(); }, 15'000)) {
             return {};
         }
@@ -238,8 +308,8 @@ private slots:
         QCOMPARE(url.host(), u"127.0.0.1"_s);
         QVERIFY(url.port() > 0 && url.port() != 8787 && url.port() != 8788);
         QVERIFY(m_client.setAddress(url.toString()));
-        std::optional<base::Result<core::Account>> answer;
-        m_client.signIn(u"admin"_s, id("password"), {}, false, [&](auto result) { answer = std::move(result); });
+        Later<base::Result<core::Account>> answer;
+        m_client.signIn(u"admin"_s, id("password"), {}, false, answer.to());
         QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 15'000);
         if (!answer) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -260,8 +330,8 @@ private slots:
     {
         core::ServerClient mfa;
         QVERIFY(mfa.setAddress(id("url")));
-        std::optional<base::Result<core::Account>> result;
-        mfa.signIn(u"native_mfa"_s, id("password"), {}, false, [&](auto answer) { result = std::move(answer); });
+        Later<base::Result<core::Account>> result;
+        mfa.signIn(u"native_mfa"_s, id("password"), {}, false, result.to());
         QTRY_VERIFY_WITH_TIMEOUT(result.has_value(), 15'000);
         if (!result) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -272,8 +342,7 @@ private slots:
         const auto response = phase(u"mfa-code"_s);
         QVERIFY(response.value(u"ok"_s).toBool());
         result.reset();
-        mfa.signIn(u"native_mfa"_s, id("password"), response.value(u"code"_s).toString(), false,
-                   [&](auto answer) { result = std::move(answer); });
+        mfa.signIn(u"native_mfa"_s, id("password"), response.value(u"code"_s).toString(), false, result.to());
         QTRY_VERIFY_WITH_TIMEOUT(result.has_value(), 15'000);
         if (!result) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -304,8 +373,8 @@ private slots:
 
     void nativeInventoryJpegAndAdvertisedMouseModes()
     {
-        std::optional<base::Result<core::Wall>> wall;
-        m_client.askWall([&](auto result) { wall = std::move(result); });
+        Later<base::Result<core::Wall>> wall;
+        m_client.askWall(wall.to());
         QTRY_VERIFY(wall.has_value());
         if (!wall) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -484,16 +553,17 @@ private slots:
         QVERIFY(control.isOn() && live->hasControl());
         control.pauseForText(id("absolute"));
         int calls = 0;
-        std::optional<base::Result<core::Done>> answer;
+        Later<base::Result<core::Done>> answer;
         control.textAfterRelease(
             id("absolute"),
             [&](const auto& finish) {
                 ++calls;
-                m_client.act(id("absolute"), core::Action::type(u"native fixture"_s, false), [&, finish](auto result) {
-                    const bool success = result.ok();
-                    answer = std::move(result);
-                    finish(success);
-                });
+                m_client.act(id("absolute"), aimedAt(id("absolute"), core::Action::type(u"native fixture"_s, false)),
+                             [answer, finish](auto result) {
+                                 const bool success = result.ok();
+                                 answer.set(std::move(result));
+                                 finish(success);
+                             });
             },
             [] { QFAIL("Release was not acknowledged"); });
         QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 15'000);
@@ -516,9 +586,9 @@ private slots:
         QTRY_VERIFY(!replies.isEmpty());
         QVERIFY(!live->hasControl());
         QCOMPARE(replies.first().at(1).toString(), u"taken"_s);
-        std::optional<base::Result<core::Done>> answer;
-        m_client.act(id("contested"), core::Action::type(u"must not arrive"_s, false),
-                     [&](auto result) { answer = std::move(result); });
+        Later<base::Result<core::Done>> answer;
+        m_client.act(id("contested"), aimedAt(id("contested"), core::Action::type(u"must not arrive"_s, false)),
+                     answer.to());
         QTRY_VERIFY(answer.has_value());
         if (!answer) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -532,11 +602,13 @@ private slots:
         ui::SharedLive pool;
         std::unique_ptr<core::Live> first;
         std::unique_ptr<core::Live> second;
-        pool.open(u"fixture"_s, m_client, m_client, id("relative"), {640, 15}, [&](auto result) {
+        const QString relative = id("relative");
+        const QString target = targetOf(relative);
+        pool.open(u"fixture"_s, m_client, m_client, relative, target, {640, 15}, [&](auto result) {
             if (result)
                 first = std::move(result).value();
         });
-        pool.open(u"fixture"_s, m_client, m_client, id("relative"), {640, 15}, [&](auto result) {
+        pool.open(u"fixture"_s, m_client, m_client, relative, target, {640, 15}, [&](auto result) {
             if (result)
                 second = std::move(result).value();
         });
@@ -559,9 +631,8 @@ private slots:
     {
         core::ServerClient client;
         QVERIFY(client.setAddress(id("url")));
-        std::optional<base::Result<core::Account>> account;
-        client.signIn(u"native_operator"_s, id("password"), {}, false,
-                      [&](auto result) { account = std::move(result); });
+        Later<base::Result<core::Account>> account;
+        client.signIn(u"native_operator"_s, id("password"), {}, false, account.to());
         QTRY_VERIFY(account.has_value());
         QVERIFY(account && account->ok());
         auto live = open(id("ownership"), &client);
@@ -580,8 +651,8 @@ private slots:
     {
         core::ServerClient client;
         QVERIFY(client.setAddress(id("url")));
-        std::optional<base::Result<core::Account>> account;
-        client.signIn(u"native_admin"_s, id("password"), {}, false, [&](auto result) { account = std::move(result); });
+        Later<base::Result<core::Account>> account;
+        client.signIn(u"native_admin"_s, id("password"), {}, false, account.to());
         QTRY_VERIFY(account.has_value());
         QVERIFY(account && account->ok());
         auto live = open(id("ownership"), &client);
@@ -653,24 +724,26 @@ private slots:
         const int all = m_fixture[u"device_count"_s].toInt();
         int takenHere = -1;
         for (const QString& passphrase : {QString(), u"fabricated export passphrase"_s}) {
-            std::optional<base::Result<core::WallFile>> exported;
-            m_client.exportWall(id("password"), passphrase, {u"devices"_s, u"actions"_s, u"wall"_s},
-                                [&](auto result) { exported = std::move(result); });
+            Later<base::Result<core::WallFile>> exported;
+            m_client.exportWall(id("password"), passphrase, {u"devices"_s, u"actions"_s, u"wall"_s}, exported.to());
             QTRY_VERIFY_WITH_TIMEOUT(exported.has_value(), 20'000);
             if (!exported) {
                 QFAIL("The asynchronous operation did not return a result.");
             }
             QVERIFY(exported->ok());
             QCOMPARE(exported->value().sealed, !passphrase.isEmpty());
-            std::optional<base::Result<core::FileContents>> read;
-            m_client.readFile(exported->value().text, passphrase, [&](auto result) { read = std::move(result); });
+            Later<base::Result<core::FileContents>> read;
+            m_client.readFile(exported->value().text, passphrase, read.to());
             QTRY_VERIFY_WITH_TIMEOUT(read.has_value(), 20'000);
             if (!read) {
                 QFAIL("The asynchronous operation did not return a result.");
             }
             QVERIFY(read->ok());
-            QVERIFY(read->value().devices.has_value());
-            QCOMPARE(read->value().devices->size(), all);
+            const auto& listed = read->value().devices;
+            if (!listed) {
+                QFAIL("The file read lists no devices.");
+            }
+            QCOMPARE(listed->size(), all);
             if (passphrase.isEmpty()) {
                 takenHere = 0;
                 for (const auto& device : QJsonDocument::fromJson(exported->value().text)[u"devices"_s].toArray()) {
@@ -682,28 +755,33 @@ private slots:
             // The native local codec opens a real server file, then the server reads its rewrite.
             const auto local = core::exchange::read(exported->value().text, passphrase);
             QVERIFY(local);
-            QVERIFY(local.value().devices.has_value());
-            QCOMPARE(local.value().devices->size(), takenHere);
+            const auto& listedHere = local.value().devices;
+            if (!listedHere) {
+                QFAIL("The file read here lists no devices.");
+            }
+            QCOMPARE(listedHere->size(), takenHere);
             QCOMPARE(local.value().leftOut.size(), all - takenHere);
             m_desktop[u"file_left_out_here"_s] = QJsonArray::fromStringList(local.value().leftOut);
             const auto written = core::exchange::write(local.value(), passphrase);
             QVERIFY(written);
             QVERIFY(written.value().notInIt().isEmpty());
             read.reset();
-            m_client.readFile(written.value().file(core::exchange::NotInIt::wasLookedAt), passphrase,
-                              [&](auto result) { read = std::move(result); });
+            m_client.readFile(written.value().file(core::exchange::NotInIt::wasLookedAt), passphrase, read.to());
             QTRY_VERIFY_WITH_TIMEOUT(read.has_value(), 20'000);
             if (!read) {
                 QFAIL("The asynchronous operation did not return a result.");
             }
             QVERIFY(read->ok());
-            QCOMPARE(read->value().devices->size(), takenHere);
+            const auto& listedAgain = read->value().devices;
+            if (!listedAgain) {
+                QFAIL("The file written here, read by the server, lists no devices.");
+            }
+            QCOMPARE(listedAgain->size(), takenHere);
             if (!passphrase.isEmpty()) {
                 const auto wrong = core::exchange::read(exported->value().text, u"wrong fabricated passphrase"_s);
                 QVERIFY(!wrong);
                 read.reset();
-                m_client.readFile(exported->value().text, u"wrong fabricated passphrase"_s,
-                                  [&](auto result) { read = std::move(result); });
+                m_client.readFile(exported->value().text, u"wrong fabricated passphrase"_s, read.to());
                 QTRY_VERIFY_WITH_TIMEOUT(read.has_value(), 20'000);
                 if (!read) {
                     QFAIL("The asynchronous operation did not return a result.");
@@ -715,7 +793,7 @@ private slots:
                 boundary.append(QByteArray(4'000'000 - boundary.size(), ' '));
                 QVERIFY(core::exchange::read(boundary, {}));
                 read.reset();
-                m_client.readFile(boundary, {}, [&](auto result) { read = std::move(result); });
+                m_client.readFile(boundary, {}, read.to());
                 QTRY_VERIFY_WITH_TIMEOUT(read.has_value(), 20'000);
                 if (!read) {
                     QFAIL("The asynchronous operation did not return a result.");
@@ -726,7 +804,7 @@ private slots:
                 QVERIFY(!oversized);
                 QCOMPARE(oversized.error().code, std::string("too_large"));
                 read.reset();
-                m_client.readFile(boundary, {}, [&](auto result) { read = std::move(result); });
+                m_client.readFile(boundary, {}, read.to());
                 QTRY_VERIFY_WITH_TIMEOUT(read.has_value(), 20'000);
                 if (!read) {
                     QFAIL("The asynchronous operation did not return a result.");
@@ -741,9 +819,8 @@ private slots:
     {
         core::ServerClient operatorClient;
         QVERIFY(operatorClient.setAddress(id("url")));
-        std::optional<base::Result<core::Account>> account;
-        operatorClient.signIn(u"native_operator"_s, id("password"), {}, false,
-                              [&](auto result) { account = std::move(result); });
+        Later<base::Result<core::Account>> account;
+        operatorClient.signIn(u"native_operator"_s, id("password"), {}, false, account.to());
         QTRY_VERIFY_WITH_TIMEOUT(account.has_value(), 15'000);
         if (!account) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -757,8 +834,8 @@ private slots:
         QTest::qWait(100);
         QVERIFY(phase(u"demote"_s).value(u"ok"_s).toBool());
         QTRY_VERIFY_WITH_TIMEOUT(!live->hasControl(), 15'000);
-        std::optional<base::Result<core::Session>> session;
-        operatorClient.askSession([&](auto result) { session = std::move(result); });
+        Later<base::Result<core::Session>> session;
+        operatorClient.askSession(session.to());
         QTRY_VERIFY(session.has_value());
         if (!session) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -769,9 +846,10 @@ private slots:
             QFAIL("The refreshed session has no account.");
         }
         QCOMPARE(refreshedAccount->role, u"viewer"_s);
-        std::optional<base::Result<core::Done>> action;
-        operatorClient.act(id("absolute"), core::Action::type(u"revoked must not arrive"_s, false),
-                           [&](auto result) { action = std::move(result); });
+        Later<base::Result<core::Done>> action;
+        operatorClient.act(id("absolute"),
+                           aimedAt(id("absolute"), core::Action::type(u"revoked must not arrive"_s, false)),
+                           action.to());
         QTRY_VERIFY(action.has_value());
         if (!action) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -779,8 +857,8 @@ private slots:
         QVERIFY(!action->ok());
         QVERIFY(phase(u"hide-device"_s).value(u"ok"_s).toBool());
         QTRY_VERIFY_WITH_TIMEOUT(!live->isOpen(), 15'000);
-        std::optional<base::Result<core::Wall>> wall;
-        operatorClient.askWall([&](auto result) { wall = std::move(result); });
+        Later<base::Result<core::Wall>> wall;
+        operatorClient.askWall(wall.to());
         QTRY_VERIFY(wall.has_value());
         if (!wall) {
             QFAIL("The asynchronous operation did not return a result.");
@@ -821,8 +899,8 @@ private slots:
     // and what the menu's rows send arrives at the machine.
     void aMachinesMenuOffersKeysTextAndSavedActionsByWhatTheServerSaysItCan()
     {
-        std::optional<base::Result<QList<core::SavedAction>>> listed;
-        m_client.askSavedActions([&](auto result) { listed = std::move(result); });
+        Later<base::Result<QList<core::SavedAction>>> listed;
+        m_client.askSavedActions(listed.to());
         QTRY_VERIFY_WITH_TIMEOUT(listed.has_value(), 15'000);
         QVERIFY(listed && listed->ok());
         const QList<core::SavedAction> saved = listed->value();
@@ -910,8 +988,8 @@ private slots:
         auto lines = signedIn(u"native_lines"_s);
         QVERIFY(lines);
         const auto ask = [&] {
-            std::optional<base::Result<QByteArray>> pass;
-            lines->askLive(id("absolute"), [&](auto result) { pass = std::move(result); });
+            Later<base::Result<QByteArray>> pass;
+            lines->askLive(id("absolute"), targetOf(id("absolute")), pass.to());
             return QTest::qWaitFor([&] { return pass.has_value(); }, 15'000) && pass
                        ? *pass
                        : base::Result<QByteArray>(base::Error{"test:no_answer", ""});
@@ -981,17 +1059,32 @@ private slots:
         const ui::MenuRow* reset = menu.row(u"power:atx_reset"_s);
         QVERIFY(reset && reset->ask);
         QHash<QString, int> sent;
-        QHash<QString, base::Error> failed;
+        // (Held by each answer's callback too: one may come after the case stopped waiting.)
+        const auto failed = std::make_shared<QHash<QString, base::Error>>();
         ui::BulkRun::Ways ways;
         ways.underWay = [](const QString&) { return QString(); };
         ways.began = [](const QString&, const QString&) {};
         ways.ended = [](const QString&) {};
+        // (Each aimed by the machine and its status as the run was confirmed, as the program aims a run's
+        // (MachineActions::waysOfARun), never by a status asked again as it goes: the outside review of 0.2.1, 3.12.)
+        QHash<QString, core::Status> seen;
+        for (qsizetype index = 0; index < targets.size(); ++index) {
+            seen.insert(targets.at(index).id, statuses.at(index));
+        }
         ways.send = [&](const core::Machine& machine, const core::Action& action,
                         std::function<void(base::Result<core::Done>)> done) {
             ++sent[machine.id];
-            m_client.act(machine.id, action, [&, key = machine.id, done = std::move(done)](auto result) {
+            const auto status = seen.constFind(machine.id);
+            const std::optional<core::Action> aimed =
+                core::aimed(action, machine, status == seen.constEnd() ? nullptr : &*status);
+            if (!aimed) {
+                QTest::qFail("aimed at no computer on screen when the run was confirmed", __FILE__, __LINE__);
+                done(base::Error{core::inputUnknown, core::inputUnknownSaid});
+                return;
+            }
+            m_client.act(machine.id, *aimed, [this, failed, key = machine.id, done = std::move(done)](auto result) {
                 if (!result.ok()) {
-                    failed.insert(key, result.error());
+                    failed->insert(key, result.error());
                     heard(result.error());
                 }
                 done(std::move(result));
@@ -1016,10 +1109,10 @@ private slots:
         QCOMPARE(first.value(u"Fixture presser"_s), u"ok"_s);
         QCOMPARE(first.value(u"Fixture refuser"_s), u"bad"_s);
         QCOMPARE(first.value(u"Fixture dropper"_s), u"unknown"_s);
-        QCOMPARE(failed.value(id("dropper")).code, std::string("dropped"));
-        QVERIFY(m_client.mayHaveBeenDone(id("dropper"), failed.value(id("dropper"))));
-        QCOMPARE(failed.value(id("refuser")).code, std::string("action_failed"));
-        QVERIFY(!m_client.mayHaveBeenDone(id("refuser"), failed.value(id("refuser"))));
+        QCOMPARE(failed->value(id("dropper")).code, std::string("dropped"));
+        QVERIFY(m_client.mayHaveBeenDone(id("dropper"), failed->value(id("dropper"))));
+        QCOMPARE(failed->value(id("refuser")).code, std::string("action_failed"));
+        QVERIFY(!m_client.mayHaveBeenDone(id("refuser"), failed->value(id("refuser"))));
         QVERIFY(!run.shown()[u"again"_s].toString().isEmpty());
         run.retry();
         QTRY_COMPARE_WITH_TIMEOUT(finished.size(), 2, 120'000);
@@ -1038,8 +1131,8 @@ private slots:
             rows[row.key()] = row.value();
         }
         m_desktop[u"bulk"_s] = QJsonObject{{u"first"_s, rows},
-                                           {u"dropped"_s, said(failed.value(id("dropper")))},
-                                           {u"refused"_s, said(failed.value(id("refuser")))}};
+                                           {u"dropped"_s, said(failed->value(id("dropper")))},
+                                           {u"refused"_s, said(failed->value(id("refuser")))}};
     }
 
     // 3: a VNC server and an OpenBMC console live through the server, and keyboard and mouse taken there (0.3.0); a
@@ -1066,8 +1159,8 @@ private slots:
             QJsonObject entry{{u"live"_s, live}, {u"control"_s, control}};
             if (!live) {
                 // Not opened by the program (MergedWall asks `live` first); the server would refuse it.
-                std::optional<base::Result<QByteArray>> pass;
-                m_client.askLive(key, [&](auto result) { pass = std::move(result); });
+                Later<base::Result<QByteArray>> pass;
+                m_client.askLive(key, machine->target, pass.to());
                 QTRY_VERIFY_WITH_TIMEOUT(pass.has_value(), 15'000);
                 QVERIFY(pass && !pass->ok());
                 heard(pass->error());
@@ -1189,16 +1282,16 @@ private slots:
         // A viewer may not change it; an operator or an admin, in person, may.
         auto looker = signedIn(u"native_looker"_s);
         QVERIFY(looker);
-        std::optional<base::Result<QString>> refused;
-        looker->setView(key, u"health"_s, [&](auto result) { refused = std::move(result); });
+        Later<base::Result<QString>> refused;
+        looker->setView(key, u"health"_s, machine->target, refused.to());
         QTRY_VERIFY_WITH_TIMEOUT(refused.has_value(), 15'000);
         if (!refused || refused->ok()) {
             QFAIL("A viewer changed the view.");
         }
         heard(refused->error());
         QCOMPARE(refused->error().code, std::string("not_allowed"));
-        std::optional<base::Result<QString>> changed;
-        m_client.setView(key, u"health"_s, [&](auto result) { changed = std::move(result); });
+        Later<base::Result<QString>> changed;
+        m_client.setView(key, u"health"_s, machine->target, changed.to());
         QTRY_VERIFY_WITH_TIMEOUT(changed.has_value(), 15'000);
         if (!changed || !changed->ok()) {
             QFAIL("The view was not changed.");
@@ -1219,7 +1312,7 @@ private slots:
         shown[u"health_card"_s] = QJsonObject{{u"title"_s, card.title}, {u"text"_s, card.text}, {u"meta"_s, card.meta}};
         QCOMPARE(ui::viewNoteOf(*machine, &*health, std::nullopt, false), u"Health only"_s);
         changed.reset();
-        m_client.setView(key, u"stills"_s, [&](auto result) { changed = std::move(result); });
+        m_client.setView(key, u"stills"_s, machine->target, changed.to());
         QTRY_VERIFY_WITH_TIMEOUT(changed.has_value(), 15'000);
         QVERIFY(changed && changed->ok());
         m_desktop[u"amt_views"_s] = shown;
@@ -1261,8 +1354,8 @@ private slots:
         // (A tile changed on the server is a new driver there, which has no media until its first look finds them: the
         // server's `404 no_virtual_media` meanwhile. Asked until it lists them again.)
         const auto listsAgain = [&] {
-            std::optional<base::Result<core::MediaList>> list;
-            m_client.askMedia(key, [&](auto result) { list = std::move(result); });
+            Later<base::Result<core::MediaList>> list;
+            m_client.askMedia(key, targetOf(key), list.to());
             return QTest::qWaitFor([&] { return list.has_value(); }, 15'000) && list && list->ok();
         };
         QStringList told;
@@ -1276,7 +1369,7 @@ private slots:
                 saidAll.append(view.said());
             }
         });
-        view.open(&m_client, key, machine->name, key, &underWay, key);
+        view.open(&m_client, key, machine->target, machine->name, key, &underWay, key, u"srv"_s);
         const auto names = [&] {
             QStringList all;
             for (const QVariant& image : view.images()) {
@@ -1424,10 +1517,10 @@ private slots:
             return action;
         };
         // The slow controller first: its answer comes after the others are done.
-        std::optional<base::Result<core::Done>> slow;
+        Later<base::Result<core::Done>> slow;
         QElapsedTimer slowClock;
         slowClock.start();
-        m_client.act(id("slowsetup"), setupOf("slowsetup"), [&](auto result) { slow = std::move(result); });
+        m_client.act(id("slowsetup"), aimedAt(id("slowsetup"), setupOf("slowsetup")), slow.to());
         // A controller that does it: the setup boot set, and the server restarted into it (the one-time override then
         // gone with that boot).
         const auto done = actNow(id("setup"), setupOf("setup"));
@@ -1659,9 +1752,9 @@ private slots:
         auto live = open(id("absolute"));
         QVERIFY(live);
         QSignalSpy closed(live.get(), &core::Live::closed);
-        bool done = false;
-        m_client.signOut([&](const auto&) { done = true; });
-        QTRY_VERIFY(done);
+        const auto done = std::make_shared<bool>(false);
+        m_client.signOut([done](const auto&) { *done = true; });
+        QTRY_VERIFY(*done);
         QTRY_VERIFY_WITH_TIMEOUT(!closed.isEmpty(), 20'000);
         QVERIFY(!live->hasControl());
     }

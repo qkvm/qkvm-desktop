@@ -7,7 +7,8 @@
 # LastTest.log was seen with its first blocks written over, so it is not read) and the limits CTest
 # applies (ctest --show-only=json-v1). Results older than -Since are refused (an earlier run's would pass
 # for this one's). Every program CTest knows must be in the results, with a limit and a time, and the
-# review guards must be among them (they are a test of every build: CMakeLists.txt). A program that used
+# review guards, and the guards as the gate runs them, must be among them, run and passed (they are tests
+# of every build: CMakeLists.txt). A program that used
 # more than two thirds of its limit is named; one that used more than 85% fails this step: that is where
 # programs began to run out of time when the PC was busy, before any code was wrong (Debug's screens at
 # 588.83 s of 600, ASAN's at 507.90). Anything it cannot read fails the step, not the gate.
@@ -35,20 +36,35 @@ try {
         if ($test.name -ceq 'test_review_guards') { $guard = $test }
     }
     # The review guards are a test of every build, run as they are written: with this build's folder, and
-    # with nothing that would let them be skipped, expected to fail, or switched off (round 3, L1).
+    # with nothing that would let them be skipped, expected to fail, or switched off (round 3, L1). The folder
+    # after -BuildDir is this preset's: an empty or another one, where CMAKE_BINARY_DIR is shadowed by a normal
+    # variable or misspelt where the guard is registered, makes the guard skip its build part, and the text of
+    # the command still held -BuildDir (the review of 0.2.1).
     $guardProperties = @(if ($null -ne $guard) { $guard.properties | ForEach-Object { $_.name } })
-    $guardCommand = if ($null -ne $guard) { $guard.command -join ' ' } else { '' }
-    $loose = @(@('DISABLED', 'SKIP_RETURN_CODE', 'SKIP_REGULAR_EXPRESSION', 'WILL_FAIL') | Where-Object { $guardProperties -contains $_ })
-    if ($null -eq $guard -or $loose.Count -gt 0 -or $guardCommand -notmatch 'test_review_guards\.ps1 -BuildDir ') {
-        Write-Output "$Preset does not run test_review_guards as written (properties: $($guardProperties -join ', '); command: $guardCommand)."
+    $guardArguments = @(if ($null -ne $guard) { $guard.command | ForEach-Object { [string] $_ } })
+    $guardCommand = $guardArguments -join ' '
+    $at = [array]::IndexOf($guardArguments, '-BuildDir')
+    $guardBuild = if ($at -ge 0 -and $at + 1 -lt $guardArguments.Count) { $guardArguments[$at + 1] } else { '' }
+    $ownBuild = $guardBuild -ne '' -and
+        [IO.Path]::GetFullPath($guardBuild).TrimEnd('\', '/') -ieq [IO.Path]::GetFullPath($build).TrimEnd('\', '/')
+    # (PASS_REGULAR_EXPRESSION too: CTest then passes the guard by its words and not its exit code, and its lines that fail
+    # hold the words its line that passes does; the outside review of 0.2.1.)
+    $loose = @(@('DISABLED', 'PASS_REGULAR_EXPRESSION', 'SKIP_RETURN_CODE', 'SKIP_REGULAR_EXPRESSION', 'WILL_FAIL') | Where-Object { $guardProperties -contains $_ })
+    if ($null -eq $guard -or $loose.Count -gt 0 -or $guardCommand -notmatch 'test_review_guards\.ps1 -BuildDir ' -or -not $ownBuild) {
+        Write-Output "$Preset does not run test_review_guards as written (properties: $($guardProperties -join ', '); command: $guardCommand; its build folder: '$guardBuild', this preset's: $build)."
         exit 1
     }
+    # The guards, and the guards as the gate runs them (tools/test_review_guards_as_gate.ps1), each run and passed in this
+    # first run: a test preset's filter, which CTest's list above does not see, would leave either out (the outside
+    # review of 0.2.1). The guards hold the second's registration from CTest's own list.
     [xml] $junit = Get-Content -LiteralPath $results -Raw
-    $guardCase = @($junit.SelectNodes("//testcase[@name='test_review_guards']"))
-    if ($guardCase.Count -ne 1 -or $guardCase[0].GetAttribute('status') -ne 'run' -or
-        $guardCase[0].SelectNodes('failure|skipped|error').Count -gt 0) {
-        Write-Output "test_review_guards did not run and pass in $Preset's first run."
-        exit 1
+    foreach ($must in 'test_review_guards', 'test_review_guards_as_gate') {
+        $mustCase = @($junit.SelectNodes("//testcase[@name='$must']"))
+        if ($mustCase.Count -ne 1 -or $mustCase[0].GetAttribute('status') -ne 'run' -or
+            $mustCase[0].SelectNodes('failure|skipped|error').Count -gt 0) {
+            Write-Output "$must did not run and pass in $Preset's first run."
+            exit 1
+        }
     }
     $rows = [Collections.Generic.List[object]]::new()
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)

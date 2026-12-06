@@ -81,6 +81,13 @@ ServerSource::ServerSource(const QString& id, core::Settings& settings, core::Se
         }
     });
 
+    // What the server says of a tile that was edited (a live line's `bye gone`, 409 machine_changed) has its wall asked
+    // for again at once, so that every view shows the tile as it is now, as the page fetches its wall again; and keys
+    // refused for another computer on screen (409 input_changed), how the machines are. (Nothing the feed is not
+    // running for: it asks nothing then.)
+    connect(&m_client, &core::ServerClient::wallToAskAgain, &m_feed, &core::WallFeed::askAnew);
+    connect(&m_client, &core::ServerClient::statusToAskAgain, &m_feed, &core::WallFeed::lookNow);
+
     // (What the feed says of the wall, its machines and their pictures, the windows' wall hears,
     // and nobody else: it tells this when the machines were looked at, by looked().)
     connect(&m_feed, &core::WallFeed::contactChanged, this, [this] {
@@ -119,7 +126,10 @@ ServerSource::ServerSource(const QString& id, core::Settings& settings, core::Se
         }
         leaveWall(Event::SignedOut, words("You have been signed out. Sign in again to go on."));
     });
-    connect(&m_feed, &core::WallFeed::certificateRefused, this, [this] { leaveWall(Event::CertificateShown, {}); });
+    connect(&m_feed, &core::WallFeed::certificateRefused, this, [this] {
+        m_trustAsked = m_client.shownCertificate();
+        leaveWall(Event::CertificateShown, {});
+    });
     // Contact was lost, and what answers at the server's address now is a QKVM that speaks
     // another version of its API. One of the two has to be updated, which somebody has to do:
     // said where a server is named, as when such a one is named first, and not by a wall that
@@ -192,8 +202,10 @@ void ServerSource::standAside()
     }
     // Also where no wall of the server's was up, and one was only being asked: its answer is to
     // nobody's question from here on. (Taken for one, it had the kept session sent after it,
-    // and the server's wall come up under this PC's own.)
+    // and the server's wall come up under this PC's own.) Nor to the client: a session it gives is nobody's
+    // (the seventh re-check of the outside review of 0.2.1, v3.5).
     ++m_turn;
+    m_client.endTheVisit();
     m_again.stop();
     m_tryingAgain = false;
     m_displayKey.clear();
@@ -224,6 +236,11 @@ void ServerSource::exportWall(const QPointer<FilesView>& asked, quint64 turn, co
     }
     ifAQkvmStillAnswersThere(
         [this, asked, turn, parts, passphrase, password] {
+            // (Only where the box still waits for it: a lock, or the box closed, reset it meanwhile, and nothing goes
+            // then; the seventh re-check of the outside review of 0.2.1, x3.6.)
+            if (asked == nullptr || !asked->awaitsExport(turn)) {
+                return;
+            }
             m_client.exportWall(password, passphrase, parts, [asked, turn](const base::Result<core::WallFile>& file) {
                 if (asked != nullptr) {
                     asked->exported(turn, file);
@@ -246,6 +263,9 @@ void ServerSource::readFile(const QPointer<FilesView>& asked, quint64 turn, cons
     }
     ifAQkvmStillAnswersThere(
         [this, asked, turn, file, passphrase] {
+            if (asked == nullptr || !asked->awaitsReading(turn)) {
+                return; // (x3.6, as for an export)
+            }
             m_client.readFile(file, passphrase, [asked, turn](const base::Result<core::FileContents>& read) {
                 if (asked != nullptr) {
                     asked->fileWasRead(turn, read);
@@ -268,6 +288,9 @@ void ServerSource::takeFile(const QPointer<FilesView>& asked, quint64 turn, cons
     }
     ifAQkvmStillAnswersThere(
         [this, asked, turn, file, passphrase, parts] {
+            if (asked == nullptr || !asked->awaitsTaking(turn)) {
+                return; // (x3.6, as for an export)
+            }
             m_client.takeFile(file, passphrase, parts, [asked, turn](const base::Result<core::Taken>& taken) {
                 if (asked != nullptr) {
                     asked->fileWasTaken(turn, taken);
@@ -316,10 +339,10 @@ SessionView::Shown ServerSource::shown() const
         break;
     case Connection::WantsTrust:
         shown.stage = u"trust"_s;
-        shown.certificate = core::ServerClient::written(m_client.shownCertificate());
+        shown.certificate = core::ServerClient::written(m_trustAsked);
         // Only where it is another: a server that is known by none is seen for the first time.
         if (const QByteArray before = m_settings.remembered().certificates.value(m_client.address().authority());
-            !before.isEmpty() && before != m_client.shownCertificate()) {
+            !before.isEmpty() && before != m_trustAsked) {
             shown.certificateBefore = core::ServerClient::written(before);
         }
         break;
@@ -383,8 +406,11 @@ void ServerSource::openByTheLink()
         }
         if (screen) {
             // Kept from the first time it worked: it is what the screen comes back in with. Where
-            // Windows does not keep it, the wall is shown all the same.
+            // Windows does not keep it, the wall is shown all the same. And a person's session kept for this server
+            // goes: this PC is a screen of it that nobody sits at now, which comes back by its link, and never with a
+            // person's wall (the outside review of 0.2.1, 3.3; as the wall screen's sign-out forgets both).
             static_cast<void>(m_secrets.keep(displayName(), m_displayKey));
+            m_secrets.forget(sessionName());
             // (Taken. Whether its session holds, the first look at the machines says.)
             m_linkTakenUnproven = true;
             enterWall(Event::SomebodySignedIn, screen.value());
@@ -540,22 +566,33 @@ void ServerSource::connectTo(const QString& address)
     // The certificate this server is known by, where somebody said yes to one: it is spoken to only
     // if it shows that one. Whoever asked to stay signed in on this PC is, as long as the server
     // still knows the session; the session goes out only after the certificate was looked at.
+    // But not where a display link was pasted with the address: the link goes first, and the window is a screen
+    // nobody sits at, which a person's session (kept, or of a sign-in earlier while the program runs) would have show
+    // that person's wall with its controls, the link unused and nothing said (the outside review of 0.2.1, 3.3).
+    // Nothing of the person's goes with what it asks; the kept session goes once the link is taken (openByTheLink).
     m_client.setKnownCertificate(m_settings.remembered().certificates.value(m_client.address().authority()));
-    m_client.setSession(m_secrets.kept(sessionName()));
-    if (m_background && m_client.session().isEmpty()) {
-        become(Event::Named);
-        become(Event::NobodySignedIn);
-        return;
-    }
     // A display link: the one that was pasted with the address, or the one kept for this server.
     // What is kept is read as what was pasted is: only a key of the server's making is one.
-    const QByteArray pasted = core::ServerClient::displayKeyIn(address);
+    const QByteArray pasted = m_background ? QByteArray() : core::ServerClient::displayKeyIn(address);
+    // A link that is kept goes first as one that was pasted does: this PC is a screen of that server then, which a
+    // person's session kept beside it (a crash between the two writes of the link's taking left both) must not turn
+    // into that person's wall (the outside re-check of 0.2.1, n3.5).
     m_displayKey =
         !pasted.isEmpty()
             ? pasted
             : core::ServerClient::displayKeyIn(u"#key="_s + QString::fromLatin1(m_secrets.kept(displayName())));
     if (m_background)
         m_displayKey.clear();
+    if (m_displayKey.isEmpty()) {
+        m_client.setSession(m_secrets.kept(sessionName()));
+    } else {
+        m_client.letGoOfTheSession();
+    }
+    if (m_background && m_client.session().isEmpty()) {
+        become(Event::Named);
+        become(Event::NobodySignedIn);
+        return;
+    }
     // (Named by somebody: how often a link was not taken before is not this naming's.)
     m_linkNotTaken = 0;
     m_linkTakenUnproven = false;
@@ -568,13 +605,15 @@ bool ServerSource::stoppedForItsCertificate(const base::Error& error)
     if (error.code != core::ServerClient::certificateUnknown && error.code != core::ServerClient::certificateChanged) {
         return false;
     }
+    m_trustAsked = m_client.shownCertificate();
     leaveWall(Event::CertificateShown, {});
     return true;
 }
 
 void ServerSource::trust()
 {
-    const QByteArray shown = m_client.shownCertificate();
+    // (The one shown as the yes was asked for, whatever a line showed since.)
+    const QByteArray shown = m_trustAsked;
     if (!means(Event::Trusted) || shown.isEmpty()) {
         return;
     }
@@ -596,8 +635,9 @@ void ServerSource::askWhatAnswersThere()
 
 void ServerSource::askWhoIsSignedIn()
 {
-    m_client.askSession([this, source = QPointer<ServerSource>(this),
-                         turn = ++m_turn](const base::Result<core::Session>& session) {
+    // (Whether a session went with the question: where none did, nothing is learned of the one kept.)
+    m_client.askSession([this, source = QPointer<ServerSource>(this), turn = ++m_turn,
+                         carried = !m_client.session().isEmpty()](const base::Result<core::Session>& session) {
         if (source == nullptr || turn != m_turn) {
             return;
         }
@@ -615,11 +655,15 @@ void ServerSource::askWhoIsSignedIn()
         }
         m_asksName = session.value().asksName;
         m_asksCode = false;
-        if (session.value().account) {
+        // (Where this PC holds a display link, the person whom a proxy in front of the server vouches for is no
+        // screen's account either: the link is taken first, as when it was pasted; the outside review of 0.2.1, 3.3.)
+        if (session.value().account && (m_displayKey.isEmpty() || session.value().account->isDisplay)) {
             enterWall(Event::SomebodySignedIn, *session.value().account);
         } else {
-            // What was kept, if anything, is a session the server no longer knows.
-            m_secrets.forget(sessionName());
+            // What was kept, if anything, is a session the server no longer knows: where it went with the question.
+            if (carried) {
+                m_secrets.forget(sessionName());
+            }
             if (m_displayKey.isEmpty()) {
                 become(Event::NobodySignedIn);
             } else {
@@ -657,10 +701,15 @@ void ServerSource::askWhoItIsNow()
         });
 }
 
-void ServerSource::verifyAccount(std::function<void(const QString&)> done)
+void ServerSource::verifyAccount(std::function<void(const QString&)> done, bool mayAskAgain)
 {
-    m_client.askSession([this, source = QPointer<ServerSource>(this), turn = m_turn,
+    m_client.askSession([this, source = QPointer<ServerSource>(this), turn = m_turn, mayAskAgain,
                          done = std::move(done)](const base::Result<core::Session>& session) {
+        if (source != nullptr && turn == m_turn && isAtTheWall() && !session && mayAskAgain &&
+            session.error().code == core::ServerClient::superseded) {
+            verifyAccount(done, false);
+            return;
+        }
         if (source == nullptr || turn != m_turn || !isAtTheWall() || !session || !session.value().account) {
             done({});
             return;
@@ -706,7 +755,10 @@ void ServerSource::sendSignIn(const QString& name, const QString& password, cons
                 return;
             }
             if (account) {
-                if (keepSignedIn) {
+                // (Not the session of an account that must set up two-factor sign-in first: it opens no wall, and is
+                // let go of at once, stopForEnrollment. Kept and then forgotten, a cut between the two, or a forget
+                // that failed, left it with Windows' secrets; the fifth re-check of the outside review of 0.2.1, v3.9.)
+                if (keepSignedIn && !account.value().mustEnroll) {
                     // Where Windows does not keep it, the wall is shown all the same, and the
                     // password is asked for the next time.
                     static_cast<void>(m_secrets.keep(sessionName(), m_client.session()));
@@ -739,7 +791,8 @@ bool ServerSource::stopForEnrollment(const core::Account& account)
     if (!account.mustEnroll)
         return false;
     m_secrets.forget(sessionName());
-    m_client.setSession({});
+    // (An empty one is no session to set: it is let go of.)
+    m_client.letGoOfTheSession();
     leaveWall(Event::Left, words("This account must set up two-factor sign-in. Open this qKVM's page in a browser, "
                                  "complete enrollment, then sign in here again."));
     return true;
@@ -794,6 +847,12 @@ void ServerSource::noteWhoIsThere(const core::Account& account)
 void ServerSource::leaveWall(Event event, const QString& problem)
 {
     ++m_turn;
+    // (Nor is what waits at the server to be done to a machine sent once it may: the sixth re-check of the outside
+    // review of 0.2.1, w3.2.)
+    m_client.stopWhatWaitsToAct();
+    // (And no session an answer from before gives is this visit's or the next one's: the seventh re-check of the
+    // outside review of 0.2.1, v3.5.)
+    m_client.endTheVisit();
     m_again.stop();
     m_tryingAgain = false;
     m_feed.stop();

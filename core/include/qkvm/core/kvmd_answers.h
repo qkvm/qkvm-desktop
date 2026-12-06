@@ -67,12 +67,30 @@ About aboutFrom(const QJsonObject& version);
 QString hostnameFrom(const QJsonObject& said);
 
 // The computers behind a KVM that has several, and which one is on its screen. Nothing for a KVM
-// with one: such a KVM may still answer with the empty shell of this.
+// with one: such a KVM may still answer with the empty shell of this. Nor where it says that its state is not in step
+// with its switch (`summary.synced` said, and no plain yes): which is on screen is not known then (the web's
+// _ports_from, 0.4.0).
 struct Ports {
     QList<Port> list;
     int shown = -1;
 };
 std::optional<Ports> portsFrom(const QJsonObject& switchState);
+// How many computers its switch lists (its ports, or its video links, whichever lists more; mostPorts at the most),
+// whether or not it says which of them is on its screen: two or more is a KVM with several (the web's _inputs_listed).
+int inputsListed(const QJsonObject& switchState);
+// What an answer to GET /api/switch is, as kvmd says it (the web's _switch_said, _says_no_switch and
+// _no_switch_there): the state of its switch (`state`, read by portsFrom and inputsListed); or kvmd's own word that it
+// has none (`none`): its error object for a switch that is not there (503 UnavailableError: a Comet of one input), or
+// for a route it has not got (404, as its NotFoundError or in its web server's own words: a kvmd from before switches),
+// or the empty state of a kvmd without one (no units, no ports, no video links, no port on screen, not said out of
+// step; any of them said in another shape is no such state: the outside review of 0.2.1, 2.6). Nothing where
+// it is neither: no word of kvmd's at all (its web server's 502 while kvmd restarts, a page of something before it,
+// kvmd's word of another trouble, its error object at a 200, what is not of its shape).
+struct SwitchSaid {
+    bool none = false;
+    QJsonObject state;
+};
+std::optional<SwitchSaid> switchSaid(int httpStatus, const QByteArray& answer);
 
 // How a KVM is, from its answers: the video (the one that says whether it is there at all), and
 // where they came, its hardware, its keyboard, its power board. `ports` and `about` as read above.

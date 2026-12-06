@@ -1,5 +1,15 @@
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <thread>
+
 #include <QTest>
 
+#include "../src/screen_reader.h"
 #include "server_screen_wall.h"
 
 // A server's own screen from its controller's console (AMI's), against a console by hand on this PC's own address:
@@ -8,6 +18,62 @@
 // its tile. Here: the console's session, and its manners towards whoever else is at it; keys, the
 // pointer and typings over it are test_server_screen_input.cpp's and test_server_screen_backlog.cpp's.
 using namespace qkvm::core::testing::screens;
+
+namespace {
+
+// A frame's reading held at one of its steps, on the reading's own thread (ServerScreen::Limits::whileAFrameIsRead):
+// the second frame's (or the one `frame` names), the first time it comes to that step (or the first still's, as it is
+// made), until the case lets it go, or a minute at the most (a bound against a hang alone, and then said: timedOut, as
+// whoever waited for the reading has hung). Shared with that thread, which may outlive the case's scope.
+class HeldReading {
+public:
+    explicit HeldReading(ServerScreen::Reading at, int frame = 2) : m_at(at), m_frame(frame) {}
+    void at(ServerScreen::Reading step)
+    {
+        std::unique_lock held(m_lock);
+        m_frames += step == ServerScreen::Reading::begins ? 1 : 0;
+        if (step != m_at || m_held || (step != ServerScreen::Reading::makingAStill && m_frames != m_frame)) {
+            return;
+        }
+        m_held = true;
+        m_holding = true;
+        if (!m_moved.wait_for(held, std::chrono::seconds(60), [this] { return m_letGo; })) {
+            m_timedOut = true;
+        }
+        m_holding = false;
+    }
+    void release()
+    {
+        {
+            const std::scoped_lock held(m_lock);
+            m_letGo = true;
+        }
+        m_moved.notify_all();
+    }
+    bool isHolding()
+    {
+        const std::scoped_lock held(m_lock);
+        return m_holding;
+    }
+    bool timedOut()
+    {
+        const std::scoped_lock held(m_lock);
+        return m_timedOut;
+    }
+
+private:
+    const ServerScreen::Reading m_at;
+    const int m_frame;
+    std::mutex m_lock;
+    std::condition_variable m_moved;
+    int m_frames = 0;
+    bool m_held = false;
+    bool m_holding = false;
+    bool m_letGo = false;
+    bool m_timedOut = false;
+};
+
+} // namespace
 
 class TestServerScreen : public QObject {
     Q_OBJECT
@@ -921,10 +987,10 @@ private slots:
               "at the most",
               shown, frames.size(), static_cast<long long>(took.elapsed()), said.constData(), mostWaiting);
         // What the interface thread did itself in any one wait: within a monitor's frame (under the address sanitizer,
-        // within what tells a frame read on it). And how long it was still at all, what it waited for and what Windows
-        // still takes from a thread above the PC's other work among it (stillness.h says why the two are apart).
+        // within what tells a frame read on it). (How long it was still at all, what it waited for and what Windows
+        // took from it, is said above and no verdict: a loaded test VM held it 464.5 ms, 0.3 of it working,
+        // 2026-11-27. That it waits for no reading is the next case's, by what it does while a reading is held.)
         QVERIFY2(stillness.longestWorkedMs() < qkvm::core::testing::mostWorkInOneWaitMs, said.constData());
-        QVERIFY2(stillness.longestMs() < qkvm::core::testing::mostStillMs, said.constData());
         QVERIFY2(mostWaiting <= 2, QByteArray::number(mostWaiting));
         // The screen as the frames make it, and as the live's packets make it.
         QCOMPARE(screen->picture().width, 1920);
@@ -966,6 +1032,445 @@ private slots:
             }(),
             5000);
         screen.reset();
+    }
+
+    void whileAFrameIsReadTheInterfaceThreadWaitsForNothingOfIt_data()
+    {
+        QTest::addColumn<int>("at");
+        QTest::newRow("the second frame held as its reading begins") << static_cast<int>(ServerScreen::Reading::begins);
+        QTest::newRow("the second frame held inside its decoding") << static_cast<int>(ServerScreen::Reading::decoding);
+        QTest::newRow("the second frame held as it is copied whole")
+            << static_cast<int>(ServerScreen::Reading::copyingWhole);
+        QTest::newRow("a still held as it is made") << static_cast<int>(ServerScreen::Reading::makingAStill);
+    }
+
+    void whileAFrameIsReadTheInterfaceThreadWaitsForNothingOfIt()
+    {
+        // What the case before held by how long the interface thread was still (under 50 ms, review 3's HIGH 1), held
+        // here by what it does while a frame is read: the second frame's reading is held at one of its steps for as
+        // long as the case likes (ServerScreen::Limits::whileAFrameIsRead), or a still's as it is made, and meanwhile
+        // the interface thread takes and shows what was read before, asks for a still, looks, asks how many frames
+        // wait, and closes the screen; each of those comes back while the reading is still held. One that waited for a
+        // reading (a lock it holds, a wait for it to end, the reading on the interface thread itself) would not, on any
+        // PC, and the hold would end by its minute; a loaded PC only takes longer. Held inside the decoding, and as the
+        // picture is copied whole or a still made of it, so that a lock of the interface thread's taken around one of
+        // those alone is held there too (outside review of 0.2.1: held only as the reading began, a lock taken
+        // after it, as d011ded0 had the copy under the lock, was not seen). A wait that ends by itself is the next
+        // case's. (The stillness bound went red on a test VM under load, 2026-11-27.)
+        QFETCH(int, at);
+        const auto step = static_cast<ServerScreen::Reading>(at);
+        std::vector<Frame> frames;
+        for (std::uint64_t seed = 301; seed < 304; ++seed) {
+            frames.push_back(aBusyScreen(320, 240, seed));
+        }
+        Elsewhere elsewhere;
+        const Elsewhere::Kept<AmiConsoleByHand> console(elsewhere);
+        QUrl address;
+        elsewhere.there([&] {
+            console->screen = frames;
+            console->piece = 256 * 1024;
+            console->passes.insert("busy-pass"_ba);
+            address = console->address();
+        });
+        const auto reading = std::make_shared<HeldReading>(step);
+        const auto releasedAtTheEnd = qScopeGuard([reading] { reading->release(); });
+        ServerScreen::Limits limits = Wall::shortLimits();
+        limits.whileAFrameIsRead = [reading](ServerScreen::Reading now) { reading->at(now); };
+        int shown = 0;
+        auto screen = std::make_unique<ServerScreen>(
+            [&address](const ServerScreen::Answer& answer, const ServerScreen::Wanted& /*wanted*/) {
+                ServerScreen::WayIn way;
+                way.address = address;
+                way.cookie = "QSESSIONID=s3ss10n"_ba;
+                way.pass = "busy-pass"_ba;
+                way.ownAddress = "192.168.1.20"_ba;
+                way.controllerAddress = "192.168.1.50"_ba;
+                way.webSession = "1234"_ba;
+                answer(way);
+            },
+            [&shown](const aspeed::Picture& /*picture*/, std::span<const aspeed::Rect> /*changed*/) { ++shown; },
+            limits);
+        (void)screen->look();
+        if (step == ServerScreen::Reading::makingAStill) {
+            QVERIFY2(QTest::qWaitFor([&shown] { return shown >= 1; }, 60'000), "the first frame was never shown: hung");
+            screen->still(160, [](const auto& /*still*/) {});
+        }
+        QVERIFY2(QTest::qWaitFor([&reading] { return reading->isHolding() || reading->timedOut(); }, 60'000),
+                 "the reading never came to where it is held: hung");
+        // Meanwhile: what was read before is taken and shown, a still is asked for, the screen is looked at, how many
+        // frames wait is asked, and the screen is closed.
+        QVERIFY2(QTest::qWaitFor([&shown] { return shown >= 1; }, 60'000), "the first frame was never shown: hung");
+        screen->still(160, [](const auto& /*still*/) {});
+        (void)screen->look();
+        (void)screen->framesWaiting();
+        screen->close();
+        const bool stillHeld = reading->isHolding();
+        reading->release();
+        QVERIFY2(stillHeld && !reading->timedOut(),
+                 "the interface thread waited for a frame being read: it did not come back while the reading was held");
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&] {
+                int watching = -1;
+                elsewhere.there([&] { watching = console->watching; });
+                return watching == 0;
+            }(),
+            60'000);
+        screen.reset();
+    }
+
+    void noCallOfTheScreensWaitsForAFrameOrAStillUnderWay_data()
+    {
+        whileAFrameIsReadTheInterfaceThreadWaitsForNothingOfIt_data();
+    }
+
+    void noCallOfTheScreensWaitsForAFrameOrAStillUnderWay()
+    {
+        // What the case above holds by what the interface thread does while a frame or a still is under way, held here
+        // by how it does it: each call the screen makes of its reader (ScreenReader, its own), made while the reading
+        // is held at one of its steps, takes each of the reader's two locks as often as it always does, once or not at
+        // all, and lets go of it once, as it is over (ScreenReader::ForTests::beforeALockIsLetGo). One that waited for
+        // the frame or the still under way on either lock, for a while or until it was over, let go of it before then
+        // and took it again: so a wait however short is seen, and by no time. (Outside review of 0.2.1: a take()
+        // that waited up to 100 ms for the frame under way passed the case above, which holds the reading for a
+        // minute.) What is seen so is a wait on those two locks alone, under which what is waited for is handed over:
+        // a short wait on anything else (a timed try of a lock the reading held round its decoding, or the screen
+        // looking at the reader again and again) passes here, and the case above and the card's see it only where it
+        // is as long as their hold (outside review of 0.2.1).
+        QFETCH(int, at);
+        const auto step = static_cast<ServerScreen::Reading>(at);
+        std::vector<Frame> frames;
+        for (std::uint64_t seed = 401; seed < 404; ++seed) {
+            frames.push_back(aBusyScreen(320, 240, seed));
+        }
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        const auto reading = std::make_shared<HeldReading>(step);
+        const auto releasedAtTheEnd = qScopeGuard([reading] { reading->release(); });
+        // How often this thread let go of each of the reader's locks (shared with the reader's thread).
+        struct LetGo {
+            std::atomic<std::thread::id> thread;
+            std::atomic<int> in{0};
+            std::atomic<int> out{0};
+        };
+        const auto lettings = std::make_shared<LetGo>();
+        lettings->thread = std::this_thread::get_id();
+        QObject home;
+        int told = 0;
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.whileReading = [reading](ServerScreen::Reading now) { reading->at(now); };
+        hooks.beforeALockIsLetGo = [lettings](bool in) {
+            if (lettings->thread.load() == std::this_thread::get_id()) {
+                ++(in ? lettings->in : lettings->out);
+            }
+        };
+        auto reader = std::make_shared<qkvm::core::ScreenReader>(&home, [&told] { ++told; }, 3, std::move(hooks));
+        // The first frame read and taken; then the second held at that step, or a still asked for, held as it is made.
+        aspeed::Picture picture;
+        reader->read(1, wholeOf(frames.at(0)));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 1; }, 60'000), "the first frame was never read: hung");
+        (void)reader->take(1, picture);
+        QCOMPARE(picture.width, 320);
+        if (step == ServerScreen::Reading::makingAStill) {
+            reader->still(1, 160, 1);
+        } else {
+            reader->read(1, wholeOf(frames.at(1)));
+        }
+        QVERIFY2(QTest::qWaitFor([&reading] { return reading->isHolding() || reading->timedOut(); }, 60'000),
+                 "the reading never came to where it is held: hung");
+        // Each call the screen makes, and how often it let go of what waits to be read (in) and of what was read (out):
+        // as often as it always does.
+        QStringList waited;
+        const auto each = [&lettings, &waited](const QString& call, int ins, int outs,
+                                               const std::function<void()>& what) {
+            const int inBefore = lettings->in.load();
+            const int outBefore = lettings->out.load();
+            what();
+            const int in = lettings->in.load() - inBefore;
+            const int out = lettings->out.load() - outBefore;
+            if (in != ins || out != outs) {
+                waited.append(
+                    u"%1 let go of what waits to be read %2 times (%3 as ever), of what was read %4 times (%5)"_s
+                        .arg(call)
+                        .arg(in)
+                        .arg(ins)
+                        .arg(out)
+                        .arg(outs));
+            }
+        };
+        each(u"take"_s, 0, 1, [&reader, &picture] { (void)reader->take(1, picture); });
+        each(u"still"_s, 1, 0, [&reader] { reader->still(1, 160, 2); });
+        each(u"read"_s, 1, 0, [&reader, &wholeOf, &frames] { reader->read(1, wholeOf(frames.at(2))); });
+        each(u"end"_s, 1, 1, [&reader] { reader->end(1); });
+        each(u"detach"_s, 1, 1, [&reader] { reader->detach(); });
+        const bool stillHeld = reading->isHolding();
+        reading->release();
+        QVERIFY2(stillHeld && !reading->timedOut(),
+                 "a call of the screen's waited for what is under way: it did not come back while it was held");
+        QVERIFY2(waited.isEmpty(), qPrintable(waited.join(u"; "_s)));
+        // (The reader's thread lets go of what it was at, and ends.)
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+    }
+
+    // The outside re-check of 0.2.1, n5.1: a frame that was read into the reader's picture and whose hand-over failed
+    // halfway (memory refusing the copy of the picture) took what it changed with it, and the next hand-over told the
+    // screen only what it changed itself: the screen was left with a picture that no frame made. The next goes over
+    // whole.
+    void aFrameWhoseHandOverFailedLeavesTheNextOneToGoOverWhole()
+    {
+        const Frame first = aScreen().front();
+        const Frame second = aScreen().back(); // (one block of it turns red)
+        Frame third(64, 32);
+        third.colours({{2, black}}, {}, std::pair{0, 0});
+        aspeed::Screen reference;
+        for (const Frame* frame : std::initializer_list<const Frame*>{&first, &second, &third}) {
+            QVERIFY(reference.read(frame->header(), frame->data()).ok());
+        }
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        const auto copies = std::make_shared<std::atomic<int>>(0);
+        QObject home;
+        std::atomic<int> told{0};
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.whileReading = [copies](ServerScreen::Reading now) {
+            // (The second frame's copy of the picture whole, which it goes over as, the screen having taken the first.)
+            if (now == ServerScreen::Reading::copyingWhole && ++*copies == 2) {
+                throw std::bad_alloc();
+            }
+        };
+        const auto finished =
+            qScopeGuard([] { static_cast<void>(QThreadPool::globalInstance()->waitForDone(60'000)); });
+        auto reader = std::make_shared<qkvm::core::ScreenReader>(&home, [&told] { ++told; }, 3, std::move(hooks));
+        aspeed::Picture picture;
+        reader->read(1, wholeOf(first));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 1; }, 60'000), "the first frame was never read: hung");
+        (void)reader->take(1, picture);
+        reader->read(1, wholeOf(second));
+        reader->read(1, wholeOf(third));
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+        const qkvm::core::ScreenReader::Taken taken = reader->take(1, picture);
+        QCOMPARE(copies->load(), 3);
+        QCOMPARE(taken.reads.size(), std::size_t{2});
+        QVERIFY(!taken.reads.at(0).changed.ok()); // (the second frame, told as memory's refusal)
+        QVERIFY(taken.reads.at(1).changed.ok());
+        QVERIFY(picture.rgb == reference.picture().rgb);
+    }
+
+    // The third re-check of the outside review of 0.2.1, t5.2: a take that memory refuses room for (the list of what
+    // changed, one rectangle for each row of eight at the most) throws before anything is taken out of the reader, and
+    // the next take finds the frames' completions where they were: the screen is shown what they said. (Planted: room
+    // made after the completions were moved out: they went with the unwinding, and the next take had none.)
+    void aTakeThatMemoryRefusesRoomForLosesNothingThatWaited()
+    {
+        const Frame first = aScreen().front();
+        const Frame second = aScreen().back();
+        aspeed::Screen reference;
+        for (const Frame* frame : std::initializer_list<const Frame*>{&first, &second}) {
+            QVERIFY(reference.read(frame->header(), frame->data()).ok());
+        }
+        // (What the second frame changed, as a screen that reads it says: the rectangles the take that comes after the
+        // refusal must report. The fourth re-check of the outside review of 0.2.1, u1.5: the case ended on a list that
+        // was not empty, and on the picture, so that a retry that reported a wrong rectangle passed.)
+        const std::vector<aspeed::Rect> changedBySecond(reference.changed().begin(), reference.changed().end());
+        QVERIFY(!changedBySecond.empty());
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        QObject home;
+        std::atomic<int> told{0};
+        auto refuses = std::make_shared<std::atomic<bool>>(false);
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.whereRoomIsMadeForTheChanges = [refuses] {
+            if (*refuses) {
+                throw std::bad_alloc();
+            }
+        };
+        const auto finished =
+            qScopeGuard([] { static_cast<void>(QThreadPool::globalInstance()->waitForDone(60'000)); });
+        auto reader = std::make_shared<qkvm::core::ScreenReader>(&home, [&told] { ++told; }, 3, std::move(hooks));
+        aspeed::Picture picture;
+        reader->read(1, wholeOf(first));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 1; }, 60'000), "the first frame was never read: hung");
+        (void)reader->take(1, picture);
+        reader->read(1, wholeOf(second));
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+        *refuses = true;
+        bool refused = false;
+        try {
+            static_cast<void>(reader->take(1, picture));
+        } catch (const std::bad_alloc&) {
+            refused = true;
+        }
+        QVERIFY(refused);
+        *refuses = false;
+        const qkvm::core::ScreenReader::Taken taken = reader->take(1, picture);
+        QCOMPARE(taken.reads.size(), std::size_t{1});
+        QVERIFY(taken.reads.at(0).changed.ok());
+        QVERIFY2(taken.changed == changedBySecond, "the retry reported other rectangles than the frame changed");
+        QVERIFY(picture.rgb == reference.picture().rgb);
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, t5.2: the room for the spans that a hand-over of the picture
+    // itself leaves (the first take of a picture is one, and every take of a picture of another size than the screen's)
+    // is made before anything waiting is taken out too: a take that memory refuses it for throws with the completions
+    // where they were, and the next finds them and the picture. (Planted: the room made where the picture is swapped,
+    // after the completions were moved out: they went with the unwinding, and the next take had none.)
+    void aTakeThatMemoryRefusesRoomForTheSpansForLosesNothingThatWaited()
+    {
+        const Frame first = aScreen().front();
+        aspeed::Screen reference;
+        QVERIFY(reference.read(first.header(), first.data()).ok());
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        QObject home;
+        std::atomic<int> told{0};
+        // (Which room of a take is refused: 1, the list of what changed; 2, the spans; none: 0.)
+        auto refusesRoom = std::make_shared<std::atomic<int>>(0);
+        auto rooms = std::make_shared<std::atomic<int>>(0);
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.whereRoomIsMadeForTheChanges = [refusesRoom, rooms] {
+            if (++*rooms == *refusesRoom) {
+                throw std::bad_alloc();
+            }
+        };
+        const auto finished =
+            qScopeGuard([] { static_cast<void>(QThreadPool::globalInstance()->waitForDone(60'000)); });
+        auto reader = std::make_shared<qkvm::core::ScreenReader>(&home, [&told] { ++told; }, 3, std::move(hooks));
+        aspeed::Picture picture;
+        reader->read(1, wholeOf(first));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 1; }, 60'000), "the first frame was never read: hung");
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+        *refusesRoom = 2;
+        bool refused = false;
+        try {
+            static_cast<void>(reader->take(1, picture));
+        } catch (const std::bad_alloc&) {
+            refused = true;
+        }
+        QVERIFY(refused);
+        QCOMPARE(rooms->load(), 2);
+        *refusesRoom = 0;
+        const qkvm::core::ScreenReader::Taken taken = reader->take(1, picture);
+        QCOMPARE(taken.reads.size(), std::size_t{1});
+        QVERIFY(taken.reads.at(0).changed.ok());
+        QVERIFY(picture.rgb == reference.picture().rgb);
+    }
+
+    // The sixth re-check of the outside review of 0.2.1, w1.4: the same over a picture the screen holds already, a
+    // frame of another size (a change of the screen's resolution) over it: the take that memory refuses room for loses
+    // nothing that waited, and the next gives the picture of the new size, whole, with all of it told changed. (The
+    // case above is the first take of a picture only. Planted: the room made only for a screen with no picture yet.)
+    // And the seventh re-check, x1.9: the old picture is the very one it was after the failed take (its size and every
+    // pixel of it, not only its width), and the rectangle told changed is the whole of the new picture from its
+    // origin (before: its size alone was compared, so that a wrong origin, or a damaged old picture, passed).
+    void aTakeThatMemoryRefusesRoomForOverAPopulatedPictureOfAnotherSizeLosesNothingThatWaited()
+    {
+        const Frame first = aScreen().front(); // 64 by 32
+        Frame second(32, 16);
+        second.colours({{0, white}});
+        aspeed::Screen reference;
+        QVERIFY(reference.read(first.header(), first.data()).ok());
+        QVERIFY(reference.read(second.header(), second.data()).ok());
+        QCOMPARE(reference.picture().width, 32);
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        QObject home;
+        std::atomic<int> told{0};
+        auto refusesRoom = std::make_shared<std::atomic<int>>(0);
+        auto rooms = std::make_shared<std::atomic<int>>(0);
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.whereRoomIsMadeForTheChanges = [refusesRoom, rooms] {
+            if (++*rooms == *refusesRoom) {
+                throw std::bad_alloc();
+            }
+        };
+        const auto finished =
+            qScopeGuard([] { static_cast<void>(QThreadPool::globalInstance()->waitForDone(60'000)); });
+        auto reader = std::make_shared<qkvm::core::ScreenReader>(&home, [&told] { ++told; }, 3, std::move(hooks));
+        aspeed::Picture picture;
+        reader->read(1, wholeOf(first));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 1; }, 60'000), "the first frame was never read: hung");
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+        (void)reader->take(1, picture); // (the screen holds the first picture now)
+        QCOMPARE(picture.width, 64);
+        const aspeed::Picture before = picture;
+        QVERIFY(!before.rgb.empty());
+        reader->read(1, wholeOf(second));
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+        const int roomsBefore = rooms->load();
+        *refusesRoom = roomsBefore + 2; // (the room for the spans, the second of a take)
+        bool refused = false;
+        try {
+            static_cast<void>(reader->take(1, picture));
+        } catch (const std::bad_alloc&) {
+            refused = true;
+        }
+        QVERIFY(refused);
+        QCOMPARE(rooms->load(), roomsBefore + 2);
+        QCOMPARE(picture.width, before.width); // (the screen's picture, as it was)
+        QCOMPARE(picture.height, before.height);
+        QVERIFY(picture.rgb == before.rgb);
+        *refusesRoom = 0;
+        const qkvm::core::ScreenReader::Taken taken = reader->take(1, picture);
+        QCOMPARE(taken.reads.size(), std::size_t{1});
+        QVERIFY(taken.reads.at(0).changed.ok());
+        QCOMPARE(picture.width, 32);
+        QCOMPARE(picture.height, 16);
+        QVERIFY(picture.rgb == reference.picture().rgb);
+        QCOMPARE(taken.changed.size(), std::size_t{1});
+        QVERIFY(taken.changed.front() == (aspeed::Rect{0, 0, 32, 16})); // (all of it, from its origin)
+    }
+
+    // The outside review of 0.2.1, 5.12: where the screen took between the two looks a hand-over makes at what it has
+    // (an eighth of the picture or more of the frame before was taken, so that the screen was handed the picture itself
+    // and what went over is its old one), the picture goes over whole after all. That copy of 6 MB at 1080p and 25 MB
+    // at 4K was made under the lock the screen's take waits for. It is made outside it: the screen's take comes back
+    // while the copy is held, and the picture shown after is the frames' all the same.
+    void aPictureThatGoesOverWholeAsTheScreenTookMeanwhileIsNotCopiedUnderTheLock()
+    {
+        const Frame first = aScreen().front();
+        Frame second(64, 32);
+        Frame third(64, 32);
+        for (int x = 0; x < 8; ++x) {
+            second.colours({{2, red}}, {}, std::pair{x, 0});
+            third.colours({{2, black}}, {}, std::pair{x, 1});
+        }
+        aspeed::Screen reference;
+        for (const Frame* frame : std::initializer_list<const Frame*>{&first, &second, &third}) {
+            QVERIFY(reference.read(frame->header(), frame->data()).ok());
+        }
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        // The third frame's copy of the picture whole, held (the first two went over whole as they were).
+        const auto reading = std::make_shared<HeldReading>(ServerScreen::Reading::copyingWhole, 3);
+        QObject home;
+        std::atomic<int> told{0};
+        std::atomic<int> handOvers{0};
+        std::atomic<qkvm::core::ScreenReader*> reader{nullptr};
+        aspeed::Picture picture;
+        const auto finished = qScopeGuard([reading] {
+            reading->release();
+            static_cast<void>(QThreadPool::globalInstance()->waitForDone(60'000));
+        });
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.whileReading = [reading](ServerScreen::Reading now) { reading->at(now); };
+        hooks.betweenTheLocksOfAHandOver = [&] {
+            // The screen takes, as the third frame's hand-over has looked at what the screen holds: what the second
+            // frame changed is an eighth of the picture, so it is handed the picture itself, and what is left is old.
+            if (++handOvers == 3) {
+                (void)reader.load()->take(1, picture);
+            }
+        };
+        auto owned = std::make_shared<qkvm::core::ScreenReader>(&home, [&told] { ++told; }, 3, std::move(hooks));
+        reader = owned.get();
+        owned->read(1, wholeOf(first));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 1; }, 60'000), "the first frame was never read: hung");
+        (void)owned->take(1, picture);
+        owned->read(1, wholeOf(second));
+        owned->read(1, wholeOf(third));
+        QVERIFY2(QTest::qWaitFor([&reading] { return reading->isHolding() || reading->timedOut(); }, 60'000),
+                 "the copy of the picture never came to where it is held: hung");
+        // The interface thread's own take, while the copy is held.
+        (void)owned->take(1, picture);
+        const bool stillHeld = reading->isHolding();
+        reading->release();
+        QVERIFY2(stillHeld && !reading->timedOut(),
+                 "the screen's take waited for the copy of the picture: it did not come back while the copy was held");
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+        (void)owned->take(1, picture);
+        QVERIFY(picture.rgb == reference.picture().rgb);
     }
 
     void aBusyInterfaceThreadIsHandedTheNewestPicture()
@@ -1414,6 +1919,180 @@ private slots:
         console.deaf = false;
         QCOMPARE(asked, 1);
         QCOMPARE(console.askings, 1);
+    }
+
+    void twoNarrowChangesFarApartAreHandedAsThePictureItself()
+    {
+        // Outside review of 0.2.1, 5.12: a take copies what changed since the last by rows of eight, each from its
+        // leftmost change to its rightmost. A frame that changed most of the picture so is handed whole by the reader
+        // (mostOf); but two frames read before one take, one a narrow column at the left and the other at the right,
+        // each little alone, came to nearly all of it, copied on the screen's thread under the lock (some 24 MB of a 4K
+        // screen). An eighth of it or more, the screen is handed the picture itself (its own buffer is another after
+        // the take); a small change is still copied into the screen's picture (its buffer the same). Each step's frames
+        // are read, then one take. (The first is handed whole: the screen had no picture yet.)
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        const Frame busy = aBusyScreen(320, 240, 601);
+        Frame smallOne(320, 240);
+        smallOne.colours({{2, red}}, {}, std::pair{20, 15});
+        Frame left(320, 240);
+        Frame right(320, 240);
+        for (int row = 0; row < 30; ++row) {
+            left.colours({{2, red}}, {}, std::pair{1, row});
+            right.colours({{2, red}}, {}, std::pair{38, row});
+        }
+        Frame smallTwo(320, 240);
+        smallTwo.colours({{2, red}}, {}, std::pair{30, 25});
+        // (The review of the 0.2.1 round, L5: below half of it, what the spans came to was still copied under the lock,
+        // some 12 MB of a 4K screen. From an eighth of it on, the screen is handed the picture itself: two columns that
+        // come to 30% of it so; two that come to 10%, copied.)
+        Frame narrowOne(320, 240);
+        Frame narrowTwo(320, 240);
+        Frame wideOne(320, 240);
+        Frame wideTwo(320, 240);
+        for (int row = 0; row < 30; ++row) {
+            narrowOne.colours({{2, red}}, {}, std::pair{5, row});
+            narrowTwo.colours({{2, red}}, {}, std::pair{8, row});
+            wideOne.colours({{2, red}}, {}, std::pair{12, row});
+            wideTwo.colours({{2, red}}, {}, std::pair{23, row});
+        }
+        // (The second re-check of the outside review of 0.2.1, n5.2: two narrow changes at the two edges, in four of
+        // the thirty rows of eight, come to an eighth of the picture as spans and are handed it; what the screen is
+        // told changed is those four rows, not all of it: the engine uploads what it is told.)
+        Frame edgeLeft(320, 240);
+        Frame edgeRight(320, 240);
+        for (int row = 0; row < 4; ++row) {
+            edgeLeft.colours({{2, red}}, {}, std::pair{0, row});
+            edgeRight.colours({{2, red}}, {}, std::pair{39, row});
+        }
+        const std::vector<std::vector<const Frame*>> steps{{&busy},
+                                                           {&smallOne},
+                                                           {&left, &right},
+                                                           {&smallTwo},
+                                                           {&narrowOne, &narrowTwo},
+                                                           {&wideOne, &wideTwo},
+                                                           {&edgeLeft, &edgeRight}};
+        // Of each step: handed the picture itself, or what is copied into the screen's (the first: no picture yet).
+        const std::vector<std::optional<aspeed::Rect>> copied{std::nullopt,
+                                                              aspeed::Rect{160, 120, 8, 8},
+                                                              std::nullopt,
+                                                              aspeed::Rect{240, 200, 8, 8},
+                                                              aspeed::Rect{40, 0, 32, 240},
+                                                              std::nullopt,
+                                                              std::nullopt};
+        // Of each step handed the picture itself: what the screen is told changed (the rows of eight each from its
+        // leftmost change to its rightmost, not the picture whole).
+        const std::vector<aspeed::Rect> toldOf{{0, 0, 0, 0}, {0, 0, 0, 0},     {8, 0, 304, 240}, {0, 0, 0, 0},
+                                               {0, 0, 0, 0}, {96, 0, 96, 240}, {0, 0, 320, 32}};
+        QObject home;
+        const auto stills = std::make_shared<std::atomic<int>>(0);
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.whileReading = [stills](ServerScreen::Reading now) {
+            if (now == ServerScreen::Reading::makingAStill) {
+                stills->fetch_add(1);
+            }
+        };
+        auto reader = std::make_shared<qkvm::core::ScreenReader>(&home, [] {}, 3, std::move(hooks));
+        aspeed::Screen reference;
+        aspeed::Picture picture;
+        for (std::size_t at = 0; at < steps.size(); ++at) {
+            for (const Frame* frame : steps[at]) {
+                QVERIFY(reference.read(frame->header(), frame->data()).ok());
+                reader->read(1, wholeOf(*frame));
+            }
+            // (A still asked after them is made once they are read and handed over.)
+            const int stillsBefore = stills->load();
+            reader->still(1, 64, at + 1);
+            QVERIFY2(QTest::qWaitFor([&stills, stillsBefore] { return stills->load() > stillsBefore; }, 60'000),
+                     "the frames were never read: hung");
+            const std::uint8_t* const before = picture.rgb.data();
+            const std::vector<std::uint8_t> was = picture.rgb;
+            const qkvm::core::ScreenReader::Taken taken = reader->take(1, picture);
+            QCOMPARE(taken.reads.size(), steps[at].size());
+            for (const auto& read : taken.reads) {
+                QVERIFY(read.changed.ok());
+            }
+            QVERIFY2(picture.rgb == reference.picture().rgb, qPrintable(u"step %1 was not shown as it is"_s.arg(at)));
+            if (at == 0) {
+                QCOMPARE(taken.copiedBytes, std::uint64_t{0});
+                continue;
+            }
+            // What the screen is told changed is all that changed: outside it the picture is what the screen had.
+            int untold = 0;
+            for (int y = 0; y < picture.height; ++y) {
+                for (int x = 0; x < picture.width; ++x) {
+                    const bool told = std::ranges::any_of(taken.changed, [x, y](const aspeed::Rect& rect) {
+                        return x >= rect.x && x < rect.x + rect.width && y >= rect.y && y < rect.y + rect.height;
+                    });
+                    const auto place = (static_cast<std::size_t>(y) * static_cast<std::size_t>(picture.width) +
+                                        static_cast<std::size_t>(x)) *
+                                       3;
+                    untold += !told && !std::equal(was.begin() + static_cast<std::ptrdiff_t>(place),
+                                                   was.begin() + static_cast<std::ptrdiff_t>(place + 3),
+                                                   picture.rgb.begin() + static_cast<std::ptrdiff_t>(place))
+                                  ? 1
+                                  : 0;
+                }
+            }
+            QVERIFY2(untold == 0,
+                     qPrintable(u"step %1: %2 pixels changed that the screen was not told of"_s.arg(at).arg(untold)));
+            if (!copied.at(at)) {
+                QVERIFY2(picture.rgb.data() != before,
+                         qPrintable(u"step %1, changes far apart, was copied on the screen's thread"_s.arg(at)));
+                QCOMPARE(taken.changed, (std::vector<aspeed::Rect>{toldOf.at(at)}));
+                // (The outside re-check of 0.2.1, n1.9: another buffer says that the picture was swapped in, not that
+                // nothing of it was copied under the lock first. What the take copied is counted, and is none.)
+                QVERIFY2(
+                    taken.copiedBytes == 0,
+                    qPrintable(u"step %1 copied %2 bytes under the lock, and handed the picture as well"_s.arg(at).arg(
+                        taken.copiedBytes)));
+            } else {
+                QVERIFY2(picture.rgb.data() == before,
+                         qPrintable(u"step %1, a small change, was not copied into the screen's picture"_s.arg(at)));
+                QCOMPARE(taken.changed, (std::vector<aspeed::Rect>{*copied.at(at)}));
+                // (Exactly what changed, three bytes a pixel: no more than that was copied under the lock.)
+                const aspeed::Rect& rect = *copied.at(at);
+                QCOMPARE(taken.copiedBytes, std::uint64_t{3} * static_cast<std::uint64_t>(rect.width) *
+                                                static_cast<std::uint64_t>(rect.height));
+            }
+        }
+        reader->detach();
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
+    }
+
+    // (Last of the cases: where memory's refusal of a picture escapes the reading's thread, the program ends there.)
+    void aPictureMemoryRefusesIsAFrameNotReadAndTheNextIsRead()
+    {
+        // Outside review of 0.2.1, 5.1: a session's picture is made on the reading's own thread as its first frame
+        // comes, and made outside the bounds of what is caught there, memory refusing it left the thread and ended the
+        // program. Refused now, that frame is not read, said as no memory, and the next frame of the session is read
+        // into a picture made then.
+        const auto wholeOf = [](const Frame& frame) { return ami::WholeFrame{frame.header(), frame.data()}; };
+        const auto refusals = std::make_shared<std::atomic<int>>(1);
+        QObject home;
+        int told = 0;
+        qkvm::core::ScreenReader::ForTests hooks;
+        hooks.beforeMakingAScreen = [refusals] {
+            if (refusals->fetch_sub(1) > 0) {
+                throw std::bad_alloc();
+            }
+        };
+        auto reader = std::make_shared<qkvm::core::ScreenReader>(&home, [&told] { ++told; }, 3, std::move(hooks));
+        const Frame frame = aBusyScreen(320, 240, 701);
+        aspeed::Picture picture;
+        reader->read(1, wholeOf(frame));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 1; }, 60'000), "the first frame was never answered: hung");
+        qkvm::core::ScreenReader::Taken taken = reader->take(1, picture);
+        QCOMPARE(taken.reads.size(), std::size_t{1});
+        QVERIFY(!taken.reads[0].changed.ok());
+        QCOMPARE(taken.reads[0].changed.error().code, std::string("no_memory"));
+        reader->read(1, wholeOf(frame));
+        QVERIFY2(QTest::qWaitFor([&told] { return told >= 2; }, 60'000), "the second frame was never read: hung");
+        taken = reader->take(1, picture);
+        QCOMPARE(taken.reads.size(), std::size_t{1});
+        QVERIFY(taken.reads[0].changed.ok());
+        QCOMPARE(picture.width, 320);
+        reader->detach();
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(60'000));
     }
 };
 

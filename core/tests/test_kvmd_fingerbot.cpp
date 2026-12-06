@@ -28,7 +28,7 @@ using core::testing::oneLineAWaking;
 using core::testing::refusal;
 using core::testing::Waited;
 
-// A GL.iNet Fingerbot paired with a Comet (rule 29 of the web's FOR-THE-DESKTOP-APP, its tests test_a_fingerbot.py):
+// A GL.iNet Fingerbot paired with a Comet (the web app's guide for clients, and the web's tests test_a_fingerbot.py):
 // pressed only where the KVM said one is paired, on the line held anyway or on one opened before the press, never for
 // nothing; its presses one at a time, held by the same hold as the KVM's power board, a press of either holding the
 // other, also for a driver made anew; its battery asked once an hour, and low said. Against a made-up KVM.

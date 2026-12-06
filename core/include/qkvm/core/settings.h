@@ -341,6 +341,13 @@ struct Remembered {
     // with its KVM ("held_for_twin": that id), only of a JetKVM over plain HTTP, and only where the id is another KVM
     // of the list.
     QHash<QString, QString> kvmsHeldForATwin;
+    // ...and of each such hold, the certificate its HTTPS showed when it was held, by its SHA-256 (the one that other
+    // KVM was known by then): where that other one is taken off, the hold goes over only to a KVM of the list still
+    // known by this one, and goes where none is (LocalWall::remember; the outside review of 0.2.1, 2.3: it went by the
+    // certificate that other one was known by as it was taken off, which an edit before may have changed). In the file
+    // it stands with its KVM beside the hold ("held_for_twin_shown", in small hex), from 0.2.1; a hold read without it
+    // (0.2.0 wrote none) takes the certificate the KVM it is held for is known by then, as 0.2.0 went by.
+    QHash<QString, QByteArray> kvmsHeldForATwinShown;
 
     // The saved actions of this PC's own wall, in the order they were added in. No more than
     // `mostSavedActions` (server_types.h), and no two by one `id`. Of the file's list, the first
@@ -384,6 +391,8 @@ public:
 
     // Where the file is for whoever is signed in to Windows.
     static QString usualFile();
+    // Where this one's is: the files the program keeps beside it are named after it (profile.h).
+    const QString& file() const { return m_file; }
 
     const Remembered& remembered() const { return m_remembered; }
     // There was a file when the program started, and it could not be read or is not what this

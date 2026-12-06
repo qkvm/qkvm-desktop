@@ -146,7 +146,7 @@ private slots:
         // Its own words are said as they are: nothing of this wall's is "no answer".
         QVERIFY(!place.saidNothing(base::Error{"timeout", "Device did not respond in time"}));
         const base::Result<core::MediaList> list =
-            answerTo<core::MediaList>([&](auto done) { place.askMedia(id, std::move(done)); });
+            answerTo<core::MediaList>([&](auto done) { place.askMedia(id, {}, std::move(done)); });
         QVERIFY2(list, qPrintable(saidOf(list)));
         QCOMPARE(list.value().images.size(), 2);
         QCOMPARE(list.value().offers.where, u"device"_s);
@@ -205,7 +205,7 @@ private slots:
         QCOMPARE(codeOf(done), std::string("no_virtual_media"));
         QCOMPARE(saidOf(done), u"Old KVM has no virtual media"_s);
         const base::Result<core::MediaList> offList =
-            answerTo<core::MediaList>([&](auto then) { place.askMedia(none, std::move(then)); });
+            answerTo<core::MediaList>([&](auto then) { place.askMedia(none, {}, std::move(then)); });
         QCOMPARE(codeOf(offList), std::string("no_virtual_media"));
         // Named otherwise than it is called now: nothing is done.
         done = mount(id, u"Build server"_s);
@@ -221,7 +221,7 @@ private slots:
         QVERIFY(saidOf(gone).contains("Nothing was deleted"_L1));
         QVERIFY(kvm.msd.images.contains("debian.iso"_L1));
         const base::Result<core::MediaList> list =
-            answerTo<core::MediaList>([&](auto then) { place.askMedia(jetkvm, std::move(then)); });
+            answerTo<core::MediaList>([&](auto then) { place.askMedia(jetkvm, {}, std::move(then)); });
         QCOMPARE(codeOf(list), std::string("no_virtual_media"));
     }
 
@@ -241,7 +241,7 @@ private slots:
         static_cast<void>(settled(wall, id));
         MediaPlace& place = wall;
         const base::Result<core::MediaList> listed =
-            answerTo<core::MediaList>([&](auto then) { place.askMedia(id, std::move(then)); });
+            answerTo<core::MediaList>([&](auto then) { place.askMedia(id, {}, std::move(then)); });
         QVERIFY2(listed, qPrintable(saidOf(listed)));
         const QString bound = listed.value().boundTo;
         QVERIFY(!bound.isEmpty());
@@ -263,7 +263,7 @@ private slots:
                  refused.value_or(base::Error{}).message.c_str());
         static_cast<void>(settled(wall, id));
         const base::Result<core::MediaList> again =
-            answerTo<core::MediaList>([&](auto then) { place.askMedia(id, std::move(then)); });
+            answerTo<core::MediaList>([&](auto then) { place.askMedia(id, {}, std::move(then)); });
         QVERIFY2(again, qPrintable(saidOf(again)));
         QVERIFY(again.value().boundTo != bound);
         QVERIFY(!place.movedSince(id, again.value().boundTo));

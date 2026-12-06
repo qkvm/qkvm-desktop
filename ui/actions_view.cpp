@@ -98,6 +98,15 @@ void ActionsView::sendKeys(const QString& keys)
     emit keysAsked(keys);
 }
 
+bool ActionsView::askViewKeys(const QString& machine, const QString& which, const QVariantList& chord)
+{
+    QList<int> usages;
+    for (const QVariant& usage : chord) {
+        usages.append(usage.toInt());
+    }
+    return m_viewKeys && m_viewKeys(machine, which, usages);
+}
+
 void ActionsView::typeText(const QString& text, bool enter)
 {
     emit textAsked(text, enter);

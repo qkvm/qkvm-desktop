@@ -143,6 +143,7 @@ base::Error whyTheLineEnded(DeviceLine::End why)
     case DeviceLine::End::Fell:
     case DeviceLine::End::TakesNothing:
         return DeviceAsker::lineFell();
+    case DeviceLine::End::Unasked: // (on no line that asks nothing so: DeviceLine::askBytes)
     case DeviceLine::End::Misbehaved:
         return {"dropped", "The device sent what this program does not accept"};
     }

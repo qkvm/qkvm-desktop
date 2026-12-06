@@ -111,6 +111,15 @@ std::optional<Ask> askToPress(const QString& who, const QString& keys);
 std::optional<Ask> askToType(const QString& who, const QString& text, bool enter);
 // How several machines are called in a question.
 QString severalKvms(qsizetype count);
+// A machine as a question about keys or a text names it, as the page's pickNamed: where they go to one of a KVM's
+// several inputs by name (`input`, as core::aimed takes it for a qKVM server 0.4.0, which holds them to it), with that
+// port as `status` lists it: "rack 1, Build box (port 2)", "rack 1, port 1"; elsewhere by its name alone.
+QString namedFor(const QString& name, const core::Status* status, const std::optional<int>& input);
+// Ctrl+Alt+Del ("ctrlAltDel") or Alt+F4 ("altF4") asked for in a machine's large view, as an action, the way the
+// page's sentAsAnAction asks them: always asked first, Alt+F4 with what it does there, and with control released for
+// them. `chord`: the keys as the keyboard on the screen pressed them (USB numbers: modifiers and Delete or F4), sent
+// so; none: those of the bar's button. Nothing where `which` is neither, or a key of the chord has no name here.
+std::optional<Ask> askOfTheView(const QString& who, const QString& which, const QList<int>& chord);
 
 // What the box for keys of one's own choosing offers, as the page's does: the keys that are held
 // (Ctrl, Alt, Shift, Win), and the one key more that is pressed with them, the first of which is

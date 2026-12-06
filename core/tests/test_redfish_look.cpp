@@ -410,11 +410,12 @@ private slots:
 
     void l16WhileAPasswordWaitsItIsAskedWhetherItIsThere()
     {
-        // (kvm.py:1317-1340) While a refused password waits to be offered again, nothing is asked that needs a
-        // sign-in: its root is asked, with no session, now and then, and a controller that went is said to be gone. (It
-        // closes every line after its answer: one it kept would still be answered on once it takes no new ones.)
+        // (kvm.py:1317-1340) While a refused password waits to be offered again, nothing is asked that needs a sign-in:
+        // its root is asked, with no session, now and then, and a controller that went is said to be gone. (Then it
+        // takes no new lines and ends those it kept: one it kept would still be answered on. It closed every line after
+        // its answer, from the first on, as long as its password went on a line made anew for it over plain HTTP; it
+        // goes on the root's own line alone since 0.2.1.)
         RedfishByHand bmc;
-        bmc.stand->closesSilently = true;
         RedfishDevice::Pace pace = quick();
         pace.refusedHoldMs = 5000;
         pace.stillThereEveryMs = 300;
@@ -428,6 +429,8 @@ private slots:
         QCOMPARE(bmc.rootsUnsigned, roots); // (it answered a moment ago, with the no: not asked at every look)
         QTest::qWait(400);
         bmc.stand->takeNoMore();
+        bmc.stand->endLines();
+        QTest::qWait(100); // (for this program to hear those ends)
         const qkvm::core::Status status = lookedAt(device);
         QCOMPARE(status.state, u"offline"_s);
         QCOMPARE(status.errorCode, u"unreachable"_s);

@@ -1,5 +1,5 @@
 // Keys and the mouse over one connection to a JetKVM (JetKvmConnection, its header says what): the road, the
-// reports, the keep-alive and the letting go, as the web's jetkvm.py has them (rule 28 of its FOR-THE-DESKTOP-APP).
+// reports, the keep-alive and the letting go, as the web's jetkvm.py has them (and the web app's guide for clients).
 #include <qkvm/core/jetkvm_connection.h>
 
 #include <algorithm>

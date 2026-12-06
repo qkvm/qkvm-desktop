@@ -23,6 +23,20 @@ struct Reached {
     explicit operator bool() const { return place != nullptr; }
 };
 
+// How the machine at a key's tile was known as a window's large view came to show it (LivePicture::shownFor), which
+// what is opened, asked or sent from that view is held to (MachineActions::refusedAsNotShown): the machine the wall
+// named at its tile (core::Machine::target), and where it is reached (MachineActions::whereOf: its address and page,
+// and what this PC's own wall knows its KVM by, which an edit of its card changes). `lost`: the view has seen it
+// otherwise since, and is held to nothing until it is opened again, whatever the wall says later (the outside review of
+// 0.2.1, 4.2 and 4.7).
+struct ShownAs {
+    QString target;
+    QString where;
+    bool lost = false;
+
+    bool operator==(const ShownAs&) const = default;
+};
+
 // What whoever does things to the wall's machines needs of the wall (MachineActions, and BulkRun
 // and a window's LivePicture through it): the machines, and how each is, each by its key on the
 // wall; which place, and which machine of it, a key reaches; and what "something was just done to

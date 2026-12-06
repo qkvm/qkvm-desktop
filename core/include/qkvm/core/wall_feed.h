@@ -28,6 +28,11 @@ namespace qkvm::core {
 // section 4). A machine that has a picture is a KVM, or a server whose own screen the QKVM server
 // reads from its controller.
 //
+// (0.4.0) A picture is asked for the machine the wall names at its tile (Machine::target), and one that comes once the
+// wall names another there is not shown; how a machine is, is taken only of the machine its row says it was found at
+// where it says one (Status::target), and a row of another than the wall names at the tile has the wall asked for
+// again, as the page has them. A wall that names none is asked and taken as ever.
+//
 // Four pictures are on their way at once and no more, each machine in its turn: of the six
 // questions a program has out to one server at a time, two stay free, so that what somebody does to
 // a machine never waits behind pictures. A machine whose picture could not be had is asked again
@@ -88,9 +93,9 @@ public:
     void lookAgainSoon();
     // The place the machines come from says that its list is another now (a KVM was added on this
     // PC, or taken off): the list, and how the machines are, are asked for at once and not at the
-    // feed's next turn. Where the list is being asked for this moment, it is asked for once
-    // more when that answer has come: it may have been made before the change. Nothing while
-    // the feed is stopped.
+    // feed's next turn. Where the list, or how the machines are, is being asked for this moment,
+    // it is asked for once more when that answer has come: it may have been made before the
+    // change. Nothing while the feed is stopped.
     void askAnew();
     // The place the machines come from says that one of them has come to something with nobody
     // having asked (a KVM of this PC's was asked what it is, signed in to and looked at, or was
@@ -101,6 +106,12 @@ public:
     // however often this is said meanwhile, that is one asking more. Nothing while the feed is
     // stopped.
     void lookNow();
+    // As lookNow, for how one machine is, and no other: its place looks at that machine alone
+    // (WallSource::askStatusAt), however fresh what is known of it, and at nothing else of the
+    // wall; a place that cannot (a server) is asked as lookNow asks. Where how the machines are is
+    // being asked this moment, it is asked once more when that answer has come, of the machines
+    // said so meanwhile alone, however often this is said (the review of the 0.2.1 round, L2).
+    void lookNowAt(const QString& machine);
 
     const QList<Machine>& machines() const { return m_machines; }
     const QHash<QString, Status>& status() const { return m_status; }
@@ -111,6 +122,8 @@ public:
     std::optional<int> stillAgeOf(const QString& machine) const;
     // Whether the server answered the last time it was asked how the machines are.
     bool isInContact() const { return m_inContact; }
+    // For a test: how many tiles the feed keeps a word of for pictures on their way (never more than there are out).
+    qsizetype picturesMarked() const { return m_pictureMoved.size(); }
 
 signals:
     // The machines of the wall, or how they are, are not what they were.
@@ -137,12 +150,18 @@ signals:
 private:
     void askWall();
     void askStatus();
+    // How the machines are, asked of the place: of `only` alone where it names any (askStatusAt), else of all.
+    void askStatusOf(const QStringList& only);
     // Lets the machines whose turn has come wait for a question that is free; and sends as many
     // of those that wait as there are free.
     void askPictures();
     void sendPictures();
-    // The answer to a picture that was asked for at `sent`, by the feed's clock.
-    void pictureAnswered(const QString& machine, qint64 sent, const base::Result<Snapshot>& answer);
+    // The answer to a picture that was asked for at `sent`, by the feed's clock, for the machine the wall named at its
+    // tile then (`asked`: pictureOf); one whose tile became another's meanwhile is no picture of it (m_pictureMoved).
+    void pictureAnswered(const QString& machine, qint64 sent, const QString& asked,
+                         const base::Result<Snapshot>& answer);
+    // The machine the wall names at this tile (Machine::target); empty: none, or no such tile.
+    QString targetOf(const QString& machine) const;
     // How often a look is taken at whose turn it is: at the pace of the machine that is asked
     // most often, and every second where that is slower, for a stream that is being woken.
     int tickMs() const;
@@ -170,7 +189,20 @@ private:
     // The place said that a machine has come to something while how they are was being asked:
     // that is asked once more when the answer that is on its way has come.
     bool m_statusAskedAnew = false;
+    // The same, said of these machines alone (lookNowAt).
+    QStringList m_statusAskedAnewAt;
     QList<Machine> m_machines;
+    // The machine the wall names at each tile (Machine::target), by its id: made with every wall (targetOf).
+    QHash<QString, QString> m_targets;
+    // Whose screen each tile's picture is of (pictureOf), by its id: made with every wall.
+    QHash<QString, QString> m_pictureOf;
+    // The tiles, by their id, whose picture on its way was asked for before the tile became another's or went from the
+    // wall (askWall): it is no picture of the tile, however alike the screen is that the tile shows again by then (a
+    // tile moved to another machine and back, or taken from the wall and put there again; the outside re-check of
+    // 0.2.1, 3.4 and 3.9). Each goes as that picture's answer comes, or with the run: never more than are out (before,
+    // a count kept for every tile that ever changed or went, for as long as the program ran: the second re-check of the
+    // outside review of 0.2.1, r3.3).
+    QSet<QString> m_pictureMoved;
     QHash<QString, Status> m_status;
     QHash<QString, int> m_shown;
     QSet<QString> m_pictureAsked;

@@ -208,14 +208,15 @@ std::unique_ptr<ServerSession> ServerSession::makeWindow(SessionView& view, Wall
     auto child = std::make_unique<ServerSession>(view, wall, m_settings, m_secrets, m_statusEveryMs);
     child->m_coordinator = this;
     child->m_slot = &kept;
-    child->m_merged.shareLive([this, session = child.get()](const Reached& at, core::Live::Need need, auto done) {
-        if (at.source == PcSource::idOfThisPc()) {
-            at.place->openLive(at.machine, need, std::move(done));
-        } else {
-            m_sharedLive.open(session->m_server.liveIdentity(), *at.place, session->m_server, at.machine, need,
-                              std::move(done));
-        }
-    });
+    child->m_merged.shareLive(
+        [this, session = child.get()](const Reached& at, const QString& target, core::Live::Need need, auto done) {
+            if (at.source == PcSource::idOfThisPc()) {
+                at.place->openLive(at.machine, target, need, std::move(done));
+            } else {
+                m_sharedLive.open(session->m_server.liveIdentity(), *at.place, session->m_server, at.machine, target,
+                                  need, std::move(done));
+            }
+        });
     child->m_merged.shareActions(m_sharedActions, [session = child.get()](const QString& key) {
         const auto reached = session->m_merged.reach(key);
         if (!reached)

@@ -2177,6 +2177,18 @@ private slots:
         QTest::qWait(50);
         QCOMPARE(tapped.count(), 1);
         wall.enlarge(tiles[1].key);
+        // Asked, and the keys follow a switch of the KVM's input meanwhile (the line and input they go to are another
+        // one now): the same. (The seventh re-check of the outside review of 0.2.1, x4.2.)
+        shown.aim = u"1/0"_s;
+        m_control.show(shown);
+        QTRY_COMPARE(seenNamed(window, u"controlGiveBack"_s), 1);
+        QVERIFY(ask(u"controlAltF4"_s));
+        shown.aim = u"1/1"_s;
+        m_control.show(shown);
+        QTRY_VERIFY(!question->property("opened").toBool());
+        QVERIFY(QMetaObject::invokeMethod(lateYes, "clicked"));
+        QTest::qWait(50);
+        QCOMPARE(tapped.count(), 1);
 
         // Asked from the menu of the keys that do not fit, in the smallest window (with "Type
         // text" in the row as well): the keys stay this PC's from the menu to the question, and
@@ -2491,14 +2503,21 @@ private slots:
         QTRY_COMPARE(tapped.count(), 6);
         QCOMPARE(qvariant_cast<QList<int>>(tapped.last().first()), (QList<int>{224, 226, 61}));
         // And asked with more armed beside them: Shift (or Win) and Alt with F4 still closes the
-        // window in front, and Ctrl and Alt with Delete is that whatever else is armed.
-        for (const QList<int>& chord : {QList<int>{225, 226, 61}, QList<int>{227, 226, 61},
-                                        QList<int>{224, 225, 226, 76}, QList<int>{227, 224, 226, 76}}) {
+        // window in front, and Ctrl and Alt with Delete is that whatever else is armed. Each asked as
+        // what is pressed, which is what goes, with nothing said of what it does there (the outside
+        // review of 0.2.1, 4.3).
+        for (const auto& [chord, pressed] :
+             std::initializer_list<std::pair<QList<int>, QString>>{{{225, 226, 61}, u"Shift+Alt+F4"_s},
+                                                                   {{227, 226, 61}, u"Win+Alt+F4"_s},
+                                                                   {{224, 225, 226, 76}, u"Ctrl+Shift+Alt+Del"_s},
+                                                                   {{227, 224, 226, 76}, u"Win+Ctrl+Alt+Del"_s}}) {
             for (const int usage : chord) {
                 key(usage);
             }
             QTRY_VERIFY2(question->property("opened").toBool(), qPrintable(QString::number(chord.constLast())));
-            QCOMPARE(question->property("title").toString(), chord.constLast() == 61 ? u"Alt+F4"_s : u"Ctrl+Alt+Del"_s);
+            QCOMPARE(question->property("title").toString(), pressed);
+            QVERIFY(says(question->property("contentItem").value<QQuickItem*>(), pressed + u" on \"NAS\"?"_s));
+            QCOMPARE(inTheQuestion(u"controlKeysYes"_s)->property("text").toString(), pressed);
             QCOMPARE(tapped.count(), 6);
             clickOn(window, inTheQuestion(u"controlKeysNo"_s));
             QTRY_VERIFY(!question->property("opened").toBool());
@@ -2506,6 +2525,113 @@ private slots:
         QCOMPARE(tapped.count(), 6);
         QVERIFY(!question->property("opened").toBool());
         QCOMPARE(cad.count(), 0);
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // Where its keys would name no computer on its screen (WallTile::keysUnnamed: several inputs, which is on screen
+    // not known), the large view offers no Ctrl+Alt+Del, Alt+F4 or Type text, as the page's renderControl disables them
+    // while no input is lit; and offers them again once it is known.
+    void noKeysAreOfferedInTheLargeViewWhileTheyWouldNameNoComputerOnScreen()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        QList<qkvm::ui::WallTile> tiles = qkvm::ui::pretendWall();
+        tiles[1].keysUnnamed = true;
+        wall.machines()->setTiles(tiles);
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        qkvm::ui::ActionsView actions;
+        actions.setAllowed(true);
+        QStringList handed;
+        actions.takeViewKeysWith([&](const QString& machine, const QString& which, const QList<int>&) {
+            handed.append(machine + u' ' + which);
+            return true;
+        });
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall, &actions);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        wall.enlarge(tiles[1].key);
+        qkvm::ui::ControlView::Shown shown;
+        shown.possible = true;
+        shown.on = true;
+        shown.textAllowed = true;
+        m_control.show(shown);
+        QTRY_COMPARE(seenNamed(window, u"controlGiveBack"_s), 1);
+        const QSignalSpy text(&actions, &qkvm::ui::ActionsView::textFormAsked);
+        for (const QString& button : {u"controlCtrlAltDel"_s, u"controlAltF4"_s, u"controlTypeText"_s}) {
+            QVERIFY2(revealConsoleItem(window, button), qPrintable(button));
+            QVERIFY2(!theOne(window, button)->isEnabled(), qPrintable(button));
+            clickOn(window, theOne(window, button));
+        }
+        QTest::qWait(100);
+        QVERIFY(handed.isEmpty());
+        QCOMPARE(text.count(), 0);
+        // Known again: offered.
+        tiles[1].keysUnnamed = false;
+        wall.machines()->setTiles(tiles);
+        for (const QString& button : {u"controlCtrlAltDel"_s, u"controlAltF4"_s, u"controlTypeText"_s}) {
+            QVERIFY2(revealConsoleItem(window, button), qPrintable(button));
+            QTRY_VERIFY2(theOne(window, button)->isEnabled(), qPrintable(button));
+        }
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // M3 of the fresh review of the 0.4.0 manners: where the program takes Ctrl+Alt+Del and Alt+F4 as an action (a qKVM
+    // server 0.4.0's machine: test_machine_actions has what it asks and sends), the large view hands them on, from the
+    // bar's buttons and from the keyboard on the screen with the chord as it was pressed, and neither asks about them
+    // itself nor sends anything over its live line.
+    void ctrlAltDelAndAltF4TheProgramTakesAsAnActionAreHandedOn()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        const QList<qkvm::ui::WallTile> tiles = qkvm::ui::pretendWall();
+        wall.machines()->setTiles(tiles);
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        qkvm::ui::ActionsView actions;
+        actions.setAllowed(true);
+        QStringList handed;
+        actions.takeViewKeysWith([&](const QString& machine, const QString& which, const QList<int>& chord) {
+            QStringList usages;
+            for (const int usage : chord) {
+                usages.append(QString::number(usage));
+            }
+            handed.append(machine + u' ' + which + u' ' + usages.join(u','));
+            return true;
+        });
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall, &actions);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        wall.enlarge(tiles[1].key);
+        qkvm::ui::ControlView::Shown shown;
+        shown.possible = true;
+        shown.on = true;
+        m_control.show(shown);
+        QTRY_COMPARE(seenNamed(window, u"controlGiveBack"_s), 1);
+        const QObject* question = window->findChild<QObject*>(u"controlKeysQuestion"_s);
+        QVERIFY(question != nullptr);
+        const QSignalSpy cad(&m_control, &qkvm::ui::ControlView::ctrlAltDelAsked);
+        const QSignalSpy tapped(&m_control, &qkvm::ui::ControlView::keysTapped);
+        for (const QString& button : {u"controlCtrlAltDel"_s, u"controlAltF4"_s}) {
+            QVERIFY(revealConsoleItem(window, button));
+            clickOn(window, theOne(window, button));
+        }
+        QTRY_COMPARE(handed.size(), 2);
+        QCOMPARE(handed, (QStringList{tiles[1].key + u" ctrlAltDel "_s, tiles[1].key + u" altF4 "_s}));
+        QVERIFY(revealConsoleItem(window, u"controlKeyboard"_s));
+        clickOn(window, theOne(window, u"controlKeyboard"_s));
+        QTRY_COMPARE(seenNamed(window, u"floatingKeyboard"_s), 1);
+        for (const int usage : {224, 226, 76}) {
+            clickOn(window, theOne(window, u"screenKey:%1"_s.arg(usage)));
+        }
+        QTRY_COMPARE(handed.size(), 3);
+        QCOMPARE(handed.constLast(), tiles[1].key + u" ctrlAltDel 224,226,76"_s);
+        QTest::qWait(100);
+        QVERIFY(!question->property("opened").toBool());
+        QCOMPARE(cad.count(), 0);
+        QCOMPARE(tapped.count(), 0);
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 

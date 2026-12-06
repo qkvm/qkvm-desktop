@@ -47,6 +47,15 @@ reproduce it helps most.
 - A qKVM server the program signs in to is trusted with what it shows and what it is asked to
   do. Its accounts, roles and device passwords stay on that server; the program keeps none of
   that server's device passwords.
+- **A server's controller over plain HTTP.** Its password and its web page's password go only
+  on the connection where qKVM read the controller's service root just before (and compared the
+  controller's number, where one is kept), and the console's pass is asked for only there; where
+  that connection is gone, none of them is sent. Over plain HTTP that is all that holds them to
+  the controller: anything on the way can read them, or answer in the controller's place on that
+  connection. The pass itself then goes, with the web page's session, on the console's own
+  connection, and over plain HTTP nothing holds that one to the controller. In 0.2.0, over plain
+  HTTP, the passwords and the question for the pass could also go on a new connection. Use HTTPS
+  where the controller offers it: there the controller's certificate holds all of them.
 - **A BIOS setup boot override that a server's controller only queued.** Where a controller
   answers Start into BIOS setup by queueing the change (a 202, or a task), the change may be
   made at any time later, and the server's next boot may then land in its BIOS setup. qKVM marks
@@ -63,6 +72,45 @@ reproduce it helps most.
   server ends as it should (its change seen made, then the override seen off), or the server is
   taken off the wall.
   Check the override in the BMC yourself.
+- Known limit: keys or text already handed to their connection to a KVM at the instant a stop is
+  asked (the PC locks, or a wall screen is made) go as handed: qKVM cannot take back what a
+  connection has begun to send, and a KVM that took them has done them. What is typed after the
+  stop is not sent, and what the KVM refuses for its session after it is not sent again (the
+  outside review of 0.2.1, 2.4).
+- Known limit: qKVM reads and compares the first 40 characters of a KVM input's label. Keys typed
+  for an input whose label was changed only after its 40th character go where the KVM shows it now.
+  Another computer put on an input under the same label is told by nothing the KVM says either
+  (the outside review of 0.2.1, 2.5).
+- Known limit: a picture of a KVM's screen that was already on its way to a window's drawing when
+  another computer came onto the screen is drawn once for that window. Of a computer put on the
+  same input under the same name, nothing is said to qKVM, so what was seen of its screen is let
+  go of only when a look finds another input or another name there (the outside review of 0.2.1,
+  2.15).
+- Known limit: where a JetKVM's hold for its twin is whole in the settings file and the certificate
+  it was made for is damaged, the hold is read as made for the certificate its twin card is known
+  by then, as a hold written by 0.2.0 is: where that card was renewed since, the hold goes by the
+  renewed one (the outside review of 0.2.1, 2.3).
+- Known limit, which remains: a question to a KVM that must go by a set time (keys sent after the
+  read of a KVM switch) is stopped where the program can stop it, before the network library has
+  it. Once the program has handed it over just inside its time, the library's own thread writes it
+  a moment later, and nothing of the program's looks at its time then. The same holds for the
+  limit on how much of an answer is read: it is set in the same instant that the question starts,
+  and where Windows holds the program's thread in between, a little more may come in before it
+  holds.
+- Known limit, which remains: over plain HTTP the program asks a KVM only on a line it has
+  checked is quiet, and checks again just before it writes. Between that last check and Windows
+  taking the bytes there is an instant, one wait for a lock and one write, in which a KVM that
+  speaks unasked is heard after the question went, not before.
+- Known limit, which remains: over plain HTTP, an answer that has no length and ends where the
+  line closes is taken whole where the KVM resets the line after a part of it. Nothing of such a
+  line tells a cut from an end.
+- Known limit, which remains: Start into BIOS setup on a machine of a qKVM server. The program
+  asks the server for the machine's power again when you say Yes, and sends nothing where it has
+  changed since the question. The server answers from its own look, up to four seconds old, and
+  then switches the machine on or restarts it by its own reading of the power. So within those
+  seconds before the Yes it works both ways: a machine switched on is still restarted, and one shut
+  down may be switched on by the server's restart. Closing that needs the server to be told what
+  the question saw, and the server's API does not take that yet.
 
 ## What is kept, and where
 
@@ -159,9 +207,9 @@ network connection.
 - Each release lists the SHA-256 of its files in `SHA256SUMS`, on its GitHub release page.
   Check the setup before you run it, or the ZIP before you unpack it:
 
-      Get-FileHash .\qKVM-Desktop-0.2.0-windows-setup.exe -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.2.0-windows-x64.zip -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.2.0-windows-arm64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.2.1-windows-setup.exe -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.2.1-windows-x64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.2.1-windows-arm64.zip -Algorithm SHA256
 
   A different value means: do not run it.
 - The program checks for updates against a feed signed with a key that is built into it, and
@@ -241,6 +289,16 @@ network connection.
   profile, is one wherever the profile keeps the rights Windows gives it.
 - Neither the setup nor the program is signed with a code-signing certificate yet, so Windows
   SmartScreen may warn before the first start of either.
+- Known limit, which remains: the commands that publish a release check every file against the
+  build's record and the FFmpeg part's records, and the feeds and `SHA256SUMS` against the key
+  the program pins; those records are local files that nothing signs. Whoever can rewrite all of
+  them on the PC that builds a release can make a replacement that passes those checks, and the
+  owner then signs it, not knowing. The build PC is trusted, as a program running as you is
+  above.
+- Known limit, which remains: each of a release's files is uploaded by a line that first looks
+  that nothing is at its address, and uploads only then. Two people who run those lines at the
+  same time can both see nothing there and both upload. A release is published by one person, by
+  hand; nothing closes the moment between the look and the upload.
 
 ## Supported versions
 

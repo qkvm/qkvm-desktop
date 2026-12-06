@@ -27,6 +27,7 @@
 #include <qkvm/core/live_link.h>
 #include <qkvm/core/server_client.h>
 
+#include "line_threads.h"
 #include "live_stand_in.h"
 #include "stand_in.h"
 
@@ -46,6 +47,9 @@ namespace qkvm::core {
 class LiveLinkTestAccess {
 public:
     static const char* ticketData(const LiveLink& line) { return line.m_pass.constData(); }
+    // How long what waits longest in this program to leave its line has waited (the line's own clock, which a case may
+    // move on: lines::clocksAhead).
+    static qint64 waitedMs(LiveLink& line) { return line.m_socket.waitedMs(); }
     static void receiveDuringClose(LiveLink& line)
     {
         line.m_closing = true;
@@ -122,10 +126,11 @@ private:
 // allocation handoff and abandonment logic; no real server, device or credential is involved.
 class TicketClient final : public core::ServerClient {
 public:
-    void askLive(const QString& machine, std::function<void(base::Result<QByteArray>)> done) override
+    void askLive(const QString& machine, const QString& target,
+                 std::function<void(base::Result<QByteArray>)> done) override
     {
         askedMachine = machine;
-        ServerClient::askLive(machine, [this, done = std::move(done)](base::Result<QByteArray> result) mutable {
+        ServerClient::askLive(machine, target, [this, done = std::move(done)](base::Result<QByteArray> result) mutable {
             if (!result) {
                 done(result.error());
                 return;
@@ -370,7 +375,7 @@ private slots:
         QVERIFY(client.setAddress(server.address()));
         client.setSession("s1");
         std::unique_ptr<core::Live> line;
-        client.openLive(u"a"_s, {}, [&](auto result) {
+        client.openLive(u"a"_s, {}, {}, [&](auto result) {
             QVERIFY(result);
             line = std::move(result).value();
             QVERIFY(core::LiveLinkTestAccess::ticketData(*static_cast<LiveLink*>(line.get())) ==
@@ -398,7 +403,7 @@ private slots:
         QVERIFY(client.setAddress(server.address()));
         client.setSession("s1");
         bool answered = false;
-        client.openLive(u"a"_s, {}, [&](auto result) {
+        client.openLive(u"a"_s, {}, {}, [&](auto result) {
             answered = true;
             QVERIFY(!result);
             QCOMPARE(result.error().code, core::ServerClient::unreachable);
@@ -813,7 +818,7 @@ private slots:
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         QList<base::Result<QByteArray>> answers;
-        client.askLive(u"a b/c"_s, [&](base::Result<QByteArray> answer) { answers.append(std::move(answer)); });
+        client.askLive(u"a b/c"_s, {}, [&](base::Result<QByteArray> answer) { answers.append(std::move(answer)); });
         QTRY_COMPARE(answers.size(), 1);
         QVERIFY(answers.at(0).ok());
         QCOMPARE(answers.at(0).value(), pass);
@@ -859,7 +864,7 @@ private slots:
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         QList<base::Result<QByteArray>> answers;
-        client.askLive(u"a"_s, [&](base::Result<QByteArray> answer) { answers.append(std::move(answer)); });
+        client.askLive(u"a"_s, {}, [&](base::Result<QByteArray> answer) { answers.append(std::move(answer)); });
         QTRY_COMPARE(answers.size(), 1);
         QVERIFY(!answers.at(0).ok());
         QCOMPARE(answers.at(0).error().code, std::string("no_live"));
@@ -911,7 +916,7 @@ private slots:
         }
         client.setSession("s1");
         QList<base::Result<QByteArray>> answers;
-        client.askLive(u"a"_s, [&](base::Result<QByteArray> given) { answers.append(std::move(given)); });
+        client.askLive(u"a"_s, {}, [&](base::Result<QByteArray> given) { answers.append(std::move(given)); });
         QTRY_COMPARE(answers.size(), 1);
         QVERIFY(answers.at(0).ok());
 
@@ -928,7 +933,7 @@ private slots:
         server->live.send(2, true, 1, 0, "a JPEG");
         QTRY_COMPARE(pictures.count(), 1);
         // And the server goes on answering calls beside the line.
-        client.askLive(u"a"_s, [&](base::Result<QByteArray> given) { answers.append(std::move(given)); });
+        client.askLive(u"a"_s, {}, [&](base::Result<QByteArray> given) { answers.append(std::move(given)); });
         QTRY_COMPARE(answers.size(), 2);
         QVERIFY(link->isOpen());
     }
@@ -1438,25 +1443,40 @@ private slots:
         // a quarter of a second ends the line there and then, and goes with it, never pressed when the way comes
         // back. Before, its limit was its watch for silence (nine seconds; here set far longer, and the room for what
         // waits too, so that neither is what ends it).
+        // The second re-check of the outside review of 0.2.1, r1.7: the case let keys be said for up to eight seconds
+        // and took any close inside twelve for the limit, which a limit of seven seconds meets as well. Now the first
+        // key that waits is found (the line's own count of how long what waits has waited), and its line's clock is
+        // moved on by 260 ms, ten past the limit and not a second more, which is all the time that key is given:
+        // it ends the line there, and real time is looked at only to find a hang.
         SilentServer server(SilentServer::Does::TakesTheLine);
         const Line line(server.address(), {}, LiveLink::Watch{5000, 100, 60'000, qsizetype{64} * 1024 * 1024});
         QTRY_COMPARE(line.opened->count(), 1);
         server.giveControl();
         QTRY_VERIFY(line.link->hasControl());
         server.stopReading();
-        // More than Windows keeps for a line that nobody reads, said for a second and a half at the most: keys wait in
-        // this program. The line ends within a few seconds of the first of them, long before nine seconds (where a
-        // slow build took longer than that to say them all, a limit of nine seconds ended it too).
+        const auto clocksBack = qScopeGuard([] { qkvm::core::lines::clocksAhead(0); });
+        // More than Windows keeps for a line that nobody reads, said until one waits here (a slow and busy machine
+        // under the address sanitizer had Windows take all of what was said in a second and a half once, so that
+        // nothing waited: the gate of 2026-12-03; so it is said for as long as it takes, eight seconds at the most).
         QElapsedTimer since;
         since.start();
-        for (int said = 0; said < 200'000 && since.elapsed() < 1500 && line.closed->count() == 0; ++said) {
+        qint64 waited = 0;
+        for (int said = 0; said < 2'000'000 && since.elapsed() < 8000 && line.closed->count() == 0 && waited == 0;
+             ++said) {
             line.link->key(0x04, said % 2 == 0);
-            if (said % 2000 == 1999) {
+            if (said % 500 == 499) {
                 QCoreApplication::processEvents();
+                waited = core::LiveLinkTestAccess::waitedMs(*line.link);
             }
         }
+        QVERIFY2(line.closed->count() > 0 || waited > 0, "no key came to wait: Windows took all that was said");
+        if (line.closed->count() == 0) {
+            // That key has waited a few milliseconds of this program's clock; ten past the quarter second more.
+            qkvm::core::lines::clocksAhead(260);
+            line.link->key(0x04, true); // (every call looks at what waits first)
+        }
         QTRY_COMPARE_WITH_TIMEOUT(line.closed->count(), 1, 3000);
-        QVERIFY2(since.elapsed() < 6000, QByteArray::number(since.elapsed()).constData());
+        QVERIFY2(since.elapsed() < 12'000, QByteArray::number(since.elapsed()).constData());
         QCOMPARE(line.closed->at(0).at(0).toString(), QString::fromLatin1(core::ServerClient::unreachable));
         QCOMPARE(line.closed->at(0).at(1).toString(),
                  u"qKVM stopped taking what is sent on the live picture's line."_s);

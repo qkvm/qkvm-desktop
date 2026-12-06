@@ -1877,14 +1877,14 @@ private slots:
         // Asked a second time while the first asking is under way, it is not asked twice.
         // And its picture, which the wall asks for by itself, is to be asked for again soon.
         const auto meanwhilePicture =
-            answerTo<core::Snapshot>([&](auto told) { own.wall.askSnapshot(id, 480, 0, std::move(told)); });
+            answerTo<core::Snapshot>([&](auto told) { own.wall.askSnapshot(id, 480, 0, {}, std::move(told)); });
         QCOMPARE(meanwhilePicture.error().code, std::string("no_stream"));
         static_cast<void>(statusOf(own.wall));
         QCOMPARE(settled(own.wall, id).errorCode, u"not_a_kvm"_s);
         QVERIFY(heardOnlyTheQuestions(stand));
         // Once an asking did not find the KVM, that it was not asked yet is what is said.
         const auto picture =
-            answerTo<core::Snapshot>([&](auto told) { own.wall.askSnapshot(id, 480, 0, std::move(told)); });
+            answerTo<core::Snapshot>([&](auto told) { own.wall.askSnapshot(id, 480, 0, {}, std::move(told)); });
         QCOMPARE(picture.error().code, std::string("not_asked_yet"));
         QCOMPARE(picture.error().message, LocalWall::notAskedYet().message);
         QVERIFY(heardOnlyTheQuestions(stand));
@@ -1911,16 +1911,16 @@ private slots:
         // "ask again soon", and nothing is asked of the KVM for them either.)
         const std::string askAgainSoon = "no_stream";
         const auto picture =
-            answerTo<core::Snapshot>([&](auto told) { own.wall.askSnapshot(id, 480, 0, std::move(told)); });
+            answerTo<core::Snapshot>([&](auto told) { own.wall.askSnapshot(id, 480, 0, {}, std::move(told)); });
         QVERIFY(!picture.ok());
         QCOMPARE(picture.error().code, askAgainSoon);
         QCOMPARE(picture.error().message, std::string("Connecting to the KVM"));
         const auto toWake =
-            answerTo<QList<core::WakeTarget>>([&](auto told) { own.wall.askWakeTargets(id, std::move(told)); });
+            answerTo<QList<core::WakeTarget>>([&](auto told) { own.wall.askWakeTargets(id, {}, std::move(told)); });
         QVERIFY(!toWake.ok());
         QCOMPARE(toWake.error().code, notAsked);
         QList<std::string> liveSaid;
-        own.wall.openLive(id, {1920, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
+        own.wall.openLive(id, {}, {1920, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
             liveSaid.append(made ? std::string("live") : made.error().code);
         });
         QTRY_COMPARE(liveSaid.size(), 1);

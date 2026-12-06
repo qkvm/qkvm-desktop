@@ -192,8 +192,8 @@ QString MediaView::bytesText(qint64 bytes)
     return number + u' ' + QString::fromLatin1(units[unit]);
 }
 
-void MediaView::open(core::MediaPlace* place, const QString& machine, const QString& name, const QString& key,
-                     UnderWay* underWay, const QString& underWayKey)
+void MediaView::open(core::MediaPlace* place, const QString& machine, const QString& target, const QString& name,
+                     const QString& key, UnderWay* underWay, const QString& underWayKey, const QString& source)
 {
     close();
     ++m_turn;
@@ -202,10 +202,12 @@ void MediaView::open(core::MediaPlace* place, const QString& machine, const QStr
     m_alive = dynamic_cast<QObject*>(place);
     m_identity = identityOf(m_place, m_alive);
     m_machine = machine;
+    m_target = target;
     m_name = name;
     m_key = key;
     m_underWay = underWay;
     m_underWayKey = underWayKey;
+    m_sourceOf = source;
     m_opened = m_place != nullptr && m_alive != nullptr;
     m_shown.reset();
     m_bound.reset();
@@ -270,21 +272,47 @@ void MediaView::movedElsewhere()
     close();
 }
 
+void MediaView::atAnotherMachine()
+{
+    if (!m_opened) {
+        return;
+    }
+    emit told(words("%1: its media box was closed: its tile is at another machine now. Open it again from its menu.")
+                  .arg(m_name),
+              false);
+    close();
+}
+
 void MediaView::letGo()
+{
+    letGoOfTheBox();
+    letGoOfWhatIsOut();
+}
+
+void MediaView::letGoOfTheBox()
 {
     close();
     ++m_turn;
+    m_place = nullptr;
+    m_alive = nullptr;
+    m_underWay = nullptr;
+    m_sourceOf.clear();
+}
+
+void MediaView::letGoOfWhatIsOut()
+{
+    if (m_carrying == 0) {
+        return;
+    }
     // What is out is nobody's: what it holds of the machine is given back now, and its answer finds nothing.
-    if (m_carrying != 0 && m_carryUnderWay != nullptr) {
+    if (m_carryUnderWay != nullptr) {
         m_carryUnderWay->remove(m_carryKey);
     }
     m_carrying = 0;
     m_carryUnderWay = nullptr;
+    m_carrySource.clear();
     m_counting.stop();
     m_progress.stop();
-    m_place = nullptr;
-    m_alive = nullptr;
-    m_underWay = nullptr;
 }
 
 QString MediaView::title() const
@@ -337,15 +365,16 @@ void MediaView::load(bool retried)
     // (A newer look outdates an answer still on its way, and owns the one asked again.)
     const quint64 look = ++m_look;
     m_again.stop();
-    m_place->askMedia(m_machine, [guard = QPointer<MediaView>(this), turn = m_turn, look,
-                                  retried](const base::Result<core::MediaList>& answer) {
-        // (Answered under another sign-in than the box was opened under: the box closes, and shows nothing of it.)
-        if (guard == nullptr || turn != guard->m_turn || look != guard->m_look || guard->signedInOtherwise() ||
-            !guard->isCurrent(turn)) {
-            return;
-        }
-        guard->listed(answer, retried);
-    });
+    m_place->askMedia(
+        m_machine, m_target,
+        [guard = QPointer<MediaView>(this), turn = m_turn, look, retried](const base::Result<core::MediaList>& answer) {
+            // (Answered under another sign-in than the box was opened under: the box closes, and shows nothing of it.)
+            if (guard == nullptr || turn != guard->m_turn || look != guard->m_look || guard->signedInOtherwise() ||
+                !guard->isCurrent(turn)) {
+                return;
+            }
+            guard->listed(answer, retried);
+        });
 }
 
 void MediaView::listed(const base::Result<core::MediaList>& answer, bool retried)
@@ -388,6 +417,13 @@ void MediaView::listed(const base::Result<core::MediaList>& answer, bool retried
                                  bytesText(list.uploading->size)));
         }
         tell(said.join(u". "_s), !list.unseen.isEmpty() || !list.notes.isEmpty());
+    } else if (answer.error().code == "machine_changed") {
+        // (0.4.0) Its tile is at another machine than the box was opened for: nothing was asked of that one, and the
+        // box, made for this one, closes and says why in the server's words, as the page's does (and the wall is asked
+        // for again: ServerClient). Opened again, it lists the machine there now.
+        emit told(QString::fromStdString(answer.error().message), false);
+        close();
+        return;
     } else {
         // No answer this time: what the last look showed stays, but for what is in its drive, which is not known now;
         // it is asked again once, a little later.
@@ -919,6 +955,7 @@ void MediaView::carry(const QString& what, const QString& note, const std::funct
     m_carryWhat = what;
     m_carryUnderWay = m_underWay;
     m_carryKey = m_underWayKey;
+    m_carrySource = m_sourceOf;
     if (m_carryUnderWay != nullptr) {
         m_carryUnderWay->insert(m_carryKey, what);
     }
@@ -928,12 +965,17 @@ void MediaView::carry(const QString& what, const QString& note, const std::funct
     m_waited.clear();
     m_counting.start();
     emit changed();
-    send([guard = QPointer<MediaView>(this), carrying, turn = m_turn, what, name = m_name, key = m_key,
-          inTheCorner](const base::Result<QString>& answer) {
+    send([guard = QPointer<MediaView>(this), carrying, turn = m_turn, what, name = m_name, key = m_key, inTheCorner,
+          place = m_place, alive = m_alive, identity = m_identity](const base::Result<QString>& answer) {
         if (guard == nullptr || guard->m_carrying != carrying) {
             return; // (let go of meanwhile: nobody's)
         }
         MediaView& self = *guard;
+        // Whether whoever is signed in there is still who it was sent as. Where not (signed out, or in as another
+        // account, or its server gone), what comes back is the earlier sign-in's, and a failure of it is told to nobody
+        // in the corner under this program's now (the outside re-check of 0.2.1, n4.4); what it held of the machine is
+        // given back all the same.
+        const bool asSent = identityOf(place, alive) == identity;
         self.m_carrying = 0;
         if (self.m_carryUnderWay != nullptr) {
             self.m_carryUnderWay->remove(self.m_carryKey);
@@ -959,12 +1001,17 @@ void MediaView::carry(const QString& what, const QString& note, const std::funct
             bad = true;
         }
         // The tile's machine is not the one the box listed any more (its tile edited to another KVM since: the server's
-        // 409 moved, or the look before an upload): nothing was done, and the box, made for that one, closes, as the
-        // page's does, and says why in the corner in those words. Opened again, it lists the machine the tile is at
-        // now.
-        if (!answer && answer.error().code == core::MediaPlace::moved) {
+        // 409 moved, or the look before an upload; 0.4.0's machine_changed, of a list the box asked): nothing was done,
+        // and the box, made for that one, closes, as the page's does, and says why in the corner in those words. Opened
+        // again, it lists the machine the tile is at now.
+        if (!answer && (answer.error().code == core::MediaPlace::moved || answer.error().code == "machine_changed")) {
             emit self.done(key);
-            emit self.told(message, false);
+            // (Told where it is of the sign-in it was sent under, or of the opening that is shown still, whichever
+            // sign-in it was then: B-L1. Not of a box closed or opened again since under another: that is nobody's
+            // now.)
+            if (asSent || turn == self.m_turn) {
+                emit self.told(message, false);
+            }
             // (This opening's, under whichever sign-in.)
             if (turn == self.m_turn) {
                 self.close();
@@ -979,8 +1026,9 @@ void MediaView::carry(const QString& what, const QString& note, const std::funct
             if (turn == self.m_turn) {
                 self.signedInOtherwise();
             }
-            if (bad && !self.m_opened) {
-                // (The box was closed meanwhile: told in the corner, where somebody sees it.)
+            if (bad && asSent && (!self.m_opened || turn != self.m_turn)) {
+                // (The box was closed meanwhile, or opened again since, for this machine or another: told in the
+                // corner, where somebody sees it, under the name it was asked for. The outside review of 0.2.1, 4.8.)
                 emit self.told(words("%1: %2").arg(name, message), false);
             }
             emit self.changed();
@@ -1033,40 +1081,49 @@ void MediaView::sendUpload(const Asked& asked, std::unique_ptr<core::ReadAhead> 
         }
     };
     holdStop(m_carrying, stop);
-    m_place->askMedia(m_machine, [guard = QPointer<MediaView>(this), asked, look, stop, answered, turn = m_turn,
-                                  carrying = m_carrying](const base::Result<core::MediaList>& now) {
-        // (Closed, let go of, its place gone or signed in as somebody else meanwhile: nothing goes.)
-        if (guard == nullptr || !guard->isCurrent(turn)) {
-            stop();
-            return;
-        }
-        look->over = true;
-        guard->letGoOfStop(carrying);
-        // (A list with no mark is of no machine the box can hold to: the same. Stricter than the page, which lets the
-        // upload go there.)
-        if (now && now.value().listed != asked.listed) {
-            answered(base::Error{core::MediaPlace::moved,
-                                 words("%1 is not the machine its images were listed for any more: its address, or "
-                                       "what qKVM knows of the machine there, was changed since. Nothing was "
-                                       "uploaded: list its images again.")
-                                     .arg(guard->m_name)
-                                     .toStdString()});
-            return;
-        }
-        // And what that fresh list says stands against the upload, which the server would refuse at once as well,
-        // before it reads a byte, with its answer as often lost (the name there now, a part of it, no room, another
-        // upload under way): said in the box's words, and nothing sent (the outside review of `listed`, B-L2; beyond
-        // the page, which asks this of the list shown alone).
-        if (now) {
-            const qint64 size = look->file != nullptr ? look->file->size() : 0;
-            if (const QString refused = guard->refusedAtOnce(now.value(), asked.image, size); !refused.isEmpty()) {
-                look->file.reset();
-                answered(base::Error{refusedHere, refused.toStdString()});
+    m_place->askMedia(
+        m_machine, m_target,
+        [guard = QPointer<MediaView>(this), asked, look, stop, answered, turn = m_turn,
+         carrying = m_carrying](const base::Result<core::MediaList>& now) {
+            // (Closed, let go of, its place gone or signed in as somebody else meanwhile: nothing goes.)
+            if (guard == nullptr || !guard->isCurrent(turn)) {
+                stop();
                 return;
             }
-        }
-        guard->carryUpload(asked, std::move(look->file), answered);
-    });
+            look->over = true;
+            guard->letGoOfStop(carrying);
+            // (0.4.0) Its tile at another machine than the box was opened for: nothing is uploaded, and the box closes
+            // as on `moved`, in the server's words, as the page's does.
+            if (!now && now.error().code == "machine_changed") {
+                look->file.reset();
+                answered(now.error());
+                return;
+            }
+            // (A list with no mark is of no machine the box can hold to: the same. Stricter than the page, which lets
+            // the upload go there.)
+            if (now && now.value().listed != asked.listed) {
+                answered(base::Error{core::MediaPlace::moved,
+                                     words("%1 is not the machine its images were listed for any more: its address, or "
+                                           "what qKVM knows of the machine there, was changed since. Nothing was "
+                                           "uploaded: list its images again.")
+                                         .arg(guard->m_name)
+                                         .toStdString()});
+                return;
+            }
+            // And what that fresh list says stands against the upload, which the server would refuse at once as well,
+            // before it reads a byte, with its answer as often lost (the name there now, a part of it, no room, another
+            // upload under way): said in the box's words, and nothing sent (the outside review of `listed`, B-L2;
+            // beyond the page, which asks this of the list shown alone).
+            if (now) {
+                const qint64 size = look->file != nullptr ? look->file->size() : 0;
+                if (const QString refused = guard->refusedAtOnce(now.value(), asked.image, size); !refused.isEmpty()) {
+                    look->file.reset();
+                    answered(base::Error{refusedHere, refused.toStdString()});
+                    return;
+                }
+            }
+            guard->carryUpload(asked, std::move(look->file), answered);
+        });
 }
 
 void MediaView::holdStop(quint64 carrying, std::function<void()> stop)
@@ -1089,6 +1146,9 @@ void MediaView::carryUpload(const Asked& asked, std::unique_ptr<core::ReadAhead>
     // (Its answer lets go of its own stop alone: one that comes after this box let go of it, and began another upload,
     // leaves that one's to stop it. Outside review 4.5.)
     const quint64 carrying = m_carrying;
+    // (Its progress is asked by the tile alone: one of another size, under the same name, is not this one's. The
+    // outside review of 0.2.1, 4.8.)
+    const qint64 size = file->size();
     std::function<void()> stop = m_place->uploadMedia(
         m_machine, name, asked.named, asked.listed, std::move(file),
         [guard = QPointer<MediaView>(this), answered, name, place = m_place, alive = m_alive,
@@ -1105,18 +1165,22 @@ void MediaView::carryUpload(const Asked& asked, std::unique_ptr<core::ReadAhead>
     holdStop(carrying, std::move(stop));
     // How far it has come, as the place counts it, every second.
     disconnect(&m_progress, nullptr, this, nullptr);
-    connect(&m_progress, &QTimer::timeout, this, [this, name, carrying, turn = m_turn] {
+    connect(&m_progress, &QTimer::timeout, this, [this, name, size, carrying, turn = m_turn] {
         if (m_alive == nullptr || m_carrying != carrying) {
             m_progress.stop();
             return;
         }
-        m_place->askUpload(m_machine, [guard = QPointer<MediaView>(this), name, carrying,
+        m_place->askUpload(m_machine, [guard = QPointer<MediaView>(this), name, size, carrying,
                                        turn](const base::Result<std::optional<core::MediaUploading>>& now) {
             if (guard == nullptr || guard->m_carrying != carrying || !guard->isCurrent(turn) || !now || !now.value()) {
                 return; // (asked again in a second)
             }
+            // Of this machine alone: a server counts an upload for each machine and takes one at a time to it (409 busy
+            // to a second), so what is told here is the one under way to it. Where that is another window's of a file
+            // of the same name and size, in the moment before this one's own was taken, it is the machine's own
+            // progress, said in a line that is only shown (the outside review of 0.2.1, 4.8).
             const core::MediaUploading& up = *now.value();
-            if (up.name != name || up.size <= 0) {
+            if (up.name != name || up.size <= 0 || up.size != size) {
                 return;
             }
             guard->tell(words("Uploading %1: %2 of %3 (%4 %)")

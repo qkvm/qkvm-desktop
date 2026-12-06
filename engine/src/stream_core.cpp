@@ -2,11 +2,9 @@
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstddef>
 #include <cstring>
-#include <thread>
 
 #include <qkvm/base/clock.h>
 #include <qkvm/base/screen_changes.h>
@@ -441,6 +439,7 @@ void StreamCore::run()
         letGoOfDecoding(decoding);
         return;
     }
+    m_gpu.notePacketTaken(); // (for tests: Gpu::packetsTaken)
     if (changes()) {
         applyChanges(packet);
         {
@@ -892,7 +891,7 @@ void StreamCore::applyChanges(const Waiting& packet)
             size = {screen.width, screen.height};
             applied = true;
             if (const int ms = m_gpu.applyingMs(); ms > 0) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(ms)); // (a busy screen, for tests: slowApplying)
+                m_gpu.holdApplying(ms); // (a busy screen, for tests: slowApplying)
             }
         } else {
             notOfThisScreen = true;

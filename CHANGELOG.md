@@ -1,5 +1,501 @@
 # Changes
 
+## 0.2.1 (beta)
+
+- With a qKVM server 0.4, what you ask of a machine goes to the machine you asked it of. Power buttons, keys,
+  typed text, saved actions, runs over several machines, a PC's view and the live view name the machine its tile
+  is at. Keys and text from a machine's menu and boxes, and the large view's Ctrl+Alt+Del and Alt+F4, also name
+  the computer on the KVM's screen; what you type into the large view while you control it goes to the computer
+  you see there, as on the page. Where an admin has pointed the tile at another
+  machine meanwhile, or another computer is on the screen, nothing is sent and the corner says so in the server's
+  words; the wall is fetched again, and nothing is sent again by itself. Keys and text from a menu or a box are
+  not sent at all where which computer is on screen is not known. A qKVM server 0.3 is sent what 0.2.0 sent it.
+- With a qKVM server 0.4, a machine's menu, its question, and the Send keys and Type text boxes close when the
+  tile is pointed at another machine while they are open. The two boxes send to the computer that was on the
+  KVM's screen when they opened, and a question about keys or text names its port ("Ctrl+Alt+Del on rack 1,
+  Build box (port 2)?").
+- After a tile was pointed at another machine while its large view was open, the large view shows the machine
+  that is there now: its live view still ends, and its header no longer keeps the old address.
+- With a qKVM server 0.4, a large view whose live picture dropped opens it again only for the machine it was
+  opened for. Where the tile is at another machine by then, or the server names the machine anew (as across its
+  upgrade from 0.3 to 0.4, where it named none before), or refuses the live picture, the corner says why, and
+  says to close the large view and open it again where that is what helps. After the tile is pointed elsewhere
+  or the machine is named anew, what the large view would send to it (its menu, Type text, port buttons,
+  console, Ctrl+Alt+Del and Alt+F4) is refused, in this program's own words, until you close it and open it
+  again.
+- With a qKVM server 0.4, the wall's pictures, how each machine is, the computers a KVM can wake, the way into a
+  server's console and the Media box's lists are of the machine at its tile as the wall shows it. Where an admin
+  has pointed a tile at another machine, nothing of that one is shown or listed under the old one's name: the wall
+  is fetched again, and an open Media box closes and says why, so that it never mounts an image on the machine
+  put there.
+- A menu, its question and the boxes close when the machine they were opened for is shown at another address
+  since (a KVM of this PC's own wall that was edited, say, also where it was given another certificate or user
+  at the same address), and what you confirmed for it is not sent to it then, however soon after the edit: the
+  corner says why. Its tile is drawn afresh, with nothing of the machine that was there before.
+- Keys, typed text, Ctrl+Alt+Del and saved actions for a KVM of this PC's own wall with several inputs, as the
+  page sends them for its KVMs: they name the computer on its screen ("Ctrl+Alt+Del on NAS, port 2?"), the KVM is
+  asked which one is on screen right before they go, and where another is on screen, or it does not say, nothing
+  is sent and the corner says so. While which one is on screen is not known, no keys are sent, and the large view
+  offers no Ctrl+Alt+Del, Alt+F4 or Type text (nor for a qKVM server 0.4's KVM then). A PiKVM or GL.iNet KVM of
+  this PC's own wall that has shown one input is asked the same way right before its keys go, and they go only where
+  it says it has no switch: where it lists several inputs by then (a switch put in, or one that came up after the
+  program started), or does not answer, nothing is sent and the corner says so. Its large view's Ctrl+Alt+Del and
+  Alt+F4 are asked and sent as an action too, never over the live view. The keys go within half a second of that
+  answer, as on the page, also to a KVM that closes its connection after each answer. Where it takes longer to let
+  them in, they are not sent and the corner says so, over plain HTTP as well. qKVM remembers across its starts
+  which of these KVMs have shown several inputs: after a power cut that restarts the PC and the KVM together, one
+  whose switch is still coming up is not taken for a KVM of one input, and keys that name no computer are not sent
+  to it. It is taken for one of one input again once qKVM has seen its switch say for ten minutes that it has none,
+  however those minutes are split over qKVM's starts, the last two of them without a break. Where what qKVM
+  remembers of them cannot be read at a start, each of these KVMs is taken for one that has shown several inputs
+  until then, and its log says so.
+- After keys or a text was refused, nothing sent, you have the large view's keyboard and mouse back, as on the
+  page; after one that got no answer, or where their giving back was not confirmed in time, you take them again
+  yourself.
+- With a qKVM server 0.4, a tile pointed at another machine is drawn afresh: the last picture of the machine that
+  was there is not shown for the one there now, also while the wall's pictures are paused. A picture asked before a
+  machine was taken off the wall and put back is not shown on the tile that came back.
+- A PiKVM or GL.iNet KVM's live picture over plain HTTP no longer lets the KVM fill qKVM's memory while qKVM is
+  busy: qKVM reads it on a connection of its own and takes no more than it shows, and it comes as fast as
+  before.
+- What a qKVM server answers is taken no further than qKVM accepts of it, also while qKVM is busy.
+- With a qKVM server 0.4, nothing is sent to a machine without naming the machine at its tile: power buttons, keys,
+  text, a PC's view, the console, the computers to wake, the Media box, a picture of the machine and the live view.
+  This could happen just after the server was updated from 0.3 while qKVM still showed the wall from before, or
+  for a tile the server named no machine at. Now nothing is sent, the corner says why, and the wall is fetched
+  again, for a Media change or an upload as for the rest. A call that names its machine is no longer sent to a
+  server that was put back to 0.3 once contact with it came back, which would have ignored the name, also where
+  another call brought contact back first, or where the server's version cannot be read. How a machine
+  is shown is likewise taken only where the server names the machine at its tile. Before a power button, keys,
+  text, a PC's view, an upload or a Media change that names no machine, qKVM asks the server its version again
+  where it last heard it more than a few seconds before, so an update between two looks of the wall is caught too.
+- The live view asks the server for the machine it shows. After you signed out and in again, a late answer from the
+  server could have it ask for the machine that was at the tile before.
+- A display link pasted with a server's address now opens that server's display wall even where this PC was kept
+  signed in to the server as a person. Before, the person's wall opened instead, with its controls, and the link
+  was not used. Once the link is taken, this PC no longer keeps the person signed in to that server, so the screen
+  comes back by its link. An answer that says the link is a person's account, not a display screen's, as a page that
+  is no qKVM server may give, is refused and signs nothing in.
+- With a qKVM server 0.3, a tile an admin pointed at another address is drawn afresh too: a window whose pictures
+  were paused kept the last picture from the old address.
+- Answers a qKVM server never gives are no longer taken as meaning something: a wall that lists one machine twice,
+  a Media list without the mark of the machine it was made of, and a switch whose inputs cannot be read (a list of
+  inputs with an entry that is no input is one), to which keys are then not sent.
+- A server controller on this PC's own wall that you sign in again for another server at the same address, or,
+  where the server gives no number of its own, for another node of its controller, is another device to what you
+  asked before: a power question left open across that change is not sent. The server
+  a new card takes at its first look is no such change: what you had open for it stays.
+- A server controller's password and its web page's password go only on the connection where qKVM read the
+  controller's service root just before, and the console's pass is asked for only there. The pass then goes, with
+  the web page's session, on the console's own connection. In 0.2.0, over plain HTTP, the passwords and the question
+  for the pass could go on a new connection instead (where the controller closed the connection after its root, or
+  the network library qKVM uses made a new one), to whatever answered there; over HTTPS they were held to that
+  connection. Now, over plain HTTP, where that connection is gone, or anything came on it unasked, none of them is
+  sent and the card says the controller closes its connection.
+- A VNC server that ends every connection is no longer said to be offline for a moment at the end of a wait
+  between its connections, which could raise an alert that it went away and came back.
+- A rare crash as a connection to a device ended, when a view closed, a device was removed or closed
+  its side, or qKVM quit, is fixed.
+- Start into BIOS setup goes only while the machine's power is as it was when you were asked: a machine that was
+  switched on while "Switch on into setup" was asked is not restarted, and one that went off while "Restart into
+  setup" was asked is not switched on, nor is one whose power is not known by then. The power is asked again at
+  your Yes, of a qKVM server as of this PC's own wall; of a qKVM server that is the server's own look, which may be
+  up to 4 seconds old, so a server switched on within those seconds is still restarted, and one shut down within them
+  may be switched on by the server's restart. Nothing is sent where it
+  changed, and the corner says to ask again. A server board of this PC's own wall is held to it too, as its power is
+  read right before its setup is set, and again right before its restart or switch-on goes: a server that went off,
+  came on, or whose power cannot be read by then is sent nothing, and its BIOS setup override is cleared again.
+- A large view, its keys and menu, and the Media box of a KVM of this PC's own wall stay with the KVM as it was when
+  they opened: once it is edited to another address, user or certificate, nothing is sent or listed there and the
+  corner says so. A large view whose machine is reached elsewhere since lets its picture go and does not open again
+  by itself, so the last picture of one machine never stays under another's name.
+- The question before Alt+F4 or Ctrl+Alt+Del from a large view names exactly the keys that go: with Shift or Win held
+  on the keyboard on the screen, it asks about Shift+Alt+F4 (say), and no longer says that it closes a window.
+- Where something pressed from here may still be down on a machine, keys, a text or a saved action wait until its
+  keyboard and mouse are taken again there, also once its large view has shown another machine, from another window,
+  or from a run on several machines. And a word that keyboard and mouse were given back for a text, heard after its
+  time, no longer starts that text.
+- Ctrl+Alt+Del and Alt+F4 from the large view of a KVM that takes no keys as an action are held to the machine and
+  the computer on its screen as the rest are: where either is not as you saw it, nothing is asked or sent.
+- A console asked for one machine is not opened once the wall shows another machine at its tile, or the machine at
+  another address, by the time its pass comes.
+- A late refusal for one machine no longer closes a menu opened since for another. A mount or change with no answer
+  is told in the corner also when its Media box was opened again meanwhile. And the progress of another upload of the
+  same name is not shown as this one's.
+- Keyboard and mouse held on a KVM with several inputs are given back once the wall hears that it shows another
+  computer than the one they were taken on (switched at the KVM itself, or by somebody else), and the large view says
+  so: take them again for the computer shown now. A switch made from that window keeps them, unless the KVM refuses
+  it or does not answer it as done, or they were given back meanwhile other than for Type text, a text, keys or a
+  saved action, however long those go. Type text, which keeps them while its box is
+  open, and a text, keys or a saved action, which give them back while they go, take them again only where the KVM
+  still shows the computer they were held on, or one switched to from that window: after such a switch made elsewhere
+  they are given back, and the large view says so; where the KVM says no input by then, or has not answered which
+  for 8 seconds, however often they were taken again meanwhile, nothing is taken until it says one. While they are held,
+  qKVM asks which input the KVM shows every second, and goes on asking while a report does not say, so that the one
+  that says again is heard within the second: of a KVM of this PC's own wall that KVM alone, told as soon as
+  its switch has said it however slow its other answers are, and no other KVM of the wall sooner than usual; of a KVM on a qKVM server, the server's status, which it answers from its own look
+  of up to 4 seconds old. Keys typed in the moment between such a switch and that answer still go where the switch
+  is, and with a qKVM server, also until the server has read the switch itself: no KVM says which of its inputs a
+  key reaches. They are given back too, and the large view says so, where no answer about which input the KVM shows
+  has come for 8 seconds (a server that is slow, or has stopped answering; an answer that says no input, or one of
+  this PC's own wall whose switch did not answer in time, is none): the keys would go where the switch is, with
+  nobody to say which.
+- Keys for a PiKVM or GL.iNet KVM with a switch go within half a second of the KVM's answer that the computer
+  they were typed for is still on screen, counted from when that answer came and no longer from when qKVM took it
+  up. Where qKVM was too busy to send them in that time, none are sent and the corner says so. A KVM slow to
+  answer, or one that closes its connection after each answer, has them sent all the same.
+- Which PiKVM or GL.iNet KVMs showed several inputs is no longer taken for none at a start after its record was
+  put aside as unreadable and no new one was written in its place (the disk full, or the power gone between the
+  two): it is taken as unreadable, so each such KVM may still have several inputs. So it is where settings that
+  could not be read are kept aside beside the ones read, whose KVMs may be put back: nothing is written then of
+  the KVMs read alone.
+- A KVM held back for showing another card's certificate stays held where that card was renewed and then taken
+  off the wall while a third card is still known by the old certificate. Where a look at the KVM then shows the
+  renewed certificate of the same card, the hold goes by that one from then on.
+- Keys or text for a PiKVM or GL.iNet KVM sent just before qKVM locked or made a wall screen are no longer signed
+  in for anew and sent again where the KVM refuses their session: they are said to be stopped.
+- A PiKVM or GL.iNet KVM whose switch answers in an unexpected shape (an "ok" that is not a plain yes among them),
+  or with a "not found" that is not kvmd's own, is no longer taken for one without a switch.
+- Keys or text for a PiKVM or GL.iNet KVM with several inputs are no longer sent where the input they were meant for
+  has been renamed on the KVM since: they are stopped, and the corner says so.
+- Where a PiKVM or GL.iNet KVM refuses keys or a text, its own words of the refusal, which may repeat what was typed,
+  are no longer shown: qKVM says it in its own.
+- A KVM tile no longer goes back to the computer it showed before after a newer read of the KVM's switch, also in
+  the KVM's first look, and keys stopped while the switch was read still count what it said, also where it failed
+  or said what is no word of the KVM's.
+- Keys or text whose read of the KVM's switch was overtaken by a newer read that shows another computer on screen
+  are not sent: the corner says so.
+- A picture of a KVM's screen asked just before another computer came onto it, or its input was called otherwise
+  (renamed, or another computer put on it), is no longer shown for that computer. A screen that changes under the
+  asking does not keep whoever asked waiting longer than the patience that asking had.
+- The record of which KVMs showed several inputs is written again, within half a minute, once a write of it
+  failed, no longer only with the next change, and no longer keeps
+  KVMs that were taken off the wall by another version of qKVM, unless settings that could not be read are kept
+  aside beside the ones read: their KVMs may be put back.
+- Changing the user of a KVM of this PC's own wall, with a new password: the password kept for the user before
+  is taken out of Windows Credential Manager first, and is never sent with the new user name to whatever answers
+  at that address. Where it cannot be taken out, or Windows cannot say whether it is, nothing is changed and the
+  old password is put back. Where saving is cut off between the two (the power gone), the KVM has no password and
+  its card asks for one: the one limit of this order, since keeping both would take a second entry in Windows
+  Credential Manager, which an older version of qKVM would leave behind. Where the new password cannot be kept
+  after the settings were written and the settings cannot be put back either, the card asks for a password, is
+  no longer left with the driver of the user before, and the change is said to be saved without its password.
+- Changing the user of a KVM of this PC's own wall, with a new password, where no password was kept for it:
+  the settings are written first and the new password after them, as where one was kept. Saving cut off between the
+  two leaves the new user and no password (the card asks for one), and no longer the new password beside the user
+  before.
+- Changing the user of a KVM of this PC's own wall, refused after the password kept for the user before was
+  taken out of Windows Credential Manager: where Windows does not take it back either, you are told that it has to
+  be typed again, also where the settings could not be written (you were told only that they were not), and you
+  are no longer told so where the password is still kept after all.
+- After you edit a PiKVM or GL.iNet KVM of this PC's own wall while another computer has just come onto its screen
+  and no look has seen its picture yet, a short press of the power button stays refused until a look has, as it did
+  before the edit, also in the moment before its first look.
+- A look that was under way when another computer came onto a KVM's screen no longer shows the picture and size of
+  the computer before under the new one's input, also the first look of a KVM with several inputs. Until a look has
+  said its picture, such a KVM's card does not say that its power is off, and a short press of the power button is
+  refused where its board says off.
+- A KVM added to this PC's own wall, or taken from a file, is given an id that Windows Credential Manager holds no
+  password record under, so it never writes over or uses a record that another list of the same Windows account
+  keeps (the id is asked about to see that nothing is there, and what is found is looked at no further). Where
+  Windows cannot say it for nine ids in turn, the KVM is not added, and nothing is kept or forgotten.
+- A refused change of the user of a KVM of this PC's own wall now says so where Windows said it put the old
+  password back and does not hold it, and where Windows cannot be read afterwards, that it could not be seen
+  whether the password is still kept: you were told the password was still there, or that it was gone.
+- A refused change of the user of a KVM that has no password no longer says that its password has to be typed
+  again.
+- Changing the user of a KVM of this PC's own wall together with its address, where Windows Credential Manager
+  still holds an old password for the new address (a backup of the settings put back leaves one), the new
+  password is kept first, so that saving cut off in between never pairs the new user with that old password.
+- Changing the user of a Redfish server of this PC's own wall, refused because Windows did not keep the new
+  password, no longer loses the note that a start into BIOS setup may still come.
+- Editing a PiKVM or GL.iNet KVM of this PC's own wall twice in a short time can no longer lose or leave behind
+  the refusal of a short press of the power button.
+- Keys sent to a KVM after a read of its switch no longer go out past their half second where qKVM was held up
+  just then: over HTTPS on a kept connection none of them is sent, and over plain HTTP what is left of them is not
+  sent once their time is over.
+- A request on a kept connection that closed before anything of it was sent is asked again on a new connection,
+  no longer said to have perhaps reached the device.
+- An answer framed in a way qKVM does not read is refused instead of misread, and a connection whose answer is
+  framed two ways at once is no longer used for the next question.
+- A console or KVM connection let in with words other than WebSocket's own, or sending a message's parts out of
+  order, is ended, as on the web; and a device asking "are you there" faster than it takes the answers no longer
+  grows qKVM's memory.
+- A server's screen no longer ends qKVM where this PC has no memory left for a new picture of it: that picture is
+  not shown, and the next one is, whole, so that no part of the screen stays as it was.
+- A server's screen where small things change far apart (a clock in one corner, a cursor in another), or where a
+  fair part of it changes, no longer has qKVM copy much of the picture each time while the screen waits for it.
+- A KVM's live picture that stalls asks the KVM for a whole picture no more often than meant: two asks could go
+  out close together, also where a window was opened while an ask of the stall was still to go out.
+- A text that waits for keyboard and mouse to be given back, where the KVM answers at once and the text is written at
+  once, no longer leaves them untaken: they are taken again a moment later, as where the answer came late.
+- What may still be down on a machine is known by the machine as its tile pointed at it, and not by the tile alone:
+  a tile pointed at another machine is not held to what is down on the one before, and taking keyboard and mouse on
+  the machine now there no longer says the one before is clear.
+- A start into BIOS setup whose power answer comes after its tile was pointed at another machine opens no large view
+  of that machine. An answer to a mount or an unmount that comes after you signed out, or in again under another
+  account, is told to nobody, and a Media box that is left lets go of what it had asked. A late refusal of a saved
+  action that was changed meanwhile no longer says it of the one that is saved now.
+- A tile that comes to name another machine no longer shows the earlier machine's picture counts and diagnostics.
+- A question that may go only on the connection the question before it was answered on is no longer sent anew where
+  that connection is gone, where its answer would have no end, or where it is larger than a connection takes: it is
+  refused, nothing is sent, and the connection kept for the next question is left alone. A question that carries a
+  password goes only right behind the question that read the controller's service root, on its connection, with no
+  other question between them: asked in any other place, it is refused and nothing is sent. And an answer that its
+  asker deletes as it is handed over is no longer touched afterwards.
+- A password that goes only right behind the question that read the service root is no longer asked where that
+  question was let go of while it waited for its turn, and no longer over HTTPS by an asker that does not hold its
+  questions to one connection: it is refused, nothing is sent, and no connection is made for it.
+- An answer without a body (204, 304) that is framed two ways at once ends its connection, as other answers so framed
+  do; and a goodbye said while the connection's thread is at its last taking goes before the connection ends.
+- Start into BIOS setup on a server board of this PC's own wall no longer restarts the server where, right before
+  the restart, another tool's boot override shows in place of its BIOS setup boot override, or where that override
+  was known set and shows cleared meanwhile or is not said: nothing is sent, and the corner says so. A restart the
+  board asks to sign in for again is checked again the same way before it goes. Where the board only queued the
+  change and first shows it right before the restart, its card no longer goes on saying the change may still come.
+- With a qKVM server 0.4, a large view's live picture and console, the computers a KVM can wake, a picture of a
+  machine and the Media box's list are not asked for once the server answers as a version before 0.4, or as one whose
+  version cannot be read, whether they waited while the server could not be reached or not: such a server would give
+  what is of whatever machine is at the tile.
+- A wall screen opened by its display link takes the screen's own session only: a server answer without one, or
+  that does not say it took the link, is not taken, and the screen is not shown under a session this PC had before.
+- An upload to the Media box that you stopped while the server could not be reached is no longer sent once it can.
+- A server that begins refusing a machine's picture and then sends nothing more is treated as no longer reached, so
+  that what answers there is checked before anything else is sent.
+- The wall no longer keeps a note of every tile that went from it for as long as qKVM runs.
+- A KVM's answer on a kept connection is told a turn of the loop after it came, and not from inside the connection's
+  own delivery: whatever waits for the next answer there no longer finds it held until that returns, and deleting what
+  asked, or its connection, as the answer is told no longer frees what the delivery is still using. (So it is for the
+  questions qKVM asks itself: whoever is handed a question's reply to follow it, and connects its own observer to the
+  reply's end, hears the end from inside the delivery, as before; and a reply it deletes before it ended, without
+  stopping it first, is told to nobody. No part of qKVM does either.)
+- Keyboard and mouse that a machine grants only after its KVM's last word of which computer it shows has grown old are
+  given back at once, not after the next look a second later. After you move on to another machine, the word of the
+  one before no longer counts for it: keyboard and mouse taken again after keys wait for that machine's own word.
+- A key pressed in the window, or a box opened in it, while keyboard and mouse wait for the KVM to say which computer
+  it shows no longer lets them be taken again behind your back: they are not taken again, and the bar says so. They
+  are not taken again either once the window left the front, or when the KVM's word arrives after the time allowed for
+  it was over.
+- A late refusal of an earlier switch of a KVM's input no longer cancels what a later switch to the same input made
+  from this window expects, so that keyboard and mouse stay held on it.
+- Leaving one server no longer takes away the notice and busy mark of what the Media box sent out at another: that
+  stays until its answer comes, or until you leave that server too.
+- A sign-in that qKVM asks, and that is refused before it is sent, no longer leaves its password in memory. (A body
+  that whoever asked keeps as its own, and has sent out by the connection's lower call itself, is left as it is.)
+- A live view asked for on a KVM of this PC's own wall that was edited before the view could open (its address, user
+  or certificate, say) is refused, in words, and not opened on what the KVM is now.
+- On a KVM with several inputs, a read of its input that fails late, or that is older than what is already known, no
+  longer passes for a fresh word of which input is on screen: the eight seconds a word may stand for are counted from
+  a read that brought one. The signal and the size of the screen of the input that was shown before are no longer
+  shown for the next one before it has been looked at.
+- A server's screen read from its controller's console, where two small changes at the two sides of it came together to
+  an eighth of the picture or more, was sent on to the large view whole and uploaded to the graphics card whole, 6 MB
+  at 1080p. Now only the rows they are in are.
+- A start into a server's BIOS setup is no longer told as a restart done, on a board that keeps the override for every
+  boot, nor as a switch-on the controller accepted, where the controller refused or never answered it, or only
+  accepted the restart to do later, or where another tool cleared the override after it. Words of the controller said
+  beside the restart no longer end in a restart into the setup that was not seen.
+- With a qKVM server put back to a version before 0.3.2, or one whose version cannot be read, a mount, unmount, delete
+  or upload from the Media box is not sent once contact with it came back, whether it waited for that or not: such a
+  server would do it to whatever machine is at the tile.
+- Where another tool's boot override showed on a server right before its restart, so that nothing was restarted, that
+  override is left as it is also when the server's controller then does not say the override, and also where the
+  server had been switched off by then.
+- On a board that keeps the BIOS setup override for every boot, a server is restarted into its setup only where the
+  controller answered the change as made in full, no longer where its answer showed the override for the next boot
+  only. A change the controller answered without showing it, and that the server shows cleared right before the
+  restart, no longer has the server restarted.
+- A sign-in or a wall screen's display link whose answer gives two sessions (a proxy's beside the server's, say) takes
+  neither, and is told as an answer not understood, no longer as a sign-in done. One that also ends a session for
+  another path is taken. A display link's answer whose account cannot be read is treated as the server no longer
+  reached, and the session this PC had with that server is let go of; one that comes after you signed in again
+  meanwhile changes nothing.
+- A Media change or upload that a qKVM server refuses because another machine is at the tile now has the wall fetched
+  again.
+- A sign-in stopped because the account must first set up two-factor sign-in no longer leaves its session behind:
+  the server named again asks for the password, and no question after carries that session.
+- A sign-in kept signed in, for an account that must first set up two-factor sign-in, no longer has its session kept
+  with Windows' secrets, not even for a moment.
+- A sign-in whose answer gives no session of the server's (none, or one for another path only) is told as an answer
+  not understood, no longer as a sign-in done.
+- A late answer to an earlier sign-in or display link of a wall screen no longer replaces or ends the session of a
+  newer one with the same server, nor has the wall say that contact is lost.
+- After contact with a qKVM server was lost, what waited for it is no longer sent where something other than qKVM
+  answers there by then, also where an earlier answer of the server's came late.
+- With a qKVM server put back to a version before 0.4, a wall or a machine's state that names a machine in a way
+  this program does not read no longer lets what names its machine go to whatever machine is at the tile. A version
+  damaged after its numbers ("0.4..") is no longer read as 0.4 or 0.3.2, and nothing that names its machine is sent.
+- After a qKVM server was updated from 0.3.1 to 0.3.2 in place, a Media change is no longer refused until the
+  program loses contact with the server and finds it again.
+- A qKVM server whose version reads in a shape this program does not know ("0.4.." say) is no longer sent a power
+  press, or anything else that names no machine: such a server may name its machines, and would do it to whatever
+  machine is at the tile.
+- With a qKVM server put back in place to a version before 0.4 or 0.3.2, with nothing failing meanwhile, a press, a
+  live view, a console or a Media change for a machine of the wall asks the server its version first, also a moment
+  after the server last said it, and a picture does where that was longer ago than one look of the wall or the wall
+  names its machines no more. None is sent to a server that would do it to whatever machine is at the tile.
+- A press or a Media change that waited for a qKVM server to say its version again is no longer sent where the program
+  was locked, the wall was left, or another session was taken meanwhile.
+- Where nobody is signed in to a qKVM server, a cookie of qKVM's name that a proxy in front of it sets for another path
+  no longer has the server's address asked for again and again.
+- Where two questions of who is signed in to a qKVM server crossed, behind a proxy that signs people in, the later
+  answer no longer gives its account while the session is the other one's. A sign-in or a display link answered after
+  the session changed is no longer told as done.
+- A sign-in or a display link whose only session says no path, or names a host, is told as an answer not understood,
+  as one for another path is.
+- Coming back to a qKVM server where no session was kept, a late answer to an earlier display link or sign-in no longer
+  gives the new visit a session, nor has the wall say that contact is lost, also where that answer came while you were
+  away from the wall.
+- A qKVM server that gives its version as a number, as nothing, or with spaces or line breaks in it is no longer taken
+  for one from before versions were given: a power press, or anything else that names no machine, is not sent to it.
+- A press that waited for a qKVM server to say its version is no longer sent where the wall meanwhile shows another
+  machine at that tile.
+- A Media change picked from the list of a qKVM server before 0.3.2 is refused once the server says it is 0.3.2 or
+  later, and the list is to be opened again.
+- A start into BIOS setup through a qKVM server has the machine's power read again after the server said its version,
+  right before the start is sent, and is not sent where the power changed meanwhile.
+- A console, a live view, a new order of the wall or a wall file that waited for a qKVM server to answer again is no
+  longer sent where the program was locked, the wall was left, the file box was closed, or another session was taken
+  meanwhile.
+- A sign-in whose answer does not say that it went well, or who was signed in, no longer keeps the session it came
+  with, and is told as an answer not understood.
+- Opening an incident no longer fails as unavailable where a proxy in front of the qKVM server gives a new session with
+  every answer and the regular check of who is signed in crossed it.
+- A sign-in to a qKVM server that was still connecting when you named another server is ended, and is never let through
+  by the certificate the other server is known by. The certificate you are asked to trust is the one kept when you say
+  yes, whatever a connection of an earlier visit showed meanwhile.
+- A start into a server's BIOS setup no longer restarts the server where the controller's answer to the change
+  pointed at the server itself and another tool cleared the change right before the restart.
+- An upload you stopped while the server could not be reached is told as stopped, also where what answers then is no
+  qKVM, and no longer as not sent.
+- Keyboard and mouse held on a machine of a qKVM server whose tile was pointed at another machine are given back after
+  the time allowed, also while the new wall has not come: what was known of the machine before no longer counts as a
+  fresh word of which computer is on screen.
+- A question to a KVM that whoever asked it stopped (an upload you cancelled, say) is told as stopped, no longer as a
+  connection that failed.
+- A sign-in's password is written over in memory by whoever lets go of it last, where qKVM asks the sign-in: also
+  where what asked it keeps a copy of its question and ends the asker as the answer, or its refusal, is told. A
+  question that its caller keeps whole beside the question given to the asker is the caller's to write over.
+- Keys, a text or a saved action that is called off, where what it is told ends the large view or begins another
+  action, no longer touches what ended; and the taking again of keyboard and mouse that was to follow waits only for
+  the calling off, not for what the refusal began.
+- Keys or a text begun right after an earlier one on the same machine was refused no longer have keyboard and mouse
+  taken again beside them by the earlier one's posted taking again.
+- Keyboard and mouse that whoever sits here takes by hand are no longer carried along to another computer of a KVM
+  when somebody else switches it. This happened where a switch asked for from this window was accepted, keys or a
+  text were then begun, and the taking again of keyboard and mouse that was to follow was dropped (by another action,
+  by calling the text off, or because it could not be made): the switch stayed expected for half a minute.
+- Keyboard and mouse are not taken again beside something that another window began at the same machine while they
+  were being waited for; the bar says so, and they are taken when the person takes them.
+- A refusal that ends the control while keyboard and mouse are being given back no longer touches the control once it
+  is gone, also where the refusal comes at once.
+- A key that Windows never heard go up, where such a refusal that comes at once ends the control, is still known to
+  the next window that takes keyboard and mouse. Keys or a text called off because the window was closed, was taken
+  from the front, had its KVM's line end, or was pointed at another machine no longer touch the control where the
+  refusal ends it.
+- A refusal of keys or a text that begins an action which asks for a switch of the KVM's input of its own no longer
+  clears that switch from what is expected. The taking again of keyboard and mouse that was posted, and that whoever
+  sits here took by hand before it went, is no longer made, and leaves no switch expected.
+- Keyboard and mouse that the KVM grants again, also at once inside the call that asks for them, while something else
+  that was begun at the same machine since they were asked for again is still under way there are given back, and the
+  bar says so. What began and was over in between is not seen. A window that ends while a text waits no longer
+  touches a control that its refusal ended, and a saved action's runner that was left for another no longer holds the
+  old control back for what is under way.
+- Where a KVM's line closes while keys are let go of, or says yes that nobody waits for while a text waits for keyboard
+  and mouse to be given back, and the text's refusal ends the control, nothing of that control is touched after it.
+  A key that Windows never heard go up is still known to the next window where such a refusal first took keyboard and
+  mouse again and then ended the control.
+- Keyboard and mouse that whoever sits here takes inside a refusal, or takes over from another before a taking again
+  is made, no longer leave the switch of the KVM's input that was kept for that taking again expected. A refusal that
+  only asks for a switch of its own is not followed by a taking again beside it, and keeps that switch expected. A
+  take by hand no longer clears a newer switch that was asked for between the taking again being posted and made.
+- A window's saved actions that go on to another control or end no longer leave the old control's waiting taking
+  again unheld by what is under way, and no longer take away the look at what is under way that another window's
+  runner gave that control.
+- Where a KVM's line closes while keys are let go of, as keyboard and mouse are given back for a text, for keys, or
+  because the KVM granted them to nobody who waited, the program no longer stops: nothing more is asked of the line
+  that ended, and a giving back that the line answers at once leaves nothing owed. Where what a grant tells, or a
+  taking again's yes that comes at once, ends the control, nothing of it is touched after that.
+- Keyboard and mouse are not taken again beside what is under way on the machine as they are taken, also for a text
+  from the Type text box and for keys or a saved action that were given the machine's keyboard and mouse back first. A
+  taking again that waits is called off, and the bar says so, when what was under way there is no longer looked at.
+  A taking again soon after a take by hand no longer has the time for a first word that the take by hand had: where
+  the KVM's word of its input is old by then, keyboard and mouse are given back at once.
+- Something typed before a taking again that was posted is made calls that taking again off. A take by hand while the
+  taking again waits for the KVM's word, or inside the refusal, no longer clears a newer switch of the KVM's input that
+  was asked for since, and no longer leaves the one kept for the taking again expected.
+- Keyboard and mouse taken inside the refusal of a giving back stay swallowed from Windows and are counted once, as
+  they are taken anywhere else.
+- A window that ends, or goes on to another control, calls off only the text, keys or Type text box that it asked for:
+  what another window asked for at the same control goes on, and a Type text box that held keyboard and mouse at the
+  control that was left gives them back there.
+- The question about Ctrl+Alt+Del or Alt+F4 in the large view closes when the keys would go to another input of the
+  KVM than the one it was asked for, and a yes that comes late sends nothing.
+- On a board that keeps the BIOS setup override for every boot, a start into BIOS setup no longer writes "Disabled"
+  over a boot choice that somebody set after the override was read cleared: it is left as it is, and the press says
+  that something else cleared the override and that qKVM sent nothing over it. A board that shows the override for
+  every boot at the read before the restart and for the next boot only after it is read as it is then: a boot that
+  takes it ends the wait as a start into BIOS setup, and nothing is cleared after it.
+- A server whose restart its controller answered with an error of its own, and whose BIOS setup override was then seen
+  cleared (by a boot, or by another tool) or changed to another tool's, is no longer told as restarted into its
+  setup, or as restarted: the press says that it is not known whether the server started into its setup, and the
+  other tool's override is left as it is. A read that comes at the very end of the time allowed for the restart is
+  counted as the others are.
+- On a board that keeps the BIOS setup override for every boot, a start into BIOS setup that saw the override
+  cleared by something else is no longer told as a start that took it where another tool then set it again and
+  cleared it again with the server still on: the press says it was not seen to start into its setup, and the
+  warning that an earlier change was only queued by the controller stays on the server's card. Where the first read
+  after the restart is the one that sees the override cleared by something else, nothing is written over it, and
+  where that read shows the override for the next boot only, it is cleared as that.
+- Where such a press sees the override cleared by something else, and the controller then says nothing of the boot
+  override at the end, the press says that it is not known whether the server's later boots are ordinary ones. It
+  said that they were.
+- A start into BIOS setup that switches a server on, and that its controller answered with an error of its own, is
+  told as a switching on, not as a restart.
+- Another tool's boot override that qKVM sees while it looks for its own change, or while it asks the controller
+  again after being signed out, is left as it is also where the end of the time allowed for the restart comes while
+  that read is on its way, and where the reads after it say nothing of the override.
+- A PiKVM or GL.iNet KVM with several inputs, whose card was made again while another computer had come onto its
+  screen (an edit, or a start), no longer lets a short press of the power button through on the strength of its
+  first look: that look may have asked the picture of any of them, and the press stays refused where the board says
+  off until a look that began after the input on screen was known has said the picture.
+- The first look of a PiKVM or GL.iNet KVM, and the first time its switch says which computer is on screen, no
+  longer leave a picture, its signal and its size that were seen before that under the input that is then shown: a
+  picture that was on its way is asked again.
+- Keys sent to an input of a PiKVM or GL.iNet KVM after a read of its switch that a newer one overtook are no longer
+  sent where the newer read says the same input is called otherwise than when the keys were named for it.
+- A PiKVM or GL.iNet KVM of this PC's own wall that shows several inputs for the first time late, after its address,
+  user or password was edited, is kept as one with several inputs also then: keys that name no input are refused,
+  and a short press of the power button is not let through on a board that says off, as it was before the edit.
+- Where Windows holds a password record under some of the ids drawn for a KVM added to this PC's own wall, and
+  cannot say it of others, the count of ids it could not say it of starts again at each record found, and no more
+  than 64 ids are asked about in all: the KVM is not added after that, and nothing is kept or forgotten.
+- A file of KVMs taken into this PC's own wall that Windows did not keep no longer forgets a password record under
+  the id of a KVM of it that had no password: only what the file wrote is taken out again.
+- A refused change of the user of a KVM of this PC's own wall together with its address, where Windows still holds
+  an old password for the new address (a backup of the settings put back leaves one), now says so where that
+  password could not be put back, or could not be read to see whether it is still kept.
+- Saying yes to the certificate of a KVM of this PC's own wall whose password was lost, where Windows holds a password
+  record saved for that certificate at its address, now takes that record as the KVM's password, and its card says
+  that a password is kept, and not that none is.
+- A start into BIOS setup is no longer restarted over another tool's boot override that qKVM saw earlier, where the
+  last read before the restart says nothing of the override (a change the controller only queued, whose task was
+  followed): nothing is sent and the press says so. Where a later read shows qKVM's own override, or none, the earlier
+  sight of another tool's no longer holds the clearing back, and its own override is cleared. A server's computers
+  read anew after a sign out, the whole search for the server included, count as the other reads do.
+- A restart whose time comes while the server is read anew after a sign out waits for that read for ten seconds at the
+  most, then ends and clears the override. Over HTTPS, a restart that has to wait for a new connection is not sent
+  once its time is over.
+- A change of the BIOS setup override, or its clearing, that is asked again after a sign out is not sent over what the
+  server shows by then: another tool's override set meanwhile, or none said at all, is left as it is.
+- When qKVM ends while a start into BIOS setup is under way, the clearing it sends as the connection goes is held to
+  what it has seen: nothing is written over an override that was seen kept for every boot and is read cleared, over
+  another tool's override that was seen and that the read does not say, or, for a server known by its controller
+  alone, over a computer at its place when the controller no longer lists it alone.
+- Where a start into BIOS setup was seen cleared by something else, what is said as qKVM ends says that nothing is
+  sent and what stands is left as it is. A result that says the next boot is an ordinary one also says that an earlier
+  change, which the controller only queued, may still be made, where its note stands.
+
 ## 0.2.0 (beta)
 
 New kinds of machines on this PC's own wall, virtual media, and upgrades that put the earlier qKVM back
@@ -36,6 +532,52 @@ where they stop.
   unknown, a short press of its power button is refused and says why: it could shut a running machine down.
   A hold of the power button still goes. On a KVM with several inputs, a computer whose board says off
   while another input is shown is switched on by a short press once its own input is shown.
+- Where another computer has just come onto the screen of a KVM of this PC's own wall (somebody pressed a button on
+  the KVM, or you chose it in qKVM) and its board says the power is off, a short press of the power button, also the
+  Fingerbot's and the restart after a mount, is refused until qKVM has looked at that computer's picture, which it
+  does within a few seconds: the card says Power unknown and not Power off in that moment, and the refusal says
+  why. Before, the moment between the switch and that look let a press through that could shut a running machine
+  down. A look that finds the KVM's video at rest, and says nothing of whether the computer sends a picture, does
+  not end the refusal: it ends once a look or a picture says it.
+- Where qKVM itself puts another computer on the screen of a KVM of this PC's own wall, the card no longer shows
+  the signal, the size of the picture and the keyboard of the computer before under the new input until the next
+  look: it shows them as not known.
+- Alerts of the watch of screens are told in the order they were found. Where a screen lost its picture, and came
+  back while the picture kept for the first alert was still being saved, the second alert was told ahead of the
+  first, and the history had them the wrong way round.
+- Alerts of the watch of screens no longer wait for another KVM's picture. Where the picture of one KVM was slow to
+  be saved (its folder is on a share that does not answer), the alerts of the other KVMs were held back behind it;
+  now each KVM's own alerts keep the order they were found in, and the others are told as they are found.
+- Where qKVM ended between the alert of a screen that lost its picture and the alert that it came back, because
+  the picture of the first was still being saved, the next start told no recovery and the history had the outage
+  only. The file now says what has been told, and the recovery is told at the next start.
+- Alerts of the watch of screens are put into the history as they are found, and the file that says what has been
+  told is written once for all the alerts of a round (a round that finds many KVMs' screens off no longer rewrites
+  it once for each of them); their pictures are kept after, and the notice of an alert is told once its picture is
+  kept. Where qKVM ends while a picture is being saved, the alert is in the history already, and so is a recovery
+  found after it, in the order they were found in. A picture that could not be saved is left out of the alert's
+  history entry, and the alert is told without it.
+- Alerts of the watch of screens are no longer lost or repeated where qKVM ends or the disk is slow. The file that says
+  what has been told is written in a thread of its own, one write waiting at a time with the newest content, so a
+  picture that is slow to save holds back neither the file nor another KVM's alert (each KVM's pictures are saved in
+  turn, in order). Where the file would grow past what qKVM can read back, it is written with a shorter history and
+  what stands whole, and no longer taken for empty at the next start. An alert found and not told yet when qKVM ends
+  is told again at the next start, and not taken for told; the history names only pictures that are kept; a
+  picture's name is never one an older alert had. An alert found while the notice of another of the same round is
+  being told is told after it.
+- The file of what the screen watches kept no longer loses half of every KVM's history where it grows too big: the
+  oldest entries of all KVMs go, and only as many as it takes. A file that is too big to read at all is put aside as
+  screens.json.too-big, and not taken for empty and written over. Where qKVM ended with an outage found and its notice
+  not told yet, the next start no longer enters the same outage in the history a second time; and what the file says
+  stands is what was last told, also where another alert of the same screen was found meanwhile.
+- Pictures of alerts of the watch of screens: a KVM taken off the wall and put back, or put back under the id of one
+  that left, no longer loses its picture to the removal of the old one's, nor gets back the pictures of the one that
+  was taken off; a picture asked for in Details while it is being saved is answered when it is kept, and not as none;
+  at a start, a history whose newest picture is not in a folder that can be read names none of it; and a history
+  edited by hand to hold a picture name of the highest number no longer makes every later picture one that cannot be
+  read back. A notice of recovery is told after the notice
+  of the outage before it, whatever a handler of the first does. The file of what was told is written once for the
+  pictures kept one after the other, and no longer once for each.
 - Virtual media through a qKVM server 0.3.2 are held to the machine they were picked for. Where its tile
   was edited to another KVM meanwhile, nothing is mounted, removed or uploaded, and the Media box says why.
 - On a qKVM server's wall, a KVM keeps the server's rules: where its tile says Power unknown, a short

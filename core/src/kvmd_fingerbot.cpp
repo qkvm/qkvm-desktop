@@ -12,7 +12,7 @@
 
 using namespace Qt::StringLiterals;
 
-// A GL.iNet Fingerbot paired with a Comet (rule 29 of the web's FOR-THE-DESKTOP-APP, as a real one showed it on
+// A GL.iNet Fingerbot paired with a Comet (the web app's guide for clients, as a real one showed it on
 // 2026-10-18; kvm.py `_fingerbot_press`, `_ask_fingerbot`, `_fingerbot_not_now`, `_battery_soon`): it presses the
 // machine's power button with an arm, for a machine that has no power board. The Comet says whether one is paired only
 // in a `fingerbot` event on its line for events; a press is POST /api/fingerbot/click with the press's time and its

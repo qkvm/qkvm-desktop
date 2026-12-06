@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <utility>
 
@@ -93,6 +94,8 @@ public:
     QByteArray path;
     QHash<QByteArray, QByteArray> headers; // names in small letters
     QList<QJsonObject> said;
+    // Told of each of those words as it comes, where a test times them.
+    std::function<void(const QJsonObject&)> heard;
     // What it says to each line a moment after it is taken, as a kvmd KVM says its states on a line to its events.
     QStringList greeting;
     // Every path a line was asked for at, in the order they came.
@@ -233,10 +236,24 @@ private:
                 for (const QByteArray& name : names) {
                     headers.insert(name.toLower(), asked.rawHeader(name));
                 }
-                connect(line, &QWebSocket::textMessageReceived, this,
-                        [this](const QString& text) { said.append(QJsonDocument::fromJson(text.toUtf8()).object()); });
-                connect(line, &QWebSocket::binaryMessageReceived, this,
-                        [this](const QByteArray& message) { said.append(readAsKvmdReadsBytes(message)); });
+                connect(line, &QWebSocket::textMessageReceived, this, [this](const QString& text) {
+                    said.append(QJsonDocument::fromJson(text.toUtf8()).object());
+                    if (heard) {
+                        // (A copy: the hook may spin a loop that takes another message, which grows `said`; the fifth
+                        // re-check of the outside review of 0.2.1, v1.7.)
+                        const QJsonObject last = said.constLast();
+                        heard(last);
+                    }
+                });
+                connect(line, &QWebSocket::binaryMessageReceived, this, [this](const QByteArray& message) {
+                    said.append(readAsKvmdReadsBytes(message));
+                    if (heard) {
+                        // (A copy: the hook may spin a loop that takes another message, which grows `said`; the fifth
+                        // re-check of the outside review of 0.2.1, v1.7.)
+                        const QJsonObject last = said.constLast();
+                        heard(last);
+                    }
+                });
                 connect(line, &QWebSocket::disconnected, this, [this, line] {
                     if (m_line == line) {
                         m_line = nullptr;

@@ -32,7 +32,7 @@ using core::testing::NobodyThere;
 using core::testing::refusal;
 using core::testing::StandIn;
 
-// A kvmd KVM's power board, as a real Comet's showed it (rule 23 of the web's FOR-THE-DESKTOP-APP, its tests
+// A kvmd KVM's power board, as a real Comet's showed it (the web app's guide for clients, and the web's tests
 // test_a_comets_power_board.py): whether the computer is on, and the board kept through an answer that says it is not
 // there; the machine held as one thing for the whole of a press, a press that must change the power answered once the
 // board shows the change, and the board left alone after a press that came to no clear answer, also by a driver made
@@ -346,6 +346,10 @@ private slots:
         kvm.ports = {true, true};
         kvm.fingerbot = true;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // (The first look of a driver of a KVM with several inputs says nothing of its video, and a short press is
+        // refused after it for that, with the reason of the video: the sixth re-check of the outside review of 0.2.1,
+        // u2.7. The second look says it, and the reasons below are those of the board.)
+        QVERIFY(lookedAt(device).videoUnsure);
         core::Status status = lookedAt(device);
         QCOMPARE(status.ports.size(), 2);
         QCOMPARE(status.power, std::optional<bool>(false));

@@ -250,7 +250,12 @@ void askCertificate(const QString& address, int withinMs, QObject* context,
         watcher->deleteLater();
     });
     watcher->setFuture(told->done.future());
-    QMetaObject::invokeMethod(home, [home, place, withinMs, told] { askThere(home, place, withinMs, told); });
+    // Posted under the lock that thread takes as it ends: the asking may be over, and the thread end, before Qt's post
+    // of it is (Qt wakes the thread's loop at the end of its post, after the call is in its list: line_threads.h).
+    lines::postWhatMayEndIt(thread, [home, place, withinMs, told] {
+        QMetaObject::invokeMethod(
+            home, [home, place, withinMs, told] { askThere(home, place, withinMs, told); }, Qt::QueuedConnection);
+    });
 }
 
 } // namespace vnc
@@ -475,8 +480,8 @@ void VncDevice::later(Done done)
 
 void VncDevice::watchedEnlarged()
 {
-    if (m_cuts > 1 && now() < m_cutWaitUntil) {
-        m_cutWaitUntil = -1;
+    if (const std::optional<base::Error> standing = m_screen->standing();
+        standing && inACutWait(QString::fromStdString(standing->code))) {
         m_screen->retryNow();
         static_cast<void>(m_screen->look());
     }
@@ -593,6 +598,8 @@ void VncDevice::way(const RfbScreen::Answer& answer)
 
 qint64 VncDevice::hold(const QString& code, bool served, qint64 lastedMs)
 {
+    // (What the screen holds after this end is the wait of a run of ends only where the run's rung says so below.)
+    m_cutWaits = false;
     // A password that went with the session: what it came to is noted, as every sign-in's.
     qint64 signInWait = 0;
     if (m_out) {
@@ -641,8 +648,9 @@ qint64 VncDevice::hold(const QString& code, bool served, qint64 lastedMs)
         const auto rung =
             static_cast<std::size_t>(std::min<int>(m_cuts - 1, static_cast<int>(m_pace.cutLadderMs.size())));
         const qint64 wait = std::max(signInWait, m_pace.cutLadderMs.at(rung - 1));
-        // Said from its second end in a row on, in the web's words, with how long its connections served.
-        m_cutWaitUntil = at + wait;
+        // Said from its second end in a row on, in the web's words, with how long its connections served, for as long
+        // as the screen holds this wait.
+        m_cutWaits = true;
         m_cutSaid =
             u"The VNC server ends every connection after about %1 s: qKVM connects to it less often meanwhile, "
             u"and at once while somebody watches it enlarged"_s.arg((std::max<qint64>(0, lastedMs) + 500) / 1000);
@@ -712,7 +720,7 @@ Status VncDevice::status() const
 
 bool VncDevice::inACutWait(const QString& code) const
 {
-    return m_cuts > 1 && !m_cutSaid.isEmpty() && now() < m_cutWaitUntil && code == u"dropped"_s;
+    return m_cutWaits && m_cuts > 1 && !m_cutSaid.isEmpty() && code == u"dropped"_s;
 }
 
 bool VncDevice::isStale() const

@@ -9,6 +9,7 @@
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -65,6 +66,32 @@ protected:
             watched->property("wentOut").toBool()) {
             ++forgotten;
             watched->setProperty("wentOut", false);
+        }
+        return false;
+    }
+};
+
+// What became of the word that a question had gone out (the reply's "wentOut", which the driver sets where Qt says the
+// question went, and where its answer begins): for the first question to each path asked while this is there, whether
+// that word came while its answer had not begun. Watched as UnreportedSend watches it, and nothing changed. (By path
+// alone: no reply is known by its address, which one let go of leaves to the next; a set of the replies seen once
+// skipped a streamer question made where the print's had been, 2 runs in 44.)
+class SentWords final : public QObject {
+public:
+    // By path: true where the word came before the answer began, false where it came with the answer only.
+    QHash<QByteArray, bool> beforeTheAnswer;
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        auto* reply = qobject_cast<QNetworkReply*>(watched);
+        if (event->type() == QEvent::DynamicPropertyChange && reply != nullptr &&
+            static_cast<QDynamicPropertyChangeEvent*>(event)->propertyName() == "wentOut"_ba &&
+            reply->property("wentOut").toBool()) {
+            const QByteArray path = reply->url().path().toUtf8();
+            if (!beforeTheAnswer.contains(path)) {
+                beforeTheAnswer.insert(path, !reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).isValid());
+            }
         }
         return false;
     }
@@ -151,6 +178,13 @@ private:
     {
         return StandIn::certificateIn(tls(name).certificateFile).digest(QCryptographicHash::Sha256);
     }
+    // Keys that named no input refused for a KVM that has several (the web's one_input_refused, of a KVM that is not
+    // named: whoever tells it names it).
+    static QString sentAsForOne()
+    {
+        return u"It has several inputs, and keys and text go to the computer on screen: this was sent as for a KVM of "
+               "one input. Nothing was sent: look at it again."_s;
+    }
 
     // Asks, lets the program's loop run until the answer is there, and gives it.
     template <typename Answer>
@@ -171,14 +205,14 @@ private:
     {
         return answerTo<core::Done>([&](auto done) { device.act(what, std::move(done)); });
     }
-    // Has the KVM looked at, and says how it is once that look is over.
-    static core::Status lookedAt(KvmdDevice& device)
+    // Has the KVM looked at, and says how it is once that look is over (waited for withinMs at the most).
+    static core::Status lookedAt(KvmdDevice& device, int withinMs = 20000)
     {
         QSignalSpy over(&device, &KvmdDevice::looked);
         device.look();
         // (And the question of its drive that it asks beside the look: what the KVM is changed to after this is
         // asked nothing of the look's.)
-        if (!over.wait(20000) || !QTest::qWaitFor([&device] { return !device.asksItsDrive(); }, 20000)) {
+        if (!over.wait(withinMs) || !QTest::qWaitFor([&device] { return !device.asksItsDrive(); }, withinMs)) {
             core::Status never;
             never.state = u"the look never ended"_s;
             return never;
@@ -249,40 +283,77 @@ private slots:
     void itIsSaidWhenAQuestionWentOnALineThatWasThereAlready()
     {
         // The same, where the line was made for an earlier question and kept: a real KVM keeps
-        // its lines, and most questions go out on one that is there.
+        // its lines, and most questions go out on one that is there. The word that each went comes from Qt, before
+        // its answer, which comes late here, as a slow KVM's does: the driver's limit on being let in waits for that
+        // word, and gives up only a question it never had.
+        // Nothing here rests on how soon anything happens. (It gave questions 400 ms to be said to have gone out, and
+        // in a gate on the loaded build box the looks before the two late ones had questions given up so, their
+        // answers and Qt's word both later than that. Qt ends the line of a question given up: those looks left 13
+        // lines where 6 or 7 are usual, none kept, and the print went on a fourteenth, made for it.) So every limit is
+        // far longer than anything here takes, a look gives up nothing and its lines are kept, and what the case is
+        // about is read of the word itself: for the look's streamer question after the print, that it came before the
+        // answer began, and for both that each went on a line an earlier question had gone on. (The print's word is
+        // not read here: the print goes from a thread of its own since the review of the 0.2.1 round, L2, and a
+        // watcher on the application sees only what lives on the program's first thread. Its asker waits for that
+        // word as any asker does, which test_core_device_asker reads.)
         MadeUpKvm kvm;
         kvm.stand->keepsLines = true;
-        KvmdDevice::Pace pace = quick();
-        pace.connectWithinMs = 400;
+        KvmdDevice::Pace pace = patient();
+        pace.quietMs = 10'000;
+        pace.transferMs = 10'000;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         QCOMPARE(lookedAt(device).state, u"online"_s);
-        const int lines = kvm.stand->lines;
         const qsizetype askedBefore = kvm.stand->asked.size();
+        QSet<int> carried;
+        for (qsizetype at = 0; at < askedBefore; ++at) {
+            carried.insert(kvm.stand->asked.at(at).line);
+        }
         Answered late = good({{u"streamer"_s, QJsonObject{}}});
         late.afterMs = 1200;
         kvm.first["/api/hid/print"_ba].append(late);
         kvm.first["/api/streamer"_ba].append(late);
-        QVERIFY(doneBy(device, core::Action::type(u"a long text"_s, false)).ok());
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        SentWords words;
+        QCoreApplication::instance()->installEventFilter(&words);
+        const bool done = doneBy(device, core::Action::type(u"a long text"_s, false)).ok();
+        const QString afterIt = lookedAt(device).state;
+        QCoreApplication::instance()->removeEventFilter(&words);
+        QVERIFY(done);
+        QCOMPARE(afterIt, u"online"_s);
         QCOMPARE(kvm.asked("/api/hid/print"), 1);
-        // (The two late ones did go out on lines that were there: the first of each asked from here on, which the two
-        // late answers answered. Another question of the look may go out on a line of its own meanwhile, where every
-        // line Qt kept was busy as it went: Qt's choice, and nothing this case is about. All were held to be on lines
-        // that were there, and one of the look's went on a twelfth line once in a gate on the loaded build box.)
+        // (The text goes on the line its read of the switch was answered on right before it, a line of their own: one
+        // that was there as it went, too, and the line an earlier question, that read, had gone on.)
         QStringList lateOnes;
         bool printSeen = false;
         bool streamerSeen = false;
+        int switchLine = 0;
         for (qsizetype at = askedBefore; at < kvm.stand->asked.size(); ++at) {
             const Asked& one = kvm.stand->asked.at(at);
             const QByteArray path = one.path.split('?').value(0);
+            if (path == "/api/switch" && !printSeen) {
+                switchLine = one.line;
+            }
             if ((path == "/api/hid/print" && !std::exchange(printSeen, true)) ||
                 (path == "/api/streamer" && !std::exchange(streamerSeen, true))) {
-                lateOnes.append(u"%1 on line %2"_s.arg(QString::fromLatin1(path)).arg(one.line));
-                QVERIFY2(one.line >= 1 && one.line <= lines,
-                         qPrintable(u"%1 went on line %2 of %3 there were before it"_s.arg(QString::fromLatin1(path))
-                                        .arg(one.line)
-                                        .arg(lines)));
+                const QString name = QString::fromLatin1(path);
+                lateOnes.append(u"%1 on line %2"_s.arg(name).arg(one.line));
+                // (The print on the line of its read of the switch; the look's streamer question on one a question of
+                // the looks before had gone on, which is one of those there were before it.)
+                const bool print = path == "/api/hid/print";
+                const QString fresh =
+                    print ? u"%1 went on line %2, not on line %3 its read of the switch went on"_s.arg(name)
+                                .arg(one.line)
+                                .arg(switchLine)
+                          : u"%1 went on line %2, where no earlier question went"_s.arg(name).arg(one.line);
+                QVERIFY2(print ? one.line >= 1 && one.line == switchLine : carried.contains(one.line),
+                         qPrintable(fresh));
+                if (print) {
+                    continue;
+                }
+                const QString never = u"%1 was never said to have gone out"_s.arg(name);
+                QVERIFY2(words.beforeTheAnswer.contains(path), qPrintable(never));
+                const QString onlyThen = u"%1 was said to have gone out only as its answer began"_s.arg(name);
+                QVERIFY2(words.beforeTheAnswer.value(path), qPrintable(onlyThen));
             }
         }
         QVERIFY2(printSeen && streamerSeen, qPrintable(lateOnes.join(u", "_s)));
@@ -291,12 +362,29 @@ private slots:
     void anAnswerThatTakesLongerThanBeingLetInIsWaitedFor()
     {
         // To be let in a KVM has a few seconds; to answer, as long as what was asked takes it.
-        // The two must not be taken for each other: a button the KVM holds for seconds is not
-        // "the KVM is not there", which would have it pressed again.
+        // The two must not be taken for each other: a look's question that Qt said had gone out is waited for past
+        // the limit on being let in, and a button the KVM holds is not "the KVM is not there", which would have it
+        // pressed again.
+        // Nothing here rests on how soon anything happens. (It gave every question 400 ms to be said to have gone out,
+        // the looks' too, which is what turned gate box30 red in the case before this one: on the loaded build box a
+        // question whose word came later than that was given up, and here the look after the actions, whose first
+        // question, the streamer's, is vital, would have said "offline".) So the limit on being let in is patient()'s
+        // 10 s, far past the moment Qt's word takes, and only the one question this is about, that look's streamer
+        // question, is answered after it, a second past it; what Qt waits through on a quiet line (quietMs) and the
+        // whole's limit are far past that. A driver that gave up a question it had been told went (the limit no
+        // longer asking whether it went, device_asker.cpp) gives that one up at 10 s, and the look says "offline".
+        // (The button and the typing, answered after a second, are each asked once and done: which questions the limit
+        // takes at all, a change's or one Qt never says went, is test_core_device_asker's.) The button's answer is
+        // waited for a minute (boardAnswerMs, the press's own quiet): with quick()'s 1.5 s, half a second past the
+        // second its answer takes, a VM that held this thread that long had the press told "the KVM did not say
+        // whether its board pressed the button", which is not this case's subject (once, in a whole debug suite on a
+        // builder VM).
         MadeUpKvm kvm;
         kvm.atx = true;
-        KvmdDevice::Pace pace = quick();
-        pace.connectWithinMs = 400;
+        KvmdDevice::Pace pace = patient();
+        pace.quietMs = 30'000;
+        pace.transferMs = 10'000;
+        pace.boardAnswerMs = 60'000;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         Answered late = good();
@@ -304,10 +392,15 @@ private slots:
         kvm.instead.insert("/api/atx/click"_ba, late);
         kvm.instead.insert("/api/hid/print"_ba, late);
         kvm.instead.insert("/api/streamer"_ba, good({{u"streamer"_s, QJsonObject{}}}));
-        kvm.first["/api/streamer"_ba].append(late);
+        Answered pastTheLimit = good();
+        pastTheLimit.afterMs = pace.connectWithinMs + 1000;
+        kvm.first["/api/streamer"_ba].append(pastTheLimit);
         QVERIFY(doneBy(device, core::Action::plain(u"atx_power_long"_s)).ok());
         QVERIFY(doneBy(device, core::Action::type(u"a long text"_s, false)).ok());
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        // (Nothing before the look asked for the streamer: the answer past the limit is its.)
+        QCOMPARE(kvm.first.value("/api/streamer"_ba).size(), 1);
+        QCOMPARE(lookedAt(device, 60'000).state, u"online"_s);
+        QVERIFY(kvm.first.value("/api/streamer"_ba).isEmpty());
         QCOMPARE(kvm.asked("/api/atx/click"), 1);
         QCOMPARE(kvm.asked("/api/hid/print"), 1);
     }
@@ -1893,15 +1986,16 @@ private slots:
         QCOMPARE(answer.error().code, std::string("stopped"));
         QVERIFY(!KvmdDevice::mayHaveBeenDone(answer.error()));
         // The sign-in is let in all the same (whoever waited for it has been handed the pass by then): what waited
-        // for it does not go then, nor a while after.
+        // for it does not go then, nor a while after. (A session refused is met at the read of its switch, which goes
+        // right before them, and never at them: KvmdDevice::keysFor.)
         QTRY_COMPARE_WITH_TIMEOUT(given.count(), 1, 10000);
         QTest::qWait(1000);
-        QCOMPARE(kvm.asked(path), before + (afterARefusedSession ? 1 : 0));
+        QCOMPARE(kvm.asked(path), before);
         QVERIFY(std::ranges::none_of(kvm.did, [](const QByteArray& one) { return one.contains("never after"); }));
         // Nothing of the driver is stopped for good: what is asked after the stop goes.
         kvm.signInAfterMs = 0;
         QVERIFY(doneBy(device, typed(u"after the lock"_s)).ok());
-        QCOMPARE(kvm.asked(path), before + (afterARefusedSession ? 2 : 1));
+        QCOMPARE(kvm.asked(path), before + 1);
         if (kind == "text"_L1) {
             QCOMPARE(kvm.did.constLast(), "type after the lock\n"_ba);
         }
@@ -1932,7 +2026,17 @@ private slots:
         QCOMPARE(unknown.error().code, std::string("dropped"));
         QVERIFY(KvmdDevice::mayHaveBeenDone(unknown.error()));
         QCOMPARE(kvm.asked("/api/hid/print"), 1);
-        QVERIFY(kvm.stand->lines <= lines + 2);
+        // (Neither went again on a line of its own. The text's switch is read on a line of its own right before it
+        // (KvmdDevice::keysFor): one line more than before 0.2.1, which left room for two; more than two came once, in
+        // a whole run on the build box, never in eight runs of this case alone.)
+        QStringList since;
+        for (const Asked& one : std::as_const(kvm.stand->asked)) {
+            if (one.line > lines) {
+                since.append(u"%1 on %2"_s.arg(QString::fromLatin1(one.path.split('?').value(0))).arg(one.line));
+            }
+        }
+        QVERIFY2(kvm.stand->lines <= lines + 3,
+                 qPrintable(u"%1 lines, %2 before: %3"_s.arg(kvm.stand->lines).arg(lines).arg(since.join(u", "_s))));
     }
 
     void aRestingKvmIsWokenAndLetRestAgain()
@@ -2046,6 +2150,136 @@ private slots:
         QTRY_VERIFY(card.size() == 1 && live.size() == 1);
         QCOMPARE(kvm.pictureAsks.size(), 6);
         QCOMPARE(kvm.mostPicturesAtOnce, 2);
+    }
+
+    // A picture asked of the screen before another computer came onto it (as a read for keys found) is handed to
+    // nobody: whoever waits for it, and whoever came to wait for it since, is handed the picture of the computer on
+    // screen now. (Red before: both were handed the picture of the one shown before: the outside review of
+    // 0.2.1, 2.15.)
+    void aPictureOfTheComputerShownBeforeIsHandedToNobody()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice::Pace pace = quick();
+        pace.patienceMs = 8000;
+        pace.quietMs = 5000; // (the first picture comes after a second and a half: no line's silence before that)
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        const QByteArray before = jpeg(1920, 1080, 400);
+        const QByteArray onScreen = jpeg(1920, 1080, 800);
+        kvm.picture = before;
+        kvm.pictureAfterMs = 1500;
+        const qsizetype asks = kvm.pictureAsks.size();
+        // The picture that came, or why none did.
+        const auto bytesOf = [](const base::Result<core::Snapshot>& came) {
+            return came ? came.value().picture : QByteArray::fromStdString(came.error().code);
+        };
+        QList<base::Result<core::Snapshot>> card;
+        QList<base::Result<core::Snapshot>> live;
+        device.askSnapshot(1600, [&card](const base::Result<core::Snapshot>& came) { card.append(came); });
+        QTRY_COMPARE(kvm.pictureAsks.size(), asks + 1);
+        kvm.picture = onScreen;
+        kvm.pictureAfterMs = 0;
+        kvm.shown = 1;
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        const base::Result<core::Done> refused = doneBy(device, keys);
+        QVERIFY(!refused.ok());
+        QCOMPARE(refused.error().code, std::string("input_changed"));
+        device.askNewSnapshot(1600, [&live](const base::Result<core::Snapshot>& came) { live.append(came); });
+        QVERIFY(card.isEmpty() && live.isEmpty()); // (the first is still under way)
+        QTRY_VERIFY_WITH_TIMEOUT(card.size() == 1 && live.size() == 1, 10000);
+        QCOMPARE(bytesOf(card.constFirst()), onScreen);
+        QCOMPARE(bytesOf(live.constFirst()), onScreen);
+        QCOMPARE(kvm.pictureAsks.size(), asks + 2);
+    }
+
+    // The same where the input on screen was called otherwise since, and no other came: its switch says no more of what
+    // was done to it, so that what was seen of its screen is let go of as for another input. (Red before: a picture on
+    // its way, asked before the KVM's page renamed the input, was handed on; the outside review of 0.2.1, 2.15.)
+    void aPictureAskedBeforeTheInputOnScreenWasRenamedIsHandedToNobody()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.portNames = {u"Build"_s, u"NAS"_s};
+        KvmdDevice::Pace pace = quick();
+        pace.patienceMs = 8000;
+        pace.quietMs = 5000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        const QByteArray before = jpeg(1920, 1080, 400);
+        const QByteArray after = jpeg(1920, 1080, 800);
+        kvm.picture = before;
+        kvm.pictureAfterMs = 3000;
+        const qsizetype asks = kvm.pictureAsks.size();
+        QList<base::Result<core::Snapshot>> card;
+        device.askSnapshot(1600, [&card](const base::Result<core::Snapshot>& came) { card.append(came); });
+        QTRY_COMPARE(kvm.pictureAsks.size(), asks + 1);
+        // The same input on screen, called otherwise: its page's rename, or another computer put on it.
+        kvm.portNames = {u"Other"_s, u"NAS"_s};
+        kvm.picture = after;
+        kvm.pictureAfterMs = 0;
+        const core::Status renamed = lookedAt(device);
+        QCOMPARE(renamed.shownPort, 0);
+        QCOMPARE(renamed.ports.constFirst().name, u"Other"_s);
+        QVERIFY(card.isEmpty()); // (the first is still under way)
+        QTRY_VERIFY_WITH_TIMEOUT(card.size() == 1, 10000);
+        QVERIFY(card.constFirst().ok());
+        QCOMPARE(card.constFirst().value().picture, after);
+        QCOMPARE(kvm.pictureAsks.size(), asks + 2);
+        // An input that is called as it was is none of this: a picture on its way is handed on, and asked for once.
+        kvm.picture = before;
+        kvm.pictureAfterMs = 3000;
+        const qsizetype settled = kvm.pictureAsks.size();
+        QList<base::Result<core::Snapshot>> again;
+        device.askNewSnapshot(1600, [&again](const base::Result<core::Snapshot>& came) { again.append(came); });
+        QTRY_COMPARE(kvm.pictureAsks.size(), settled + 1);
+        kvm.picture = after;
+        kvm.pictureAfterMs = 0;
+        QCOMPARE(lookedAt(device).ports.constFirst().name, u"Other"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(again.size() == 1, 10000);
+        QVERIFY(again.constFirst().ok());
+        QCOMPARE(again.constFirst().value().picture, before);
+        QCOMPARE(kvm.pictureAsks.size(), settled + 1);
+    }
+
+    // A picture that is asked anew because the screen changed under its asking has no more patience than the asking it
+    // came from: a screen that goes on changing, or a KVM that answers just after each change, does not hold whoever
+    // asked beyond the patience it has been given. (Red before: each such asking began its patience over, and was
+    // handed a picture after more than twice the patience: the outside re-check of 0.2.1, n2.9.)
+    void aPictureAskedAnewBecauseTheScreenChangedKeepsThePatienceOfTheAskingBefore()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice::Pace pace = quick();
+        pace.patienceMs = 3000;
+        pace.quietMs = 8000;
+        pace.transferMs = 8000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        kvm.picture = jpeg(1920, 1080, 400);
+        kvm.pictureAfterMs = 2000; // (every picture it makes takes this long)
+        const qsizetype asks = kvm.pictureAsks.size();
+        QElapsedTimer watch;
+        watch.start();
+        std::optional<base::Result<core::Snapshot>> card;
+        device.askSnapshot(1600, [&](const base::Result<core::Snapshot>& came) { card = came; });
+        QTRY_COMPARE(kvm.pictureAsks.size(), asks + 1);
+        // Another computer comes on screen while it is made (as a read for keys finds).
+        kvm.shown = 1;
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        QVERIFY(!doneBy(device, keys).ok());
+        // It lands at two seconds, of the computer shown before: asked anew, and that one lands at four, after the
+        // three seconds of patience that the asking had.
+        QTRY_VERIFY_WITH_TIMEOUT(card.has_value(), 10000);
+        const qint64 waited = watch.elapsed();
+        const base::Result<core::Snapshot> handed = card.value_or(base::Error{"never", "It was never answered."});
+        QVERIFY(!handed.ok());
+        QCOMPARE(handed.error().message, std::string("The KVM is slow to answer"));
+        QVERIFY2(waited < pace.patienceMs + 700, qPrintable(u"it waited %1 ms"_s.arg(waited)));
+        QCOMPARE(kvm.pictureAsks.size(), asks + 2);
+        QTest::qWait(2200); // (the second still lands: nothing stands open when this ends)
     }
 
     void aPictureWhoseAskerLeftIsWithTheKvmUntilItsAnswerWouldHaveBeenWritten()
@@ -2316,6 +2550,783 @@ private slots:
         // And a cable that is out later is that.
         kvm.keyboard = false;
         QCOMPARE(lookedAt(device).keyboard, std::optional<bool>(false));
+    }
+
+    // Keys, a text or Ctrl+Alt+Del for one computer of several (Action::input) go only where its switch, asked right
+    // before them, after the sign-in, shows that one; otherwise nothing is sent and it is said in the web's words
+    // (kvm.py _input_still, input_refused), and what the switch said is how the KVM is from then on.
+    void keysForOneComputerOfSeveralGoOnlyWhereItsSwitchShowsItRightBefore()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true, true};
+        kvm.stand->keepsLines =
+            true; // (as a real kvmd's web server keeps them: they go on the line their read came on)
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // (Never looked at, nor signed in: signed in first, then its switch, then the keys, one right after the other.)
+        core::Action keys = core::Action::press(u"ControlLeft,AltLeft,Delete"_s);
+        keys.input = 0;
+        QVERIFY(doneBy(device, keys).ok());
+        QCOMPARE(kvm.did, QList<QByteArray>{"keys ControlLeft,AltLeft,Delete"_ba});
+        QStringList order;
+        for (const Asked& one : std::as_const(kvm.stand->asked)) {
+            order.append(QString::fromLatin1(one.path).section(u'?', 0, 0));
+        }
+        QCOMPARE(order.mid(order.size() - 3),
+                 (QStringList{u"/api/auth/login"_s, u"/api/switch"_s, u"/api/hid/events/send_shortcut"_s}));
+        // A text and Ctrl+Alt+Del the same.
+        core::Action text = core::Action::type(u"uptime"_s, false);
+        text.input = 0;
+        core::Action cad = core::Action::plain(u"ctrl_alt_del"_s);
+        cad.input = 0;
+        QVERIFY(doneBy(device, text).ok());
+        QVERIFY(doneBy(device, cad).ok());
+        QCOMPARE(kvm.did.size(), 3);
+        QCOMPARE(kvm.asked("/api/switch"), 3);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+
+        // Switched at the KVM's own buttons since: nothing goes, and the third is on screen from then on.
+        kvm.shown = 2;
+        for (const core::Action& one : {keys, text, cad}) {
+            const auto refused = doneBy(device, one);
+            QVERIFY(!refused.ok());
+            QCOMPARE(refused.error().code, std::string("input_changed"));
+            QCOMPARE(QString::fromStdString(refused.error().message),
+                     u"It shows another computer than the one you saw (input 1): input 3 is on screen now. Nothing "
+                     "was sent: look at it again."_s);
+            QVERIFY(!KvmdDevice::mayHaveBeenDone(refused.error()));
+        }
+        QCOMPARE(kvm.did.size(), 3);
+        QCOMPARE(device.status().shownPort, 2);
+        QVERIFY(device.isStale());
+
+        // Where it does not say which (out of step), says it has none, or does not answer: nothing goes either.
+        keys.input = 2;
+        const auto saidWhy = [&](const Answered& answered) {
+            kvm.instead.insert("/api/switch"_ba, answered);
+            const auto refused = doneBy(device, keys);
+            kvm.instead.remove("/api/switch"_ba);
+            return refused.ok() ? QString() : QString::fromStdString(refused.error().message);
+        };
+        const QString unsure = u"qKVM could not tell which computer it shows now (%1), and keys and text go to the one "
+                               "on screen. Nothing was sent: look at it again."_s;
+        QJsonArray three{QJsonObject{}, QJsonObject{}, QJsonObject{}};
+        QCOMPARE(saidWhy(good({{u"model"_s, QJsonObject{{u"ports"_s, three}}},
+                               {u"summary"_s, QJsonObject{{u"active_port"_s, 2}, {u"synced"_s, false}}}})),
+                 unsure.arg(u"it does not say which of its inputs is on screen"_s));
+        QCOMPARE(device.status().shownPort, -1);
+        QVERIFY(device.status().severalInputs);
+        QCOMPARE(saidWhy(refusal(503, u"UnavailableError"_s)),
+                 unsure.arg(u"it says it has no inputs to choose from"_s));
+        QCOMPARE(saidWhy(Answered{502, "502 Bad Gateway"_ba}),
+                 unsure.arg(u"its switch did not answer: /api/switch failed (HTTP 502)"_s));
+        Answered never;
+        never.hangUp = true;
+        QVERIFY(saidWhy(never).startsWith(u"qKVM could not tell which computer it shows now (its switch did not "
+                                          "answer: "_s));
+        QCOMPARE(kvm.did.size(), 3);
+        // And on screen again: it goes.
+        QVERIFY(doneBy(device, keys).ok());
+        QCOMPARE(kvm.did.size(), 4);
+        QCOMPARE(device.status().shownPort, 2);
+    }
+
+    // Keys for the input on screen, as a box names them (core::aimed), go only where its switch still calls that input
+    // as it did then: another computer put on it meanwhile, its port named anew, has nothing of them. Named as it is
+    // called now, they go. (Red before: its number alone was looked at: the outside review of 0.2.1, 2.5. Another
+    // computer put on it under the same name is not told, by this or by anything kvmd says.)
+    void keysGoOnlyWhereTheirInputIsStillCalledAsItWas()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.portNames = {u"NAS"_s, u"Build"_s};
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        const core::Status seen = lookedAt(device);
+        QCOMPARE(seen.shownPort, 0);
+        QCOMPARE(seen.ports.size(), 2);
+        QCOMPARE(seen.ports.at(0).name, u"NAS"_s);
+        core::Machine machine;
+        machine.own = true;
+        QVERIFY(core::aimed(core::Action::press(u"ShiftLeft"_s), machine, &seen).has_value());
+        const core::Action keys =
+            core::aimed(core::Action::press(u"ShiftLeft"_s), machine, &seen).value_or(core::Action{});
+        QCOMPARE(keys.input, std::optional<int>(0));
+        kvm.portNames = {u"Build"_s, u"NAS"_s};
+        const base::Result<core::Done> refused = doneBy(device, keys);
+        QVERIFY(!refused.ok());
+        QCOMPARE(refused.error().code, std::string("input_changed"));
+        QCOMPARE(QString::fromStdString(refused.error().message),
+                 u"It may show another computer than the one you saw: input 1 was called \"NAS\" then, and is called "
+                 "\"Build\" now. Nothing was sent: look at it again."_s);
+        QVERIFY(!KvmdDevice::mayHaveBeenDone(refused.error()));
+        QVERIFY(kvm.did.isEmpty());
+        // As it is called now (the status says it since the read).
+        const core::Status now = device.status();
+        QCOMPARE(now.ports.at(0).name, u"Build"_s);
+        QVERIFY(core::aimed(core::Action::press(u"ShiftLeft"_s), machine, &now).has_value());
+        const core::Action again =
+            core::aimed(core::Action::press(u"ShiftLeft"_s), machine, &now).value_or(core::Action{});
+        QVERIFY(doneBy(device, again).ok());
+        QCOMPARE(kvm.did, QList<QByteArray>{"keys ShiftLeft"_ba});
+        // (A port it calls nothing, and one it calls something now, the same.)
+        kvm.portNames = {};
+        const base::Result<core::Done> unnamed = doneBy(device, again);
+        QVERIFY(!unnamed.ok());
+        QCOMPARE(QString::fromStdString(unnamed.error().message),
+                 u"It may show another computer than the one you saw: input 1 was called \"Build\" then, and is "
+                 "called nothing now. Nothing was sent: look at it again."_s);
+        QCOMPARE(kvm.did.size(), 1);
+    }
+
+    // Keys for one computer of several that wait for their switch's answer are answered "stopped" where whoever had
+    // them typed says to stop meanwhile, and never go (OwnDevice::stopTyping), as keys that wait for a sign-in.
+    void keysWhoseSwitchIsBeingAskedAreStoppedAndNeverSent()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QCOMPARE(lookedAt(device).ports.size(), 2);
+        Answered slow = good({{u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{}, QJsonObject{}}}}},
+                              {u"summary"_s, QJsonObject{{u"active_port"_s, 0}}}});
+        slow.afterMs = 600;
+        kvm.first["/api/switch"_ba].append(slow);
+        core::Action text = core::Action::type(u"rm -rf build"_s, true);
+        text.input = 0;
+        std::optional<base::Result<core::Done>> answer;
+        device.act(text, [&](base::Result<core::Done> said) { answer = std::move(said); });
+        QTRY_COMPARE(kvm.asked("/api/switch"), 2);
+        device.stopTyping();
+        QTRY_VERIFY(answer.has_value());
+        const base::Result<core::Done> said = answer.value_or(core::Done{});
+        QCOMPARE(said.ok() ? std::string("(done)") : said.error().code, std::string("stopped"));
+        QTest::qWait(1000);
+        QVERIFY(kvm.did.isEmpty());
+    }
+
+    // A look whose read of its switch came before a read for keys does not put back what it read as it ends: what the
+    // newer read said stands, which computer is on screen among it, and it is still to be looked at again. (Red before:
+    // a look that a slow detail held put back the computer shown before, as fresh: the outside review of 0.2.1, 2.10.)
+    void anOlderLookDoesNotPutBackWhatANewerReadOfItsSwitchSaid()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        Answered slowInfo = good({{u"health"_s, QJsonObject{}}});
+        slowInfo.afterMs = 2500;
+        kvm.first["/api/info"_ba].append(slowInfo);
+        const int reads = kvm.asked("/api/switch");
+        QSignalSpy over(&device, &KvmdDevice::looked);
+        device.look();
+        // Its switch read (the first input on screen), the look held by the other detail.
+        QTRY_COMPARE(kvm.asked("/api/switch"), reads + 1);
+        QTest::qWait(300);
+        QVERIFY(over.isEmpty());
+        kvm.shown = 1;
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        const auto refused = doneBy(device, keys);
+        QVERIFY(!refused.ok());
+        QCOMPARE(QString::fromStdString(refused.error().message),
+                 u"It shows another computer than the one you saw (input 1): input 2 is on screen now. Nothing was "
+                 "sent: look at it again."_s);
+        QCOMPARE(device.status().shownPort, 1);
+        QVERIFY(over.isEmpty());
+        QVERIFY(over.wait(10000));
+        QCOMPARE(device.status().shownPort, 1);
+        QVERIFY(device.isStale());
+        QVERIFY(kvm.did.isEmpty());
+        // (The next look reads it afresh.)
+        QCOMPARE(lookedAt(device).shownPort, 1);
+    }
+
+    // What its switch says to a read for keys that were stopped meanwhile is taken all the same: where it lists several
+    // inputs, the KVM has shown them, and what names no input is refused after it, also where its switch says the same
+    // as none then (one that starts). (Red before: the read was let go of with the keys, and keys that named no input
+    // went at the next read that said none: the outside review of 0.2.1, 2.12.)
+    void whatASwitchSaysToAReadForStoppedKeysIsTakenAllTheSame()
+    {
+        MadeUpKvm kvm; // (its switch says it has none: kvmd's 503)
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QVERIFY(!device.status().severalInputs);
+        Answered slow = good({{u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{}, QJsonObject{}}}}},
+                              {u"summary"_s, QJsonObject{{u"active_port"_s, 0}}},
+                              {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{true, true}}}}});
+        slow.afterMs = 600;
+        kvm.first["/api/switch"_ba].append(slow);
+        const int reads = kvm.asked("/api/switch");
+        std::optional<base::Result<core::Done>> answer;
+        device.act(core::Action::press(u"ShiftLeft"_s),
+                   [&](base::Result<core::Done> said) { answer = std::move(said); });
+        QTRY_COMPARE(kvm.asked("/api/switch"), reads + 1);
+        device.stopTyping();
+        QTRY_VERIFY(answer.has_value());
+        const base::Result<core::Done> said = answer.value_or(core::Done{});
+        QCOMPARE(said.ok() ? std::string("(done)") : said.error().code, std::string("stopped"));
+        // (Its answer, which comes after the stop.)
+        QTest::qWait(1200);
+        const int readsBefore = kvm.asked("/api/switch");
+        const base::Result<core::Done> refused = doneBy(device, core::Action::press(u"ShiftLeft"_s));
+        QCOMPARE(refused.ok() ? std::string("(done)") : refused.error().message,
+                 std::string("It has several inputs, and keys and text go to the computer on screen: this was sent as "
+                             "for a KVM of one input. Nothing was sent: look at it again."));
+        QCOMPARE(kvm.asked("/api/switch"), readsBefore); // (nothing asked)
+        QVERIFY(kvm.did.isEmpty());
+    }
+
+    void whatAReadForStoppedKeysSaysThatIsNoWordOfKvmdEndsItsWordOfNoSwitch_data()
+    {
+        QTest::addColumn<bool>("breaksOff");
+        QTest::newRow("an answer that is no word of kvmd's (a 502)") << false;
+        QTest::newRow("an answer that breaks off") << true;
+    }
+
+    // ...and so is what it says that is no word of kvmd's, or no answer: it ends kvmd's word that the KVM has no
+    // switch, and what was watched of it (a KVM that has shown several and says none for ten minutes is let go of), as
+    // it does for a read of a look and for one of keys that were not stopped. (Red before: only an answer that was one
+    // of its words was taken, and a read for stopped keys that failed left what was watched of the word: the outside
+    // review of 0.2.1, 2.12.)
+    void whatAReadForStoppedKeysSaysThatIsNoWordOfKvmdEndsItsWordOfNoSwitch()
+    {
+        QFETCH(bool, breaksOff);
+        MadeUpKvm kvm; // (its switch says it has none)
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        const auto kept = std::make_shared<core::KvmdKept>();
+        kept->shownSeveralBy = device.keptKey();
+        kept->noSwitchWatched = 5000;
+        device.keepWith(kept);
+        Answered unsaid{502, "502 Bad Gateway"_ba};
+        unsaid.afterMs = 600;
+        if (breaksOff) {
+            unsaid = Answered{200, "{}"_ba};
+            unsaid.afterMs = 600;
+            unsaid.shortBy = 10;
+        }
+        kvm.first["/api/switch"_ba].append(unsaid);
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        std::optional<base::Result<core::Done>> answer;
+        device.act(keys, [&](base::Result<core::Done> said) { answer = std::move(said); });
+        QTRY_COMPARE_WITH_TIMEOUT(kvm.asked("/api/switch"), 1, 10000);
+        device.stopTyping();
+        QTRY_VERIFY(answer.has_value());
+        const base::Result<core::Done> said = answer.value_or(core::Done{});
+        QCOMPARE(said.ok() ? std::string("(done)") : said.error().code, std::string("stopped"));
+        // (Its answer, which comes after the stop.)
+        QTRY_COMPARE_WITH_TIMEOUT(kept->noSwitchWatched, qint64{0}, 5000);
+        QVERIFY(!kept->noSwitchStretch);
+        QVERIFY(kvm.did.isEmpty());
+    }
+
+    // A read of its switch for keys, answered after another read, asked after it, was shown (a look's, or another
+    // typing's) that says another computer is on screen: its answer is superseded, and the keys, which it says go to
+    // the computer they were for, go nowhere. (Red before: only a look's end was kept from putting back an older read;
+    // the keys went on what the older read said, to the computer that is on screen now: the outside re-check of
+    // 0.2.1, n2.2.)
+    void keysWhoseReadOfTheSwitchWasOvertakenByANewerOneSayingOtherwiseAreNotSent()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice::Pace pace = quick();
+        pace.inputReadWithinMs = 4000;
+        pace.quietMs = 8000;
+        pace.transferMs = 8000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        // Its answer to the read for keys comes late, and says what was true before: the first computer on screen.
+        Answered late = good({{u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{}, QJsonObject{}}}}},
+                              {u"summary"_s, QJsonObject{{u"active_port"_s, 0}}},
+                              {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{true, true}}}}});
+        late.afterMs = 2500;
+        kvm.first["/api/switch"_ba].append(late);
+        const int reads = kvm.asked("/api/switch");
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        std::optional<base::Result<core::Done>> answer;
+        device.act(keys, [&](base::Result<core::Done> said) { answer = std::move(said); });
+        QTRY_COMPARE(kvm.asked("/api/switch"), reads + 1);
+        // The other computer is put on screen, and a look finds it, its read asked after the keys' and answered first.
+        kvm.shown = 1;
+        device.look();
+        QTRY_COMPARE_WITH_TIMEOUT(device.status().shownPort, 1, 2000);
+        QVERIFY(!answer.has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 10000);
+        const base::Result<core::Done> said = answer.value_or(core::Done{});
+        QVERIFY(!said.ok());
+        QCOMPARE(QString::fromStdString(said.error().message),
+                 u"It shows another computer than the one you saw (input 1): input 2 is on screen now. Nothing was "
+                 "sent: look at it again."_s);
+        QVERIFY(!KvmdDevice::mayHaveBeenDone(said.error()));
+        QTest::qWait(300);
+        QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+        QCOMPARE(kvm.asked("/api/hid/events/send_shortcut"), 0);
+        QCOMPARE(device.status().shownPort, 1); // (what the newer read said stands)
+    }
+
+    // ...and where that newer read says the same computer is on screen and calls its input otherwise than it was called
+    // when the keys were named for it, the answer to the read for keys (which names it as it was) is as superseded: the
+    // keys go nowhere, and it is said that the input is called otherwise. (Red before: only the input's number was
+    // compared, and the keys went on the older answer's name to a computer that may be another: the seventh re-check
+    // of the outside review of 0.2.1, x2.1.)
+    void keysWhoseReadOfTheSwitchWasOvertakenByANewerOneNamingTheSameInputOtherwiseAreNotSent()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.portNames = {u"NAS"_s, u"Build"_s};
+        KvmdDevice::Pace pace = quick();
+        pace.inputReadWithinMs = 4000;
+        pace.quietMs = 8000;
+        pace.transferMs = 8000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        const core::Status seen = lookedAt(device);
+        QCOMPARE(seen.shownPort, 0);
+        core::Machine machine;
+        machine.own = true;
+        const core::Action keys =
+            core::aimed(core::Action::press(u"ShiftLeft"_s), machine, &seen).value_or(core::Action{});
+        QCOMPARE(keys.input, std::optional<int>(0));
+        // Its answer to the read for keys comes late, and says what was true before: the input is called "NAS".
+        Answered late = good({{u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{{u"name"_s, u"NAS"_s}},
+                                                                               QJsonObject{{u"name"_s, u"Build"_s}}}}}},
+                              {u"summary"_s, QJsonObject{{u"active_port"_s, 0}}},
+                              {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{true, true}}}}});
+        late.afterMs = 2500;
+        kvm.first["/api/switch"_ba].append(late);
+        const int reads = kvm.asked("/api/switch");
+        std::optional<base::Result<core::Done>> answer;
+        device.act(keys, [&](base::Result<core::Done> said) { answer = std::move(said); });
+        QTRY_COMPARE(kvm.asked("/api/switch"), reads + 1);
+        // Its input is renamed, and a look finds it, its read asked after the keys' and answered first.
+        kvm.portNames = {u"Other"_s, u"Build"_s};
+        device.look();
+        QTRY_COMPARE_WITH_TIMEOUT(device.status().ports.value(0).name, u"Other"_s, 2000);
+        QVERIFY(!answer.has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 10000);
+        const base::Result<core::Done> said = answer.value_or(core::Done{});
+        QVERIFY(!said.ok());
+        QCOMPARE(QString::fromStdString(said.error().message),
+                 u"It may show another computer than the one you saw: input 1 was called \"NAS\" then, and is called "
+                 "\"Other\" now. Nothing was sent: look at it again."_s);
+        QVERIFY(!KvmdDevice::mayHaveBeenDone(said.error()));
+        QTest::qWait(300);
+        QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+        QCOMPARE(kvm.asked("/api/hid/events/send_shortcut"), 0);
+    }
+
+    // A first look that a slow detail holds is no fresh word of its switch against a read for keys that was asked after
+    // its own and answered before it ended: what that read said stands as the look ends (which computer is on screen
+    // among it), and it is still to be looked at again. (Red before: no read was taken before a first look was over,
+    // and the look put its older read back as fresh: the outside review of 0.2.1, 2.10, which the case of a look after
+    // the first, anOlderLookDoesNotPutBackWhatANewerReadOfItsSwitchSaid, did not reach.)
+    void aFirstLookDoesNotPutBackWhatANewerReadOfItsSwitchSaid()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        Answered slowInfo = good({{u"health"_s, QJsonObject{}}});
+        slowInfo.afterMs = 2500;
+        kvm.first["/api/info"_ba].append(slowInfo);
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QSignalSpy over(&device, &KvmdDevice::looked);
+        device.look();
+        // Its switch read (the first input on screen), the look held by the other detail.
+        QTRY_COMPARE(kvm.asked("/api/switch"), 1);
+        QTest::qWait(300);
+        QVERIFY(over.isEmpty());
+        kvm.shown = 1;
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        const auto refused = doneBy(device, keys);
+        QVERIFY(!refused.ok());
+        QCOMPARE(QString::fromStdString(refused.error().message),
+                 u"It shows another computer than the one you saw (input 1): input 2 is on screen now. Nothing was "
+                 "sent: look at it again."_s);
+        QVERIFY(over.isEmpty());
+        QVERIFY(over.wait(10000));
+        QCOMPARE(device.status().shownPort, 1);
+        QVERIFY(device.isStale());
+        QVERIFY(kvm.did.isEmpty());
+        QCOMPARE(lookedAt(device).shownPort, 1);
+    }
+
+    // Keys handed to their line already, which the KVM refuses for their session (401) once whoever had them typed said
+    // to stop: not signed in anew for, nor sent again, then or later; answered "stopped" (nothing of them was done).
+    // What is asked after the stop goes. (Red before: a stop did not reach them once handed, and the refusal had them
+    // signed in anew and sent: the outside review of 0.2.1, 2.4.)
+    void keysRefusedForTheirSessionAfterAStopAreNotSentAgain()
+    {
+        MadeUpKvm kvm;
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        const QByteArray path = "/api/hid/events/send_shortcut"_ba;
+        Answered refused = refusal(401, u"UnauthorizedError"_s);
+        refused.afterMs = 800;
+        kvm.first[path].append(refused);
+        const int signIns = kvm.asked("/api/auth/login");
+        std::optional<base::Result<core::Done>> answer;
+        device.act(core::Action::press(u"ControlLeft,KeyC"_s),
+                   [&answer](base::Result<core::Done> said) { answer = std::move(said); });
+        QTRY_COMPARE_WITH_TIMEOUT(kvm.asked(path), 1, 10000);
+        QVERIFY(!answer.has_value());
+        device.stopTyping();
+        QVERIFY(!answer.has_value()); // (handed: a stop answers them only once the KVM did)
+        QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 10000);
+        const base::Result<core::Done> said = answer.value_or(core::Done{});
+        QCOMPARE(said.ok() ? std::string("(done)") : said.error().code, std::string("stopped"));
+        QVERIFY(!KvmdDevice::mayHaveBeenDone(said.error()));
+        QTest::qWait(1000);
+        QCOMPARE(kvm.asked(path), 1);
+        QCOMPARE(kvm.asked("/api/auth/login"), signIns);
+        QVERIFY(kvm.did.isEmpty());
+        QVERIFY(doneBy(device, core::Action::press(u"ControlLeft,KeyC"_s)).ok());
+        QCOMPARE(kvm.did, QList<QByteArray>{"keys ControlLeft,KeyC"_ba});
+    }
+
+    // What a KVM says as it refuses keys or a text is not handed on: it may hold what was to be typed (a password, said
+    // back by a check of the text), and whoever asked is told of the refusal in this program's own words. (Red before:
+    // its words were the refusal's, the text among them: the outside review of 0.2.1, 2.9.)
+    void whatAKvmSaysAsItRefusesKeysOrATextIsNotHandedOn()
+    {
+        MadeUpKvm kvm;
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        const QString typed = u"correct horse battery"_s;
+        for (const int status : {400, 500}) {
+            kvm.first["/api/hid/print"_ba].append(refusal(status, u"ValidatorError"_s, u"Invalid text: "_s + typed));
+            const base::Result<core::Done> refused = doneBy(device, core::Action::type(typed, false));
+            QVERIFY(!refused.ok());
+            QCOMPARE(QString::fromStdString(refused.error().message), u"The device refused (HTTP %1)"_s.arg(status));
+        }
+        kvm.first["/api/hid/events/send_shortcut"_ba].append(
+            refusal(400, u"ValidatorError"_s, u"Invalid keys: ControlLeft,KeyC"_s));
+        const base::Result<core::Done> refused = doneBy(device, core::Action::press(u"ControlLeft,KeyC"_s));
+        QVERIFY(!refused.ok());
+        QCOMPARE(QString::fromStdString(refused.error().message), u"The device refused (HTTP 400)"_s);
+        QVERIFY(kvm.did.isEmpty());
+        // (What it says of anything else is handed on as before: a restart it refuses, in its words.)
+        kvm.first["/api/upgrade/reboot"_ba].append(refusal(400, u"OperationError"_s, u"Busy with an update"_s));
+        const base::Result<core::Done> reboot = doneBy(device, core::Action::plain(u"reboot"_s));
+        QVERIFY(!reboot.ok());
+        QCOMPARE(QString::fromStdString(reboot.error().message), u"Busy with an update"_s);
+    }
+
+    // A KVM that has listed several inputs says so (Status::severalInputs) also while its switch does not say which is
+    // on screen, or does not answer, and its switch is asked at every look then; it is taken for one of a single input
+    // again only once kvmd's own word that it has no switch has held at every read for a while (the web's
+    // _shown_several, _read_ports, NO_SWITCH_LETS_GO).
+    void aKvmThatListedSeveralInputsSaysSoUntilItsSwitchIsGoneForAWhile()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice::Pace pace = quick();
+        pace.noSwitchLetsGoMs = 3000;
+        pace.noSwitchGapMs = 60'000;
+        pace.letGoWatchedMs = 2500;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        core::Status status = lookedAt(device);
+        QCOMPARE(status.ports.size(), 2);
+        QVERIFY(status.severalInputs);
+        // Its web server's 502 while kvmd restarts: no word of kvmd's, nothing listed, several still, asked again at
+        // once.
+        kvm.instead.insert("/api/switch"_ba, Answered{502, "502 Bad Gateway"_ba});
+        for (int look = 0; look < 3; ++look) {
+            status = lookedAt(device);
+            QVERIFY(status.ports.isEmpty());
+            QVERIFY(status.severalInputs);
+        }
+        QCOMPARE(kvm.asked("/api/switch"), 4);
+        // kvmd's word that it has none: still several until that has held for the while, asked at every look meanwhile.
+        kvm.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
+        QElapsedTimer since;
+        since.start();
+        QVERIFY(lookedAt(device).severalInputs);
+        while (since.elapsed() < pace.noSwitchLetsGoMs - 300) {
+            QVERIFY(lookedAt(device).severalInputs);
+            QTest::qWait(100);
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!lookedAt(device).severalInputs, 5000);
+        // A KVM of one input from then on: its switch asked at every look for a while all the same (the web's
+        // LET_GO_WATCHED: one plugged in again showed as a KVM of one input), and after that while not at every look.
+        int asked = kvm.asked("/api/switch");
+        QVERIFY(!lookedAt(device).severalInputs);
+        QVERIFY(!lookedAt(device).severalInputs);
+        QCOMPARE(kvm.asked("/api/switch"), asked + 2);
+        QTest::qWait(pace.letGoWatchedMs + 200);
+        asked = kvm.asked("/api/switch");
+        QVERIFY(!lookedAt(device).severalInputs);
+        QVERIFY(!lookedAt(device).severalInputs);
+        QCOMPARE(kvm.asked("/api/switch"), asked);
+        // A break in its word (one 502 between) begins the while anew.
+        MadeUpKvm other;
+        other.ports = {true, true};
+        KvmdDevice again(other.where(), u"secret"_s, pace);
+        QVERIFY(lookedAt(again).severalInputs);
+        other.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
+        QVERIFY(lookedAt(again).severalInputs);
+        QTest::qWait(pace.noSwitchLetsGoMs / 2 + 200);
+        other.instead.insert("/api/switch"_ba, Answered{502, "502 Bad Gateway"_ba});
+        QVERIFY(lookedAt(again).severalInputs);
+        other.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
+        QVERIFY(lookedAt(again).severalInputs);
+        QTest::qWait(pace.noSwitchLetsGoMs / 2 + 200);
+        QVERIFY(lookedAt(again).severalInputs);
+        // So does a read further apart than the gap from the one before.
+        MadeUpKvm apart;
+        apart.ports = {true, true};
+        KvmdDevice::Pace gapped = pace;
+        gapped.noSwitchGapMs = 400;
+        gapped.noSwitchStretchMs = 400;
+        gapped.noSwitchLetsGoMs = 2000;
+        KvmdDevice once(apart.where(), u"secret"_s, gapped);
+        QVERIFY(lookedAt(once).severalInputs);
+        apart.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
+        QVERIFY(lookedAt(once).severalInputs);
+        QTest::qWait(1500);
+        QVERIFY(lookedAt(once).severalInputs);
+        QTest::qWait(900);
+        QVERIFY(lookedAt(once).severalInputs);
+        // Its inputs listed with none said on screen (out of step), at its first look: several all the same.
+        MadeUpKvm unsure;
+        unsure.instead.insert("/api/switch"_ba,
+                              good({{u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{}, QJsonObject{}}}}},
+                                    {u"summary"_s, QJsonObject{{u"active_port"_s, 0}, {u"synced"_s, false}}}}));
+        KvmdDevice fresh(unsure.where(), u"secret"_s, pace);
+        status = lookedAt(fresh);
+        QVERIFY(status.ports.isEmpty());
+        QVERIFY(status.severalInputs);
+    }
+
+    // Keys, a text or Ctrl+Alt+Del that name no input (as for a KVM of one input: the web's ONE_INPUT, an action's
+    // `one_input`) go only on kvmd's own word that it has no switch (its 503 UnavailableError, a 404, the empty state
+    // of one without), asked right before them, after any sign-in, on a line of their own, and on that line right after
+    // its answer (kvm.py `_input_still`). (The outside review of 0.2.1: they went unread, to the computer on screen.)
+    void keysThatNameNoInputGoOnlyOnItsSwitchsWordRightBeforeThemThatItHasNone()
+    {
+        MadeUpKvm kvm; // (with no switch: kvmd answers 503 UnavailableError there)
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // (Never looked at, nor signed in: signed in first, then its switch, then the keys, on the switch's line.)
+        QVERIFY(doneBy(device, core::Action::press(u"ControlLeft,AltLeft,Delete"_s)).ok());
+        QCOMPARE(kvm.did, QList<QByteArray>{"keys ControlLeft,AltLeft,Delete"_ba});
+        QStringList order;
+        for (const Asked& one : std::as_const(kvm.stand->asked)) {
+            order.append(QString::fromLatin1(one.path).section(u'?', 0, 0));
+        }
+        QCOMPARE(order.mid(order.size() - 3),
+                 (QStringList{u"/api/auth/login"_s, u"/api/switch"_s, u"/api/hid/events/send_shortcut"_s}));
+        QCOMPARE(kvm.stand->asked.constLast().line, kvm.last("/api/switch")->line);
+        // A text and Ctrl+Alt+Del the same, each after a read of its own; on each of kvmd's words that it has none.
+        const QJsonObject empty{{u"model"_s, QJsonObject{{u"units"_s, QJsonArray{}}, {u"ports"_s, QJsonArray{}}}},
+                                {u"summary"_s, QJsonObject{{u"active_port"_s, -1}, {u"synced"_s, true}}},
+                                {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{}}}}};
+        const QList<Answered> none{refusal(503, u"UnavailableError"_s),
+                                   Answered{404, "404: Not Found"_ba, "text/plain"_ba},
+                                   refusal(404, u"NotFoundError"_s), good(empty)};
+        qsizetype sent = 1;
+        for (const Answered& said : none) {
+            kvm.instead.insert("/api/switch"_ba, said);
+            QVERIFY(doneBy(device, core::Action::type(u"uptime"_s, false)).ok());
+            QVERIFY(doneBy(device, core::Action::plain(u"ctrl_alt_del"_s)).ok());
+            sent += 2;
+            QCOMPARE(kvm.did.size(), sent);
+            QCOMPARE(kvm.asked("/api/switch"), sent);
+        }
+        QCOMPARE(kvm.did.constLast(), "keys ControlLeft,AltLeft,Delete"_ba);
+        QVERIFY(!device.status().severalInputs);
+    }
+
+    // ...and not where it has several: before its first look (after every start of the program, until its switch was
+    // read), nothing reaches the computer on screen, and it is said in the web's words (`one_input_refused`). It has
+    // several from then on, and what names no input is refused at once, nothing asked; named for the one on screen, it
+    // goes (the outside review of 0.2.1).
+    void keysThatNameNoInputAreNotSentToAKvmThatListsSeveralBeforeItsFirstLook()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        for (const core::Action& one :
+             {core::Action::press(u"ControlLeft,AltLeft,Delete"_s), core::Action::type(u"shutdown now"_s, true),
+              core::Action::plain(u"ctrl_alt_del"_s)}) {
+            const auto refused = doneBy(device, one);
+            QVERIFY(!refused.ok());
+            QCOMPARE(refused.error().code, std::string("input_changed"));
+            QCOMPARE(QString::fromStdString(refused.error().message), sentAsForOne());
+            QVERIFY(!KvmdDevice::mayHaveBeenDone(refused.error()));
+        }
+        QVERIFY(kvm.did.isEmpty());
+        QCOMPARE(kvm.asked("/api/hid/events/send_shortcut") + kvm.asked("/api/hid/print"), 0);
+        QCOMPARE(kvm.asked("/api/switch"), 1);
+        QVERIFY(device.status().severalInputs);
+        core::Action named = core::Action::press(u"ShiftLeft"_s);
+        named.input = 0;
+        QVERIFY(doneBy(device, named).ok());
+        QCOMPARE(kvm.did, QList<QByteArray>{"keys ShiftLeft"_ba});
+    }
+
+    // ...nor where it is found to have shown several while they wait for their sign-in (a driver of the same KVM saw
+    // them: KvmdKept), whatever the read then says (here kvmd's word that it has none, as a switch that restarts says
+    // it): as the web's `_input_still` refuses keys as for one input of a KVM that has shown several.
+    void keysThatNameNoInputAreNotSentToAKvmFoundToHaveSeveralWhileTheyWait()
+    {
+        MadeUpKvm kvm; // (its switch says it has none)
+        kvm.signInAfterMs = 800;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        const auto kept = std::make_shared<core::KvmdKept>();
+        kept->shownSeveralBy = device.keptKey();
+        bool signingIn = false;
+        kvm.whenSignedInTo = [&signingIn] { signingIn = true; };
+        std::optional<base::Result<core::Done>> said;
+        device.act(core::Action::type(u"shutdown now"_s, true),
+                   [&said](base::Result<core::Done> how) { said = std::move(how); });
+        QTRY_VERIFY_WITH_TIMEOUT(signingIn, 10'000);
+        kvm.whenSignedInTo = {};
+        device.keepWith(kept);
+        QTRY_VERIFY_WITH_TIMEOUT(said.has_value(), 10'000);
+        const base::Result<core::Done> answer = said.value_or(core::Done{});
+        QVERIFY(!answer.ok());
+        QCOMPARE(QString::fromStdString(answer.error().message), sentAsForOne());
+        QCOMPARE(kvm.asked("/api/switch"), 1);
+        QVERIFY(kvm.did.isEmpty());
+    }
+
+    // ...nor once a switch is there that was not: one put in since, or one that was starting up and said the same as
+    // none at its look, as stock kvmd does then. Its looks ask it rarely then, and what named no input went to the
+    // computer on screen for up to ten minutes (the outside review of 0.2.1). It is asked right before them.
+    void keysThatNameNoInputAreNotSentOnceASwitchIsThereThatWasNot()
+    {
+        const QJsonObject empty{{u"model"_s, QJsonObject{{u"units"_s, QJsonArray{}}, {u"ports"_s, QJsonArray{}}}},
+                                {u"summary"_s, QJsonObject{{u"active_port"_s, -1}, {u"synced"_s, true}}},
+                                {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{}}}}};
+        for (const Answered& before : {refusal(503, u"UnavailableError"_s), good(empty)}) {
+            MadeUpKvm kvm;
+            kvm.stand->keepsLines = true;
+            kvm.instead.insert("/api/switch"_ba, before);
+            KvmdDevice device(kvm.where(), u"secret"_s, quick());
+            QVERIFY(lookedAt(device).ports.isEmpty());
+            QVERIFY(doneBy(device, core::Action::press(u"ShiftLeft"_s)).ok());
+            QCOMPARE(kvm.did.size(), 1);
+            // A switch of two now: a look does not ask it for a while...
+            kvm.instead.remove("/api/switch"_ba);
+            kvm.ports = {true, true};
+            const int read = kvm.asked("/api/switch");
+            QTest::qWait(quick().freshMs + 50);
+            QVERIFY(lookedAt(device).ports.isEmpty());
+            QCOMPARE(kvm.asked("/api/switch"), read);
+            // ...and what names no input is not sent: its switch is asked right before.
+            for (const core::Action& one : {core::Action::press(u"ShiftLeft"_s), core::Action::type(u"ls"_s, true),
+                                            core::Action::plain(u"ctrl_alt_del"_s)}) {
+                const auto refused = doneBy(device, one);
+                QVERIFY(!refused.ok());
+                QCOMPARE(QString::fromStdString(refused.error().message), sentAsForOne());
+            }
+            QCOMPARE(kvm.did.size(), 1);
+            QCOMPARE(kvm.asked("/api/switch"), read + 1);
+            QVERIFY(device.status().severalInputs);
+            QCOMPARE(device.status().ports.size(), 2);
+        }
+    }
+
+    // ...nor while its switch gives no word of kvmd's (its web server's 502 while kvmd restarts, no answer, a page in
+    // front of it, kvmd's error object at a 200), nor where it answers as a switch that is there (one input listed, one
+    // starting that lists no ports yet, out of step): none of them is its word that it has none (the web's
+    // `_input_still`). Nothing goes, and it is said why; on its word that it has none, they go.
+    void keysThatNameNoInputAreNotSentWhereItsSwitchDoesNotSayItHasNone()
+    {
+        MadeUpKvm kvm;
+        kvm.stand->keepsLines = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QVERIFY(lookedAt(device).ports.isEmpty());
+        const auto saidWhy = [&](const Answered& answered) {
+            kvm.instead.insert("/api/switch"_ba, answered);
+            const auto refused = doneBy(device, core::Action::press(u"ShiftLeft"_s));
+            kvm.instead.remove("/api/switch"_ba);
+            return refused.ok() ? QString() : QString::fromStdString(refused.error().message);
+        };
+        const QString unsure = u"qKVM could not tell which computer it shows now (%1), and keys and text go to the one "
+                               "on screen. Nothing was sent: look at it again."_s;
+        QCOMPARE(saidWhy(Answered{502, "502 Bad Gateway"_ba}),
+                 unsure.arg(u"its switch did not answer: /api/switch failed (HTTP 502)"_s));
+        QCOMPARE(saidWhy(Answered{200, "<html>Sign in</html>"_ba, "text/html"_ba}),
+                 unsure.arg(u"its switch did not answer: /api/switch failed (HTTP 200)"_s));
+        QCOMPARE(saidWhy(refusal(200, u"UnavailableError"_s)),
+                 unsure.arg(u"its switch did not answer: /api/switch failed (HTTP 200)"_s));
+        Answered never;
+        never.hangUp = true;
+        QVERIFY(saidWhy(never).startsWith(u"qKVM could not tell which computer it shows now (its switch did not "
+                                          "answer: "_s));
+        const QString there = unsure.arg(u"its switch answered, and not as one that is not there"_s);
+        QCOMPARE(saidWhy(good({{u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{}}}}},
+                               {u"summary"_s, QJsonObject{{u"active_port"_s, 0}}},
+                               {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{true}}}}})),
+                 there);
+        QCOMPARE(saidWhy(good(
+                     {{u"model"_s, QJsonObject{{u"units"_s, QJsonArray{QJsonObject{}}}, {u"ports"_s, QJsonArray{}}}},
+                      {u"summary"_s, QJsonObject{{u"active_port"_s, -1}}}})),
+                 there);
+        QCOMPARE(saidWhy(good({{u"model"_s, QJsonObject{{u"units"_s, QJsonArray{}}, {u"ports"_s, QJsonArray{}}}},
+                               {u"summary"_s, QJsonObject{{u"active_port"_s, -1}, {u"synced"_s, false}}}})),
+                 there);
+        QVERIFY(kvm.did.isEmpty());
+        QVERIFY(!device.status().severalInputs);
+        QVERIFY(doneBy(device, core::Action::press(u"ShiftLeft"_s)).ok());
+        QCOMPARE(kvm.did, QList<QByteArray>{"keys ShiftLeft"_ba});
+    }
+
+    // ...nor after a KVM that showed several was let go of (its switch said for a while that it has none), once its
+    // switch is back: what named no input went unread then (the outside review of 0.2.1). And for a while after the
+    // let-go its switch is asked at every look, also by a driver made anew for it (KvmdKept), so that a switch plugged
+    // in again shows its inputs at the next look (the web's LET_GO_WATCHED); after that while, rarely.
+    void keysThatNameNoInputAreNotSentAfterALetGoOnceItsSwitchIsBack()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.stand->keepsLines = true;
+        KvmdDevice::Pace pace = quick();
+        pace.noSwitchLetsGoMs = 1000;
+        pace.letGoWatchedMs = 60'000;
+        const auto kept = std::make_shared<core::KvmdKept>();
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        device.keepWith(kept);
+        QVERIFY(lookedAt(device).severalInputs);
+        // Its switch taken off: kvmd's word that it has none, at every look, until it is let go of.
+        kvm.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(!lookedAt(device).severalInputs, 10'000);
+        QVERIFY(doneBy(device, core::Action::press(u"ShiftLeft"_s)).ok());
+        QCOMPARE(kvm.did.size(), 1);
+        // Plugged in again: what names no input is not sent.
+        kvm.instead.remove("/api/switch"_ba);
+        const auto refused = doneBy(device, core::Action::type(u"shutdown now"_s, true));
+        QVERIFY(!refused.ok());
+        QCOMPARE(QString::fromStdString(refused.error().message), sentAsForOne());
+        QCOMPARE(kvm.did.size(), 1);
+        QVERIFY(device.status().severalInputs);
+        // Let go of again, and plugged in again: the next look lists its inputs.
+        kvm.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(!lookedAt(device).severalInputs, 10'000);
+        int read = kvm.asked("/api/switch");
+        QTest::qWait(pace.freshMs + 50);
+        QVERIFY(!lookedAt(device).severalInputs);
+        QCOMPARE(kvm.asked("/api/switch"), read + 1);
+        kvm.instead.remove("/api/switch"_ba);
+        QTest::qWait(pace.freshMs + 50);
+        QCOMPARE(lookedAt(device).ports.size(), 2);
+        // So does a driver made anew for it within that while, after its own look that found none.
+        kvm.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(!lookedAt(device).severalInputs, 10'000);
+        KvmdDevice anew(kvm.where(), u"secret"_s, pace);
+        anew.keepWith(kept);
+        QVERIFY(lookedAt(anew).ports.isEmpty());
+        read = kvm.asked("/api/switch");
+        kvm.instead.remove("/api/switch"_ba);
+        QTest::qWait(pace.freshMs + 50);
+        QCOMPARE(lookedAt(anew).ports.size(), 2);
+        QCOMPARE(kvm.asked("/api/switch"), read + 1);
     }
 
     void theComputersAKvmCanWake()

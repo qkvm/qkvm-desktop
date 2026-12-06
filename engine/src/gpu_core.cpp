@@ -1,6 +1,7 @@
 #include "gpu_core.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <thread>
 
@@ -406,6 +407,18 @@ Gpu::Memory GpuCore::memory() const
 void GpuCore::loseDevice()
 {
     noteLost();
+}
+
+void GpuCore::holdApplying(int ms)
+{
+    // (Looked at every millisecond: a test that lets go waits that long at the most. Nothing of the program asks for
+    // this: slowApplying is for tests.)
+    m_applyingHeld.fetch_add(1, std::memory_order_acq_rel);
+    const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    while (applyingMs() > 0 && std::chrono::steady_clock::now() < until) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    m_applyingHeld.fetch_sub(1, std::memory_order_acq_rel);
 }
 
 std::uint64_t GpuCore::timesRecovered() const

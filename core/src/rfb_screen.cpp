@@ -85,6 +85,7 @@ std::pair<QString, QString> saidOfTheLine(DeviceLine::End why, bool ready, const
         case DeviceLine::End::Fell:
             return {u"dropped"_s, ready ? the + u": the connection to the server ended"_s
                                         : the + u": the connection ended before the handshake was over"_s};
+        case DeviceLine::End::Unasked: // (on no line that asks nothing so: DeviceLine::askBytes)
         case DeviceLine::End::Misbehaved:
             return {u"bad_response"_s, the + u" sent what qKVM does not take: more than a server has reason to send"_s};
         case DeviceLine::End::TakesNothing:
@@ -124,6 +125,7 @@ std::pair<QString, QString> saidOfTheLine(DeviceLine::End why, bool ready, const
     case DeviceLine::End::Fell:
         return {u"dropped"_s, ready ? u"The server's console: the connection to the server ended"_s
                                     : u"The controller closed its console"_s};
+    case DeviceLine::End::Unasked: // (on no line that asks nothing so: DeviceLine::askBytes)
     case DeviceLine::End::Misbehaved:
         return {u"bad_response"_s, u"The controller's console sent what this program does not accept"_s};
     case DeviceLine::End::TakesNothing:

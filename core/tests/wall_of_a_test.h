@@ -117,11 +117,11 @@ public:
             refuse(std::move(done));
         }
     }
-    void askSnapshot(const QString& machine, int width, double mayBeOldSeconds,
+    void askSnapshot(const QString& machine, int width, double mayBeOldSeconds, const QString& target,
                      std::function<void(base::Result<core::Snapshot>)> done) override
     {
         if (mayBeAsked("for a picture")) {
-            LocalWall::askSnapshot(machine, width, mayBeOldSeconds, std::move(done));
+            LocalWall::askSnapshot(machine, width, mayBeOldSeconds, target, std::move(done));
         } else {
             refuse(std::move(done));
         }
@@ -135,20 +135,20 @@ public:
             refuse(std::move(done));
         }
     }
-    void askWakeTargets(const QString& machine,
+    void askWakeTargets(const QString& machine, const QString& target,
                         std::function<void(base::Result<QList<core::WakeTarget>>)> done) override
     {
         if (mayBeAsked("which computers a KVM can wake")) {
-            LocalWall::askWakeTargets(machine, std::move(done));
+            LocalWall::askWakeTargets(machine, target, std::move(done));
         } else {
             refuse(std::move(done));
         }
     }
-    void openLive(const QString& machine, core::Live::Need need,
+    void openLive(const QString& machine, const QString& target, core::Live::Need need,
                   std::function<void(base::Result<std::unique_ptr<core::Live>>)> done) override
     {
         if (mayBeAsked("for a KVM live")) {
-            LocalWall::openLive(machine, need, std::move(done));
+            LocalWall::openLive(machine, target, need, std::move(done));
         } else {
             refuse(std::move(done));
         }

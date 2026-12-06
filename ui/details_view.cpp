@@ -217,9 +217,9 @@ bool DetailsView::accepts(quint64 epoch) const
 
 bool DetailsView::denied(const base::Error& error)
 {
-    if (error.code != "not_allowed" && error.code != "not_found" && error.code != "not_signed_in" &&
-        error.code != "unauthorized" && error.code != "auth_required" && error.code != "totp_required" &&
-        error.code != "suspended" && error.code != "forbidden") {
+    // (A server's words for it, as its API lists them: test_core_server_api holds each to the released list.)
+    if (error.code != "not_allowed" && error.code != "not_found" && error.code != "unauthorized" &&
+        error.code != "totp_required" && error.code != "suspended" && error.code != "forbidden") {
         return false;
     }
     ++m_epoch;

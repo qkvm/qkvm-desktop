@@ -215,9 +215,46 @@ private slots:
         QCOMPARE(moves(5000), 5000);
         // The console takes 100 KiB more, the letting go and what came before it (some 250 moves of 100 bytes or so,
         // and what Windows held), and then nothing: what came after waits at every look.
+        // (The second re-check of the outside review of 0.2.1, r1.8: judged from when what waits has waited longer
+        // than letGoWithinMs, and not from a fixed time, a slow and busy machine had Windows take all that came after
+        // now and then, once the console had read (the gate of 2026-12-03); the case then said more moves, after a
+        // look had found nothing waiting, and that passed a tracker that only counts the letting go as gone once
+        // nothing waits at all: such a look found nothing to wait for and the letting go was gone for it, and what was
+        // said after waited for the judging of nothing. So moves are said from before the console reads, a few every
+        // few milliseconds, and until the judging is over.
+        // The third re-check, r1.8 again: moves said after the console read can build the very backlog that the end of
+        // the case looks at, behind a queue that came to nothing between two looks, and a tracker that needs it empty
+        // passed all the same. So what the case ends on is that the oldest of what waits is a move said before the
+        // console read, by a margin: it has waited longer than the console's reading ago, and so the queue was never
+        // empty from before the reading on, whatever moves were said after it.)
+        // (The moves behind the letting go are older than the reading by at least this much.)
+        constexpr int olderByMs = 400;
+        QElapsedTimer backlogged;
+        backlogged.start();
+        while (backlogged.elapsed() < olderByMs) {
+            QTest::qWait(10);
+        }
+        QElapsedTimer judging;
+        judging.start();
         wall.console.readSome(100 * 1024);
-        QTest::qWait(limits.letGoWithinMs + 1500);
-        QVERIFY(wall.screen->inputWaitedMs() > limits.letGoWithinMs);
+        // (What waits is looked at before the time since the reading, so that an item said after the reading, which
+        // has waited less than that, can never have waited by more than the margin over it: only a move said before
+        // the reading passes.)
+        const auto theOldBacklogHasWaitedLongEnough = [&wall, &judging, &limits] {
+            const qint64 waited = wall.screen->inputWaitedMs();
+            const qint64 sinceReading = judging.elapsed();
+            return waited > limits.letGoWithinMs + 1000 && waited >= sinceReading + olderByMs - 100;
+        };
+        while (!theOldBacklogHasWaitedLongEnough() && judging.elapsed() < 60000 && ended.isEmpty()) {
+            // (Said while the line takes them, refused once what waits has waited too long to be said to: either way
+            // something waits.)
+            static_cast<void>(moves(20));
+            QTest::qWait(5);
+        }
+        QVERIFY2(judging.elapsed() < 60000, "what came after the letting go never waited longer than it may");
+
+        QTest::qWait(1500);
+        QVERIFY(wall.screen->inputWaitedMs() > limits.letGoWithinMs + 1000);
         QCOMPARE(ended.size(), 0);
         QVERIFY(wall.screen->holdsTheConsole());
         wall.console.readAgain();

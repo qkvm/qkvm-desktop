@@ -269,7 +269,7 @@ struct Own {
 struct LiveOf {
     LiveOf(core::WallSource& source, const QString& machine, Live::Need need = {1920, 30})
     {
-        source.openLive(machine, need, [this](base::Result<std::unique_ptr<Live>> made) {
+        source.openLive(machine, {}, need, [this](base::Result<std::unique_ptr<Live>> made) {
             answered = true;
             if (made) {
                 live = std::move(made).value();
@@ -295,8 +295,8 @@ class TestKvmdLive : public QObject {
 private slots:
     void theMouseGoesTheWayTheKvmIsSetAndIsNeverSwitched()
     {
-        // The KVM's mouse output is a setting of the device that its other users share (rule 26 of the web's
-        // FOR-THE-DESKTOP-APP): followed as /api/hid says it, and never switched for a window that opens. kvmd drops a
+        // The KVM's mouse output is a setting of the device that its other users share (the web app's guide for
+        // clients): followed as /api/hid says it, and never switched for a window that opens. kvmd drops a
         // place while its mouse is relative, and steps while it is absolute.
         MadeUpKvm kvm;
         kvm.instead.insert(place(), streaming(part(jpeg(1920, 1080))));
@@ -1565,7 +1565,7 @@ private slots:
 
     void theWordForAGivingBackComesOnceWhatWasLetGoOfHasLanded()
     {
-        // Rule 27 of the web's FOR-THE-DESKTOP-APP: whatever is sent to the machine after keyboard and
+        // As the web app's guide for clients has it: whatever is sent to the machine after keyboard and
         // mouse were given back (a typed text, a key combination, a saved action) waits for the
         // letting go to have landed, or a key combination lands beside a Ctrl that is still on its
         // way up. What is sent next waits for the word for the giving back

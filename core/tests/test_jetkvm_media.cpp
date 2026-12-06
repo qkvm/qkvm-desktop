@@ -1163,14 +1163,14 @@ private slots:
         // Its card asks, and connects; a look over its connection finds its media.
         QTRY_VERIFY_WITH_TIMEOUT(
             [&] {
-                wall.askSnapshot(id, 320, 0, [](const base::Result<core::Snapshot>&) {});
+                wall.askSnapshot(id, 320, 0, {}, [](const base::Result<core::Snapshot>&) {});
                 return status().offersMedia;
             }(),
             30'000);
         QVERIFY(status().capabilities.value_or(QStringList()).contains(u"media"_s));
         core::MediaPlace& place = wall;
         const base::Result<MediaList> list =
-            answerTo<MediaList>([&](auto done) { place.askMedia(id, std::move(done)); });
+            answerTo<MediaList>([&](auto done) { place.askMedia(id, {}, std::move(done)); });
         QVERIFY2(list, qPrintable(saidOf(list)));
         QCOMPARE(idsOf(list.value()), QStringList{debian});
         // Bound to the JetKVM it listed, by its number too.
@@ -1186,7 +1186,7 @@ private slots:
         // A restart from it waits while a window has its keyboard and mouse; an unmount, which drops them a moment, is
         // the asker's own to say yes to (there is nobody else here: the box says it).
         std::unique_ptr<core::Live> live;
-        wall.openLive(id, core::Live::Need{}, [&live](base::Result<std::unique_ptr<core::Live>> opened) {
+        wall.openLive(id, {}, core::Live::Need{}, [&live](base::Result<std::unique_ptr<core::Live>> opened) {
             if (opened) {
                 live = std::move(opened.value());
             }
@@ -1233,8 +1233,9 @@ private slots:
         const QString id = wall.add(own, u"secret"_s).value();
         QTRY_VERIFY_WITH_TIMEOUT(
             [&] {
-                wall.askSnapshot(id, 320, 0, [](const base::Result<core::Snapshot>&) {});
-                return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 320, 0, std::move(done)); }).ok();
+                wall.askSnapshot(id, 320, 0, {}, [](const base::Result<core::Snapshot>&) {});
+                return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 320, 0, {}, std::move(done)); })
+                    .ok();
             }(),
             30'000);
         // (A look over its connection, which alone asks its drive: one says its keyboard, a plain look does not.)
@@ -1249,7 +1250,7 @@ private slots:
         QVERIFY(!status.capabilities.value_or(QStringList()).contains(u"media"_s));
         core::MediaPlace& place = wall;
         const base::Result<MediaList> list =
-            answerTo<MediaList>([&](auto done) { place.askMedia(id, std::move(done)); });
+            answerTo<MediaList>([&](auto done) { place.askMedia(id, {}, std::move(done)); });
         QCOMPARE(codeOf(list), std::string("no_virtual_media"));
         QCOMPARE(saidOf(list), u"Old JetKVM has no virtual media"_s);
     }

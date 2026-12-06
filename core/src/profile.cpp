@@ -73,6 +73,11 @@ QString runningFile(const QString& settings)
     return settings + u".running"_s;
 }
 
+QString severalInputsFile(const QString& settings)
+{
+    return settings + u".several-inputs"_s;
+}
+
 bool namesAVersion(const QString& version)
 {
     static const QRegularExpression shape(u"\\A[0-9A-Za-z.+-]{1,32}\\z"_s);

@@ -25,6 +25,10 @@ private slots:
             if (asked.path == "/healthz") {
                 return Answered{200, R"({"status": "ok", "version": "0.3.0", "api": ["v1"]})"};
             }
+            // (Its power, read right before the start: the seventh re-check of the outside review of 0.2.1, x3.5.)
+            if (asked.path == "/api/v1/status") {
+                return Answered{200, R"({"rack": {"state": "online", "atx": {"enabled": true, "power": true}}})"};
+            }
             // A controller that is slow to come to its restart: nothing is said for longer than an action is given.
             Answered late{200, R"({"ok": true, "note": null})"};
             late.afterMs = 160'000;
@@ -35,6 +39,7 @@ private slots:
         client.setSession("s1");
         core::Action setup = core::Action::plain(u"bios_setup"_s);
         setup.watching = true;
+        setup.askedOn = true;
         QList<base::Result<core::Done>> answers;
         QElapsedTimer took;
         took.start();

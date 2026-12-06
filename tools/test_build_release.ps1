@@ -334,7 +334,7 @@ Check-Order $releaseBuild 'the build part' ([ordered]@{
     'Qt for x64' = "Invoke-Clean '1-qt' @('-File', `"`$src\tools\fetch_qt.ps1`", '-Into', `$qt, '-Downloads', `"`$downloads\qt`")"
     'and for ARM64' = "'-Arch', 'arm64')"
     'the import libraries are made from the part''s export lists' = "@('-File', `"`$src\tools\build_ffmpeg.ps1`", '-Arch', `$kind, '-ImportLibrariesOnly')"
-    'the ARM64 build runs x64''s tool' = "'-DQKVM_HOST_TOOLS=`$src\build\publish\bin'"
+    'the ARM64 build runs x64''s tool' = "ConvertTo-PowerShellLiteral `"-DQKVM_HOST_TOOLS=`$src\build\publish\bin`""
     'x64 is packaged from its publish build' = "Invoke-Clean '5-package-x64' @('-File', `"`$src\tools\package.ps1`", '-Preset', 'publish', '-SkipBuild')"
     'and ARM64 from its own' = "Invoke-Clean '5-package-arm64' @('-File', `"`$src\tools\package.ps1`", '-Arch', 'arm64', '-Preset', 'publish', '-SkipBuild')"
     'the packages are moved into the run' = 'Move-Item -LiteralPath $made.folder -Destination $package'
@@ -380,6 +380,23 @@ if ($given.Count -eq 1) {
     $built = $childScript.IndexOf("if (`$LASTEXITCODE -ne 0) { throw 'The arm64-publish build failed.' }", [StringComparison]::Ordinal)
     $asked = $childScript.IndexOf(". 'D:\rel\src\tools\build_common.ps1'`nGet-BuildToolVersions | ConvertTo-Json | Set-Content -LiteralPath 'D:\rel\runs\1\tools-arm64.json' -Encoding utf8", [StringComparison]::Ordinal)
     Check ($built -ge 0 -and $asked -gt $built) 'once built, the child asks the tools what they are with Get-BuildToolVersions, and writes their words'
+    # (The outside review of 0.2.1, 5.8: every path the child is told is a literal of its own, so that a folder named with an
+    # apostrophe, a dollar sign or a backtick is that folder: its script reads as PowerShell and the folders it names are
+    # the ones given, whole. Before, the paths stood between bare single quotes, and one apostrophe made another script of it.)
+    foreach ($odd in "D:\the owner's builds", 'D:\$v2 and `tick', "D:\a'; Remove-Item -Recurse C:\x; '") {
+        $oddScript = & {
+            $src = "$odd\src"; $kind = 'arm64'; $buildPreset = 'arm64-publish'; $keyArgument = ConvertTo-PowerShellLiteral "-DQKVM_UPDATE_PUBLIC_KEY=$('a' * 128)"
+            $hostTools = ConvertTo-PowerShellLiteral "-DQKVM_HOST_TOOLS=$src\build\publish\bin"; $versions = "$odd\runs\1\tools-arm64.json"
+            & ([scriptblock]::Create($given[0].Right.Extent.Text))
+        }
+        $oddErrors = $null
+        $oddAst = [Management.Automation.Language.Parser]::ParseInput($oddScript, [ref] $null, [ref] $oddErrors)
+        $named = @($oddAst.FindAll({ param($node) $node -is [Management.Automation.Language.StringConstantExpressionAst] }, $true) | ForEach-Object { $_.Value })
+        Check (@($oddErrors).Count -eq 0 -and $named -ccontains "$odd\src" -and $named -ccontains "$odd\src\tools\common.ps1" -and $named -ccontains "$odd\src\tools\build_common.ps1" -and $named -ccontains "$odd\runs\1\tools-arm64.json" -and $named -ccontains "-DQKVM_HOST_TOOLS=$odd\src\build\publish\bin") "in a folder named $odd the build script build_release.ps1 gives the child reads as PowerShell and names the folders given ($(@($oddErrors) -join '; '))"
+        $commands = @($oddAst.FindAll({ param($node) $node -is [Management.Automation.Language.CommandAst] }, $true) | ForEach-Object { $_.GetCommandName() } | Where-Object { $_ })
+        Check (-not ($commands -contains 'Remove-Item')) "in a folder named $odd the child runs no command of the folder's name"
+    }
+    Check ($releaseBuild.Contains('ConvertTo-PowerShellLiteral "-DQKVM_HOST_TOOLS=$src\build\publish\bin"') -and $releaseBuild.Contains('ConvertTo-PowerShellLiteral "-DQKVM_UPDATE_PUBLIC_KEY=$publicKey"')) 'build_release.ps1 says the options it hands cmake as literals too'
 }
 Check ($releaseBuild -match '\$release = @\(& wsl\.exe -d Ubuntu -e cat /etc/os-release 2>\$null\)\n\s+if \(\$LASTEXITCODE -ne 0\) \{ throw "WSL''s Ubuntu, which built FFmpeg, did not say what it is') 'the FFmpeg part reads how WSL ended when it asks what Ubuntu built it'
 # What built a release, as each tool says it (Get-BuildToolVersions), of stand-ins for Visual Studio's tools: a tool that

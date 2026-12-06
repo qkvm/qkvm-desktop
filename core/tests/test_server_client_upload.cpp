@@ -251,6 +251,28 @@ private slots:
         QCOMPARE(server.asked().size(), 1);
     }
 
+    // A refusal in the server's own shape whose number and first words came and whose rest never did (the line kept,
+    // and silent) is no refusal of the server's: Qt keeps the number it had, and gives the words that came. Told as an
+    // answer that broke off, where whether anything was done is left open, and contact is lost: the next call asks what
+    // answers there first. (Red before: its words, however much of them came, were read as the refusal; the outside
+    // re-check of 0.2.1, 3.6.)
+    void aRefusalWhoseWordsNeverCameWholeIsNoRefusalOfTheServer()
+    {
+        UploadByHand::Way way =
+            refusing(409, R"({"code": "moved", "message": "It was changed. Nothing was uploaded."})", false);
+        way.refusalStalls = true;
+        UploadByHand server(way);
+        core::ServerClient client;
+        client.setUploadQuietMs(1000);
+        sessionFor(client, server);
+        QString path;
+        fileOf(u"stalled.iso"_s, 200'000, path);
+        const base::Result<core::MediaUploaded> done = upload(client, opened(path), u"stalled.iso"_s, 60000);
+        QVERIFY(!done.ok());
+        QCOMPARE(done.error().code, std::string(core::ServerClient::unreachable));
+        QCOMPARE(done.error().message, std::string("qKVM's answer broke off before all of it had come."));
+    }
+
     void itIsNeverHeldWholeInThisProgram()
     {
         // A quarter of a gigabyte through a server that takes it as fast as it comes: this program holds no more
@@ -424,6 +446,105 @@ private slots:
         client.askUpload(u"kvm"_s, now.taker());
         QVERIFY(QTest::qWaitFor([&] { return now.came; }, 5000));
         QVERIFY2(now.what.ok(), now.what.ok() ? "" : now.what.error().message.c_str());
+    }
+
+    // An upload that waits for contact (lost by another call: what answers there is asked first) and is stopped
+    // meanwhile ends as stopped once contact is there again, whoever is told first: its answer is said once, its
+    // reply and its file let go of, and nothing of it goes. (Red before: its stop, queued to its reply as that was
+    // made, was delivered with the call that starts it, before anybody listened: no answer ever, and the reply and
+    // the file kept: the outside re-check of 0.2.1, n3.6.) So where what answers then is no QKVM, and it ends unsent:
+    // what the person did is said (before, that it was not sent: the third re-check of the outside review of 0.2.1,
+    // t3.4).
+    void anUploadStoppedWhileItWaitsForContactEndsAsStopped_data()
+    {
+        QTest::addColumn<bool>("aQkvmAnswers");
+        QTest::newRow("contact comes back") << true;
+        QTest::newRow("what answers then is no qKVM") << false;
+    }
+
+    void anUploadStoppedWhileItWaitsForContactEndsAsStopped()
+    {
+        QFETCH(const bool, aQkvmAnswers);
+        UploadByHand::Way way = paced();
+        way.answersHealth = aQkvmAnswers;
+        UploadByHand server(way);
+        core::ServerClient client;
+        sessionFor(client, server);
+        Heard<QHash<QString, core::Status>> status;
+        client.askStatus(status.taker());
+        QVERIFY(QTest::qWaitFor([&] { return status.came; }, 10000));
+        QVERIFY(!status.what.ok());
+        QString path;
+        fileOf(u"waits.iso"_s, 1'000'000, path);
+        std::unique_ptr<core::ReadAhead> image = core::ReadAhead::of(opened(path));
+        QVERIFY(image != nullptr);
+        std::atomic<bool> fileEnded{false};
+        QObject::connect(
+            image.get(), &QObject::destroyed, image.get(), [&fileEnded] { fileEnded = true; }, Qt::DirectConnection);
+        int answers = 0;
+        Heard<core::MediaUploaded> answer;
+        const std::function<void()> stop =
+            client.uploadMedia(u"kvm"_s, u"waits.iso"_s, u"Build server"_s, QString(), std::move(image),
+                               [&](const base::Result<core::MediaUploaded>& said) {
+                                   ++answers;
+                                   answer.taker()(said);
+                               });
+        stop();
+        QVERIFY2(QTest::qWaitFor([&] { return answer.came; }, 5000), "The stopped upload was never answered.");
+        QVERIFY(!answer.what.ok());
+        QCOMPARE(answer.what.error().code, std::string(core::ServerClient::uploadStopped));
+        QVERIFY2(QTest::qWaitFor([&] { return fileEnded && client.findChild<QNetworkReply*>() == nullptr; }, 5000),
+                 "The stopped upload's reply or file was kept.");
+        QTest::qWait(300);
+        QCOMPARE(answers, 1);
+        QCOMPARE(server.uploads(), 0);
+        const auto asksWhatAnswers = [](const QByteArray& first) { return first.startsWith("GET /healthz"); };
+        QVERIFY(std::ranges::any_of(server.asked(), asksWhatAnswers));
+    }
+
+    // The second re-check of the outside review of 0.2.1, r3.4: ...and is not begun at all once contact is there
+    // again. Its question was made before its stop was looked at, its start and its stop queued to it in turn: whatever
+    // held this program's loop between the two let Qt send it, a small image whole. No question of it is made now: none
+    // is there as the call behind it is told (refused as contact comes back, in the same turn: it names its machine,
+    // and what answers is before 0.4.0), and nothing of the upload reaches the server, not its first line either.
+    void anUploadStoppedWhileItWaitsForContactIsNotBegunOnceContactIsBack()
+    {
+        UploadByHand::Way way;
+        way.answersHealth = true;
+        UploadByHand server(way);
+        core::ServerClient client;
+        sessionFor(client, server);
+        Heard<QHash<QString, core::Status>> status;
+        client.askStatus(status.taker());
+        QVERIFY(QTest::qWaitFor([&] { return status.came; }, 10000));
+        QVERIFY(!status.what.ok());
+        QString path;
+        fileOf(u"small.iso"_s, 1000, path);
+        Heard<core::MediaUploaded> answer;
+        const std::function<void()> stop =
+            client.uploadMedia(u"kvm"_s, u"small.iso"_s, u"Build server"_s, QString(), opened(path), answer.taker());
+        stop();
+        core::Action aimed = core::Action::plain(u"atx_power_short"_s);
+        aimed.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        Heard<core::Done> behind;
+        QStringList madeBy; // the questions there are as the call behind it is told
+        client.act(u"kvm"_s, aimed, [&behind, &madeBy, &client](const base::Result<core::Done>& said) {
+            for (const QNetworkReply* reply : client.findChildren<QNetworkReply*>()) {
+                madeBy.append(reply->url().path());
+            }
+            behind.taker()(said);
+        });
+        QVERIFY(QTest::qWaitFor([&] { return answer.came && behind.came; }, 10000));
+        QVERIFY2(std::ranges::none_of(madeBy, [](const QString& path) { return path.contains(u"media/upload"_s); }),
+                 qPrintable(madeBy.join(u", "_s)));
+        QVERIFY(!behind.what.ok());
+        QCOMPARE(behind.what.error().code, std::string(core::notWhereItWas));
+        QVERIFY(!answer.what.ok());
+        QCOMPARE(answer.what.error().code, std::string(core::ServerClient::uploadStopped));
+        QTest::qWait(300);
+        QCOMPARE(server.uploads(), 0);
+        const auto anUpload = [](const QByteArray& first) { return first.startsWith("POST "); };
+        QVERIFY2(std::ranges::none_of(server.asked(), anUpload), server.asked().join(", ").constData());
     }
 
     // (kept_with.h, as test_core_server_client has it of a call.) The file of an upload under way is its reply's, and

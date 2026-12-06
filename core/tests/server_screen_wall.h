@@ -141,7 +141,7 @@ struct Wall {
                     onShown();
                 }
             },
-            limits);
+            std::move(limits));
     }
 
     static ServerScreen::Limits shortLimits()

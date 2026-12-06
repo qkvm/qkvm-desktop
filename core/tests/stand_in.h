@@ -1,21 +1,30 @@
 #pragma once
 
+#include <atomic>
+#include <cstddef>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <vector>
 
 #include <QByteArray>
+#include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QElapsedTimer>
+#include <QEvent>
+#include <QEventLoop>
 #include <QFile>
 #include <QHash>
 #include <QHostAddress>
 #include <QList>
 #include <QPointer>
+#include <QSet>
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QSslKey>
 #include <QSslServer>
+#include <QSslSocket>
 #include <QString>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -53,6 +62,10 @@ struct Answered {
     bool never = false;  // say nothing at all, and keep the line open: a server that does not answer
     bool hangUp = false; // say nothing and close the line: a server that falls over at this question
     int afterMs = 0;     // answer only after this long: a server that is waiting for a machine
+    // Where a test holds the answer itself: it is written once afterMs have passed and this says false (looked at every
+    // 10 ms), never by how long a loaded PC took over what the test waits for meanwhile (the outside re-check of
+    // 0.2.1, n4.7c and n4.7e). The test lets go of it by storing false.
+    std::shared_ptr<std::atomic<bool>> held;
     int bodyAfterMs = 0; // and the body this much later than what comes before it
     int byteEveryMs = 0; // send the answer a byte at a time, this far apart, and never all of it
     int shortBy = 0;     // say the answer is this many bytes longer than it is, and close the line
@@ -70,6 +83,10 @@ struct Answered {
     // how many are with it at once). By the writing itself where there is one, not by a clock's guess of when that will
     // be: a timer may fire well before its time (one asked for 30 ms, at 15).
     std::function<void()> whenOver;
+    // Whether the line it is written on is kept for the caller's next question, whatever the server keeps of lines
+    // otherwise (StandIn::keepsLines; a server that closes silently closes it all the same); nothing: as the server
+    // keeps them.
+    std::optional<bool> keepsItsLine;
 };
 
 // A picture of a machine's screen, as far as a stand-in's has to be one: it begins as a JPEG
@@ -77,6 +94,35 @@ struct Answered {
 inline QByteArray aPicture()
 {
     return QByteArray::fromHex("ffd8ffe0") + "a picture";
+}
+
+// Turns this thread's loop until `done` says so, `ms` at the most, as QTest::qWaitFor does, but waiting in the loop for
+// what comes next, where qWaitFor sleeps up to 10 ms between its turns (15.6 ms at Windows' usual timer) whatever came
+// meanwhile. A stand-in on this thread and the program it answers take a turn for each step of a question and its
+// answer: some 54 ms a question over TLS so, where most of a case's time went (test_redfish_console, 2026-11-27).
+// Woken every 25 ms all the same, for what another thread changes without a word to this one's loop: by a coarse timer
+// of Windows' own, at its usual 15.6 ms ticks. (It was a precise one of 5 ms, which Qt makes a multimedia timer of a
+// millisecond, and the whole process, the program's threads with it, then ran at timers of a millisecond, which a
+// user's program does not: outside review of 0.2.1. Qt does so with every timer under 20 ms.) Whether `done` said
+// so. (Nothing here is how long it took: a slower PC only takes longer.)
+template <typename Done>
+bool turnUntil(const Done& done, int ms)
+{
+    if (done()) {
+        return true;
+    }
+    const QDeadlineTimer deadline(ms, Qt::PreciseTimer);
+    QTimer wake;
+    wake.setTimerType(Qt::CoarseTimer);
+    wake.start(25);
+    while (!done()) {
+        if (deadline.hasExpired()) {
+            return done();
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents | QEventLoop::WaitForMoreEvents);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+    return true;
 }
 
 // A place where no server is: a port that is held for as long as this is there, so that Windows
@@ -110,19 +156,56 @@ struct Tls {
 class LateToLetIn : public QSslServer {
 public:
     int afterMs = 0;
+    // The next caller alone is let in after this long, then none is (0: no such caller); it goes before afterMs.
+    int nextAfterMs = 0;
 
 protected:
     void incomingConnection(qintptr socket) override
     {
-        if (afterMs <= 0) {
+        int after = afterMs;
+        if (nextAfterMs > 0) {
+            after = std::exchange(nextAfterMs, 0);
+        }
+        if (after <= 0) {
             QSslServer::incomingConnection(socket);
             return;
         }
         // (A caller that has given up meanwhile is found gone when the conversation is taken
         // up, and Qt lets go of it. One that still waits when this server goes stays Windows'
         // until the test program ends.)
-        QTimer::singleShot(afterMs, this, [this, socket] { QSslServer::incomingConnection(socket); });
+        QTimer::singleShot(after, this, [this, socket] { QSslServer::incomingConnection(socket); });
     }
+};
+
+// The hook a case installs to be told once an answer has left (StandIn::afterAnswer). What is installed is kept as it
+// is, in one place, and each answer is told by that very callable as it stood when the answer was made, not by a copy
+// of it: a hook that has state of its own (a counter it holds by value) goes on from one answer to the next, and a
+// case that installs another, or takes it away, while an answer is held is not heard by that answer's hook (the third
+// re-check of the outside review of 0.2.1, t1.8; the fourth, u1.6).
+class AnswerHook {
+public:
+    AnswerHook& operator=(std::function<void()> hook)
+    {
+        m_hook = hook ? std::make_shared<std::function<void()>>(std::move(hook)) : nullptr;
+        return *this;
+    }
+    AnswerHook& operator=(std::nullptr_t)
+    {
+        m_hook.reset();
+        return *this;
+    }
+    explicit operator bool() const { return m_hook != nullptr; }
+    // What tells an answer that is made now: the one that stands, and nothing where none does.
+    std::function<void()> standing() const
+    {
+        if (m_hook == nullptr) {
+            return {};
+        }
+        return [hook = m_hook] { (*hook)(); };
+    }
+
+private:
+    std::shared_ptr<std::function<void()>> m_hook;
 };
 
 class StandIn : public QObject {
@@ -133,6 +216,14 @@ public:
         : m_answer(std::move(answer)), m_server(std::make_unique<QTcpServer>())
     {
         listen(port);
+    }
+
+    // In the clear, on a server of the test's own making that listens already at 127.0.0.1 (held_in_the_clear.h: one
+    // whose callers Windows lets in only once it takes them, holdCallers).
+    StandIn(std::function<Answered(const Asked&)> answer, std::unique_ptr<QTcpServer> server)
+        : m_answer(std::move(answer)), m_server(std::move(server))
+    {
+        take(m_server.get());
     }
 
     StandIn(std::function<Answered(const Asked&)> answer, const Tls& tls, quint16 port = 0)
@@ -199,9 +290,37 @@ public:
         m_late->afterMs = ms;
         return true;
     }
+    // Over TLS: the next caller alone is let in only after so long, the ones after it as before. As letInOnlyAfter,
+    // it does nothing in the clear, and says so (false).
+    bool letTheNextInAfter(int ms)
+    {
+        if (m_late == nullptr) {
+            return false;
+        }
+        m_late->nextAfterMs = ms;
+        return true;
+    }
+    // From here on its callers are not taken until it is told so again (`held` false): on a server held in the clear
+    // (held_in_the_clear.h) a caller then waits to be let in, as for a KVM that is slow to let a line in; on any other,
+    // Windows lets it in all the same, and it waits for its first answer.
+    void holdCallers(bool held)
+    {
+        if (held) {
+            m_server->pauseAccepting();
+        } else {
+            m_server->resumeAccepting();
+        }
+    }
     // From here on nobody new is let in, as when its address has become another's: whoever is on
     // a line already is answered on it as before. (Its port is asked for before this.)
     void takeNoMore() { m_server->close(); }
+    // Ends every line it holds, at once, as a server that goes away does: whoever asks next makes a new one.
+    void endLines()
+    {
+        for (QTcpSocket* line : m_lineNumbers.keys()) {
+            line->abort();
+        }
+    }
     quint16 serverPort() const { return m_server->serverPort(); }
     QString address() const
     {
@@ -220,12 +339,94 @@ public:
     // Called after a complete request is recorded, before its answer is queued. Certificate
     // replacement tests can switch listeners at the last probe without racing a wall clock.
     std::function<void()> beforeAnswer;
+    // Called right after an answer has been written whole and handed to Windows (flushed, and none of it left in this
+    // program's sockets: afterTheAnswerLeft), before its line is closed where it is. That is all it says: Windows may
+    // still hold some of it on its way to the caller, so that the caller has it is not known (the fifth re-check of the
+    // outside review of 0.2.1, n1.8); a case that holds this thread, which is the program's too, as an interface busy
+    // elsewhere (test_kvmd_keys), waits for what it needs to have been heard on its side. It is not called where the
+    // write failed (a refused write is counted in writesFailed, which a case may look at).
+    AnswerHook afterAnswer;
+    // Calls `then` once nothing of an answer that was written waits any more in `line` to leave (the second re-check of
+    // the outside review of 0.2.1, n1.8: afterAnswer was called after one flush, and a socket takes what Windows takes
+    // of a large answer, and a TLS socket holds what it encrypted: the hold a case starts there began before the caller
+    // had the last of it). At once where all of it has left, as before; else as it leaves, looked at every 5 ms for as
+    // long as the line is there. An empty queue is told apart from a thrown away one (the sixth re-check of the outside
+    // review of 0.2.1, n1.8: a line that is aborted, or fails, drops what it holds, and its queue is empty then): what
+    // waited is counted as the socket says it was written (bytesWritten, of a plain one; encryptedBytesWritten, of a
+    // TLS one, which holds what it encrypted: an abort of it says no error), and a line that said an error is taken as
+    // thrown away, and then `then` is never called. Both are watched from before the flush, which may write and fail in
+    // its own breath (the seventh re-check, n1.8).
+    static void afterTheAnswerLeft(QTcpSocket* line, std::function<void()> then)
+    {
+        auto* const tls = qobject_cast<QSslSocket*>(line);
+        const auto waiting = [line, tls] {
+            qint64 left = line->bytesToWrite();
+            if (tls != nullptr) {
+                left += tls->encryptedBytesToWrite();
+            }
+            return left;
+        };
+        const auto flush = [line, tls] {
+            if (tls != nullptr) {
+                tls->flush();
+            } else {
+                line->flush();
+            }
+        };
+        struct Written {
+            qint64 waited = 0;       // what waited when this began
+            qint64 written = 0;      // ...and what the socket said it wrote since
+            bool thrownAway = false; // it said an error
+            bool left() const { return !thrownAway && written >= waited; }
+        };
+        auto written = std::make_shared<Written>();
+        written->waited = waiting();
+        connect(line, &QAbstractSocket::errorOccurred, line, [written] { written->thrownAway = true; });
+        if (tls != nullptr) {
+            connect(tls, &QSslSocket::encryptedBytesWritten, line,
+                    [written](qint64 bytes) { written->written += bytes; });
+        } else {
+            connect(line, &QIODevice::bytesWritten, line, [written](qint64 bytes) { written->written += bytes; });
+        }
+        flush();
+        if (waiting() <= 0) {
+            // (Nothing waits any more: where the flush wrote it, as it was always taken; not where it said an error.)
+            if (!written->thrownAway) {
+                then();
+            }
+            return;
+        }
+        auto* const poll = new QTimer(line); // NOLINT(cppcoreguidelines-owning-memory): the line's own
+        poll->setInterval(5);
+        connect(poll, &QTimer::timeout, line, [poll, waiting, flush, written, then = std::move(then)] {
+            flush();
+            if (waiting() > 0) {
+                return;
+            }
+            poll->stop();
+            if (!written->left()) {
+                return; // (its queue is empty because it was thrown away, not because Windows took it)
+            }
+            then();
+        });
+        poll->start();
+    }
     // Told how much of a question's body has come so far, each time more of it comes (an upload's, as it is sent).
     std::function<void(qint64 bodySoFar)> hearing;
+    // How many writes of an answer's bytes this program's socket refused (it gives back fewer bytes than it was given).
+    int writesFailed = 0;
     // Whether a caller's line is kept for its next question, as a real server keeps it; else it
     // is closed after every answer. And how many lines callers have made.
     bool keepsLines = false;
     int lines = 0;
+    // How many bytes of answers that come a byte at a time (Answered::byteEveryMs) went out so far, on all lines.
+    int dripped = 0;
+    // How many of those lines have had not one byte said on them so far. Qt's HTTP makes such a line: where a question
+    // waits for a line while another of its lines is still being let in, it calls once more, and leaves the line it
+    // made unused when the question went on the other one (2026-11-27, a wall's asking on test VMs: its three
+    // questions on three lines, and a fourth on which nothing came, closed as the asking ended). Nothing went to the
+    // KVM there.
+    int silentLines() const { return lines - static_cast<int>(m_spoke.size()); }
     // Whether it closes a caller's line right after every answer without saying it would (no "Connection: close",
     // which HTTP/1.1 reads as a line that is kept), as a controller may: whoever asked finds the line gone only once
     // it uses it again.
@@ -308,6 +509,9 @@ private:
 
     void read(QTcpSocket* line)
     {
+        if (line->bytesAvailable() > 0) {
+            m_spoke.insert(m_lineNumbers.value(line));
+        }
         if (forgetsIdleAfterMs > 0 && m_reading.value(line).isEmpty() && m_answeredAt.contains(line) &&
             m_clock.elapsed() - m_answeredAt.value(line) >= forgetsIdleAfterMs && line->bytesAvailable() > 0) {
             ++forgotten;
@@ -370,6 +574,11 @@ private:
             beforeAnswer();
         }
         const Answered answer = m_answer(one);
+        // The hook this answer is told by, as it stands as the answer is made: a case that installs another for the
+        // question after it, or takes this one away, while this answer is held or drains is not heard by it (the third
+        // re-check of the outside review of 0.2.1, t1.8: the member was read where the answer was written, and a
+        // later answer's hook was called for an earlier one, or none).
+        const std::function<void()> hook = afterAnswer.standing();
         // Its end, told once: as the last of it is written below; or, where its line goes first, when it would have
         // been written: a real KVM works on a question whose asker has gone, and makes its picture all the same (a
         // driver that let go of a picture's line at its patience and asked again at once has two out, review arm 1,
@@ -413,7 +622,7 @@ private:
             m_stream = line;
             return;
         }
-        const bool keeps = keepsLines && !closesSilently;
+        const bool keeps = answer.keepsItsLine.value_or(keepsLines) && !closesSilently;
         QByteArray out =
             "HTTP/1.1 " + QByteArray::number(answer.status) + " " + answer.reason + "\r\nContent-Type: " + answer.type +
             "\r\nContent-Length: " + QByteArray::number(answer.body.size() + answer.shortBy + answer.moreToCome) +
@@ -430,33 +639,73 @@ private:
             // long as the caller stays: never the last of it.
             line->write(out.left(out.size() - answer.body.size()));
             auto* drip = new QTimer(line); // NOLINT(cppcoreguidelines-owning-memory): the line's own
-            connect(drip, &QTimer::timeout, line, [line] { line->write("x", 1); });
+            connect(drip, &QTimer::timeout, line, [this, line] {
+                line->write("x", 1);
+                ++dripped;
+            });
             drip->start(answer.byteEveryMs);
             return;
         }
         const qsizetype body = answer.body.size();
-        QTimer::singleShot(answer.afterMs, line,
-                           [this, line, out, body, keeps, breaksOff = answer.shortBy > 0, later = answer.bodyAfterMs,
-                            goesOn = answer.moreToCome > 0, over] {
-                               const auto rest = [this, line, keeps, breaksOff, goesOn, over](const QByteArray& bytes) {
-                                   line->write(bytes);
-                                   if (*over) {
-                                       std::exchange(*over, nullptr)();
-                                   }
-                                   m_answeredAt.insert(line, m_clock.elapsed());
-                                   // (A server that is still sending keeps its line, whatever it
-                                   // said of keeping lines: whoever asked ends it.)
-                                   if ((!keeps && !goesOn) || breaksOff) {
-                                       line->disconnectFromHost();
-                                   }
-                               };
-                               if (later <= 0) {
-                                   rest(out);
-                                   return;
-                               }
-                               line->write(out.first(out.size() - body));
-                               QTimer::singleShot(later, line, [rest, out, body] { rest(out.last(body)); });
-                           });
+        afterAndLetGoOf(answer.afterMs, line, answer.held,
+                        [this, line, out, body, keeps, breaksOff = answer.shortBy > 0, later = answer.bodyAfterMs,
+                         goesOn = answer.moreToCome > 0, over, hook] {
+                            const auto rest = [this, line, keeps, breaksOff, goesOn, over,
+                                               hook](const QByteArray& bytes) {
+                                const bool written = line->write(bytes) == bytes.size();
+                                if (!written) {
+                                    ++writesFailed;
+                                }
+                                if (*over) {
+                                    std::exchange(*over, nullptr)();
+                                }
+                                if (hook && written) {
+                                    afterTheAnswerLeft(line, hook);
+                                }
+                                m_answeredAt.insert(line, m_clock.elapsed());
+                                // (A server that is still sending keeps its line, whatever it
+                                // said of keeping lines: whoever asked ends it.)
+                                if ((!keeps && !goesOn) || breaksOff) {
+                                    line->disconnectFromHost();
+                                    if (closesSilently) {
+                                        // (At once, right behind its answer, as a KVM's own close comes: not when
+                                        // this thread next turns to the line, by when a caller on a thread of its
+                                        // own has sent its next question on it, which met the close here. The
+                                        // keys' line, since the review of the 0.2.1 round, L2.)
+                                        line->flush();
+                                    }
+                                }
+                            };
+                            if (later <= 0) {
+                                rest(out);
+                                return;
+                            }
+                            line->write(out.first(out.size() - body));
+                            QTimer::singleShot(later, line, [rest, out, body] { rest(out.last(body)); });
+                        });
+    }
+
+    // Calls `what` once `afterMs` have passed and `held`, where a test holds the answer (Answered::held), says false:
+    // looked at every 10 ms, for as long as `line` is there.
+    static void afterAndLetGoOf(int afterMs, QTcpSocket* line, const std::shared_ptr<std::atomic<bool>>& held,
+                                std::function<void()> what)
+    {
+        QTimer::singleShot(afterMs, line, [line, held, what = std::move(what)]() mutable {
+            if (held == nullptr || !held->load()) {
+                what();
+                return;
+            }
+            auto* const poll = new QTimer(line); // NOLINT(cppcoreguidelines-owning-memory): the line's own
+            poll->setInterval(10);
+            connect(poll, &QTimer::timeout, line, [poll, held, what = std::move(what)]() mutable {
+                if (!held->load()) {
+                    poll->stop();
+                    poll->deleteLater();
+                    what();
+                }
+            });
+            poll->start();
+        });
     }
 
     std::function<Answered(const Asked&)> m_answer;
@@ -468,6 +717,7 @@ private:
     std::vector<std::unique_ptr<QTcpServer>> m_more; // at other addresses (alsoAt)
     QHash<QTcpSocket*, QByteArray> m_reading;
     QHash<QTcpSocket*, int> m_lineNumbers;
+    QSet<int> m_spoke; // the lines on which something has come, by their numbers
     // When each line was last answered (forgetsIdleAfterMs), by m_clock.
     QHash<QTcpSocket*, qint64> m_answeredAt;
     QElapsedTimer m_clock = [] {

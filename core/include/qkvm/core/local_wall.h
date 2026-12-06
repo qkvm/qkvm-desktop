@@ -28,6 +28,7 @@
 #include <qkvm/core/screen_watch.h>
 #include <qkvm/core/secrets.h>
 #include <qkvm/core/settings.h>
+#include <qkvm/core/several_inputs_seen.h>
 #include <qkvm/core/wall_source.h>
 
 namespace qkvm::core {
@@ -192,6 +193,9 @@ public:
         // that were asked one after the other within moments, and not one for each.
         int writtenAfterMs = 2000;
         int writtenAtTheLatestMs = 30'000;
+        // How often it is looked whether pictures are still kept for somebody (every driver is tidied), and what the
+        // wall keeps beside its settings that could not be written is written again.
+        int tidyEveryMs = 30'000;
         // So many places there are for KVMs that are being asked what they are. A KVM that is
         // well answers in a tenth of a second or so, so a wall of fifty is asked through in a
         // second.
@@ -203,6 +207,10 @@ public:
         // now and then). Long enough for a KVM that is well, also one a few networks away: and
         // one that is slower loses nothing but its place, since its asking goes on.
         int placeHeldMs = 400;
+        // For a test: told of every place that is taken, with the KVM it is taken for and what ends its hold, in the
+        // place of the hold's timer of placeHeldMs. The test calls that when the hold is to be over (never while it is
+        // told), and so says when a hold ends, which no load then stretches. None: the timer, as in the program.
+        std::function<void(const QString& id, std::function<void()> over)> holdsAPlace;
         // So many askings are under way at the most, those that hold a place and those that
         // went on without one together. Each asking is a network manager of its own (it has to
         // be: kvm_probe.cpp says why), which is a thread of Qt's and up to three lines: 48
@@ -263,7 +271,14 @@ public:
     // it is asked for the first time, and otherwise what the asking before came to), and the wall
     // says when it has come to something (cameToSomething).
     void askStatus(std::function<void(base::Result<QHash<QString, Status>>)> done) override;
-    void askSnapshot(const QString& machine, int width, double mayBeOldSeconds,
+    // Of the KVMs that were asked what they are, among `machines`: looks at those alone, however fresh their state is,
+    // and at no other KVM of the wall for it, stale as it may be; the answer waits for those looks as askStatus's does
+    // (the review of the 0.2.1 round, L2), or for each only until it has said which input it shows, where it says so
+    // before its look is over (OwnDevice::lookAtItsInput; the outside re-check of 0.2.1, n2.3).
+    void askStatusAt(const QStringList& machines,
+                     std::function<void(base::Result<QHash<QString, Status>>)> done) override;
+    // (Its machines are named by no `target`: none is asked of the calls that take one, here and below.)
+    void askSnapshot(const QString& machine, int width, double mayBeOldSeconds, const QString& target,
                      std::function<void(base::Result<Snapshot>)> done) override;
     // One thing at a time goes to a KVM: a second is refused while the first is out ("busy"), in
     // the server's words. A power button pressed twice undoes the first press.
@@ -287,10 +302,12 @@ public:
     // The saved actions of this wall as a server hands its own out, never the text one types: as
     // they are when the answer is handed over, a turn of the loop after the asking.
     void askSavedActions(std::function<void(base::Result<QList<SavedAction>>)> done) override;
-    void askWakeTargets(const QString& machine, std::function<void(base::Result<QList<WakeTarget>>)> done) override;
+    void askWakeTargets(const QString& machine, const QString& target,
+                        std::function<void(base::Result<QList<WakeTarget>>)> done) override;
     // None of these KVMs hands out a pass into its console: refused ("no_console"). A KVM's
     // console is entered at its door, where the KVM asks who comes.
-    void askConsole(const QString& machine, std::function<void(base::Result<QUrl>)> done) override;
+    void askConsole(const QString& machine, const QString& target,
+                    std::function<void(base::Result<QUrl>)> done) override;
     void arrange(const QStringList& machines, std::function<void(base::Result<QStringList>)> done) override;
     // A KVM of the wall, live: its pictures the best way it has, and keyboard and mouse to it
     // (kvmd_live.h). All who have one KVM live share what is asked of it, each with a Live of
@@ -299,7 +316,8 @@ public:
     // signed in to changed), ends its live: keyboard and mouse are let go there and then, and
     // whoever had it live is told `closed` a turn of the loop later, with what the wall tells
     // those it owes an answer ("not_found", or "no_stream": ask again).
-    void openLive(const QString& machine, Live::Need need,
+    // (Its machines are named by no mark of a server's: `target` is none, and not looked at.)
+    void openLive(const QString& machine, const QString& target, Live::Need need,
                   std::function<void(base::Result<std::unique_ptr<Live>>)> done) override;
 
     // Its kvmd KVMs', JetKVMs' and Proxmox guests' virtual media (MediaPlace; local_wall_media.cpp; GAPS A2 and A3,
@@ -311,7 +329,8 @@ public:
     // (one thing at a time to a KVM), and none of the image on its way to it; one upload at a time. While one is on its
     // way, the KVM is neither changed nor taken off the wall ("busy"); an action goes, as the web lets it. Answered by
     // the wall where the KVM's driver is let go of meanwhile (owedBy).
-    void askMedia(const QString& machine, std::function<void(base::Result<MediaList>)> done) override;
+    void askMedia(const QString& machine, const QString& target,
+                  std::function<void(base::Result<MediaList>)> done) override;
     void mountMedia(const QString& machine, const MediaMount& mount,
                     std::function<void(base::Result<MediaDone>)> done) override;
     // (Its lists carry no `listed`, and none is asked of a change: a box of it is held to MediaList::boundTo instead,
@@ -610,6 +629,15 @@ public:
     // mark a server's controller's driver took for its server (OwnKvm::machine), nor where it found
     // that server's computer (OwnKvm::serverPlace), which the wall notes by itself.
     static bool isStillTheOne(const OwnKvm& now, const OwnKvm& seen);
+    // What its card names it by on the wall (Machine::ownMark), as the web's target_of names a tile's machine: its
+    // family, its address, the user it signs in as, the certificate it is known by (or Windows' word for one), and a
+    // guest's node and number. Not what the wall notes by itself (the number it gives, whether it was asked what it
+    // is): an edit changes it, and with it its driver (change). Nor the server (or guest) it is kept for
+    // (OwnKvm::machine) as such, but how often in this run that changed from one known to another (an edit with its
+    // password, the outside review of 0.2.1, 2.7): the one its driver takes at its first look where none was kept is
+    // no change of where it is reached, and what was opened or asked for it goes on (the review of the 0.2.1 round,
+    // L3). Nothing secret is in it.
+    QString markOf(const OwnKvm& kvm) const;
     // The name its password is kept under.
     static QString secretOf(const QString& id);
 
@@ -862,6 +890,10 @@ private:
     // been due for the longest, so that each of them is asked again by turns however many
     // stay off.
     void askThoseThatWait();
+    // askStatus, and askStatusAt for `only`: the answer when the looks that were begun for it are over, or their
+    // patience is.
+    void askStatusOf(const std::optional<QStringList>& only,
+                     std::function<void(base::Result<QHash<QString, Status>>)> done);
     // An asking has held its place for as long as one does, and has not ended: it goes on
     // without it. Whoever waited for it is told, and the next that wait are asked.
     void leavesItsPlace(quint64 number);
@@ -872,8 +904,10 @@ private:
     // Own::looksEveryMs. A KVM that waits in the line already is not put in it again. `overOne` once for each of them,
     // as its look is over or its patience is (OwnDevice::afterLook), or a turn of the loop after its turn where it is
     // not looked at then: taken off the wall, its driver one that was not asked yet, or found as it is meanwhile by
-    // another asking's look.
-    void lookInTurns(const QStringList& machines, const std::function<void()>& overOne);
+    // another asking's look. With the KVM, and whether its switch was read by then (false where the patience came
+    // first, or it was not looked at: Status::inputNotRead).
+    void lookInTurns(const QStringList& machines,
+                     const std::function<void(const QString& machine, bool read)>& overOne);
     void beginDueLooks();
     // A KVM over plain HTTP whose HTTPS shows another of the wall (`twin`; its card says heldBackFor()): not asked from
     // here on, its driver one with no password, and asked again later, and later each time. Noted with it, and which
@@ -894,9 +928,15 @@ private:
     // whose certificate it showed; or, where it is held back already and the look shows nothing that lets go of that,
     // the one it is held for. Nothing: neither. (judgeItsHttps, and the wall's own asking: the one rule for both.)
     std::optional<OwnKvm> twinBehind(const QString& id, const KvmProbe::Found& found) const;
-    // Notes that it is held back for that one (`twin`, its id), or that it is not (empty), where that is another than
-    // was noted: remembered at once, and written down with what else the wall notes by itself.
-    void markHeldFor(const QString& id, const QString& twin);
+    // Notes that it is held back for that one (`twin`, its id) and the certificate its HTTPS showed (`shown`, that
+    // one's then: Remembered::kvmsHeldForATwinShown), or that it is not (empty), where that is another than was noted:
+    // remembered at once, and written down with what else the wall notes by itself. (Held for that one already, what it
+    // was held for stays: the certificate of the hold, whatever that one is known by since.)
+    void markHeldFor(const QString& id, const QString& twin, const QByteArray& shown = {});
+    // Of a KVM held back for a twin already, by a look that showed that twin's certificate (`shown`): where that is
+    // another than the hold was made for (the twin's card was renewed to it), the hold is made for it from now on
+    // (outside re-check of 0.2.1, n2.4). Nothing where none is noted, or where it is the same.
+    void markWhatTheHoldWasShown(const QString& id, const QByteArray& shown);
     // The KVM of the wall, other than this one (`id`), that is known by the certificate a line showed (`shown`, its
     // SHA-256; sameCertificate): what showed it is that one, whether Windows would trust that certificate there or
     // not. Nothing: none is, or nothing was shown.
@@ -915,6 +955,10 @@ private:
     // itself: remembered at once, and written down a short while later (Own), together with
     // whatever else was noted by then.
     void noteByItself(const QList<OwnKvm>& kvms, const QHash<QString, QString>& certificates);
+    // Counts, for markOf, each KVM whose server (OwnKvm::machine) was a known one in `before` and is another in
+    // `after`; and one that gives no number of its own (known by its controller's alone) whose place there (OwnKvm::
+    // serverPlace) was a known one and is another.
+    void countServerChanges(const QList<OwnKvm>& before, const QList<OwnKvm>& after);
     // How a KVM is that was not asked yet, for its card.
     Status howItIsUnasked(const Held& one) const;
     // Why no picture of such a KVM is to be had, and why it is not had live: "ask again soon"
@@ -937,8 +981,12 @@ private:
     // marks of those for which a password is kept, stay as they are, or are these: written
     // together with the list, and put back together with it.
     base::Result<void> remember(const QList<OwnKvm>& kvms, const char* what);
+    // `prune`: what stood for a server on no card of the list goes with it (pruneSetupOverrides); not where a step of
+    // the same change follows that may put the list back.
     base::Result<void> remember(const QList<OwnKvm>& kvms, const QHash<QString, QString>& certificates,
-                                const QSet<QString>& marks, const char* what);
+                                const QSet<QString>& marks, const char* what, bool prune = true);
+    // What stood for a server on no card any more of a start into BIOS setup, its doubt over, goes (SetupOverrides).
+    void pruneSetupOverrides();
     void later(std::function<void()> what);
 
     Settings& m_settings;
@@ -954,6 +1002,9 @@ private:
     // kvmd's.
     DriverPaces m_paces;
     Own m_own;
+    // The KVMs that showed several inputs, kept across a start (SeveralInputsSeen), beside the settings; none where the
+    // settings are no file. Handed to each kvmd's KvmdKept as it is made (driverFor).
+    std::shared_ptr<SeveralInputsSeen> m_several;
     std::vector<Held> m_held;
     quint64 m_asked = 0; // counts what was asked of the drivers, and the askings of what answers
     // The askings of what answers that are out at this moment, by their numbers: each from when
@@ -969,10 +1020,14 @@ private:
     QStringList m_looksDue;
     struct LookDue {
         quint64 serial = 0;
-        QList<std::function<void()>> waiting;
+        QList<std::function<void(bool read)>> waiting;
     };
     QHash<QString, LookDue> m_looksWaited;
     quint64 m_looksSerial = 0;
+    // By KVM, how often in this run its server changed from one known to another (countServerChanges, markOf).
+    QHash<QString, int> m_serverChanges;
+    // The KVMs whose next look is begun however fresh what is known of them (askStatusAt), and is not begun yet.
+    QSet<QString> m_lookAgain;
     QTimer m_looksTurn;
     // When the last few began, by m_clock.
     qint64 m_lastLooksAt = -1'000'000;

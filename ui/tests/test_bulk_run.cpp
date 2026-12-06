@@ -230,6 +230,54 @@ private slots:
         QCOMPARE(bench.sent, 5);
     }
 
+    // 0.4.0: what the server sent nothing of since the machine at its tile, or the computer on its screen, is not the
+    // one the question was shown for (409 machine_changed, input_changed), and what this program sent nothing of for
+    // that (core::inputUnknown), failed, in its words, and is not offered again: that machine is asked about afresh, as
+    // it is now (the page's runBulk). Every other refusal is, as before.
+    void whatWasNotSentForAnotherMachineOrComputerIsNotOfferedAgain()
+    {
+        Bench bench;
+        ui::BulkRun run(bench.ways());
+        run.start(machines(4), pressing(), std::nullopt, u"b"_s);
+        bench.answer(u"m1"_s, base::Error{"machine_changed", "Machine 1 is not the machine you saw any more."});
+        bench.answer(u"m2"_s, base::Error{"input_changed", "Machine 2 shows another computer than the one you saw."});
+        bench.answer(u"m3"_s, base::Error{core::inputUnknown, core::inputUnknownSaid});
+        bench.answer(u"m4"_s, base::Error{"not_allowed", "This account may not do that"});
+        QVERIFY(!run.isRunning());
+        QCOMPARE(rowsOf(run), (QStringList{u"bad: Machine 1 is not the machine you saw any more."_s,
+                                           u"bad: Machine 2 shows another computer than the one you saw."_s,
+                                           u"bad: "_s + QString::fromLatin1(core::inputUnknownSaid),
+                                           u"bad: This account may not do that"_s}));
+        QCOMPARE(run.told(), u"0 succeeded, 4 failed."_s);
+        QCOMPARE(run.shown().value(u"again"_s).toString(), u"Retry failed"_s);
+        run.retry();
+        QCOMPARE(bench.outTo(), QStringList{u"m4"_s});
+        bench.answer(u"m4"_s);
+        QCOMPARE(run.told(), u"Done on the KVM."_s);
+        QCOMPARE(bench.sent, 5);
+
+        // Where only such are left, nothing is offered, and nothing goes.
+        Bench second;
+        ui::BulkRun again(second.ways());
+        again.start(machines(2), pressing(), std::nullopt, u"c"_s);
+        second.answer(u"m1"_s, base::Error{"machine_changed", "Machine 1 is not the machine you saw any more."});
+        second.answer(u"m2"_s, base::Error{"input_changed", "Machine 2 shows another computer than the one you saw."});
+        QCOMPARE(again.told(), u"0 succeeded, 2 failed."_s);
+        QCOMPARE(again.shown().value(u"again"_s).toString(), QString());
+        again.retry();
+        QVERIFY(!again.isRunning());
+        QCOMPARE(second.sent, 2);
+        // And with what a stop left unsent, only that is sent.
+        Bench third;
+        ui::BulkRun stopped(third.ways(), 1000);
+        stopped.start(machines(2), pressing(), 0, u"d"_s);
+        stopped.stop();
+        third.answer(u"m1"_s, base::Error{"machine_changed", "Machine 1 is not the machine you saw any more."});
+        QCOMPARE(stopped.shown().value(u"again"_s).toString(), u"Send the rest"_s);
+        stopped.retry();
+        QCOMPARE(third.outTo(), QStringList{u"m2"_s});
+    }
+
     void whatIsNotSentYetIsNotSentAfterAStop()
     {
         Bench bench;

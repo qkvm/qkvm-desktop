@@ -12,10 +12,11 @@ build\check.txt: read the whole of it, not its end.
 A step that fails does not stop the ones after it, so that one run shows everything that is wrong;
 only the tests of a build that did not build are left out.
 
-A test program that fails is run once more, by itself. Many of the tests wait for real time to
-pass, and a PC that is busy with other work makes them late. One that passes at its second run has
-not passed unseen: it is named where it happened and again just before the last line, and is looked
-into. One that fails twice has failed.
+A test program that fails at the first run fails the check, whatever else happens: a crash, an
+AddressSanitizer report or a late timing case alike (the owner's word of 2026-11-25: nothing known
+waits). It is then run once more, by itself, as information alone: what that second run said is
+named where it happened and again just before the last line, so that one that passes alone is seen
+as the late case it may be and fixed, never let pass.
 #>
 
 . "$PSScriptRoot\common.ps1"
@@ -208,14 +209,29 @@ try {
                         if (Test-Path -LiteralPath $log) {
                             Copy-Item -LiteralPath $log -Destination "build\$preset\Testing\first-attempt.log" -Force
                         }
-                        $global:LASTEXITCODE = $ended
-                        if ($LASTEXITCODE -ne 0) {
+                        # A test that failed at the first run fails the step, whatever its second run says, and so does
+                        # a first run that ended not 0 and named no test; the second run is information alone (the
+                        # owner's word of 2026-11-25, nothing known waits; the outside review of 0.2.1: a failure
+                        # that passed alone passed the gate, a crash or an AddressSanitizer report among them, as the
+                        # 1-in-450 access violation in ~DeviceLine that 2f2d1552 fixed).
+                        if ($ended -ne 0) {
                             $noted = "build\$preset\Testing\Temporary\LastTestsFailed.log"
                             $again = @(if (Test-Path -LiteralPath $noted) { Get-Content -LiteralPath $noted | ForEach-Object { ($_ -split ':', 2)[1] } })
-                            Write-Output "*** failed in ${preset}, and run once more by itself: $($again -join ', ')"
-                            ctest --preset $preset --rerun-failed --output-on-failure -j1
-                            if ($LASTEXITCODE -eq 0) { foreach ($name in $again) { $secondRun.Add("$name ($preset)") } }
+                            if (-not $again.Count) {
+                                Write-Output "*** failed in ${preset}, at the first run: CTest ended $ended and named no test that failed, so nothing is run again"
+                            } else {
+                                Write-Output "*** failed in ${preset}, at the first run, which fails this step whatever a second run says: $($again -join ', '); each run once more by itself, as information"
+                                ctest --preset $preset --rerun-failed --output-on-failure -j1
+                                if ($LASTEXITCODE -eq 0) {
+                                    foreach ($name in $again) { $secondRun.Add("$name ($preset)") }
+                                    Write-Output "(passed alone at its second run, and failed at the first, which stands: $($again -join ', '))"
+                                } else {
+                                    Write-Output '(failed again at its second run, alone)'
+                                }
+                            }
                         }
+                        # (The step ends as its first run ended: a second run that passes passes nothing.)
+                        $global:LASTEXITCODE = $ended
                     } finally {
                         $ended = $LASTEXITCODE
                         Use-FastCores -Not
@@ -331,12 +347,12 @@ try {
         Write-Output '' 'Steps:'
         $steps | ForEach-Object { Write-Output "  $_" }
         Write-Output ''
+        if ($secondRun.Count -gt 0) {
+            Write-Output "Failed at the first run, which fails the check, and passed alone at its second run: $($secondRun -join ', ')"
+        }
         if ($failed.Count -gt 0) {
             Write-Output "FAILED: $($failed -join ', ')"
         } else {
-            if ($secondRun.Count -gt 0) {
-                Write-Output "Passed only at a second run, and to be looked into: $($secondRun -join ', ')"
-            }
             Write-Output 'All of it passed.'
         }
     } 2>&1 | Tee-Object -FilePath $Kept

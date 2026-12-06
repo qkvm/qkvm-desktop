@@ -107,7 +107,7 @@ base::Result<Answer> answerOf(const std::function<void(std::function<void(base::
     if (!answers.isEmpty()) {
         return base::Error{"at_once", "The answer came before the call came back."};
     }
-    if (!QTest::qWaitFor([&answers] { return !answers.isEmpty(); }, 30000)) {
+    if (!turnUntil([&answers] { return !answers.isEmpty(); }, 30000)) {
         return base::Error{"never", "The call was never answered."};
     }
     return answers.takeFirst();

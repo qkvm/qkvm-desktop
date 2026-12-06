@@ -472,8 +472,13 @@ base::Result<int> Screen::read(const FrameHeader& header, std::span<const std::u
         if (blocks > allowed) {
             return garbled("a frame of more blocks than its screen has twice over");
         }
-        if (!(blocks & 63) && m_givenUp.load(std::memory_order_relaxed)) {
-            return base::Error{"given_up", "a frame nobody waits for any more"};
+        if (!(blocks & 63)) {
+            if (m_whileReading) {
+                m_whileReading();
+            }
+            if (m_givenUp.load(std::memory_order_relaxed)) {
+                return base::Error{"given_up", "a frame nobody waits for any more"};
+            }
         }
         const unsigned name = kind & 0x7;
         const bool known = name == format::jpeg || name == format::jpegFine || name == format::correction ||

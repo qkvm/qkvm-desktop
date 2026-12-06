@@ -397,23 +397,24 @@ Invoke-Clean '3-webrtc-arm64' @('-File', "$src\tools\fetch_webrtc.ps1", '-Arch',
 
 # Configured with the publish presets (the key on the command line only for a trial), built, and the tools asked what
 # they are; x64's first, whose tool the ARM64 cross-build runs.
-$keyArgument = if ($Trial) { "'-DQKVM_UPDATE_PUBLIC_KEY=$publicKey'" } else { '' }
+$keyArgument = if ($Trial) { ConvertTo-PowerShellLiteral "-DQKVM_UPDATE_PUBLIC_KEY=$publicKey" } else { '' }
 $presetOf = [ordered]@{ x64 = 'publish'; arm64 = 'arm64-publish' }
 foreach ($kind in $FFmpegKinds) {
     $buildPreset = $presetOf[$kind]
     $versions = Join-Path $run "tools-$kind.json"
-    $hostTools = if ($kind -ceq 'arm64') { "'-DQKVM_HOST_TOOLS=$src\build\publish\bin'" } else { '' }
+    $hostTools = if ($kind -ceq 'arm64') { ConvertTo-PowerShellLiteral "-DQKVM_HOST_TOOLS=$src\build\publish\bin" } else { '' }
+    # (Every path is said to the child as a literal of its own: a folder named with an apostrophe is that folder.)
     $build = @"
 `$ErrorActionPreference = 'Stop'
-. '$src\tools\common.ps1'
+. $(ConvertTo-PowerShellLiteral "$src\tools\common.ps1")
 Enter-BuildEnvironment -Arch $kind
-Set-Location '$src'
+Set-Location $(ConvertTo-PowerShellLiteral $src)
 cmake --preset $buildPreset $keyArgument $hostTools
 if (`$LASTEXITCODE -ne 0) { throw 'The $buildPreset configuration failed.' }
 cmake --build --preset $buildPreset --target qkvm-desktop qkvm-setup qkvm-update-check
 if (`$LASTEXITCODE -ne 0) { throw 'The $buildPreset build failed.' }
-. '$src\tools\build_common.ps1'
-Get-BuildToolVersions | ConvertTo-Json | Set-Content -LiteralPath '$versions' -Encoding utf8
+. $(ConvertTo-PowerShellLiteral "$src\tools\build_common.ps1")
+Get-BuildToolVersions | ConvertTo-Json | Set-Content -LiteralPath $(ConvertTo-PowerShellLiteral $versions) -Encoding utf8
 "@
     Invoke-Clean "4-build-$kind" @('-Command', $build)
 }

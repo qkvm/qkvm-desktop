@@ -33,10 +33,11 @@ struct Running {
     QMutex mutex;
     QWaitCondition changed;
     int count = 0;
-    QList<One> threads;  // (each taken out as it finishes, on itself, before its loop's own end is let go of)
-    QElapsedTimer clock; // (started at the first thread)
-    bool hooked = false; // the application's end waits for them
-    bool over = false;   // the application has ended, or is ending: nothing more is begun
+    QList<One> threads;     // (each taken out as it finishes, on itself, before its loop's own end is let go of)
+    QElapsedTimer clock;    // (started at the first thread)
+    bool hooked = false;    // the application's end waits for them
+    bool over = false;      // the application has ended, or is ending: nothing more is begun
+    bool pretended = false; // a test says so (pretendEnding)
 };
 
 Running& theRunning()
@@ -58,8 +59,9 @@ void atTheEnd()
     }
 }
 
-// A test's hook (afterALook, afterTheRoom), where one is set: called on a line's thread with what that thread says
-// there, until it answers true, and then taken away. Set and taken away under its lock, and called outside it.
+// A test's hook (afterALook, afterTheRoom, aboutToGive), where one is set: called on a line's thread with what that
+// thread says there, until it answers true, and then taken away. Set and taken away under its lock, and called outside
+// it.
 template <typename... Said>
 struct Hook {
     QMutex mutex;
@@ -106,6 +108,18 @@ Hook<const void*>& theEarlyLookHook()
     return one;
 }
 
+Hook<>& theGivingHook()
+{
+    static Hook<> one;
+    return one;
+}
+
+Hook<>& theRepostHook()
+{
+    static Hook<> one;
+    return one;
+}
+
 Hook<qint64>& theRoomHook()
 {
     static Hook<qint64> one;
@@ -118,10 +132,34 @@ Hook<qint64>& theHandedHook()
     return one;
 }
 
+Hook<const void*, bool, qint64>& theHiddenHook()
+{
+    static Hook<const void*, bool, qint64> one;
+    return one;
+}
+
+Hook<const QThread*>& theEndingPostHook()
+{
+    static Hook<const QThread*> one;
+    return one;
+}
+
+Hook<const QThread*>& theEarlyEndingPostHook()
+{
+    static Hook<const QThread*> one;
+    return one;
+}
+
 std::atomic<bool>& theLook()
 {
     static std::atomic<bool> on{true};
     return on;
+}
+
+std::atomic<qint64>& theClocksAhead()
+{
+    static std::atomic<qint64> ms{0};
+    return ms;
 }
 
 } // namespace
@@ -130,7 +168,7 @@ QThread* aThreadOfItsOwn(const QString& name, const QString& place)
 {
     Running& all = theRunning();
     const QMutexLocker locked(&all.mutex);
-    if (all.over || QCoreApplication::instance() == nullptr) {
+    if (all.over || all.pretended || QCoreApplication::instance() == nullptr) {
         return nullptr;
     }
     if (!all.hooked) {
@@ -151,7 +189,9 @@ QThread* aThreadOfItsOwn(const QString& name, const QString& place)
     thread->setObjectName(name);
     ++all.count;
     all.threads.append({thread, place, -1});
-    // Counted out on the thread itself, as it finishes; and the QThread let go of where it was made, after that.
+    // Counted out on the thread itself, as it finishes; and the QThread let go of where it was made, after that. (Under
+    // the lock, at `finished`, which Qt says before it deletes what was let go of there and lets go of the thread's
+    // loop: so a post made under it (askEach, letGo with its end) is over before any of that goes.)
     QObject::connect(
         thread, &QThread::finished, thread,
         [thread] {
@@ -179,15 +219,64 @@ QThread* aThreadOfItsOwn(const QString& name, const QString& place)
     return thread;
 }
 
-void letGo(const QThread* thread)
+bool ending()
 {
     Running& all = theRunning();
     const QMutexLocker locked(&all.mutex);
+    return all.over || all.pretended || QCoreApplication::instance() == nullptr;
+}
+
+void pretendEnding(bool pretend)
+{
+    Running& all = theRunning();
+    const QMutexLocker locked(&all.mutex);
+    all.pretended = pretend;
+}
+
+namespace {
+
+// (With the lock held.)
+void letGoLocked(Running& all, const QThread* thread)
+{
     for (One& one : all.threads) {
         if (one.thread == thread && one.letGoAtMs < 0) {
             one.letGoAtMs = all.clock.elapsed();
         }
     }
+}
+
+} // namespace
+
+void letGo(const QThread* thread)
+{
+    Running& all = theRunning();
+    const QMutexLocker locked(&all.mutex);
+    letGoLocked(all, thread);
+}
+
+void letGo(const QThread* thread, const std::function<void()>& postTheEnd)
+{
+    Running& all = theRunning();
+    // (The thread, as it ends, counts itself out under this lock before Qt lets go of its loop: aThreadOfItsOwn.)
+    const QMutexLocker locked(&all.mutex);
+    letGoLocked(all, thread);
+    postingWhatMayEndIt(thread); // (a test's, where one holds this thread here: beforeAPostThatMayEndIt)
+    if (postTheEnd) {
+        postTheEnd();
+    }
+    postedWhatMayEndIt(thread); // (a test's, where one holds this thread here: afterAPostThatMayEndIt)
+}
+
+void postWhatMayEndIt(const QThread* thread, const std::function<void()>& post)
+{
+    Running& all = theRunning();
+    // (As letGo's above.)
+    const QMutexLocker locked(&all.mutex);
+    postingWhatMayEndIt(thread); // (a test's, as above)
+    if (post) {
+        post();
+    }
+    postedWhatMayEndIt(thread); // (a test's, as above)
 }
 
 int running()
@@ -242,6 +331,26 @@ void foundRoom(qint64 room)
     theRoomHook().call(room);
 }
 
+void aboutToGive(std::function<bool()> hook)
+{
+    theGivingHook().put(std::move(hook));
+}
+
+void givesNow()
+{
+    theGivingHook().call();
+}
+
+void aboutToRepost(std::function<bool()> hook)
+{
+    theRepostHook().put(std::move(hook));
+}
+
+void reposts()
+{
+    theRepostHook().call();
+}
+
 void whatWasHanded(std::function<void(qint64 bytes)> hook)
 {
     if (!hook) {
@@ -260,6 +369,44 @@ void handed(qint64 bytes)
     theHandedHook().call(bytes);
 }
 
+void whatWaitsHidden(std::function<void(const void* message, bool taking, qint64 bytes)> hook)
+{
+    if (!hook) {
+        theHiddenHook().put({});
+        return;
+    }
+    // (Never taken away by what it answers, as whatWasHanded.)
+    theHiddenHook().put([hook = std::move(hook)](const void* message, bool taking, qint64 bytes) {
+        hook(message, taking, bytes);
+        return false;
+    });
+}
+
+void waitsHidden(const void* message, bool taking, qint64 bytes)
+{
+    theHiddenHook().call(message, taking, bytes);
+}
+
+void afterAPostThatMayEndIt(std::function<bool(const QThread* thread)> hook)
+{
+    theEndingPostHook().put(std::move(hook));
+}
+
+void postedWhatMayEndIt(const QThread* thread)
+{
+    theEndingPostHook().call(thread);
+}
+
+void beforeAPostThatMayEndIt(std::function<bool(const QThread* thread)> hook)
+{
+    theEarlyEndingPostHook().put(std::move(hook));
+}
+
+void postingWhatMayEndIt(const QThread* thread)
+{
+    theEarlyEndingPostHook().call(thread);
+}
+
 void looksBeforeQt(bool on)
 {
     theLook().store(on);
@@ -268,6 +415,16 @@ void looksBeforeQt(bool on)
 bool looksBeforeQt()
 {
     return theLook().load(std::memory_order_relaxed);
+}
+
+void clocksAhead(qint64 ms)
+{
+    theClocksAhead().store(ms);
+}
+
+qint64 clocksAhead()
+{
+    return theClocksAhead().load();
 }
 
 } // namespace qkvm::core::lines

@@ -1,7 +1,11 @@
+#include <algorithm>
+#include <atomic>
+#include <memory>
 #include <utility>
 
 #include <QObject>
 #include <QPointer>
+#include <QScopeGuard>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
@@ -185,6 +189,84 @@ private slots:
         QVERIFY(!rose());
     }
 
+    // The joint test of 2026-11-24: a tile pointed at another machine while its large view was open ended the live line
+    // (`bye gone`), and the large view's header kept the old address, since the wall was not asked for again (how the
+    // machines are, which is asked every few seconds, still listed the same ones). Now such a goodbye, and the server's
+    // refusal of something asked for the machine that was there (409 machine_changed), has the wall asked for at once;
+    // and its refusal of keys for another computer on screen (409 input_changed), how the machines are.
+    void whatTheServerSaysOfAnEditOfATileHasItsWallAskedForAgain()
+    {
+        QString host = u"192.168.1.21"_s;
+        QByteArray refusal;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                return Answered{200, R"({"interval": 1, "devices": [{"id": "a", "name": "Build server", "host": ")" +
+                                         host.toLatin1() + R"(", "kind": "kvmd", "picture": true}]})"};
+            }
+            if (asked.path == "/api/v1/devices/a/live") {
+                return Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"};
+            }
+            if (asked.path == "/api/v1/devices/a/actions") {
+                return Answered{409, "{\"code\": \"" + refusal + "\", \"message\": \"Nothing was sent.\"}"};
+            }
+            return aQkvm(asked, true);
+        });
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        // (How the machines are is asked by itself once a minute here: what asks it sooner is what is looked at.)
+        ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 60'000);
+        source.connectTo(server.address());
+        QTRY_COMPARE(source.feed().machines().size(), 1);
+        QTRY_COMPARE(server.count("/api/v1/status"), 1);
+        QCOMPARE(server.count("/api/v1/wall"), 1);
+
+        // The tile is edited to another machine, and its live line ends so.
+        std::unique_ptr<core::Live> live;
+        source.place().openLive(u"a"_s, {}, {800, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
+            if (made) {
+                live = std::move(made).value();
+            }
+        });
+        QTRY_VERIFY(live != nullptr && live->isOpen());
+        host = u"192.168.1.99"_s;
+        server.live.hangUp(u"gone"_s, u"This machine was changed or removed"_s);
+        QTRY_COMPARE(source.feed().machines().value(0).host, u"192.168.1.99"_s);
+        QCOMPARE(server.count("/api/v1/wall"), 2);
+
+        // Something asked for the machine that was there before: refused, and the wall is asked for again.
+        host = u"192.168.1.100"_s;
+        refusal = "machine_changed";
+        bool answered = false;
+        source.place().act(u"a"_s, core::Action::plain(u"atx_power"_s),
+                           [&](const base::Result<core::Done>& done) { answered = !done.ok(); });
+        QTRY_VERIFY(answered);
+        QTRY_COMPARE(source.feed().machines().value(0).host, u"192.168.1.100"_s);
+        QCOMPARE(server.count("/api/v1/wall"), 3);
+
+        // Keys for another computer on screen: how the machines are is asked again, and not the wall.
+        const int looks = server.count("/api/v1/status");
+        refusal = "input_changed";
+        answered = false;
+        source.place().act(u"a"_s, core::Action::press(u"ShiftLeft"_s),
+                           [&](const base::Result<core::Done>& done) { answered = !done.ok(); });
+        QTRY_VERIFY(answered);
+        QTRY_COMPARE(server.count("/api/v1/status"), looks + 1);
+        QTest::qWait(200);
+        QCOMPARE(server.count("/api/v1/wall"), 3);
+        // Any other refusal asks neither.
+        refusal = "busy";
+        answered = false;
+        source.place().act(u"a"_s, core::Action::plain(u"atx_power"_s),
+                           [&](const base::Result<core::Done>& done) { answered = !done.ok(); });
+        QTRY_VERIFY(answered);
+        QTest::qWait(200);
+        QCOMPARE(server.count("/api/v1/wall"), 3);
+        QCOMPARE(server.count("/api/v1/status"), looks + 1);
+        live.reset();
+        source.feed().stop();
+    }
+
     void twoSourcesAtOnceEachHaveTheirOwnConversation()
     {
         QTemporaryDir folder;
@@ -230,7 +312,9 @@ private slots:
                 ++displays;
                 return Answered{
                     200,
-                    R"({"ok": true, "user": {"id": "token:t1", "name": "Lobby screen", "role": "admin", "token": true}})"};
+                    R"({"ok": true, "user": {"id": "token:t1", "name": "Lobby screen", "role": "admin", "token": true}})",
+                    "application/json",
+                    {"Set-Cookie: qkvm_session=shown" + QByteArray::number(displays) + "; Path=/; HttpOnly"}};
             }
             if (!signedIn && asked.path != "/healthz" && asked.path != "/api/v1/session") {
                 return Answered{401, R"({"code": "unauthorized", "message": "Sign in first"})"};
@@ -269,6 +353,303 @@ private slots:
                      one.path.constData());
         }
         source.feed().stop();
+    }
+
+    // The outside review of 0.2.1, 3.3: a display link pasted with the address goes before a person's session kept for
+    // that server ("Keep this PC signed in"). The window is a screen nobody sits at: with the person's session it
+    // showed that person's wall, controls and all, the link unused and nothing said. Now the person's session goes
+    // with nothing it asks, the link is handed in and its wall is the screen's, and once the link is taken the
+    // person's kept session goes, so that the screen comes back by its link at its next start, never as the person.
+    // Without a link pasted, the kept session is used as ever.
+    void aDisplayLinkPastedWithTheAddressGoesBeforeAPersonsKeptSession()
+    {
+        const QByteArray hers = "s-of-anna-kept-for-thirty-days";
+        bool displayed = false;
+        int displays = 0;
+        bool hersKeptAsTheLinkWentIn = false;
+        core::testing::MemorySecrets secrets;
+        QString hersKept;
+        StandIn server([&](const Asked& asked) {
+            const bool asHer = asked.headers.value("cookie") == "qkvm_session=" + hers;
+            if (asked.path == "/api/v1/display") {
+                // (Hers went with nothing, so nothing said of it then: it goes once the link is taken, not before.)
+                hersKeptAsTheLinkWentIn = secrets.all.contains(hersKept);
+                displayed = true;
+                ++displays;
+                return Answered{
+                    200,
+                    R"({"ok": true, "user": {"id": "token:t1", "name": "Lobby screen", )"
+                    R"("role": "viewer", "token": true}})",
+                    "application/json",
+                    {"Set-Cookie: qkvm_session=shown" + QByteArray::number(displays) + "; Path=/; HttpOnly"}};
+            }
+            if (asked.path == "/api/v1/session" && !asHer && displayed) {
+                return Answered{200, R"({"initialized": true, "authenticated": true, "ask_name": false, )"
+                                     R"("user": {"id": "token:t1", "name": "Lobby screen", "role": "viewer", )"
+                                     R"("token": true}})"};
+            }
+            if (!asHer && !displayed && asked.path != "/healthz" && asked.path != "/api/v1/session") {
+                return Answered{401, R"({"code": "unauthorized", "message": "Sign in first"})"};
+            }
+            return aQkvm(asked, asHer);
+        });
+        const auto carriedHers = [&] {
+            return std::ranges::count_if(server.asked,
+                                         [&](const Asked& one) { return one.headers.value("cookie").contains(hers); });
+        };
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::ServerClient named;
+        QVERIFY(named.setAddress(server.address()).ok());
+        hersKept = u"session at "_s + named.address().toString();
+        const QString linkKept = u"display link at "_s + named.address().toString();
+        secrets.all.insert(hersKept, hers);
+        const QString link = u"/#display&key=qkvm_"_s + QString(43, u'd');
+        const auto enteredAs = [&](const QString& address) {
+            ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+            QString who;
+            QObject::connect(&source, &ui::ServerSource::entered, &source,
+                             [&who](const core::Account& account) { who = account.name; });
+            source.connectTo(address);
+            static_cast<void>(QTest::qWaitFor([&] { return !who.isEmpty(); }, 10'000));
+            source.feed().stop();
+            return who;
+        };
+        // Without a link: the person's wall, by the session kept, as ever.
+        QCOMPARE(enteredAs(server.address()), u"anna"_s);
+        QVERIFY(carriedHers() > 0);
+        // (What her wall asked as it was left may reach the server a moment later: counted with hers before.)
+        QTest::qWait(500);
+        // A display link pasted with the address: the screen's wall, by the link, and nothing goes with her session.
+        const qsizetype before = carriedHers();
+        QCOMPARE(enteredAs(server.address() + link), u"Lobby screen"_s);
+        QCOMPARE(displays, 1);
+        QVERIFY(hersKeptAsTheLinkWentIn);
+        QCOMPARE(carriedHers(), before);
+        // The link is kept for the screen, and her session is not: at the next start it comes back by its link.
+        QCOMPARE(secrets.all.value(linkKept), "qkvm_" + QByteArray(43, 'd'));
+        QVERIFY(!secrets.all.contains(hersKept));
+        displayed = false;
+        QCOMPARE(enteredAs(server.address()), u"Lobby screen"_s);
+        QCOMPARE(displays, 2);
+        QCOMPARE(carriedHers(), before);
+    }
+
+    // The outside re-check of 0.2.1, n3.5, and the rest of the outside review of 0.2.1, 3.3: a display link that is
+    // kept for the server goes before a person's session kept beside it (the link's taking writes the one and forgets
+    // the other, and a crash between the two leaves both), as a pasted one does: the screen's wall, and nothing goes
+    // with her session. And a link, kept or pasted, goes before a person whom a proxy in front of the server vouches
+    // for in its word of who is signed in, which answers without any cookie: it was her wall, with its controls, on a
+    // screen nobody sits at.
+    void aDisplayLinkGoesBeforeAPersonsSessionKeptOrVouchedForByAProxy()
+    {
+        const QByteArray hers = "s-of-anna-kept-for-thirty-days";
+        bool displayed = false;
+        bool proxy = false;
+        int displays = 0;
+        core::testing::MemorySecrets secrets;
+        StandIn server([&](const Asked& asked) {
+            const bool asHer = asked.headers.value("cookie") == "qkvm_session=" + hers || (proxy && !displayed);
+            if (asked.path == "/api/v1/display") {
+                displayed = true;
+                ++displays;
+                return Answered{
+                    200,
+                    R"({"ok": true, "user": {"id": "token:t1", "name": "Lobby screen", )"
+                    R"("role": "viewer", "token": true}})",
+                    "application/json",
+                    {"Set-Cookie: qkvm_session=shown" + QByteArray::number(displays) + "; Path=/; HttpOnly"}};
+            }
+            if (asked.path == "/api/v1/session" && displayed && !asHer) {
+                return Answered{200, R"({"initialized": true, "authenticated": true, "ask_name": false, )"
+                                     R"("user": {"id": "token:t1", "name": "Lobby screen", "role": "viewer", )"
+                                     R"("token": true}})"};
+            }
+            if (!asHer && !displayed && asked.path != "/healthz" && asked.path != "/api/v1/session") {
+                return Answered{401, R"({"code": "unauthorized", "message": "Sign in first"})"};
+            }
+            return aQkvm(asked, asHer);
+        });
+        const auto carriedHers = [&] {
+            return std::ranges::count_if(server.asked,
+                                         [&](const Asked& one) { return one.headers.value("cookie").contains(hers); });
+        };
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::ServerClient named;
+        QVERIFY(named.setAddress(server.address()).ok());
+        const QString hersKept = u"session at "_s + named.address().toString();
+        const QString linkKept = u"display link at "_s + named.address().toString();
+        const QString link = u"/#display&key=qkvm_"_s + QString(43, u'd');
+        const auto enteredAs = [&](const QString& address) {
+            ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+            QString who;
+            QObject::connect(&source, &ui::ServerSource::entered, &source,
+                             [&who](const core::Account& account) { who = account.name; });
+            source.connectTo(address);
+            static_cast<void>(QTest::qWaitFor([&] { return !who.isEmpty(); }, 10'000));
+            source.feed().stop();
+            return who;
+        };
+        // Both kept (the link's taking was cut between its two writes): the screen's wall, her session not carried.
+        secrets.all.insert(hersKept, hers);
+        secrets.all.insert(linkKept, "qkvm_" + QByteArray(43, 'd'));
+        QCOMPARE(enteredAs(server.address()), u"Lobby screen"_s);
+        QCOMPARE(displays, 1);
+        QCOMPARE(carriedHers(), qsizetype{0});
+        QVERIFY(!secrets.all.contains(hersKept));
+        // Kept and vouched for by a proxy: the link still goes first.
+        displayed = false;
+        proxy = true;
+        QCOMPARE(enteredAs(server.address()), u"Lobby screen"_s);
+        QCOMPARE(displays, 2);
+        // Pasted and vouched for by a proxy.
+        displayed = false;
+        secrets.all.remove(linkKept);
+        QCOMPARE(enteredAs(server.address() + link), u"Lobby screen"_s);
+        QCOMPARE(displays, 3);
+        // And with no link at all, a person the proxy vouches for has her wall, as ever.
+        displayed = false;
+        secrets.all.remove(linkKept);
+        QCOMPARE(enteredAs(server.address()), u"anna"_s);
+        QCOMPARE(displays, 3);
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, v3.5: a display link's yes that comes after its source stood
+    // aside gives nobody a session: come back to that server with nothing kept, nobody is signed in (before, the late
+    // yes was the session that visit went with, and the screen's wall came up, with nothing pasted or kept).
+    void aDisplayLinksYesAfterItsSourceStoodAsideGivesTheNextVisitNoSession()
+    {
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        StandIn server([&held](const Asked& asked) {
+            const bool shown = asked.headers.value("cookie") == "qkvm_session=shown1";
+            if (asked.path == "/api/v1/display") {
+                Answered yes{200,
+                             R"({"ok": true, "user": {"id": "token:t1", "name": "Lobby screen", "role": "viewer", )"
+                             R"("token": true}})",
+                             "application/json",
+                             {"Set-Cookie: qkvm_session=shown1; Path=/; HttpOnly"}};
+                yes.held = held;
+                return yes;
+            }
+            if (asked.path == "/api/v1/session" && shown) {
+                return Answered{200, R"({"initialized": true, "authenticated": true, "ask_name": false, )"
+                                     R"("user": {"id": "token:t1", "name": "Lobby screen", "role": "viewer", )"
+                                     R"("token": true}})"};
+            }
+            if (!shown && asked.path != "/healthz" && asked.path != "/api/v1/session") {
+                return Answered{401, R"({"code": "unauthorized", "message": "Sign in first"})"};
+            }
+            return aQkvm(asked, shown);
+        });
+        int answered = 0;
+        server.afterAnswer = [&answered] { ++answered; };
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+        QString who;
+        QObject::connect(&source, &ui::ServerSource::entered, &source,
+                         [&who](const core::Account& account) { who = account.name; });
+        source.connectTo(server.address() + u"/#display&key=qkvm_"_s + QString(43, u'd'));
+        QTRY_COMPARE(server.count("/api/v1/display"), 1);
+        source.standAside();
+        const int before = answered;
+        held->store(false);
+        // (Its yes has left the server; and this PC has had a moment to hear it.)
+        QTRY_VERIFY(answered > before);
+        QTest::qWait(500);
+        // Come back with nothing pasted or kept: nobody is signed in, and nothing goes with the screen's session.
+        source.connectTo(server.address());
+        QTRY_VERIFY(server.count("/api/v1/session") >= 1);
+        QTest::qWait(500);
+        QCOMPARE(who, QString());
+        QVERIFY(!source.isAtTheWall());
+        for (const Asked& one : std::as_const(server.asked)) {
+            QVERIFY2(!one.headers.value("cookie").contains("shown1"), one.path.constData());
+        }
+        source.feed().stop();
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, x3.6: a file of the wall asked for while what answers there
+    // is being asked what it is goes nowhere where the box no longer waits for it once the answer comes (it was reset:
+    // the program locked, the box closed): before, it went, what was typed for it among it.
+    void aFileOfTheWallGoesNowhereWhereItsBoxNoLongerWaitsOnceTheServerAnswers()
+    {
+        std::shared_ptr<std::atomic<bool>> healthHeld;
+        // (Told as the held answer has left.)
+        int answered = 0;
+        StandIn server([&healthHeld, &answered](const Asked& asked) {
+            Answered answer = aQkvm(asked, true);
+            if (asked.path == "/healthz" && healthHeld != nullptr) {
+                answer.held = std::exchange(healthHeld, nullptr);
+                answer.whenOver = [&answered] { ++answered; };
+            }
+            return answer;
+        });
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+        ui::FilesView files;
+        const QString keptAt = folder.filePath(u"wall.qkvm"_s);
+        files.setDoor({[keptAt](const QString&) { return base::Result<QString>(keptAt); },
+                       [] { return base::Result<QString>(QString()); }});
+        const QPointer<ui::FilesView> asked(&files);
+        QObject::connect(&files, &ui::FilesView::exportAsked, &source,
+                         [&](quint64 turn, const QStringList& parts, const QString& passphrase,
+                             const QString& password) { source.exportWall(asked, turn, parts, passphrase, password); });
+        source.connectTo(server.address());
+        QTRY_VERIFY(source.isAtTheWall());
+        source.feed().stop();
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        healthHeld = held;
+        files.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"the right one"_s);
+        QTRY_VERIFY(healthHeld == nullptr);
+        QVERIFY(files.isBusy());
+        files.reset();
+        held->store(false);
+        // (The server's answer has left; and this PC has had a moment to hear it.)
+        QTRY_VERIFY(answered >= 1);
+        QTest::qWait(500);
+        QCOMPARE(server.count("/api/v1/export"), 0);
+        for (const Asked& one : std::as_const(server.asked)) {
+            QVERIFY2(!one.body.contains("the right one") && !one.body.contains("a passphrase of mine"),
+                     one.path.constData());
+        }
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, x3.10: behind a proxy that gives a session with every
+    // answer, of two questions of who is signed in at once the later one is told superseded. A verification of who is
+    // signed in asks once more then, and is told the account (before, it was told nobody, and an incident could not be
+    // opened).
+    void aVerificationOfWhoIsSignedInThatIsOvertakenAsksOnceMore()
+    {
+        int given = 0;
+        StandIn server([&given](const Asked& asked) {
+            Answered answer = aQkvm(asked, true);
+            if (asked.path == "/api/v1/session") {
+                answer.more = {"Set-Cookie: qkvm_session=p" + QByteArray::number(++given) + "; Path=/; HttpOnly"};
+            }
+            return answer;
+        });
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+        source.connectTo(server.address());
+        QTRY_VERIFY(source.isAtTheWall());
+        source.feed().stop();
+        QStringList told;
+        const int asked = server.count("/api/v1/session");
+        source.verifyAccount([&told](const QString& who) { told.append(who); });
+        source.verifyAccount([&told](const QString& who) { told.append(who); });
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 2, 10'000);
+        QCOMPARE(told, (QStringList{u"u1"_s, u"u1"_s}));
+        // (Two asked, and one of them once more.)
+        QVERIFY(server.count("/api/v1/session") >= asked + 3);
     }
 };
 

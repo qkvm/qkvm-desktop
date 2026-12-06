@@ -1885,13 +1885,13 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(statusIn(wall, web).capabilities.value_or(QStringList()).contains(u"media"_s), 10'000);
         core::MediaPlace& place = wall;
         const base::Result<MediaList> list =
-            ofTheWall<MediaList>([&](auto done) { place.askMedia(web, std::move(done)); });
+            ofTheWall<MediaList>([&](auto done) { place.askMedia(web, {}, std::move(done)); });
         QVERIFY2(list, list ? "" : list.error().message.c_str());
         QCOMPARE(list.value().images.size(), 2);
         QVERIFY(!list.value().boundTo.isEmpty());
         // Two guests of one Proxmox share its address and its certificate: a box of one changes nothing of the other.
         const base::Result<MediaList> other =
-            ofTheWall<MediaList>([&](auto done) { place.askMedia(db, std::move(done)); });
+            ofTheWall<MediaList>([&](auto done) { place.askMedia(db, {}, std::move(done)); });
         QVERIFY(other);
         QVERIFY(other.value().boundTo != list.value().boundTo);
         QVERIFY(!place.movedSince(web, list.value().boundTo));

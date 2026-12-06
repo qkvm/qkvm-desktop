@@ -12,6 +12,7 @@
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QRegularExpression>
+#include <QSet>
 
 #include <qkvm/core/kvmd_answers.h>
 
@@ -263,15 +264,31 @@ Status statusOf(const QJsonObject& said)
     status.version = text(said["about"_L1].toObject()["version"_L1]);
     status.opensSignedIn = said["console"_L1].toBool(false);
 
-    const QJsonObject ports = said["ports"_L1].toObject();
+    const QJsonValue portsSaid = said["ports"_L1];
+    const QJsonObject ports = portsSaid.toObject();
     const QJsonArray list = ports["list"_L1].toArray();
-    if (list.size() >= 2 && list.size() <= 64) {
+    // (Of objects, each: an entry that is none says an input this program cannot read, and is no input made up of
+    // defaults; the outside re-check of 0.2.1, 3.10.)
+    if (list.size() >= 2 && list.size() <= 64 &&
+        std::ranges::all_of(list, [](const QJsonValue& value) { return value.isObject(); })) {
         for (const auto& value : list) {
             const QJsonObject port = value.toObject();
             status.ports.append(Port{text(port["name"_L1]), flag(port["signal"_L1]) == std::optional<bool>(false)});
         }
         const int shown = ports["active"_L1].isDouble() ? ports["active"_L1].toInt(-1) : -1;
         status.shownPort = shown >= 0 && shown < status.ports.size() ? shown : -1;
+    }
+    // (Not said, null or false: no switch. Anything else that is no list read above says a switch this program cannot
+    // read, never one input: the outside review of 0.2.1, 3.10.)
+    status.portsUnreadable =
+        status.ports.isEmpty() && !portsSaid.isUndefined() && !portsSaid.isNull() && portsSaid != QJsonValue(false);
+    // (0.4.0, only a plain yes.)
+    status.severalInputs = said["several_inputs"_L1].toBool();
+    // (0.4.0) The machine the row was found at, read as the wall's `target` is (wallFrom): not said, or null, none; in
+    // any other shape than the server makes it in, unknownMark, which is no machine's.
+    if (const QJsonValue target = said["target"_L1]; !target.isUndefined() && !target.isNull()) {
+        status.target =
+            target.isString() && isListedMark(target.toString()) ? target.toString() : QString::fromLatin1(unknownMark);
     }
 
     if (const QJsonValue server = said["server"_L1]; server.isObject()) {
@@ -303,9 +320,13 @@ base::Result<Health> healthFrom(const QByteArray& answer)
         return notUnderstood();
     }
     Health health;
-    // (A text, and shown as one line: a number where the version belongs is not read as one.)
-    if (said["version"_L1].isString()) {
-        health.version = kvmd::plain(said["version"_L1], longestVersion);
+    // (A text, and shown as one line: a number where the version belongs is not read as one. Nor a text that has to be
+    // cut or cleaned to be one: what is read is what was said, the seventh re-check of the outside review of 0.2.1,
+    // w3.1, where "0.4.0" with a space before it, or a damaged one cut back to numbers that read, read as 0.4.0.)
+    health.versionSaid = said.contains("version"_L1);
+    if (const QJsonValue version = said["version"_L1];
+        version.isString() && kvmd::plain(version, longestVersion) == version.toString()) {
+        health.version = version.toString();
     }
     // What it lists is compared and may be shown in a sentence: only what is written as a version.
     static const QRegularExpression isVersion(u"\\Av[0-9]{1,4}\\z"_s);
@@ -375,11 +396,19 @@ base::Result<Wall> wallFrom(const QByteArray& answer)
     // second, never slower than one a minute.
     wall.everySeconds = std::clamp(is["interval"_L1].toDouble(1), 0.25, 60.0);
     wall.liveForm = is["live"_L1].toInt();
+    // Each tile's id is what everything asked of its machine goes by: a wall that names two alike (or one longer than
+    // any this program keeps, which cut short would be another's) is not understood, rather than one card taking
+    // what is the other's (the outside review of 0.2.1, 3.5).
+    QSet<QString> ids;
     for (const auto& value : devices) {
         const QJsonObject device = value.toObject();
         Machine machine;
         machine.capabilities = capabilitiesFrom(device);
-        machine.id = text(device["id"_L1]);
+        machine.id = device["id"_L1].toString();
+        if (machine.id.size() > longestText || ids.contains(machine.id)) {
+            return notUnderstood();
+        }
+        ids.insert(machine.id);
         machine.name = text(device["name"_L1]);
         machine.host = text(device["host"_L1]);
         machine.kind = text(device["kind"_L1]);
@@ -393,6 +422,13 @@ base::Result<Wall> wallFrom(const QByteArray& answer)
         }
         if (machine.id.isEmpty()) {
             return notUnderstood();
+        }
+        // (0.4.0) The machine the tile is at, which goes back with what is asked of it. Not said, or null: none, as a
+        // server before 0.4.0. In any other shape than the server makes it in (a later server's, say): unknownMark,
+        // which refuses what is asked of that machine, and of no other (the fresh review of the 0.4.0 manners, L5).
+        if (const QJsonValue target = device["target"_L1]; !target.isUndefined() && !target.isNull()) {
+            machine.target = target.isString() && isListedMark(target.toString()) ? target.toString()
+                                                                                  : QString::fromLatin1(unknownMark);
         }
         wall.machines.append(machine);
     }
@@ -413,7 +449,12 @@ base::Result<QHash<QString, Status>> statusFrom(const QByteArray& answer)
         if (!entry.value().isObject()) {
             return notUnderstood();
         }
-        all.insert(entry.key().left(longestText), statusOf(entry.value().toObject()));
+        // (By the same rule as the wall's ids: one longer is no tile's, and is not cut short into another's: the
+        // outside review of 0.2.1, 3.5.)
+        if (entry.key().size() > longestText) {
+            continue;
+        }
+        all.insert(entry.key(), statusOf(entry.value().toObject()));
     }
     return all;
 }
@@ -521,6 +562,11 @@ QString amtViewOf(const Machine& machine, const Status* status)
     }
     // (Where the server said none, it has no views: none is offered or said, b11.)
     return isAmtView(machine.amtView) ? machine.amtView : QString();
+}
+
+QString pictureOf(const Machine& machine)
+{
+    return machine.target + u'\n' + machine.ownMark + u'\n' + machine.host;
 }
 
 bool hasAScreenToShow(const Machine& machine, const Status* status)
@@ -886,7 +932,93 @@ QByteArray bodyOf(const Action& action)
     if (action.watching) {
         body[u"watching"_s] = true;
     }
+    // (0.4.0) What the question was shown for, where it was a server 0.4.0's machine (aimed): a server before 0.4.0 is
+    // sent what it was sent before. Of keys and text the input, or that the KVM has one, never both.
+    if (!action.target.isEmpty()) {
+        body[u"target"_s] = action.target;
+    }
+    if (sendsKeys(action) && action.input) {
+        body[u"input"_s] = *action.input;
+    } else if (sendsKeys(action) && action.oneInput) {
+        body[u"one_input"_s] = true;
+    }
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
+}
+
+bool sendsKeys(const Action& action)
+{
+    return action.kind == "keys"_L1 || action.kind == "text"_L1 || action.kind == "custom"_L1 ||
+           action.kind == "ctrl_alt_del"_L1;
+}
+
+std::optional<Action> aimed(Action action, const Machine& machine, const Status* status)
+{
+    // (Nothing of another question's goes along.)
+    action.target = machine.target;
+    action.ownMark = machine.ownMark;
+    action.input.reset();
+    action.inputName.clear();
+    action.oneInput = false;
+    // A KVM of this PC's own wall with several inputs (its driver's status lists them, or says it has shown them): its
+    // keys and text name the one on screen, which its driver asks the KVM about right before they go (KvmdDevice::act),
+    // and none goes where that is not known. One with no inputs to choose from is handed the action as before, naming
+    // no input, and its driver holds it to kvmd's word, asked right before it goes, that it has no switch (a kvmd's;
+    // KvmdDevice::keysFor).
+    if (machine.own && sendsKeys(action) && status != nullptr && (status->severalInputs || !status->ports.isEmpty())) {
+        if (status->shownPort < 0 || status->shownPort >= status->ports.size()) {
+            return std::nullopt;
+        }
+        action.input = status->shownPort;
+        action.inputName = status->ports.at(status->shownPort).name;
+        return action;
+    }
+    // A wall that gives no target knows neither of the other two (a server before 0.4.0 has no `several_inputs`, and
+    // its `ports` say nothing of whether keys are held to them): sent as before.
+    if (machine.target.isEmpty() || !sendsKeys(action)) {
+        return action;
+    }
+    // As the page's inputLit: the input on screen where the status says which; none to be named where it says several,
+    // or ports without which, or nothing has been heard of the machine (no status, or "connecting" to one never seen);
+    // else a KVM of one input, as a JetKVM, a server or a PC is.
+    if (status != nullptr && status->shownPort >= 0) {
+        action.input = status->shownPort;
+        return action;
+    }
+    const bool heardOf = status != nullptr && !(status->state == "connecting"_L1 && !status->lastSeenSecondsAgo);
+    if (!heardOf || status->severalInputs || status->portsUnreadable || !status->ports.isEmpty()) {
+        return std::nullopt;
+    }
+    action.oneInput = true;
+    return action;
+}
+
+bool aimedAmiss(const Action& action, const Machine& now, const Status* status)
+{
+    // (Of this PC's own wall, the same of keys taken for a KVM with no inputs to choose from, named for none, that is
+    // said since to have several: they would name none of them.)
+    if (now.own && sendsKeys(action) && action.target.isEmpty() && now.target.isEmpty()) {
+        if (action.input) {
+            return false;
+        }
+        const std::optional<Action> again = aimed(action, now, status);
+        return !again || again->input.has_value();
+    }
+    // (As the page's learnedSeveral: only of keys taken for a KVM of one input, its tile at that machine still; at
+    // another, the server refuses them.)
+    if (!action.oneInput || !sendsKeys(action) || now.target != action.target) {
+        return false;
+    }
+    const std::optional<Action> again = aimed(action, now, status);
+    return !again || !again->oneInput;
+}
+
+bool notAsSeen(const base::Error& error)
+{
+    // (Of the wall as this program has it: elsewhere since it was asked, for a wall that names no machine as well.)
+    if (error.code == notWhereItWas) {
+        return true;
+    }
+    return error.code == "machine_changed" || error.code == "input_changed" || error.code == inputUnknown;
 }
 
 bool isRefusalOfAServers(const QByteArray& answer)

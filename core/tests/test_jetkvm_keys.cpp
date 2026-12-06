@@ -191,8 +191,8 @@ QList<QJsonObject> callsOf(JetKvmViewerByHand& viewer, const QString& method)
 
 } // namespace
 
-// Keys and the mouse to this PC's own JetKVMs over its binary `hidrpc` channel, as its own page sends them (rule 28 of
-// the web's FOR-THE-DESKTOP-APP), against a JetKVM by hand on 127.0.0.1 whose keyboard and mice are kept as the
+// Keys and the mouse to this PC's own JetKVMs over its binary `hidrpc` channel, as its own page sends them (the web
+// app's guide for clients), against a JetKVM by hand on 127.0.0.1 whose keyboard and mice are kept as the
 // computer behind it has them.
 class TestJetKvmKeys : public QObject {
     Q_OBJECT

@@ -21,7 +21,7 @@
 #include <QSslServer>
 #include <QTcpServer>
 #include <QTcpSocket>
-#include <QTimer>
+#include <QThread>
 #include <QUrl>
 
 #include <qkvm/core/vnc_auth.h>
@@ -38,10 +38,15 @@
 // * Each request for an update is answered with the whole of `picture` in Raw where it asks for all of it, and where it
 //   asks for what changed only while `answersChanges`; `sendNow` sends an update unasked.
 // * It keeps what it is sent: the keys, the pointer, the requests, the password tries, how it was greeted.
-// * Manners: `tooMany` (every sign-in answered "too many failures", 2), `endsAfterMs` (it ends every connection that
-//   long after its ServerInit, as TigerVNC's MaxConnectionTime), `silent` (says nothing after the connection),
-//   `garbles` (answers a request with what RFB has not), `garblesAfterChallenge` (the same after its challenge).
-// * When each connection came and ended, by its own clock (sinceMs).
+// * Manners: `tooMany` (every sign-in answered "too many failures", 2), `endsAtRequest` (it ends every connection,
+//   as TigerVNC's MaxConnectionTime ends one, as that request for an update comes, unanswered: 1 the first; by what the
+//   program asked, never by a time, so that a connection has served as long as the program's own pace makes it, on
+//   any PC), `silent` (says nothing after the connection), `garbles` (answers a request with what RFB has not),
+//   `garblesAfterChallenge` (the same after its challenge).
+// * A PC that stops: `stallsForMs` just after each ServerInit numbered in `stallsAt` (1 the first) is said, the thread
+//   it runs on sleeps, which is this program's interface thread too, as a loaded PC stops both.
+// * When each connection came, was offered its security types, was let in (its ServerInit said) and ended, by its own
+//   clock (sinceMs).
 namespace qkvm::core::testing {
 
 class VncByHand : public QObject {
@@ -94,7 +99,9 @@ public:
     rfb::tests::Picture picture = rfb::tests::pattern(160, 100, 1);
     bool answersChanges = true;
     bool tooMany = false;
-    int endsAfterMs = 0;
+    int endsAtRequest = 0;
+    int stallsForMs = 0;
+    std::vector<int> stallsAt;
     bool silent = false;
     bool garbles = false;
     bool garblesAfterChallenge = false; // its challenge, and in the same breath a result that means nothing (7)
@@ -102,7 +109,9 @@ public:
 
     // What it was told and did.
     int connections = 0;
-    std::vector<qint64> connectedAtMs; // (sinceMs) each connection's, and when each ended
+    std::vector<qint64> connectedAtMs; // (sinceMs) each connection's, when each was let in, and when each ended
+    std::vector<qint64> offeredAtMs;   // each connection's, by its number: -1 until its security types were said
+    std::vector<qint64> letInAtMs;
     std::vector<qint64> endedAtMs;
     int handshakes = 0; // ServerInit said
     int passwordTries = 0;
@@ -172,6 +181,8 @@ private:
         std::array<std::uint8_t, core::vnc::challengeBytes> challenge{};
         int number = 0; // which connection (1 the first)
         int keys = 0;   // the key events it was sent
+        int requests = 0;
+        bool ended = false; // ended from here: nothing more it was sent is taken
     };
 
     static void send(QTcpSocket* line, const rfb::tests::Bytes& bytes)
@@ -192,6 +203,7 @@ private:
         ++connections;
         ++open;
         connectedAtMs.push_back(sinceMs());
+        offeredAtMs.push_back(-1);
         m_lines.append(line);
         auto seat = std::make_shared<Seat>();
         seat->number = connections;
@@ -219,6 +231,9 @@ private:
             heard.erase(heard.begin(), heard.begin() + static_cast<std::ptrdiff_t>(count));
         };
         for (;;) {
+            if (seat.ended) {
+                return;
+            }
             if (seat.stage == 0) {
                 if (heard.size() < 12) {
                     return;
@@ -229,6 +244,7 @@ private:
                 const std::vector<std::uint8_t> types = offered();
                 rfb::tests::Bytes list{static_cast<std::uint8_t>(types.size())};
                 list.insert(list.end(), types.begin(), types.end());
+                offeredAtMs.at(static_cast<std::size_t>(seat.number) - 1) = sinceMs();
                 send(line, list);
                 continue;
             }
@@ -293,9 +309,11 @@ private:
                 drop(1);
                 seat.stage = 4;
                 ++handshakes;
+                letInAtMs.push_back(sinceMs());
                 send(line, rfb::tests::serverInit(width, height, name));
-                if (endsAfterMs > 0) {
-                    QTimer::singleShot(endsAfterMs, line, [line] { line->disconnectFromHost(); });
+                if (stallsForMs > 0 && std::ranges::find(stallsAt, handshakes) != stallsAt.end()) {
+                    line->flush(); // (on its way to the program, which hears it once the PC goes on)
+                    QThread::msleep(static_cast<unsigned long>(stallsForMs));
                 }
                 continue;
             }
@@ -342,6 +360,11 @@ private:
             if (message[0] == 3) {
                 Request asked{message[1] != 0, be16(2), be16(4), be16(6), be16(8)};
                 requests.push_back(asked);
+                if (endsAtRequest > 0 && ++seat.requests >= endsAtRequest) {
+                    seat.ended = true;
+                    line->disconnectFromHost();
+                    return;
+                }
                 if (garbles) {
                     send(line, {9, 9, 9});
                 } else if (!asked.incremental || answersChanges) {

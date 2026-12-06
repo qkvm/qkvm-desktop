@@ -1,6 +1,9 @@
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <utility>
@@ -228,7 +231,7 @@ base::Result<core::Snapshot> stillOf(LocalWall& wall, const QString& id, int wid
     base::Result<core::Snapshot> last = base::Error{"never", "No still was asked for."};
     static_cast<void>(QTest::qWaitFor(
         [&] {
-            last = answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, width, 0, std::move(done)); });
+            last = answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, width, 0, {}, std::move(done)); });
             return last.ok() || last.error().code != "no_stream";
         },
         30000));
@@ -239,7 +242,7 @@ base::Result<core::Snapshot> stillOf(LocalWall& wall, const QString& id, int wid
 base::Result<std::unique_ptr<core::Live>> liveOf(LocalWall& wall, const QString& id)
 {
     std::optional<base::Result<std::unique_ptr<core::Live>>> given;
-    wall.openLive(id, core::Live::Need{},
+    wall.openLive(id, {}, core::Live::Need{},
                   [&given](base::Result<std::unique_ptr<core::Live>> live) { given.emplace(std::move(live)); });
     if (!QTest::qWaitFor([&given] { return given.has_value(); }, 30000)) {
         return base::Error{"never", "The call was never answered."};
@@ -379,7 +382,7 @@ private slots:
         stood.start();
         QTimer card;
         connect(&card, &QTimer::timeout, this, [&] {
-            own.wall.askSnapshot(id, 320, 0, [&](const base::Result<core::Snapshot>& still) {
+            own.wall.askSnapshot(id, 320, 0, {}, [&](const base::Result<core::Snapshot>& still) {
                 if (!still.ok()) {
                     return;
                 }
@@ -405,11 +408,12 @@ private slots:
         qInfo("A card of a busy 1080p screen: %d stills, %d of them new, in %lld ms; the interface thread was %s",
               stills, changed, static_cast<long long>(took.elapsed()), said.constData());
         // What the interface thread did itself in any one wait: within a monitor's frame (under the address sanitizer,
-        // within what tells a frame read on it; before, the frames and the stills read on it, a wait of 612 ms). And
-        // how long it was still at all, what it waited for and what Windows still takes from a thread above the PC's
-        // other work among it (stillness.h says why the two are apart).
+        // within what tells a frame read on it; before, the frames and the stills read on it, a wait of 612 ms). (How
+        // long it was still at all, what it waited for and what Windows took from it, is said above and no verdict:
+        // under 50 ms it was, and load turns that red, as it did the screen's own, 2026-11-27. That it waits for no
+        // reading and no still is the next case's, and test_server_screen's: outside review of 0.2.1. They see a
+        // wait as long as their hold, and a short one on the reader's two locks only.)
         QVERIFY2(stillness.longestWorkedMs() < core::testing::mostWorkInOneWaitMs, said.constData());
-        QVERIFY2(stillness.longestMs() < core::testing::mostStillMs, said.constData());
         QVERIFY(changed >= 1);
         QVERIFY(stills >= 10);
         // The last still is the last frame's screen, made smaller.
@@ -423,6 +427,110 @@ private slots:
                                                         reference.picture().rgb, 320)));
         own.wall.letGoOfEveryDriver();
         QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        own.goodbyes->finish(own.drivers.redfish.signOutWithinMs + 2000);
+    }
+
+    void whileACardsStillOrAFrameIsMadeTheInterfaceThreadWaitsForNothingOfIt_data()
+    {
+        QTest::addColumn<int>("at");
+        QTest::newRow("a still held as it is made") << static_cast<int>(core::ServerScreen::Reading::makingAStill);
+        QTest::newRow("the second frame held inside its decoding")
+            << static_cast<int>(core::ServerScreen::Reading::decoding);
+        QTest::newRow("the second frame held as it is copied whole")
+            << static_cast<int>(core::ServerScreen::Reading::copyingWhole);
+    }
+
+    void whileACardsStillOrAFrameIsMadeTheInterfaceThreadWaitsForNothingOfIt()
+    {
+        // (Review 3's HIGH 1, and outside review of 0.2.1.) What the case above held by how long the interface
+        // thread was still (under 50 ms), held here by what it does while the card's still is made, or a frame read:
+        // the first still, or the second frame, is held where it is made off the interface thread
+        // (ServerScreen::Limits::whileAFrameIsRead) for as long as the case likes. Meanwhile the card asks for its
+        // still again, the wall is asked how its machines are, and every driver is let go (the server's screen with
+        // it); each comes back, and the wall answers, while that is still held. One that waited for it (a lock taken
+        // around it, a wait for it, the still made on the interface thread) would not, on any PC, and the hold would
+        // end by its minute: a loaded PC only takes longer. So a wait is seen here where it is as long as the hold; a
+        // short one, test_server_screen sees where it is on the reader's two locks, and one on anything else is not
+        // seen (outside review of 0.2.1).
+        QFETCH(int, at);
+        const auto step = static_cast<core::ServerScreen::Reading>(at);
+        // Held the first time it comes there: the second frame's (the first, the server's screen as the console
+        // opens, is read before it), or the first still's. Shared with the reading's thread, which may outlive the
+        // case's scope. A minute at the most, against a hang alone, and then said.
+        struct Held {
+            std::mutex lock;
+            std::condition_variable moved;
+            int frames = 0;
+            bool held = false;
+            bool holding = false;
+            bool letGo = false;
+            bool timedOut = false;
+        };
+        const auto hold = std::make_shared<Held>();
+        const auto release = [hold] {
+            {
+                const std::scoped_lock locked(hold->lock);
+                hold->letGo = true;
+            }
+            hold->moved.notify_all();
+        };
+        const auto releasedAtTheEnd = qScopeGuard(release);
+        const auto holding = [hold] {
+            const std::scoped_lock locked(hold->lock);
+            return hold->holding;
+        };
+        Elsewhere elsewhere;
+        const Elsewhere::Kept<Server> server(elsewhere);
+        QString address;
+        elsewhere.there([&] {
+            server->console.screen.clear();
+            for (std::uint64_t seed = 501; seed < 504; ++seed) {
+                server->console.screen.push_back(aBusyScreen(320, 240, seed));
+            }
+            server->console.piece = 256 * 1024;
+            address = server->bmc.address().toString();
+        });
+        OwnWall own([hold, step](core::DriverPaces& paces) {
+            paces.redfish.screen.whileAFrameIsRead = [hold, step](core::ServerScreen::Reading now) {
+                std::unique_lock locked(hold->lock);
+                hold->frames += now == core::ServerScreen::Reading::begins ? 1 : 0;
+                if (now != step || hold->held ||
+                    (now != core::ServerScreen::Reading::makingAStill && hold->frames != 2)) {
+                    return;
+                }
+                hold->held = true;
+                hold->holding = true;
+                if (!hold->moved.wait_for(locked, std::chrono::seconds(60), [&hold] { return hold->letGo; })) {
+                    hold->timedOut = true;
+                }
+                hold->holding = false;
+            };
+        });
+        const QString id = own.add(address);
+        QVERIFY(!id.isEmpty());
+        QVERIFY(cameTo(own.wall, id, [](const core::Status& s) { return s.state == "online"_L1; }).hasScreen);
+        // The card asks for its still (the first opens the console) until what is held is.
+        QVERIFY2(QTest::qWaitFor(
+                     [&] {
+                         own.wall.askSnapshot(id, 320, 0, {}, [](const base::Result<core::Snapshot>&) {});
+                         return holding();
+                     },
+                     60'000),
+                 "what is held never came to be made, or the interface thread waited for it there: hung");
+        // Meanwhile: the card asks again, the wall is asked how its machines are and answers, and every driver is let
+        // go.
+        own.wall.askSnapshot(id, 320, 0, {}, [](const base::Result<core::Snapshot>&) {});
+        QCOMPARE(statusOf(own.wall, id).state, u"online"_s);
+        own.wall.letGoOfEveryDriver();
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        const bool stillHeld = holding();
+        release();
+        {
+            const std::scoped_lock locked(hold->lock);
+            QVERIFY2(stillHeld && !hold->timedOut,
+                     "the interface thread waited for a still or a frame being made: it did not come back while it was "
+                     "held");
+        }
         own.goodbyes->finish(own.drivers.redfish.signOutWithinMs + 2000);
     }
 
@@ -459,7 +567,7 @@ private slots:
         QElapsedTimer waited;
         waited.start();
         while (server.console.sessions < 2 && waited.elapsed() < 20000) {
-            own.wall.askSnapshot(id, 320, 0, [&said](const base::Result<core::Snapshot>& still) {
+            own.wall.askSnapshot(id, 320, 0, {}, [&said](const base::Result<core::Snapshot>& still) {
                 said.insert(still.ok() ? std::string("(ok)") : still.error().code);
             });
             QTest::qWait(50);
@@ -513,7 +621,7 @@ private slots:
         QVERIFY(!said.hasScreen);
         QVERIFY(said.server && !said.server->noScreen.isEmpty());
         QCOMPARE(
-            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, std::move(done)); })),
+            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, {}, std::move(done)); })),
             std::string("console_held"));
         QCOMPARE(server.console.askings, askings);
     }
@@ -595,7 +703,7 @@ private slots:
         live.key(0x04, true);
         live.key(0x04, false);
         QCOMPARE(
-            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, std::move(done)); })),
+            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, {}, std::move(done)); })),
             std::string("another_machine"));
         const base::Result<std::unique_ptr<core::Live>> again = liveOf(own.wall, id);
         QVERIFY(!again.ok() || !again.value()->isOpen());
@@ -692,7 +800,7 @@ private slots:
         live.key(0x04, true);
         live.key(0x04, false);
         QCOMPARE(
-            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, std::move(done)); })),
+            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, {}, std::move(done)); })),
             std::string("another_machine"));
         const base::Result<std::unique_ptr<core::Live>> again = liveOf(own.wall, id);
         QVERIFY(!again.ok() || !again.value()->isOpen());
@@ -806,7 +914,7 @@ private slots:
 
     void atTheProgramsEndTheConsoleSaysGoodbyeAndItsPageIsLeft()
     {
-        // Item 14 of the plan: a screen that is looked at is closed before the drivers are let go of, saying its
+        // At the program's end, a screen that is looked at is closed before the drivers are let go of, saying its
         // console's goodbye while the loop runs; its web page's session given back within the goodbyes' time, and the
         // controller's Redfish session too; nothing asks the console afterwards.
         Server server;
@@ -843,7 +951,7 @@ private slots:
         QVERIFY(!later.hasScreen);
         QVERIFY(!can(later, u"screen"_s) && !can(later, u"live"_s));
         QCOMPARE(
-            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, std::move(done)); })),
+            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, {}, std::move(done)); })),
             std::string("no_picture"));
         QCOMPARE(server.bmc.tokenAsks, asked);
         QCOMPARE(server.console.askings, 0);
@@ -863,7 +971,7 @@ private slots:
         QCOMPARE(other.errorCode, u"another_machine"_s);
         QVERIFY(!other.hasScreen);
         QCOMPARE(
-            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, std::move(done)); })),
+            codeOf(answerTo<core::Snapshot>([&](auto done) { own.wall.askSnapshot(id, 320, 0, {}, std::move(done)); })),
             std::string("another_machine"));
         QCOMPARE(server.console.askings, 0);
         QCOMPARE(server.bmc.webLogins, 0);

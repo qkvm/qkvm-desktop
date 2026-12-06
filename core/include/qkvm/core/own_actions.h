@@ -1,6 +1,7 @@
 #pragma once
 
 #include <optional>
+#include <utility>
 
 #include <QList>
 #include <QObject>
@@ -239,6 +240,13 @@ public:
         ~ForOneRun();
 
         const Action& action() const noexcept { return m_action; }
+        // Its keys or text for the computer on this input of a KVM with several, as the run was asked (Action::input,
+        // and what its switch called that input then: Action::inputName).
+        void forInput(std::optional<int> input, QString name)
+        {
+            m_action.input = input;
+            m_action.inputName = std::move(name);
+        }
 
     private:
         Action m_action;

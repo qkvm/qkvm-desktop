@@ -31,7 +31,10 @@ namespace qkvm::ui {
 // box closes and says so in its words; an upload asks for the list again first, and sends nothing where its mark is
 // another by then (web 0.3.2's page). And the box is held to the mark of the first list it was opened with, as this
 // PC's own wall's box is to its first listing: a later look that lists the machine by another mark closes it, unshown
-// (stricter than the page). Through a server it is an admin's, signed in in person (whoever opens it sees to
+// (stricter than the page). Through a server 0.4.0 every list it asks names the machine its tile was at as it opened
+// (`target`), as the page's box asks them: the server lists nothing of another put there since (409 machine_changed),
+// and the box closes and says so in the server's words, as it does when the wall names another machine at the tile.
+// Through a server it is an admin's, signed in in person (whoever opens it sees to
 // that: MachineActions). The box holds still: one size and place whatever it shows (its screen's), and while something
 // of it is out nothing in it takes a click.
 //
@@ -88,18 +91,35 @@ public:
     MediaView& operator=(MediaView&&) = delete;
 
     // Opened for this machine of this place (a server's client, or this PC's own wall, each a QObject): `machine` is
-    // its id there, `name` what it is called now. `key`: its key on the wall, told with `done`; `underWayKey`: its key
-    // in `underWay`, which outlives the box, or is let go of first (letGo). The images are asked for at once.
-    void open(core::MediaPlace* place, const QString& machine, const QString& name, const QString& key,
-              UnderWay* underWay, const QString& underWayKey);
+    // its id there, `target` the machine its tile is at as the wall named it then (Machine::target: every list the box
+    // asks names it, 0.4.0; empty: none), `name` what it is called now. `key`: its key on the wall, told with `done`;
+    // `underWayKey`: its key in `underWay`, which outlives the box, or is let go of first (letGo). `source`: whose
+    // machine it is (the wall's source), of which the box, and what it sends, are let go separately (letGoOfTheBox,
+    // letGoOfWhatIsOut: the second re-check of the outside review of 0.2.1, r4.6). The images are asked for at once.
+    void open(core::MediaPlace* place, const QString& machine, const QString& target, const QString& name,
+              const QString& key, UnderWay* underWay, const QString& underWayKey, const QString& source);
     // The machine is called this now: the box says so, and its next question names it so.
     void rename(const QString& name);
     // Whoever may have the box may no longer, or the place is gone: it closes, an upload is stopped, and nothing that
-    // is out is anybody's any more (what it held in `underWay` is given back now).
+    // is out is anybody's any more (what it held in `underWay` is given back now). Both of the next two.
     void letGo();
+    // ...of the box alone: it closes and is nobody's, and what an earlier opening sent, of another source, is out
+    // still (r4.6).
+    void letGoOfTheBox();
+    // ...of what is out alone, whichever box is open now: it is nobody's, what it held in `underWay` is given back, and
+    // its answer finds nothing (r4.6).
+    void letGoOfWhatIsOut();
+    // Whose machine the open box is of (empty: it is closed), and whose the thing that is out was sent for (empty:
+    // nothing is out).
+    QString source() const { return m_opened ? m_sourceOf : QString(); }
+    QString outOf() const { return m_carrying != 0 ? m_carrySource : QString(); }
     // The machine is said to be at another address than when the box was opened for it: the box closes (as close()),
     // and that is said in the window's corner. It is opened again from the machine's menu.
     void movedElsewhere();
+    // The wall names another machine at its tile than the box was opened for (0.4.0; an admin pointed it elsewhere):
+    // the box closes as for another address, and with it a question it asked, as the page closes its box and the box's
+    // questions then (watchPicks). Opened again, it lists the machine there now.
+    void atAnotherMachine();
     // How an image is chosen on this PC: Windows' own box in the program (win/file_dialogs.h), a test's own in a
     // test. The file's whole name; nothing where whoever was asked said no; why not, where they could not be asked.
     void setImageDoor(std::function<base::Result<QString>()> door) { m_whichImage = std::move(door); }
@@ -133,6 +153,9 @@ public:
     QString said() const { return m_said; }
     bool saidBad() const { return m_saidBad; }
     bool working() const { return m_carrying != 0 && m_carryTurn == m_turn; }
+    // Whether something is out, of this opening or of an earlier one (the box closed since): what is out is told when
+    // it answers, unless this is let go of first (letGo).
+    bool hasSomethingOut() const { return m_carrying != 0; }
     QString waited() const { return m_waited; }
     QString foot() const { return m_foot; }
     bool busy() const { return working(); }
@@ -212,10 +235,12 @@ private:
     QPointer<QObject> m_alive;
     QByteArray m_identity;
     QString m_machine;
+    QString m_target;
     QString m_name;
     QString m_key;
     UnderWay* m_underWay = nullptr;
     QString m_underWayKey;
+    QString m_sourceOf;
     bool m_opened = false;
     quint64 m_turn = 0;
     quint64 m_look = 0;
@@ -250,6 +275,7 @@ private:
     std::optional<std::pair<QString, bool>> m_keep;
     UnderWay* m_carryUnderWay = nullptr;
     QString m_carryKey;
+    QString m_carrySource;
     QElapsedTimer m_since;
     QTimer m_counting;
     // The upload under way: how it is stopped (that of the thing out as m_stopOf), and the look at how far it has come.

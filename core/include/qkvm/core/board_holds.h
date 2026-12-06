@@ -13,7 +13,7 @@
 namespace qkvm::core {
 
 // Until when each KVM's power board may still be pressing a button (SPEC.md section 8; the web's `_AllPaced` and
-// `board_until`, ../app/qkvm/kvm.py, and rule 23 of its FOR-THE-DESKTOP-APP): kept apart from the drivers, which are
+// `board_until`, ../app/qkvm/kvm.py, and the web app's guide for clients): kept apart from the drivers, which are
 // made anew whenever their KVM is changed. State that paces something never lives in an object that is made anew: a
 // hold that lived in a driver began at nothing with each new one, and a press could follow one that had no clear
 // answer at once. A power button pressed twice undoes itself; a reset inside a long press resets a machine on its way

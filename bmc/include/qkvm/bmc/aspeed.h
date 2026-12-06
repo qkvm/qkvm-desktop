@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -100,6 +101,12 @@ public:
     // every frame after it.
     void giveUp() noexcept { m_givenUp.store(true, std::memory_order_relaxed); }
 
+    // For a test: called on the reading's own thread inside a frame's reading, every 64 blocks beside the look at
+    // whether it was given up, which a test may hold there for as long as it likes: what another thread does
+    // meanwhile is what it does while a frame is decoded, however long that takes. None: nothing, as in the program.
+    // (Set before a frame is read.)
+    void whileReading(std::function<void()> atBlocks) { m_whileReading = std::move(atBlocks); }
+
     using Samples = std::array<std::uint8_t, 64>;
     // What a block was last sent as, for a correction that may come: brightness, blue and red difference.
     struct Kept {
@@ -134,6 +141,7 @@ private:
     std::size_t m_changes = 0;
     Picture m_picture;
     std::atomic<bool> m_givenUp = false;
+    std::function<void()> m_whileReading;
 };
 
 } // namespace qkvm::bmc::aspeed

@@ -40,6 +40,11 @@ inline constexpr QLatin1StringView saidNone{"server:0000000000000000000000000000
 // ".." among its parts, no backslash and no slash written as an escape). Empty for anything else it
 // may claim: an address somewhere else would be handed the session.
 QString link(const QJsonValue& value);
+// The one member of a collection (a controller's list of its computers) that has no other: its place, where the list
+// has exactly one member, says of itself no more than that (no next page, no count above one); empty where it has none,
+// several, or more than it says. What a computer that gives no number passes for the card's on (the driver's judgement
+// and the goodbyes' clearing hold to the same rule).
+QString soleMember(const QJsonObject& collection);
 // The first of `values` that is a real name, cut to 60 signs, and not what a board says where nobody
 // filled it in ("To Be Filled By O.E.M.", "Default string", "N/A"...); empty where none is.
 QString named(std::initializer_list<QJsonValue> values);

@@ -87,7 +87,7 @@ private slots:
         // Its card asks, and connects; a look over its connection finds its media.
         using Statuses = QHash<QString, core::Status>;
         const auto offers = [&] {
-            wall.askSnapshot(id, 320, 0, [](const base::Result<core::Snapshot>&) {});
+            wall.askSnapshot(id, 320, 0, {}, [](const base::Result<core::Snapshot>&) {});
             std::optional<base::Result<Statuses>> now;
             wall.askStatus([&now](const base::Result<Statuses>& came) { now = came; });
             return QTest::qWaitFor([&now] { return now.has_value(); }, 5000) && *now &&
@@ -107,7 +107,7 @@ private slots:
             file.write(patterned(2'000'000));
         }
         view.setImageDoor([&path] { return base::Result<QString>(path); });
-        view.open(&wall, id, u"jet"_s, u"pc/"_s + id, &underWay, u"pc:"_s + id);
+        view.open(&wall, id, {}, u"jet"_s, u"pc/"_s + id, &underWay, u"pc:"_s + id, u"pc"_s);
         QVERIFY(QTest::qWaitFor([&] { return !view.images().isEmpty(); }, 20000));
         QCOMPARE(view.where(), u"On the KVM's own storage · 6.3 GB free of 7.0 GB"_s);
         QCOMPARE(view.now(), u"Nothing is mounted."_s);

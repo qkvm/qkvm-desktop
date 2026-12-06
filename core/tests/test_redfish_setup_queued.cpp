@@ -243,7 +243,9 @@ private slots:
 
     // A change answered as made (204) that names a task's monitor all the same is a queued one, and that answer is the
     // controller's word, no read: restarted as after any 204, its record stays marked and the queue is said, though
-    // the watched start reads the override "Disabled" (it never showed set: nothing says the restart took it).
+    // the watched start reads the override "Disabled" (it never showed set: nothing says the restart took it). So
+    // though the read right before the restart shows it "Disabled" too: no read showed it made, so none shows it gone
+    // (the second re-check of the outside review of 0.2.1, r1.1).
     void aChangeAnsweredMadeThatNamesATaskStaysMarkedUntilAReadShowsIt()
     {
         RedfishByHand bmc;
@@ -1008,33 +1010,38 @@ private slots:
         pace.goodbyes->finish(pace.signOutWithinMs);
     }
 
-    // A task seen under way and then done, whose computer answers no read from the change on: restarted as after a 202
-    // in 0.1.2, the task's word and the press being all there is to go by (outside review of D1, L7, said as it is in
-    // SPEC). But no read showed the change, so its mark stays and the queue is said, as after a 202 in 0.1.2 (outside
-    // review of D1, round 2, H1). A read that shows the override unset restarts nothing
+    // A task seen under way and then done, whose computer answers no read from the change on: gone on with as after a
+    // 202 in 0.1.2, the task's word and the press being all there is to go by (outside review of D1, L7, said as it is
+    // in SPEC), up to the restart; but the restart goes only where its power, read right before it, is as the press
+    // decided it, and a computer that answers no read is sent nothing (the outside re-check of 0.2.1, n1.1: before,
+    // it was restarted with its power unread). The override's clearing is tried, and it may be set is said; no read
+    // showed the change, so its mark stays and the queue is said, as after a 202 in 0.1.2 (outside review of D1, round
+    // 2, H1). A read that shows the override unset restarts nothing
     // (aTaskDoneTakesTheMarkOffOnlyWhereTheServerThenShowsTheChange).
-    void aTaskDoneWhoseComputerIsNotReadBackIsRestartedAndStaysMarked()
+    void aTaskDoneWhoseComputerIsNotReadBackIsNotRestartedAndStaysMarked()
     {
         RedfishByHand bmc;
         offersSetup(bmc);
         const QString monitor = u"/redfish/v1/TaskService/Tasks/7/Monitor"_s;
         bmc.bootQueuedAs = Answered(202, {}, "application/json", {"Location: " + monitor.toLatin1()});
         bmc.tasks.insert(monitor, {Answered(202, {}), Answered(204, {})});
-        // (Its computer answers 503 from the change to the restart.)
+        // (Its computer answers 503 from the change on.)
         bmc.whenAsked = [&bmc](const Asked& asked) {
             if (asked.method == "PATCH" && asked.body.contains("BiosSetup")) {
                 bmc.systemUnwell = true;
-            }
-            if (asked.method == "POST" && asked.path.endsWith("ComputerSystem.Reset")) {
-                bmc.systemUnwell = false;
             }
         };
         const RedfishDevice::Pace pace = taskPace();
         auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
         const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
-        QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
+        QCOMPARE(codeOf(pressed), std::string("timeout"));
         QCOMPARE(bmc.asked(u"GET "_s + monitor), 2);
-        QCOMPARE(bmc.actions, QStringList{u"system ForceRestart"_s});
+        QVERIFY2(bmc.actions.isEmpty(), qPrintable(bmc.actions.join(u", "_s)));
+        QVERIFY2(
+            says(pressed, "Nothing was restarted: the server's power could not be read right before the restart ("),
+            saidBy(pressed).c_str());
+        QVERIFY2(says(pressed, "the BIOS setup boot override may be set and could not be cleared"),
+                 saidBy(pressed).c_str());
         QVERIFY2(says(pressed, "queued the change: it may still be made later, whatever its task says"),
                  saidBy(pressed).c_str());
         QVERIFY2(pace.overrides->standing(bmc.address(), device->machine())
@@ -1045,11 +1052,124 @@ private slots:
         pace.goodbyes->finish(pace.signOutWithinMs);
     }
 
+    // The second re-check of the outside review of 0.2.1, r1.5 (and r1.1): a task seen under way and then done, whose
+    // computer answers no read until the one right before the restart, which is the first to show the change. That read
+    // counts as the others do: shown set, and then taken by the restart, the change was seen through, its mark goes and
+    // no queue is said (before, the mark stayed, and a later start was told the change may still come). Shown kept for
+    // every boot there, as at any read after a queued change, nothing is restarted, it is cleared, and the mark stays.
+    void aQueuedChangeFirstShownRightBeforeTheRestartIsSeenThroughByIt()
+    {
+        for (const bool forEveryBoot : {false, true}) {
+            RedfishByHand bmc;
+            offersSetup(bmc);
+            const QString monitor = u"/redfish/v1/TaskService/Tasks/7/Monitor"_s;
+            bmc.bootQueuedAs = Answered(202, {}, "application/json", {"Location: " + monitor.toLatin1()});
+            bmc.tasks.insert(monitor, {Answered(202, {}), Answered(204, {})});
+            int looks = 0;
+            int readsAfterTheEnd = 0;
+            bmc.whenAsked = [&bmc, &monitor, &looks, &readsAfterTheEnd, forEveryBoot](const Asked& asked) {
+                if (asked.method == "PATCH" && asked.body.contains("BiosSetup")) {
+                    bmc.systemUnwell = true; // (from the change on)
+                    return;
+                }
+                if (asked.method == "GET" && asked.path == monitor.toLatin1()) {
+                    ++looks;
+                    return;
+                }
+                // (The read back after its end, and then the one right before the restart, which shows it made.)
+                if (looks == 2 && asked.method == "GET" && asked.path == bmc.system().toLatin1() &&
+                    ++readsAfterTheEnd == 2) {
+                    bmc.systemUnwell = false;
+                    bmc.bootEnabled = forEveryBoot ? u"Continuous"_s : u"Once"_s;
+                    bmc.bootTarget = u"BiosSetup"_s;
+                }
+            };
+            RedfishDevice::Pace pace = taskPace();
+            pace.confirmWithinMs = 0; // (read back once after its end: the next read is the one before the restart)
+            auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
+            const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
+            bmc.whenAsked = nullptr;
+            QCOMPARE(looks, 2);
+            QVERIFY2(readsAfterTheEnd >= 2, saidBy(pressed).c_str());
+            if (!forEveryBoot) {
+                QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
+                QCOMPARE(bmc.actions, QStringList{u"system ForceRestart"_s});
+                QVERIFY(bmc.inSetup);
+                QVERIFY2(!says(pressed, "queued"), saidBy(pressed).c_str());
+                QVERIFY2(pace.overrides->all().isEmpty(), "a change seen made and taken kept its queued mark");
+            } else {
+                QVERIFY2(bmc.actions.isEmpty(), qPrintable(bmc.actions.join(u", "_s)));
+                QVERIFY2(says(pressed, "Nothing was restarted: the controller set the BIOS setup boot override for "
+                                       "every boot ('Continuous') in place of the next one only"),
+                         saidBy(pressed).c_str());
+                QCOMPARE(bmc.bootEnabled, u"Disabled"_s);
+                QVERIFY(pace.overrides->standing(bmc.address(), device->machine())
+                            .value_or(qkvm::core::SetupOverrides::Left{})
+                            .queued);
+            }
+            device.reset();
+            pace.goodbyes->finish(pace.signOutWithinMs);
+        }
+    }
+
+    // The third re-check of the outside review of 0.2.1, t1.6: so where no end of a task was seen (a 202 that names
+    // none), which alone did not see it through: the restart is what does, the override seen taken by it, and the mark
+    // goes. A restart the controller accepted and never made leaves the override where it was: not seen through, the
+    // mark stays (above, a task's end seen before that read saw it through without the restart).
+    void aQueuedChangeFirstShownRightBeforeTheRestartIsSeenThroughOnlyByTheRestartTakingIt()
+    {
+        for (const bool restartDropped : {false, true}) {
+            RedfishByHand bmc;
+            offersSetup(bmc);
+            bmc.bootQueuedAs = Answered(202, {});
+            if (restartDropped) {
+                bmc.drops = QStringList{u"ForceRestart"_s};
+            }
+            int readsAfter = 0;
+            bmc.whenAsked = [&bmc, &readsAfter](const Asked& asked) {
+                if (asked.method == "PATCH" && asked.body.contains("BiosSetup")) {
+                    bmc.systemUnwell = true; // (from the change on)
+                    return;
+                }
+                // (The read back after the change, and then the one right before the restart, which shows it made.)
+                if (bmc.systemUnwell && asked.method == "GET" && asked.path == bmc.system().toLatin1() &&
+                    ++readsAfter == 2) {
+                    bmc.systemUnwell = false;
+                    bmc.bootEnabled = u"Once"_s;
+                    bmc.bootTarget = u"BiosSetup"_s;
+                }
+            };
+            RedfishDevice::Pace pace = taskPace();
+            pace.confirmWithinMs = 0; // (read back once: the next read is the one before the restart)
+            auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
+            const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
+            bmc.whenAsked = nullptr;
+            QCOMPARE(readsAfter, 2);
+            QCOMPARE(bmc.actions, QStringList{u"system ForceRestart"_s});
+            const bool marked = pace.overrides->standing(bmc.address(), device->machine())
+                                    .value_or(qkvm::core::SetupOverrides::Left{})
+                                    .queued;
+            if (!restartDropped) {
+                QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
+                QVERIFY(bmc.inSetup);
+                QVERIFY2(!says(pressed, "queued"), saidBy(pressed).c_str());
+                QVERIFY2(pace.overrides->all().isEmpty(), "a change seen made and taken by the restart kept its mark");
+            } else {
+                QVERIFY2(!pressed.ok(), saidBy(pressed).c_str());
+                QVERIFY(!bmc.inSetup);
+                QVERIFY2(marked, "a change the restart never took had its queued mark taken off");
+            }
+            device.reset();
+            pace.goodbyes->finish(pace.signOutWithinMs);
+        }
+    }
+
     // ...and one whose computer was read while its task ran, showing the override unset as it should then, and answers
-    // no read from the task's end on: no read after the end shows it unset, so it is restarted as after a 202 in 0.1.2
-    // and as SPEC's table has it, its mark kept and the queue said (outside review of the fuzz work, round 3, L1: the
-    // reads before the end said nothing of the end, and were taken for "does not show it set").
-    void aTaskDoneWhoseComputerIsReadOnlyWhileItRunsIsRestartedAndStaysMarked()
+    // no read from the task's end on: no read after the end shows it unset, so it is not said not to show it (outside
+    // review of the fuzz work, round 3, L1: the reads before the end said nothing of the end, and were taken for "does
+    // not show it set"); gone on with to the restart as SPEC's table has it, where its power cannot be read right
+    // before it, and nothing is sent (the outside re-check of 0.2.1, n1.1); its mark kept and the queue said.
+    void aTaskDoneWhoseComputerIsReadOnlyWhileItRunsIsNotSaidUnsetAndStaysMarked()
     {
         RedfishByHand bmc;
         offersSetup(bmc);
@@ -1065,17 +1185,17 @@ private slots:
             if (asked.method == "GET" && asked.path == bmc.system().toLatin1() && looks > 0 && !bmc.systemUnwell) {
                 ++readsWhileItRan;
             }
-            if (asked.method == "POST" && asked.path.endsWith("ComputerSystem.Reset")) {
-                bmc.systemUnwell = false;
-            }
         };
         const RedfishDevice::Pace pace = taskPace();
         auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
         const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
         QVERIFY2(readsWhileItRan >= 1, "its computer was not read while its task ran");
         QCOMPARE(looks, 3);
-        QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
-        QCOMPARE(bmc.actions, QStringList{u"system ForceRestart"_s});
+        QVERIFY2(!says(pressed, "does not show"), saidBy(pressed).c_str());
+        QVERIFY2(
+            says(pressed, "Nothing was restarted: the server's power could not be read right before the restart ("),
+            saidBy(pressed).c_str());
+        QVERIFY2(bmc.actions.isEmpty(), qPrintable(bmc.actions.join(u", "_s)));
         QVERIFY2(says(pressed, "queued the change: it may still be made later, whatever its task says"),
                  saidBy(pressed).c_str());
         QVERIFY2(pace.overrides->standing(bmc.address(), device->machine())
@@ -1086,16 +1206,95 @@ private slots:
         pace.goodbyes->finish(pace.signOutWithinMs);
     }
 
+    // The seventh re-check of the outside review of 0.2.1, x1.3: another tool's override that the follow of the task
+    // showed is not forgotten at the restart. Every read after it failed but the one right before the restart, which
+    // gives the power and says nothing of the override: the restart is not sent on the controller's word that the
+    // change was queued, with a network boot that may stand there (before: it went, over the override another tool had
+    // set, and the server booted from the network with the press's own never set). Nothing is cleared over it either,
+    // and the queued change's record stands.
+    void aRestartIsNotSentOverAnotherToolsOverrideTheFollowShowedWhereTheReadBeforeItSaysNothingOfTheOverride()
+    {
+        RedfishByHand bmc;
+        offersSetup(bmc);
+        const QString monitor = u"/redfish/v1/TaskService/Tasks/7/Monitor"_s;
+        bmc.bootQueuedAs = Answered(202, {}, "application/json", {"Location: " + monitor.toLatin1()});
+        bmc.tasks.insert(monitor, {Answered(202, {}), Answered(202, {}), Answered(204, {})});
+        RedfishDevice::Pace pace = taskPace();
+        pace.confirmWithinMs = 0; // (one read back after the task's end, and no more)
+        bool changed = false;
+        int looks = 0;
+        int reads = 0;
+        int readsAfterTheEnd = 0;
+        bmc.whenAsked = [&bmc, &monitor, &changed, &looks, &reads, &readsAfterTheEnd](const Asked& asked) {
+            if (asked.method == "PATCH" && asked.body.contains("BiosSetup")) {
+                changed = true;
+                return;
+            }
+            if (asked.method == "GET" && asked.path == monitor.toLatin1()) {
+                ++looks;
+                return;
+            }
+            if (!changed || asked.method != "GET" || asked.path != bmc.system().toLatin1()) {
+                return;
+            }
+            if (looks < 3) {
+                // (The follow reads the computer before each look: the first shows another tool's override, and the
+                // ones after it fail.)
+                if (++reads == 1) {
+                    bmc.bootEnabled = u"Once"_s;
+                    bmc.bootTarget = u"Pxe"_s;
+                } else {
+                    bmc.systemUnwell = true;
+                }
+                return;
+            }
+            // (From the task's end: the first read back fails, and the one right before the restart answers, with the
+            // power and no word of the override, and no mark.)
+            if (++readsAfterTheEnd >= 2) {
+                bmc.systemUnwell = false;
+                bmc.bootSaidAs = QJsonValue(QJsonValue::Undefined);
+                bmc.putsNoMark = true;
+            }
+        };
+        auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
+        const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
+        bmc.whenAsked = nullptr;
+        QVERIFY2(looks == 3 && readsAfterTheEnd >= 2, "the board was not read as the test wants");
+        QVERIFY2(!pressed.ok(), saidBy(pressed).c_str());
+        QVERIFY2(says(pressed, "the server showed another boot override earlier (Pxe, Once)"), saidBy(pressed).c_str());
+        QVERIFY2(says(pressed, "was left as it is"), saidBy(pressed).c_str());
+        QVERIFY2(bmc.actions.isEmpty(), qPrintable(bmc.actions.join(u", "_s)));
+        QCOMPARE(bootChanges(bmc), QStringList{u"Once BiosSetup"_s});
+        QCOMPARE(bmc.bootEnabled, u"Once"_s);
+        QCOMPARE(bmc.bootTarget, u"Pxe"_s);
+        QVERIFY2(pace.overrides->standing(bmc.address(), device->machine())
+                     .value_or(qkvm::core::SetupOverrides::Left{})
+                     .queued,
+                 "a record of a change only queued was let go of");
+        device.reset();
+        pace.goodbyes->finish(pace.signOutWithinMs);
+    }
+
     // A failure its task said at its first look (perhaps an old task's), or an error its monitor answered then (round
     // 3, L6 b), and then a read that shows the change made: the server is restarted into its setup, and the
     // controller's words are said beside it (outside review of the fuzz work, round 3, L2: they were lost on this way).
     // The restart then seen to take it, the reads saw the change through: its mark goes, and the record with it, as
-    // the rule allows.
+    // the rule allows. Those words end as the press ends: "restarted into its setup" only where the start was seen to
+    // take the override; "restarted" where the restart was done and another tool's override shown after it (its board
+    // starts into no network boot here); and
+    // nothing of a restart where it was only accepted and never done, which ends as one not seen to start (the fourth
+    // re-check of the outside review of 0.2.1, of t1.1: "and was restarted into its setup" was said of it too).
     void aFailureSaidAtTheFirstLookIsSaidBesideTheRestartWhereTheServerThenShowsTheChange()
     {
-        for (const bool byItsMonitor : {false, true}) {
+        enum class Then { taken, dropped, anotherTools };
+        const QList<std::pair<bool, Then>> ways{
+            {false, Then::taken}, {true, Then::taken}, {false, Then::dropped}, {true, Then::anotherTools}};
+        for (const auto& [byItsMonitor, then] : ways) {
             RedfishByHand bmc;
             offersSetup(bmc);
+            if (then == Then::dropped) {
+                bmc.drops = {u"ForceRestart"_s};
+            }
             const QString old =
                 byItsMonitor ? u"/redfish/v1/TaskService/Tasks/1/Monitor"_s : u"/redfish/v1/TaskService/Tasks/1"_s;
             if (byItsMonitor) {
@@ -1106,29 +1305,62 @@ private slots:
                 bmc.tasks.insert(old, {Answered(200, "{\"TaskState\": \"Exception\", \"Messages\": [{\"Message\": "
                                                      "\"Another time.\"}]}")});
             }
-            bmc.whenAsked = [&bmc, &old](const Asked& asked) {
+            bmc.whenAsked = [&bmc, &old, then](const Asked& asked) {
                 if (asked.method == "GET" && asked.path == old.toLatin1()) {
                     bmc.bootEnabled = u"Once"_s;
                     bmc.bootTarget = u"BiosSetup"_s;
+                }
+                if (then == Then::anotherTools && asked.method == "POST" &&
+                    asked.path.endsWith("ComputerSystem.Reset")) {
+                    bmc.bootTarget = u"Pxe"_s; // (by somebody else, just now)
                 }
             };
             const RedfishDevice::Pace pace = taskPace();
             auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
             const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
-            QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
             QCOMPARE(bmc.actions, QStringList{u"system ForceRestart"_s});
-            QVERIFY(bmc.inSetup);
-            QVERIFY2(says(pressed, byItsMonitor ? "Its task's monitor answered at once with an error (Another time.), "
-                                                  "and qKVM cannot be sure that answer was of this change; the server "
-                                                  "then showed the BIOS setup boot override set, and was restarted "
-                                                  "into its setup."
-                                                : "Its task said at once that it did not set the BIOS setup boot "
-                                                  "override (Another time.), and qKVM cannot be sure that task was "
-                                                  "this change's; the server then showed the BIOS setup boot override "
-                                                  "set, and was restarted into its setup."),
-                     saidBy(pressed).c_str());
-            QVERIFY2(!says(pressed, "queued"), saidBy(pressed).c_str());
-            QVERIFY(pace.overrides->all().isEmpty());
+            const std::string note = byItsMonitor ? "Its task's monitor answered at once with an error (Another "
+                                                    "time.), and qKVM cannot be sure that answer was of this change; "
+                                                    "the server then showed the BIOS setup boot override set"
+                                                  : "Its task said at once that it did not set the BIOS setup boot "
+                                                    "override (Another time.), and qKVM cannot be sure that task was "
+                                                    "this change's; the server then showed the BIOS setup boot "
+                                                    "override set";
+            const char* const end = then == Then::taken     ? ", and was restarted into its setup."
+                                    : then == Then::dropped ? "."
+                                                            : ", and was restarted.";
+            QVERIFY2(says(pressed, (note + end).c_str()), saidBy(pressed).c_str());
+            if (then == Then::dropped) {
+                QCOMPARE(codeOf(pressed), std::string("timeout"));
+                QVERIFY2(!says(pressed, "restarted into its setup"), saidBy(pressed).c_str());
+                QVERIFY2(says(pressed, "The server was told to restart, and was not seen to start into its BIOS setup"),
+                         saidBy(pressed).c_str());
+                QVERIFY(!bmc.inSetup);
+            } else if (then == Then::anotherTools) {
+                QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
+                QVERIFY2(says(pressed, "the boot override is another tool's now (Pxe, Once)"), saidBy(pressed).c_str());
+            }
+            if (then != Then::taken) {
+                // The change was only queued, and the restart was not seen to take it (dropped, or another tool's
+                // override shown after it): no read saw it through, so the warning is said beside and the mark stays
+                // (the fifth re-check of the outside review of 0.2.1, v1.5).
+                QVERIFY2(says(pressed, "The controller queued the change, and qKVM cannot follow it to its end"),
+                         saidBy(pressed).c_str());
+                QVERIFY(!pace.overrides->all().isEmpty());
+                // (The record is the one marked as the controller's queued change: the card chooses its warning by that
+                // mark, and an ordinary record with its mark taken off would fill the store as well. The sixth re-check
+                // of the outside review of 0.2.1, v1.5.)
+                QVERIFY2(pace.overrides->standing(bmc.address(), device->machine())
+                             .value_or(qkvm::core::SetupOverrides::Left{})
+                             .queued,
+                         "the record stands, but not marked as a change the controller may still make");
+            }
+            if (then == Then::taken) {
+                QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
+                QVERIFY2(!says(pressed, "queued"), saidBy(pressed).c_str());
+                QVERIFY(bmc.inSetup);
+                QVERIFY(pace.overrides->all().isEmpty());
+            }
             device.reset();
             pace.goodbyes->finish(pace.signOutWithinMs);
         }

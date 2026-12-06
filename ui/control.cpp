@@ -5,8 +5,10 @@
 #include <cmath>
 #include <cstdlib>
 #include <limits>
+#include <utility>
 
 #include <QCoreApplication>
+#include <QScopeGuard>
 #include <QStringList>
 
 namespace qkvm::ui {
@@ -30,6 +32,25 @@ constexpr std::uint32_t nameOfL = 0x4C;
 // How many things of the mouse wait at the most behind keys that are still to be told: as many
 // as keys wait where they are heard.
 constexpr std::size_t mostWaiting = 32;
+
+// What is said where the KVM shows another input than the one keyboard and mouse were held on, one this window did not
+// ask for (the outside review of 0.2.1, 4.6).
+QString anotherInputShown()
+{
+    return words("This KVM shows another computer now: it was switched at the KVM itself, or from elsewhere. Keyboard "
+                 "and mouse were given back, so that nothing goes to a computer you did not see. Take them again to "
+                 "work on the one shown now.");
+}
+
+// What is said where keyboard and mouse were held on a KVM with several inputs and nothing came to say which it shows
+// for a good while (the outside re-check of 0.2.1, n3.9).
+QString inputNotKnown()
+{
+    return words(
+        "This KVM did not say which computer it shows for some seconds, and may have been switched at the KVM "
+        "itself, or from elsewhere. Keyboard and mouse were given back, so that nothing goes to a computer you "
+        "did not see. Take them again once the machine answers.");
+}
 
 // What is said where keys, or what the mouse did behind them, would have come too late.
 QString notInTime()
@@ -129,6 +150,27 @@ MachineControl::MachineControl(ControlView& view, KeySource& keys, KeysKept* sha
         listenNoLongerThanNeeded();
         tell();
     });
+    m_inputLooks.setInterval(m_pace.inputLookEveryMs);
+    connect(&m_inputLooks, &QTimer::timeout, this, [this] {
+        if (m_lookAtInput && m_on && looksAtInput()) {
+            if (heldOnAnOldWord()) {
+                // (A look that takes longer than this has the next wait behind it: given back, not held on what was
+                // known before it. Taken by whoever sits here, they have that long from their own taking for the
+                // first word; taken again, none: the review of the 0.2.1 re-check's fixes, M1 of its third round.)
+                stop(inputNotKnown());
+            } else {
+                m_lookAtInput(m_machine);
+            }
+        } else if (m_lookAtInput && m_againOn.has_value()) {
+            // (Keyboard and mouse wait to be had again once it says which input it shows: asked as while held.)
+            m_lookAtInput(m_machine);
+        }
+        watchInput();
+    });
+    m_againWait.setSingleShot(true);
+    m_againWait.setTimerType(Qt::PreciseTimer);
+    m_againWait.setInterval(m_pace.inputWordOldAfterMs);
+    connect(&m_againWait, &QTimer::timeout, this, &MachineControl::theWaitToTakeAgainTimedOut);
     m_alive.setInterval(m_pace.aliveEveryMs);
     connect(&m_alive, &QTimer::timeout, this, [this] {
         // (Where its thread no longer looks, it says so in here, and they are given back.)
@@ -208,6 +250,13 @@ MachineControl::~MachineControl()
         // A completion observer must not interrupt teardown or prevent input release.
         qWarning("A text completion observer failed during control teardown.");
     }
+    if (m_keepsOnEnd) {
+        // (Ended from inside the giving back of keyboard and mouse that were held, by a refusal that came at once: what
+        // the key source kept from Windows is not in the memory yet, and stop() below finds nothing held. The fifth
+        // re-check of the outside review of 0.2.1, v4.1.)
+        m_keepsOnEnd = false;
+        keepWhatWasKept();
+    }
     disconnect(&m_kept, nullptr, this, nullptr);
     stop({});
 }
@@ -274,15 +323,21 @@ bool MachineControl::isPossible() const
     return m_allowed && m_live != nullptr && m_live->isOpen();
 }
 
-void MachineControl::have(core::Live* live, const QString& machine)
+void MachineControl::have(core::Live* live, const QString& machine, const QString& mark)
 {
     const bool changed = live != m_live || machine != m_machine;
+    m_mark = mark;
+    if (changed) {
+        m_liveMark = mark;
+    }
     if (changed) {
         ++m_targetTurn;
         cancelTakeover();
     }
     if (live != m_live) {
-        cancelText(false);
+        if (!callOffText()) {
+            return;
+        }
         // What is held through the one before is let go there, while it stands.
         stop({});
         if (m_live != nullptr) {
@@ -304,8 +359,13 @@ void MachineControl::have(core::Live* live, const QString& machine)
             });
             connect(live, &core::Live::controlChanged, this,
                     [this](bool on, const QString& code, const QString& message) {
+                        // (What the first says may end this control, by a text, keys or a saved action called off
+                        // inside it: not the second then. The sixth re-check of the outside review of 0.2.1, t4.1.)
+                        const QPointer<MachineControl> guard(this);
                         answered(on, code, message);
-                        textReleaseAnswered(on, code, message);
+                        if (guard != nullptr) {
+                            textReleaseAnswered(on, code, message);
+                        }
                     });
             connect(live, &core::Live::videoChanged, this, [this](const core::Live::Video& video) {
                 m_picture = {video.width, video.height};
@@ -317,7 +377,7 @@ void MachineControl::have(core::Live* live, const QString& machine)
             // be let go from here, or the word for it may not have arrived. Whoever sits here
             // is the one who can do something about it, and is told.
             connect(live, &core::Live::leftDown, this, [this] {
-                m_mayBeDown = true;
+                m_kept.setMayBeDown(m_machine, m_liveMark, true);
                 tell();
             });
             // (For a live that was handed in by somebody who does not say so themselves. In the
@@ -328,14 +388,21 @@ void MachineControl::have(core::Live* live, const QString& machine)
         }
     }
     if (machine != m_machine) {
-        cancelText(false);
-        // (Why another machine's were not given is nothing to this one, nor what may be down
-        // on another.)
+        if (!callOffText()) {
+            return;
+        }
+        // (Why another machine's were not given is nothing to this one. What may be down on it is the program's to
+        // know, whichever window heard of it, and stays known as another is had here: KeysKept.)
         m_machine = machine;
         m_relative = false;
         m_problem.clear();
-        m_mayBeDown = false;
         m_remedy = Remedy::None;
+        m_shownInput = -1;
+        m_inputTaken = -1;
+        m_inputAsked.reset();
+        // (Nor is the word of the one before this one's: the second re-check of the outside review of 0.2.1, r4.2. It
+        // is old until a look of this one brings one.)
+        m_inputWordDue = QDeadlineTimer();
     }
     if (changed)
         followPointerMode();
@@ -345,7 +412,9 @@ void MachineControl::have(core::Live* live, const QString& machine)
 void MachineControl::lineEnded(const QString& message)
 {
     cancelTakeover();
-    cancelText(false);
+    if (!callOffText()) {
+        return;
+    }
     // (Where it held them, it has said so itself, with this sentence, and that is kept. Where
     // they were only asked for, this is the answer. And where neither, it is nothing to say.)
     if (m_on || m_asking) {
@@ -361,10 +430,164 @@ void MachineControl::setAllowed(bool allowed)
     m_allowed = allowed;
     if (!allowed) {
         cancelTakeover();
-        cancelText(false);
+        if (!callOffText()) {
+            return;
+        }
         stop({});
     }
     tell();
+}
+
+void MachineControl::setShownInput(int port)
+{
+    m_shownInput = port;
+    watchInput();
+    if (m_againOn && port >= 0) {
+        // (The word keyboard and mouse waited for to be had again: takeAgain decides by it. Not one told while no look
+        // has answered for longer than allowed, which may be what was known before: the answer of a look, which the
+        // wall says after it (inputWordCame), decides then.)
+        if (!inputWordIsOld() && !endTheWaitToTakeAgainIfOver()) {
+            takeAgainOnTheWord();
+        }
+        return;
+    }
+    if (!m_on || port < 0 || port == m_inputTaken) {
+        return;
+    }
+    if (m_inputTaken < 0 || askedHere(port)) {
+        // (Not known as they were taken: the first word of it is the input they are on. Or the one asked for here,
+        // which whoever sits here saw coming.)
+        // (From one input they were taken on to another that was asked for here: where the keys go is another now,
+        // which is said, so that what was asked about them is not put there. Not the first word of the input they are
+        // on, which moves nothing. The seventh re-check of the outside review of 0.2.1, x4.2.)
+        const bool moved = m_inputTaken >= 0;
+        m_inputTaken = port;
+        m_inputAsked.reset();
+        if (moved) {
+            ++m_inputMoves;
+            tell();
+        }
+        return;
+    }
+    stop(anotherInputShown());
+}
+
+bool MachineControl::askedHere(int port) const
+{
+    return m_inputAsked == port && !m_inputAskedDue.hasExpired();
+}
+
+void MachineControl::useInputLook(std::function<void(const QString& machine)> look)
+{
+    m_lookAtInput = std::move(look);
+    watchInput();
+}
+
+bool MachineControl::looksAtInput() const
+{
+    // Of a KVM that says which input it shows, or said so as they were taken: a report that does not say (-1) for a
+    // while does not end the looking, so that the one that says again is heard within a second, not at the wall's own
+    // pace (the outside review of 0.2.1, 4.6).
+    return m_shownInput >= 0 || m_inputTaken >= 0;
+}
+
+void MachineControl::watchInput()
+{
+    // (Only while they are held, of a KVM of several inputs, or wait to be had again once it says which (takeAgain),
+    // and never while nobody holds them: once a second, as a status poll of the page is, and of that KVM alone where
+    // its place can look at one alone (this PC's own wall: the review of the 0.2.1 round, L2); a server's wall is asked
+    // its one status.)
+    const bool wanted = m_lookAtInput && ((m_on && looksAtInput()) || m_againOn.has_value()) && !m_machine.isEmpty();
+    if (!wanted) {
+        m_inputLooks.stop();
+    } else if (!m_inputLooks.isActive()) {
+        // (Their beginning is no word: inputWordIsOld.)
+        m_inputLooks.start();
+    }
+}
+
+void MachineControl::inputWordCame()
+{
+    m_inputWordDue.setRemainingTime(m_pace.inputWordOldAfterMs);
+    // (A look answered that names the input: it decides what waits to be had again, also where its telling came first
+    // and was too old to (setShownInput).)
+    if (m_againOn && m_shownInput >= 0 && !endTheWaitToTakeAgainIfOver()) {
+        takeAgainOnTheWord();
+    }
+}
+
+bool MachineControl::inputWordIsOld() const
+{
+    return m_lookAtInput && m_inputWordDue.hasExpired();
+}
+
+bool MachineControl::heldOnAnOldWord() const
+{
+    return m_lookAtInput && looksAtInput() && inputWordIsOld() && m_ownTakingDue.hasExpired();
+}
+
+bool MachineControl::endTheWaitToTakeAgainIfOver()
+{
+    if (!m_againOn.has_value() || !m_againDue.hasExpired()) {
+        return false;
+    }
+    endTheWaitToTakeAgain();
+    return true;
+}
+
+void MachineControl::theWaitToTakeAgainTimedOut()
+{
+    if (!m_againOn.has_value() || endTheWaitToTakeAgainIfOver()) {
+        return;
+    }
+    // (Came before the time was over, as a timer may, by a little: the rest of it is waited. The seventh re-check of
+    // the outside review of 0.2.1, x4.9.)
+    m_againWait.start(static_cast<int>(std::clamp<qint64>(m_againDue.remainingTime(), 1, m_pace.inputWordOldAfterMs)));
+}
+
+void MachineControl::endTheWaitToTakeAgain()
+{
+    const Again how = m_againHow;
+    forgetTakingAgain();
+    notAgain(how, inputNotKnown());
+}
+
+void MachineControl::takeAgainOnTheWord()
+{
+    if (m_againHow == Again::Begin) {
+        cancelText(true);
+    } else {
+        takeAgain(*m_againOn, Again::Ask);
+    }
+}
+
+quint64 MachineControl::expectInput(const QString& machine, int port)
+{
+    if (machine.isEmpty() || machine != m_machine) {
+        return 0;
+    }
+    m_inputAsked = port;
+    m_inputAskedNumber = ++m_askingsMade;
+    m_inputAskedDue.setRemainingTime(m_pace.switchExpectedForMs);
+    return m_inputAskedNumber;
+}
+
+void MachineControl::switchAnswered(const QString& machine, int port, quint64 asking, bool accepted)
+{
+    // (Only the asking that is expected: the answer of an earlier one, which came after another sign-in's asking of the
+    // same input was made, is nothing to that one. The second re-check of the outside review of 0.2.1, r4.7.)
+    if (machine.isEmpty() || machine != m_machine || m_inputAsked != port || asking == 0 ||
+        asking != m_inputAskedNumber) {
+        return;
+    }
+    // Taken: its word may come up to half a minute after the answer. Refused, or not answered as done: no switch of
+    // this window's is on its way, and the next word of that input is one made elsewhere (the outside re-check of
+    // 0.2.1, n4.1: it stayed expected for half a minute, and a switch to it made elsewhere in that time kept them).
+    if (accepted) {
+        m_inputAskedDue.setRemainingTime(m_pace.switchExpectedForMs);
+    } else {
+        m_inputAsked.reset();
+    }
 }
 
 void MachineControl::setInFront(bool inFront)
@@ -375,7 +598,9 @@ void MachineControl::setInFront(bool inFront)
     m_inFront = inFront;
     if (!inFront) {
         cancelTakeover();
-        cancelText(false);
+        if (!callOffText()) {
+            return;
+        }
         // Whoever asked for them is somewhere else by now: said as what it was, and a yes that
         // still comes is given back. (Where they were held, giving back says it all.)
         if (m_asking) {
@@ -392,8 +617,59 @@ void MachineControl::setInFront(bool inFront)
 
 void MachineControl::take()
 {
+    // (Asked for by whoever sits here: nothing waits any more to be asked for again.)
+    dropWhatWaitsToBeHadAgain();
     cancelTakeover();
     requestControl({});
+}
+
+void MachineControl::dropWhatWaitsToBeHadAgain()
+{
+    // (What Type text's pause holds at the machine waits as it does, and nothing is asked while it does.) A taking
+    // again that waits for the KVM's word, or for the turn of the loop it was posted for, is no longer made, and what
+    // is taken instead is taken on the input the KVM shows, with the switch asked for from this window that was kept
+    // for the other gone: it is not to follow that switch when somebody else makes it (the fourth re-check of the
+    // outside review of 0.2.1, u4.1, and the fifth). Not one that was asked for since the taking again was decided (by
+    // what a refusal began): that one is its own (the sixth re-check of the outside review of 0.2.1, w4.6). That holds
+    // for one that waits for the KVM's word, after the callback has run, as it was kept for the wait (takeAgain), and
+    // for one that is still in the making, inside the refusal whose observer takes them: its grant and a report of the
+    // input may both come inside that call, and the report would find the old expectation and adopt the other input
+    // (the seventh, w4.6 and u4.1).
+    const bool waitsForTheWord = m_againOn.has_value() && m_againHow == Again::Ask;
+    const bool posted = m_retakeTurn != 0 && m_retakeTurn == m_textTurn;
+    if (waitsForTheWord) {
+        forgetTakingAgain();
+    }
+    if (posted) {
+        m_retakeTurn = 0;
+    }
+    if ((waitsForTheWord || posted || m_retakeDeciding) && m_inputAskedNumber == m_retakeKeptNumber) {
+        m_inputAsked.reset();
+    }
+}
+
+void MachineControl::dropUnderWayLook(const void* owner)
+{
+    if (m_underWayOwner != owner) {
+        return;
+    }
+    m_underWayLook = {};
+    m_underWayOwner = nullptr;
+    ++m_underWayLooksGivenUp;
+    // (What is to be had again by itself is held to what is under way where it is asked for and where the yes comes;
+    // with no lookup it would not be, and goes: the sixth re-check of the outside review of 0.2.1, w4.4. One after the
+    // text that goes now as well, whose end would take them again.)
+    dropWhatWaitsToBeHadAgain();
+    if (m_textRunning && m_textResume) {
+        m_textResume = false;
+        m_inputAsked.reset();
+    }
+    if (m_retaking && m_asking) {
+        // (One that is asked for already, and whose yes is still to come, would be taken with nothing to hold it to
+        // what is under way as it comes: called off. The seventh re-check of the outside review of 0.2.1, w4.4.)
+        stop(words("Keyboard and mouse were not taken again, as what is under way on this machine is no longer looked "
+                   "at. Take them when you want them."));
+    }
 }
 
 void MachineControl::cancelTakeover()
@@ -438,11 +714,21 @@ void MachineControl::answerTakeover(bool yes)
     const auto live = m_live;
     const auto target = m_targetTurn;
     const bool valid = yes && expected && mayTakeOver() && *expected == m_live->controlOwner();
+    // (What looks at it may end this control as well: nothing of it is read after that. The seventh re-check of the
+    // outside review of 0.2.1, t4.1, in the same way as in begin.)
+    const QPointer<MachineControl> guard(this);
     tell();
+    if (guard == nullptr) {
+        return;
+    }
     // Closing the confirmation emits view signals. A slot may switch sources, replace the
     // holder or refresh the account before it returns. Consent belongs to the original target.
-    if (valid && live == m_live && target == m_targetTurn && mayTakeOver() && *expected == m_live->controlOwner())
+    if (valid && live == m_live && target == m_targetTurn && mayTakeOver() && *expected == m_live->controlOwner()) {
+        // (As where whoever sits here takes them by the button: nothing waits any more to be had again, and no switch
+        // asked for from this window is kept for it. The sixth re-check of the outside review of 0.2.1, u4.1.)
+        dropWhatWaitsToBeHadAgain();
         requestControl(expected->reference);
+    }
 }
 
 void MachineControl::requestControl(const QString& takeover)
@@ -464,7 +750,13 @@ void MachineControl::requestControl(const QString& takeover)
     m_asking = true;
     m_takingOver = !takeover.isEmpty();
     m_answer.start();
+    // (What looks at this may end this control: nothing of it is read after that. The seventh re-check of the outside
+    // review of 0.2.1, t4.1.)
+    const QPointer<MachineControl> guard(this);
     tell();
+    if (guard == nullptr) {
+        return;
+    }
     const auto stillValid = [&] {
         return m_asking && isPossible() && m_inFront && live == m_live && target == m_targetTurn &&
                (takeover.isEmpty() || (m_takeoverAllowed && owner == m_live->controlOwner()));
@@ -489,37 +781,80 @@ void MachineControl::requestControl(const QString& takeover)
 void MachineControl::giveBack()
 {
     cancelTakeover();
-    cancelText(false);
+    if (!callOffText()) {
+        return;
+    }
     stop({});
 }
 
-void MachineControl::pauseForText(const QString& machine)
+void MachineControl::pauseForText(const QString& machine, const void* owner)
 {
     if (machine == m_machine && m_on && !m_textRunning) {
+        m_textOwner = owner;
+        // (The input they are held on, for a resume: the outside re-check of 0.2.1, n4.2.)
+        m_inputAtPause = m_inputTaken;
         stop({}, Remedy::None, Answer::Owed, true);
         m_textHeld = m_live != nullptr && m_live->hasControl();
         tell();
     }
 }
 
-void MachineControl::cancelText(bool resume)
+bool MachineControl::callOffText(bool resume)
 {
+    const QPointer<MachineControl> guard(this);
+    cancelText(resume);
+    return guard != nullptr;
+}
+
+void MachineControl::cancelTextOf(const void* owner, bool resume)
+{
+    // (Also what was to be had again after that text, which is called off with it, as it was.)
+    if (owner != nullptr && owner == m_textOwner && (m_textRunning || m_textHeld || retakeWaits())) {
+        cancelText(resume);
+    }
+}
+
+void MachineControl::cancelText(bool resume, bool retakeFollows)
+{
+    // (What was to be had again here, and whether it is: read before it is dropped.)
+    const bool retakeWas = retakeWaits();
     ++m_textTurn;
     m_textDeadline.stop();
+    forgetTakingAgain();
     auto refused = std::move(m_textRefused);
     const bool waiting = m_textRunning && !m_textStarted;
     m_textStart = {};
     m_textRunning = false;
     m_textStarted = false;
     const bool held = std::exchange(m_textHeld, false);
+    const int heldOn = std::exchange(m_inputAtPause, -1);
+    // (What is done for keyboard and mouse that were held may end this control, by what a refusal says that comes
+    // inside a call to the line: nothing of it is touched after that, and what waited for the text is still told that
+    // it was called off. The seventh re-check of the outside review of 0.2.1, x4.4.)
+    const QPointer<MachineControl> guard(this);
     if (held) {
+        // Not taken up again on another input than the one they were held on as the text was begun: a switch made at
+        // the KVM itself, or from elsewhere, while the text was written is told by a word that finds them not held, and
+        // a resume would take them on whatever the KVM shows by then. Given back instead, and said, as any switch made
+        // elsewhere; and not before the KVM says which it shows (the outside re-check of 0.2.1, n4.2; the review of its
+        // fixes, L1: takeAgain).
         if (resume && isPossible() && m_inFront && m_live->hasControl()) {
-            begin();
-        } else if (m_live != nullptr) {
-            m_live->releaseAll();
-            oweForAGivingBack(false, 0);
-            m_live->askControl(false);
+            takeAgain(heldOn, Again::Begin);
+        } else {
+            giveBackWhatTheTextHeld();
         }
+        if (guard == nullptr) {
+            if (waiting && refused) {
+                refused();
+            }
+            return;
+        }
+    } else if (retakeWas && !retakeFollows) {
+        // (A text, keys or a saved action called off with nothing to be had again after it, or keyboard and mouse that
+        // were to be had again a turn of the loop later, or when the KVM says its input, and are not: the switch asked
+        // for from this window that was kept for that is this window's no more, as after any giving back. The fourth
+        // re-check of the outside review of 0.2.1, u4.1.)
+        m_inputAsked.reset();
     }
     tell();
     if (waiting && refused) {
@@ -527,48 +862,141 @@ void MachineControl::cancelText(bool resume)
     }
 }
 
-void MachineControl::textAfterRelease(const QString& machine, TextStart start, std::function<void()> refused)
+void MachineControl::textAfterRelease(const QString& machine, TextStart start, std::function<void()> refused,
+                                      const QString& mark, const void* owner)
 {
     // (Nor while something pressed from here may still be down on that machine: what is sent now could land beside it,
     // a Delete as Ctrl+Delete. Until keyboard and mouse were taken anew there, and it could be let go of.)
-    if (m_textRunning || (machine == m_machine && (m_asking || m_mayBeDown))) {
+    if (m_textRunning || (machine == m_machine && m_asking) || mayBeDownOn(machine, mark)) {
         refused();
         return;
     }
+    const bool retakeWas = machine == m_machine && retakeWaits();
+    if (machine == m_machine) {
+        // (Something else is done on it: what waited to be asked for again is not asked for; what Type text's pause
+        // holds at the machine is given back for this, below.)
+        forgetTakingAgain();
+    }
     if (machine != m_machine || (!m_on && !m_textHeld && m_owed.isEmpty())) {
+        if (machine == m_machine) {
+            // (A taking again that waits for a turn of the loop, posted as an earlier text, keys or saved action was
+            // called off, is no longer this machine's to make: another begins here, and what it sends is not to meet
+            // keyboard and mouse asked for beside it. The third re-check of the outside review of 0.2.1, t4.2. Nor is
+            // the switch asked for from this window that was kept for it: nothing holds keyboard and mouse for it
+            // now, and a later taking by whoever sits here, on the input the KVM shows, is not to follow it. The
+            // fourth, u4.1.)
+            ++m_textTurn;
+            m_retakeTurn = 0;
+            if (retakeWas) {
+                m_inputAsked.reset();
+            }
+        }
         start([](bool) {});
         return;
     }
     m_textResume = m_on || m_textHeld;
+    // (The input they are held on, to be had again on that one alone once this went: takeAgain. Type text's pause
+    // noted it as it paused.)
+    if (m_on) {
+        m_inputAtPause = m_inputTaken;
+    }
     m_textStart = std::move(start);
     m_textRefused = std::move(refused);
+    m_textOwner = owner;
     m_textRunning = true;
     m_textStarted = false;
     ++m_textTurn;
     m_textDeadline.start();
+    m_textDue.setRemainingTime(m_pace.textReleaseWithinMs);
     // Establish the pending state before releasing; a direct device can answer synchronously.
+    const QPointer<MachineControl> guard(this);
     stop({});
-    tell();
+    if (guard != nullptr) {
+        tell();
+    }
 }
 
 void MachineControl::textReleaseAnswered(bool on, const QString& code, const QString& message)
 {
+    // (What a text, keys or a saved action says as it is called off is what its caller makes of that, and may end this
+    // control or begin another action: after cancelText nothing of this is touched but through the guard, and what a
+    // taking again is to wait for is read before. The third re-check of the outside review of 0.2.1, t4.1.)
+    const QPointer<MachineControl> guard(this);
     if (m_textHeld && !on) {
         cancelText(false);
+        if (guard == nullptr) {
+            return;
+        }
     }
     if (!m_textRunning || m_textStarted) {
+        return;
+    }
+    // Past its time, the word changes nothing, also where this thread hears it before the deadline's own turn (held
+    // up across it): as when the deadline came first, nothing is sent, and nothing is asked for again (the outside
+    // review of 0.2.1, 4.10).
+    if (m_textDue.hasExpired()) {
+        cancelText(false);
         return;
     }
     if (!on && code.isEmpty() && message.isEmpty() && m_owed.isEmpty() && isPossible() && !m_live->hasControl()) {
         // The plain word for the giving back, which a live says also where it could not let go of everything, and
         // said first that something may still be down (Live::leftDown): then nothing is sent, and that is why.
-        if (m_mayBeDown) {
+        if (mayBeDownOn(m_machine)) {
             cancelText(false);
         } else {
             startText();
         }
     } else if (!on && (!code.isEmpty() || !message.isEmpty())) {
-        cancelText(false);
+        // A word of its own for the giving back: nothing is sent, and keyboard and mouse held for it are asked for
+        // again on the line they were given back on (a line made anew for the view since calls the text off: have), as
+        // the page asks for them again after what it did then (its takeBack; the outside review of 0.2.1). Not where
+        // that word did not come in time (the deadline): it is still owed then, and the page's askControl asks nothing
+        // while one is.
+        const bool resume = m_textResume;
+        const int heldOn = m_inputAtPause;
+        const QPointer<core::Live> line = m_live;
+        const auto target = m_targetTurn;
+        // (Nothing was held by Type text's pause here: `resume` only keeps the switch asked for from this window for
+        // the taking again below.)
+        // (Calling it off makes the turn one more, and ends with the refusal its caller gave, which may begin another
+        // action: the taking again waits for the turn that calling off made, not for what that refusal made of it.)
+        const quint64 turn = m_textTurn + 1;
+        // (The switch that was asked for from this window and is kept for the taking again: only that one goes where
+        // the refusal began an action of its own that asked for another. The fifth re-check of the outside review of
+        // 0.2.1, v4.4.)
+        const std::optional<int> keptFor = m_inputAsked;
+        const quint64 keptNumber = m_inputAskedNumber;
+        // (Whoever sits here may take keyboard and mouse inside the refusal, and the grant and a report of the input
+        // may come inside that call too: the switch kept for the taking again is dropped by that take. And what
+        // looks at what is under way may be given up there, with nothing left to hold the taking again to it: it is
+        // not made. The seventh re-check of the outside review of 0.2.1, u4.1 and w4.4.)
+        const quint64 lookedAtBefore = m_underWayLooksGivenUp;
+        const bool decidingBefore = std::exchange(m_retakeDeciding, resume);
+        m_retakeKeptNumber = keptNumber;
+        cancelText(resume, true);
+        if (guard != nullptr) {
+            m_retakeDeciding = decidingBefore;
+        }
+        // A turn later, on the same line and for the same machine, and only as whoever sits here may take them then:
+        // never from inside the giving back this word answers, whose end would undo a yes that came at once (the
+        // outside review of 0.2.1, 4.11). And only on the input they were held on (takeAgain). Not once this window
+        // left the front, or a text, keys or a saved action called off or began meanwhile (the second re-check of the
+        // outside review of 0.2.1, r4.5).
+        if (guard != nullptr && resume) {
+            if (turn != m_textTurn || m_asking || m_on || m_underWayLooksGivenUp != lookedAtBefore) {
+                // (Another action began inside that refusal, or keyboard and mouse were taken inside it: nothing is
+                // taken again, and the switch asked for from this window that was kept for it goes. The fourth
+                // re-check of the outside review of 0.2.1, u4.1, and the sixth, where they were taken: that take ran
+                // before this was posted, and had nothing to drop. Not the one that action asked for itself: the
+                // fifth, v4.4.)
+                if (m_inputAsked == keptFor && m_inputAskedNumber == keptNumber) {
+                    m_inputAsked.reset();
+                }
+                return;
+            }
+            m_retakeKeptNumber = keptNumber;
+            postTakingAgain(turn, line, target, heldOn);
+        }
     }
 }
 
@@ -579,7 +1007,11 @@ void MachineControl::startText()
     auto start = std::move(m_textStart);
     m_textRefused = {};
     const quint64 turn = m_textTurn;
-    start([guard = QPointer<MachineControl>(this), turn](bool success) {
+    const QPointer<core::Live> line = m_live;
+    const auto target = m_targetTurn;
+    // (Asked for again after it only on the input they were held on: takeAgain.)
+    const int heldOn = std::exchange(m_inputAtPause, -1);
+    start([guard = QPointer<MachineControl>(this), turn, line, target, heldOn](bool success) {
         if (guard == nullptr || turn != guard->m_textTurn || !guard->m_textRunning) {
             return;
         }
@@ -587,10 +1019,164 @@ void MachineControl::startText()
         guard->m_textRunning = false;
         guard->m_textStarted = false;
         guard->tell();
-        if (resume) {
-            guard->take();
+        if (guard == nullptr) {
+            // (What looks at it ended this control: the seventh re-check of the outside review of 0.2.1, t4.1.)
+            return;
         }
+        if (!resume) {
+            // (Nothing had again: the switch asked for from this window that its giving back kept is this window's no
+            // more.)
+            if (guard->m_textResume) {
+                guard->m_inputAsked.reset();
+            }
+            return;
+        }
+        if (!guard->m_stopping) {
+            guard->takeAgain(heldOn, Again::Ask);
+            return;
+        }
+        // The giving back that this text waited for is still being done (a live that answered it at once, inside the
+        // call, and a text that was written at once): taken a turn later, on the same line and for the same machine,
+        // never from inside it, whose end would undo a yes that came at once (the outside re-check of 0.2.1, 4.11).
+        // (And not once this window left the front, or another text, keys or saved action began or was called off
+        // meanwhile: the second re-check of the outside review of 0.2.1, r4.5.)
+        guard->m_retakeKeptNumber = guard->m_inputAskedNumber;
+        guard->postTakingAgain(turn, line, target, heldOn);
     });
+}
+
+void MachineControl::postTakingAgain(quint64 turn, const QPointer<core::Live>& line, quint64 target, int heldOn)
+{
+    m_retakeTurn = turn;
+    QTimer::singleShot(0, this, [this, line, target, heldOn, turn] {
+        // (Not once whoever sits here took keyboard and mouse themselves meanwhile: take().)
+        const bool waits = m_retakeTurn == turn;
+        if (waits) {
+            m_retakeTurn = 0;
+        }
+        if (!waits || line == nullptr || line != m_live || target != m_targetTurn || turn != m_textTurn || !m_inFront) {
+            return;
+        }
+        if (m_inputAskedNumber != m_retakeKeptNumber) {
+            // A switch of the KVM's input was asked for from this window since this was decided (by what a refusal
+            // began): it is that one's, and is neither cleared by the busy look below nor made keyboard and mouse
+            // follow beside it. The sixth re-check of the outside review of 0.2.1, v4.4.
+            return;
+        }
+        takeAgain(heldOn, Again::Ask);
+    });
+}
+
+void MachineControl::takeAgain(int heldOn, Again how)
+{
+    forgetTakingAgain();
+    if (m_underWayLook && m_underWayLook(m_machine)) {
+        // (Something was begun on the machine since what had them given back ended, in this window or another, or a run
+        // of several machines reached it: what it sends is not to meet keyboard and mouse taken beside it, as it is not
+        // for another action here. The fourth re-check of the outside review of 0.2.1, t4.2.)
+        notAgain(how, words("Something else was begun on this machine before keyboard and mouse were taken again, so "
+                            "they were not taken again. Take them when you want them."));
+        return;
+    }
+    if ((heldOn >= 0 || m_shownInput >= 0) && (m_shownInput < 0 || inputWordIsOld())) {
+        // Which input it shows is not known (a read of its switch that failed), or not known now: no look has brought a
+        // word of it for longer than allowed (a long text, the KVM's reads hanging, a server gone silent; and however
+        // often they were taken again meanwhile: the review of the 0.2.1 re-check's fixes, M1 of its third round), and
+        // what was known before is not what it shows now (L2 of its second round). Nothing is taken until it says one,
+        // and what Type text's pause holds at the machine stays held as it was, nothing swallowed here. Looked at as
+        // while they are held.
+        m_againOn = heldOn;
+        m_againHow = how;
+        // (The switch asked for from this window that is kept for this wait: a manual take that comes during it drops
+        // that one alone, and keeps a newer one. The seventh re-check of the outside review of 0.2.1, w4.6.)
+        m_retakeKeptNumber = m_inputAskedNumber;
+        if (how == Again::Begin) {
+            m_textHeld = true;
+            m_inputAtPause = heldOn;
+        }
+        m_againWait.start(m_pace.inputWordOldAfterMs);
+        m_againDue.setRemainingTime(m_pace.inputWordOldAfterMs);
+        if (m_lookAtInput && !m_machine.isEmpty()) {
+            m_lookAtInput(m_machine);
+        }
+        tell();
+        return;
+    }
+    // (A switch asked for from this window, kept from the giving back for this (stop) or asked for since, with no end
+    // of time while that went: a text may outlast half a minute. The review of the 0.2.1 re-check's fixes, L1 of its
+    // third round.)
+    if (heldOn >= 0 && m_shownInput != heldOn && m_inputAsked != m_shownInput) {
+        notAgain(how, anotherInputShown());
+        return;
+    }
+    // (Held, at once or once given, on the input they were held on: begin.)
+    m_resumeOn = heldOn;
+    if (how == Again::Begin) {
+        begin();
+        return;
+    }
+    const bool askedBefore = m_asking;
+    // (Its yes is taken only if nothing is under way on the machine as it comes: begin. Set before it is asked for, as
+    // a yes may come inside the call. The fifth re-check of the outside review of 0.2.1, t4.2, and the sixth.)
+    m_retaking = !askedBefore && !m_on;
+    // (A yes inside the call begins keyboard and mouse, and what looks at that may end this control, as in begin: the
+    // seventh re-check of the outside review of 0.2.1, t4.1.)
+    const QPointer<MachineControl> guard(this);
+    take();
+    if (guard == nullptr) {
+        return;
+    }
+    if (!m_asking && !m_on) {
+        // (Not asked for after all: the line was not there for it, or the machine still owes a word. It is over, and
+        // the switch asked for from this window that was kept for it with it: the fourth re-check of the outside
+        // review of 0.2.1, u4.1.)
+        m_retaking = false;
+        m_resumeOn.reset();
+        m_inputAsked.reset();
+    }
+}
+
+void MachineControl::notAgain(Again how, const QString& why)
+{
+    if (how == Again::Begin) {
+        m_textHeld = false;
+        m_inputAtPause = -1;
+        if (!giveBackWhatTheTextHeld()) {
+            // (The line closed inside the call that lets go, and what that said ended this control: the seventh
+            // re-check of the outside review of 0.2.1, x4.4.)
+            return;
+        }
+    }
+    // (Given back for good: a switch asked for from this window, which the giving back for a text kept, is no longer
+    // this window's.)
+    m_inputAsked.reset();
+    m_problem = why;
+    m_remedy = Remedy::None;
+    tell();
+}
+
+bool MachineControl::giveBackWhatTheTextHeld()
+{
+    if (m_live == nullptr) {
+        return true;
+    }
+    if (!letGoAndGiveBack(false, 0, true)) {
+        return false;
+    }
+    m_inputAsked.reset();
+    return true;
+}
+
+void MachineControl::forgetTakingAgain()
+{
+    m_againOn.reset();
+    m_againWait.stop();
+}
+
+bool MachineControl::retakeWaits() const
+{
+    return (m_textRunning && m_textResume) || m_againOn.has_value() ||
+           (m_retakeTurn != 0 && m_retakeTurn == m_textTurn);
 }
 
 void MachineControl::wentOn(bool byAKey)
@@ -602,7 +1188,34 @@ void MachineControl::wentOn(bool byAKey)
                             "and mouse were not taken."),
              Remedy::AskAgain);
         m_gaveUp = GaveUp::Otherwise;
+    } else if (m_againOn.has_value()) {
+        // Keyboard and mouse that wait for the KVM's word to be had again are no different: what is typed or opened
+        // here meanwhile is not the machine's when they come, so they do not come. Said as what happened (the second
+        // re-check of the outside review of 0.2.1, r4.4).
+        const Again how = m_againHow;
+        forgetTakingAgain();
+        notAgain(how, notTakenAgainBecauseOfWhatWentOn(byAKey));
+    } else if (m_retakeTurn != 0 && m_retakeTurn == m_textTurn) {
+        // ...nor those that wait for the turn of the loop they were posted for (what a refusal made of them): what is
+        // typed here before it comes is not the machine's when they do. The switch asked for from this window that
+        // was kept for them goes, and one asked for since stays (as take does). The seventh re-check of the outside
+        // review of 0.2.1, x4.3.
+        m_retakeTurn = 0;
+        if (m_inputAskedNumber == m_retakeKeptNumber) {
+            m_inputAsked.reset();
+        }
+        m_problem = notTakenAgainBecauseOfWhatWentOn(byAKey);
+        m_remedy = Remedy::None;
+        tell();
     }
+}
+
+QString MachineControl::notTakenAgainBecauseOfWhatWentOn(bool byAKey)
+{
+    return byAKey ? words("A key was pressed before keyboard and mouse were taken again, so they were not taken "
+                          "again. Take them when you want them.")
+                  : words("Something else was opened in this window before keyboard and mouse were taken again, so "
+                          "they were not taken again. Take them when you want them.");
 }
 
 void MachineControl::oweForAGivingBack(bool ofAnAsking, int restOfTheAskingMs)
@@ -616,6 +1229,36 @@ void MachineControl::oweForAGivingBack(bool ofAnAsking, int restOfTheAskingMs)
     }
     m_owed.add({false, until});
     waitForWhatIsOwed();
+}
+
+bool MachineControl::letGoAndGiveBack(bool ofAnAsking, int restOfTheAskingMs, bool tellTheLine)
+{
+    const QPointer<MachineControl> guard(this);
+    const QPointer<core::Live> line = m_live;
+    if (line == nullptr) {
+        return true;
+    }
+    line->releaseAll();
+    if (guard == nullptr) {
+        // (Its line closed inside the call, and a refusal that came with it ended this control: the sixth re-check of
+        // the outside review of 0.2.1, t4.1.)
+        return false;
+    }
+    if (!tellTheLine) {
+        return true;
+    }
+    // (Its line closed inside that call as well, and whoever shows it said there is none, or showed another: the word
+    // for this giving back is the old line's, which nothing here listens to any more, and is owed here by nobody. The
+    // line that went is still told where it stands: it is the one that was given keyboard and mouse. The seventh
+    // re-check of the outside review of 0.2.1, x4.4.) Owed before the line is told, which may answer inside the call
+    // (x4.8).
+    if (line == m_live) {
+        oweForAGivingBack(ofAnAsking, restOfTheAskingMs);
+    }
+    if (line != nullptr) {
+        line->askControl(false);
+    }
+    return guard != nullptr;
 }
 
 std::size_t MachineControl::OwedWords::firstAnswer() const noexcept
@@ -778,11 +1421,13 @@ void MachineControl::answered(bool on, const QString& code, const QString& messa
     }
     if (on) {
         // Given, and nobody waits for them: given back at once. What is typed by now is typed
-        // into something else. (And the machine's word for that is owed.)
-        if (m_live != nullptr) {
-            m_live->releaseAll();
-            m_live->askControl(false);
-            oweForAGivingBack(false, 0);
+        // into something else. (And the machine's word for that is owed.) A line that answers at once, inside the
+        // call, may end this control by what a text, keys or a saved action says as it is called off: nothing of it
+        // is touched after that (the sixth re-check of the outside review of 0.2.1, t4.1). Nor does it close its line
+        // under the call, which whoever shows it then gives up, to be met again afterwards (x4.4), and what it says
+        // inside the call is owed before it is told (x4.8): letGoAndGiveBack.
+        if (!letGoAndGiveBack(false, 0, true)) {
+            return;
         }
         // (Why they were no longer waited for was said then. Where it was the time, the machine
         // has answered late, and that is what is said now.)
@@ -825,9 +1470,38 @@ void MachineControl::begin()
     m_asking = false;
     m_answer.stop();
     m_on = true;
-    // (Whoever sits here has the machine's keyboard again: what may have stayed down there
-    // can be pressed and let go.)
-    m_mayBeDown = false;
+    // (Had again after what the program did (takeAgain): held on the input they were held on, which the KVM showed as
+    // they were asked for; another said by the time they are given is told below, and none is waited out as while they
+    // are held. The review of the 0.2.1 re-check's fixes, M1 and L1. A switch asked for from this window that the text
+    // kept is expected from here as after its answer: L1 of its third round. Taken by whoever sits here: they have
+    // Pace::inputWordOldAfterMs for a first word of the input from now; a taking again has no such time, and makes no
+    // word young: M1 of its third round.)
+    const std::optional<int> resumedOn = std::exchange(m_resumeOn, std::nullopt);
+    m_inputTaken = resumedOn.value_or(-1) >= 0 ? *resumedOn : m_shownInput;
+    if (resumedOn) {
+        m_inputAskedDue.setRemainingTime(m_pace.switchExpectedForMs);
+        // (The time to a first word is the manual take's alone: a taking again soon after one stands on the word as it
+        // is, and is given back at once where that is old. The seventh re-check of the outside review of 0.2.1, x4.1.)
+        m_ownTakingDue.setRemainingTime(0);
+    } else {
+        m_ownTakingDue.setRemainingTime(m_pace.inputWordOldAfterMs);
+    }
+    if (heldOnAnOldWord()) {
+        // (A yes that came after the input's word had grown old, and that the one-second look has not met yet: given
+        // back now, not within a second's capture. The second re-check of the outside review of 0.2.1, r4.1.)
+        stop(inputNotKnown());
+        return;
+    }
+    if (std::exchange(m_retaking, false) && m_underWayLook && m_underWayLook(m_machine)) {
+        // (Asked for again after what had them given back, and something is under way on the machine as this yes comes,
+        // begun since the asking, in this window or another, or a run of several machines reached it: what it sends is
+        // not to meet keyboard and mouse taken beside it, as takeAgain does not ask while it goes. What began and was
+        // over in between is not seen: the lookup says what is under way now. The fifth re-check of the outside review
+        // of 0.2.1, t4.2; the sixth, w4.1.)
+        stop(words("Something else was begun on this machine while keyboard and mouse were being taken again, so they "
+                   "were given back. Take them when you want them."));
+        return;
+    }
     m_control.emplace(m_view.leaveKey());
     m_down.emplace();
     m_there.clear();
@@ -870,7 +1544,20 @@ void MachineControl::begin()
     m_watched = m_keys.isWatched();
     m_goingIsTold = m_keys.isToldOfKeyboardsGoing();
     m_alive.start();
+    // (Whoever sits here has the machine's keyboard again: what may have stayed down there can be pressed and let go.
+    // In every window.)
+    m_kept.setMayBeDown(m_machine, m_mark, false);
+    // (What looks at what is shown here may begin keys, whose release is refused at once, and what that refusal does
+    // may end this control: nothing of it is read after that. The seventh re-check of the outside review of 0.2.1,
+    // t4.1.)
+    const QPointer<MachineControl> guard(this);
     tell();
+    if (guard == nullptr) {
+        return;
+    }
+    if (m_shownInput >= 0 && m_shownInput != m_inputTaken) {
+        setShownInput(m_shownInput);
+    }
 }
 
 void MachineControl::lookWhetherItGoesDownAnew(std::uint16_t usage)
@@ -1550,8 +2237,36 @@ void MachineControl::turn(int away, int right, const std::optional<QPoint>& at)
 
 void MachineControl::stop(const QString& problem, Remedy remedy, Answer answer, bool keepOwnership)
 {
+    // (A line that answers the giving back at once, inside the call, with a word of its own can end this control
+    // through what a text, keys or saved action says as it is called off: nothing of it is touched after that. The
+    // third re-check of the outside review of 0.2.1, t4.1; the fourth, here.)
+    const QPointer<MachineControl> guard(this);
+    const bool wasStopping = std::exchange(m_stopping, true);
+    const auto notStopping = qScopeGuard([&guard, wasStopping] {
+        if (guard != nullptr) {
+            guard->m_stopping = wasStopping;
+        }
+    });
+    // (Whether an outer stop() of keyboard and mouse that were held is still at its giving back: this one's end, or its
+    // own, is not to take that away from the destructor. The sixth re-check of the outside review of 0.2.1, v4.1.)
+    const bool keepsOnEndBefore = m_keepsOnEnd;
     ++m_inputTurn;
     m_localInput = false;
+    m_retaking = false;
+    // (An asking that ends here begins nothing; nor is what Type text's pause held taken up again once it ends here:
+    // takeAgain.)
+    m_resumeOn.reset();
+    if (m_againOn.has_value() && m_againHow == Again::Begin) {
+        forgetTakingAgain();
+    }
+    // (Given back: a switch asked for here before is no longer this window's to keep them across. The outside re-check
+    // of 0.2.1, n4.1. Except for a text, keys, a saved action or Type text, after which they are to be had again: one
+    // still expected as they are given back for it, and not yet said by the KVM, is still this window's then
+    // (takeAgain), until they are had again (begin), or that ends without a taking: the review of the 0.2.1 re-check's
+    // fixes, L1 of its second round and of its third.)
+    if (!(keepOwnership || (m_textRunning && m_textResume)) || (m_on && m_inputAskedDue.hasExpired())) {
+        m_inputAsked.reset();
+    }
     const bool held = m_on || std::exchange(m_textHeld, false);
     const bool asked = m_asking;
     // (What an asking that ends here had left of its time: its answer may still come within
@@ -1579,39 +2294,67 @@ void MachineControl::stop(const QString& problem, Remedy remedy, Answer answer, 
     // What the mouse did and still waited behind a key never reached the machine: dropped.
     m_mouse.clear();
     m_typed = false;
+    // (This control's part in the count of the windows that hold keyboard and mouse ends here, before the line is told:
+    // keyboard and mouse that are taken again inside that call (a refusal's observer, a line that grants at once) count
+    // for themselves, and are not undone by the end of this. The seventh re-check of the outside review of 0.2.1,
+    // x4.5.)
+    if (m_counted) {
+        m_counted = false;
+        m_kept.controlEnded();
+    }
     if (held || asked) {
         // The machine first: everything that is down there is let go, and the live is told,
         // where it still stands. (What it answers to that finds nothing held or asked for: its
         // word for it is owed, and where an asking ends so that the machine has not answered,
         // its answer to that asking before it. They are not asked for again while either is.)
-        if (m_live != nullptr) {
-            m_live->releaseAll();
-            if (!keepOwnership) {
-                oweForAGivingBack(asked && answer == Answer::Owed, restOfTheAsking);
-                m_live->askControl(false);
-            }
+        // (And what the key source kept from Windows is put in the memory after it, or by the destructor where a
+        // refusal that comes at once ends this control from there: the fifth re-check of the outside review of 0.2.1,
+        // v4.1.)
+        m_keepsOnEnd = keepsOnEndBefore || held;
+        // (A line that closes inside the call that lets go, and a refusal that comes with it, ends this control: the
+        // sixth re-check of the outside review of 0.2.1, t4.1. Where whoever shows the line says by then that there is
+        // none, or shows another, the line that was let go of is the one that is told, and nothing is owed here for
+        // it: the seventh, x4.4. letGoAndGiveBack.)
+        if (!letGoAndGiveBack(asked && answer == Answer::Owed, restOfTheAsking, !keepOwnership)) {
+            return;
         }
-        m_problem = problem;
-        m_remedy = remedy;
+        // (Keyboard and mouse taken again, or asked for again, inside that call are their own: what they began is not
+        // answered with this one's reason, nor is the swallowing that they began ended below (keepWhatWasKept).)
+        if (!m_on && !m_asking) {
+            m_problem = problem;
+            m_remedy = remedy;
+        }
         if (held) {
-            m_keys.setSwallowing(false);
             // What it has kept from Windows and has not heard go up is still held, told of or
             // not: a press that was kept in the moment in which keys were heard no more is told
             // to nobody, and Windows does not know of it either.
-            // Set, and not shown by a test: that no key is kept from Windows between the line
-            // above and this one. A key that was looked at on the keys' own thread in that
-            // very instant may be: it would be unknown at the next taking.
-            for (const input::Pressed& key : m_keys.whatIsKept()) {
-                m_kept.keep(input::usageOf(key));
-            }
+            keepWhatWasKept();
         }
+        m_keepsOnEnd = keepsOnEndBefore;
     }
-    if (m_counted) {
-        m_counted = false;
-        m_kept.controlEnded();
+    if (keepsOnEndBefore) {
+        // (The giving back of keyboard and mouse that were held, which this one began inside, has not put what the key
+        // source kept from Windows in the memory yet: now, before the listening ends below, which forgets it. The sixth
+        // re-check of the outside review of 0.2.1, v4.1.)
+        keepWhatWasKept();
     }
     listenNoLongerThanNeeded();
     tell();
+}
+
+void MachineControl::keepWhatWasKept()
+{
+    // (Not where keyboard and mouse are held again: what swallows the keys is theirs then. The seventh re-check of the
+    // outside review of 0.2.1, x4.5.)
+    if (!m_on) {
+        m_keys.setSwallowing(false);
+    }
+    // Set, and not shown by a test: that no key is kept from Windows between the line
+    // above and this one. A key that was looked at on the keys' own thread in that
+    // very instant may be: it would be unknown at the next taking.
+    for (const input::Pressed& key : m_keys.whatIsKept()) {
+        m_kept.keep(input::usageOf(key));
+    }
 }
 
 void MachineControl::listenNoLongerThanNeeded()
@@ -1733,6 +2476,9 @@ QString MachineControl::problemAsItIsSaid() const
 
 void MachineControl::tell()
 {
+    // (Said at every change of whether they are held, and of which machine: so its input is asked about from then on,
+    // or no longer.)
+    watchInput();
     ControlView::Shown shown;
     shown.possible = isPossible();
     shown.on = m_on;
@@ -1745,7 +2491,7 @@ void MachineControl::tell()
     // keyboard and mouse went, or before the notes of a time of holding them.
     // (What to do about it is said as it can be done: they are held, or have to be taken first.)
     QString mayBeDown;
-    if (m_mayBeDown) {
+    if (mayBeDownOn(m_machine)) {
         mayBeDown = m_on ? words("Something that was pressed before may still be down on this machine: the word "
                                  "that lets go of it may not have arrived. Press and let go of it.")
                          : words("Something that was pressed may still be down on this machine: the word that lets "
@@ -1768,6 +2514,10 @@ void MachineControl::tell()
     shown.takeoverPossible = mayTakeOver();
     shown.takeoverPending = m_takeover.has_value();
     shown.takeoverOwner = m_takeover ? m_takeover->name : QString();
+    // (The line, by the turn of the target that every change of line or machine makes one more, and the input they are
+    // on: what a question that was asked of whoever sits here is held to. The seventh re-check of the outside review of
+    // 0.2.1, x4.2.)
+    shown.aim = m_on ? QString::number(m_targetTurn) + u'/' + QString::number(m_inputMoves) : QString();
     m_view.show(shown);
 }
 

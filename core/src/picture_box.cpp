@@ -126,6 +126,13 @@ bool PictureBox::wishAsks(qint64 nowUs)
     return m_wished && asks(nowUs);
 }
 
+void PictureBox::askWentAt(qint64 nowUs)
+{
+    if (m_asked && nowUs > m_askedAtUs) {
+        m_askedAtUs = nowUs;
+    }
+}
+
 qint64 PictureBox::paceLeftUs(qint64 nowUs) const
 {
     if (!m_asked) {

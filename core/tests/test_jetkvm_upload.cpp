@@ -960,7 +960,7 @@ private slots:
         const QString id = wall.add(own, u"secret"_s).value();
         using Statuses = QHash<QString, core::Status>;
         const auto offers = [&] {
-            wall.askSnapshot(id, 320, 0, [](const base::Result<core::Snapshot>&) {});
+            wall.askSnapshot(id, 320, 0, {}, [](const base::Result<core::Snapshot>&) {});
             const base::Result<Statuses> all = answerTo<Statuses>([&](auto done) { wall.askStatus(std::move(done)); });
             return all && all.value().value(id).offersMedia;
         };

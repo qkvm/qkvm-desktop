@@ -141,13 +141,21 @@ Item {
         }
     }
     // Ctrl+Alt+Del or Alt+F4 is asked for: asked first (keysQuestion), for the machine it is. From
-    // the keyboard on the screen, with the chord as it was pressed there.
+    // the keyboard on the screen, with the chord as it was pressed there. Of a qKVM server 0.4.0's
+    // machine they are the program's to ask about and to send, as an action named for the computer on
+    // screen, as the page sends them (sentAsAnAction): never over the live line, which names none.
     function askKeys(keys, chord) {
         if (!controlled)
+            return;
+        if (actions.askViewKeys(view.enlarged, keys, chord ?? []))
+            return;
+        // (Not over its line where its keys would name no computer on its screen, as its buttons are not offered then.)
+        if (card.keysUnnamed ?? false)
             return;
         keysQuestion.keys = keys;
         keysQuestion.chord = chord ?? [];
         keysQuestion.machine = view.enlarged;
+        keysQuestion.aim = control.aim;
         localPanel();
         keysQuestion.open();
     }
@@ -511,6 +519,8 @@ Item {
                 objectName: "controlCtrlAltDel"
                 offered: enlarged.controlled
                 text: Words.ctrlAltDel
+                // (No keys while which computer is on screen is not known: they would name none.)
+                enabled: !(enlarged.card.keysUnnamed ?? false)
                 priority: 70
                 focusPolicy: enlarged.localKeys ? Qt.StrongFocus : Qt.NoFocus
                 onClicked: enlarged.askKeys("ctrlAltDel")
@@ -538,6 +548,8 @@ Item {
                 objectName: "controlAltF4"
                 offered: enlarged.controlled
                 text: Words.altF4
+                // (No keys while which computer is on screen is not known: they would name none.)
+                enabled: !(enlarged.card.keysUnnamed ?? false)
                 priority: 10
                 focusPolicy: enlarged.localKeys ? Qt.StrongFocus : Qt.NoFocus
                 onClicked: enlarged.askKeys("altF4")
@@ -556,6 +568,8 @@ Item {
                 objectName: "controlTypeText"
                 offered: enlarged.controlled && enlarged.control.textAllowed
                 text: Words.typeText
+                // (No keys while which computer is on screen is not known: they would name none.)
+                enabled: !(enlarged.card.keysUnnamed ?? false)
                 priority: 90
                 focusPolicy: enlarged.localKeys ? Qt.StrongFocus : Qt.NoFocus
                 onClicked: enlarged.actions.openText(enlarged.view.enlarged)
@@ -1071,11 +1085,43 @@ Item {
         property string keys: ""
         property var chord: []
         property string machine: ""
+        // Where the keys went as it was asked (the line and the input: ControlView::aim). The question goes, and its yes
+        // sends nothing, where they would go anywhere else now (the seventh re-check of the outside review of 0.2.1,
+        // x4.2).
+        property string aim: ""
         readonly property bool closesAWindow: keys === "altF4"
-        title: closesAWindow ? Words.altF4 : Words.ctrlAltDel
+        // Named as what is pressed, which is what goes: a chord of the keyboard on the screen that carries more (Shift
+        // held there, say) is asked about as that chord, with nothing said of what it does (the outside review of
+        // 0.2.1, 4.3).
+        readonly property var named: closesAWindow ? [226, 61] : [224, 226, 76]
+        readonly property bool asNamed: chord.length === 0 || (chord.length === named.length && named.every(usage => chord.includes(usage)))
+        readonly property string pressed: chord.map(usage => keysQuestion.nameOf(usage)).join("+")
+        function nameOf(usage) {
+            const names = {
+                "224": "Ctrl",
+                "225": "Shift",
+                "226": "Alt",
+                "227": "Win",
+                "228": "Ctrl",
+                "229": "Shift",
+                "230": "AltGr",
+                "231": "Win",
+                "76": "Del",
+                "61": "F4"
+            };
+            return names[usage] ?? "?";
+        }
+        title: !asNamed ? pressed : closesAWindow ? Words.altF4 : Words.ctrlAltDel
         width: Math.min(460, parent ? parent.width - 24 : 460)
         onOpened: keysNo.forceActiveFocus()
         onClosed: enlarged.settleInput()
+        Connections {
+            target: enlarged.control
+            function onChanged() {
+                if (keysQuestion.opened && enlarged.control.aim !== keysQuestion.aim)
+                    keysQuestion.close();
+            }
+        }
         Column {
             width: keysQuestion.availableWidth
             spacing: 14
@@ -1083,7 +1129,7 @@ Item {
                 objectName: "controlKeysText"
                 textFormat: Text.PlainText
                 width: parent.width
-                text: (keysQuestion.closesAWindow ? Words.altF4On : Words.ctrlAltDelOn).arg(enlarged.control.inASentence(enlarged.card.name ?? ""))
+                text: !keysQuestion.asNamed ? Words.keysOn.arg(keysQuestion.pressed).arg(enlarged.control.inASentence(enlarged.card.name ?? "")) : (keysQuestion.closesAWindow ? Words.altF4On : Words.ctrlAltDelOn).arg(enlarged.control.inASentence(enlarged.card.name ?? ""))
                 color: Theme.text
                 font.pixelSize: Theme.textSize
                 wrapMode: Text.Wrap
@@ -1103,7 +1149,10 @@ Item {
                     primary: !keysQuestion.closesAWindow
                     danger: keysQuestion.closesAWindow
                     onClicked: {
-                        if (enlarged.controlled && enlarged.view.enlarged === keysQuestion.machine) {
+                        // (Held again as they go: to the machine they were asked for, while its keyboard and mouse
+                        // are still taken, and while its keys name a computer on its screen; the outside review of
+                        // 0.2.1, 4.4.)
+                        if (enlarged.controlled && enlarged.view.enlarged === keysQuestion.machine && enlarged.control.aim === keysQuestion.aim && !(enlarged.card.keysUnnamed ?? false)) {
                             if (keysQuestion.chord.length > 0)
                                 enlarged.control.tapKeys(keysQuestion.chord);
                             else if (keysQuestion.closesAWindow)

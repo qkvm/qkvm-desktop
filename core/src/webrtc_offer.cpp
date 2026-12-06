@@ -6,6 +6,8 @@
 
 #include <QHash>
 #include <QMetaObject>
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -24,6 +26,36 @@ constexpr const char* offeredVideoMid = "0";
 
 using rtcseam::Held;
 using rtcseam::intoLibrary;
+
+namespace {
+// The test seam packetsCame, as WebRtcReceiver's: one relaxed add per packet, beside the lock and the clock the packet
+// takes anyway.
+std::atomic<quint64> packetsHanded{0};
+// The test seam keyRequestsSent, as WebRtcReceiver's: one relaxed add where the library is asked, a request that is
+// sent and not only decided.
+std::atomic<quint64> keyRequestsMade{0};
+// The test seam keyFrameAsks, as WebRtcReceiver's: how many asks were decided, and the moments of the last 64, under a
+// lock of the seam's own, taken last, inside a mailbox lock, through Held (M-D4).
+std::mutex keyAsksLock;
+quint64 keyAsks = 0;
+std::array<qint64, 64> keyAskedAtUs{};
+void askDecided(qint64 nowUs)
+{
+    const Held lock(keyAsksLock);
+    keyAskedAtUs[keyAsks % keyAskedAtUs.size()] = nowUs;
+    ++keyAsks;
+}
+// The one place the far end is asked for a key frame (with no mailbox lock held, M-D4).
+void askTheFarEnd(int track)
+{
+    intoLibrary();
+    if (rtcIsOpen(track)) {
+        keyRequestsMade.fetch_add(1, std::memory_order_relaxed);
+        intoLibrary();
+        rtcRequestKeyframe(track);
+    }
+}
+} // namespace
 
 struct WebRtcOffer::Mailbox {
     explicit Mailbox(const Setup& setup)
@@ -131,10 +163,12 @@ struct WebRtcOffer::Mailbox {
             if (box->target == nullptr || !box->answered || box->over) {
                 return;
             }
+            packetsHanded.fetch_add(1, std::memory_order_relaxed);
             const QByteArrayView rtp = length > 0 && length <= 65536 ? QByteArrayView(bytes, length) : QByteArrayView();
             const bool waiting = box->pictures.packet(rtp, now);
             if (box->pictures.lostAndAsks(now)) {
                 box->wantKey = true;
+                askDecided(now);
             }
             if (waiting || box->wantKey) {
                 box->post();
@@ -432,6 +466,12 @@ void WebRtcOffer::requestKey()
         const qint64 now = base::steadyNowUs();
         ask = m_mailbox->pictures.mayAsk(now);
         leftUs = ask ? 0 : m_mailbox->pictures.paceLeftUs(now);
+        if (ask) {
+            askDecided(now);
+            // (What the library's thread decided and the drain has not sent yet goes with this one. Outside re-check
+            // of 0.2.1, 5.2.)
+            m_mailbox->wantKey = false;
+        }
     }
     if (!ask) {
         if (!m_wishWaits.isActive()) {
@@ -440,11 +480,7 @@ void WebRtcOffer::requestKey()
         return;
     }
     // Asked of the library with no mailbox lock held (M-D4).
-    intoLibrary();
-    if (rtcIsOpen(m_track)) {
-        intoLibrary();
-        rtcRequestKeyframe(m_track);
-    }
+    askTheFarEnd(m_track);
 }
 
 void WebRtcOffer::askAWishThatWaits()
@@ -459,6 +495,10 @@ void WebRtcOffer::askAWishThatWaits()
         const qint64 now = base::steadyNowUs();
         ask = m_mailbox->pictures.wishAsks(now);
         leftUs = ask ? 0 : m_mailbox->pictures.paceLeftUs(now);
+        if (ask) {
+            askDecided(now);
+            m_mailbox->wantKey = false; // (As requestKey does.)
+        }
     }
     if (!ask) {
         if (leftUs > 0) {
@@ -466,11 +506,7 @@ void WebRtcOffer::askAWishThatWaits()
         }
         return;
     }
-    intoLibrary();
-    if (rtcIsOpen(m_track)) {
-        intoLibrary();
-        rtcRequestKeyframe(m_track);
-    }
+    askTheFarEnd(m_track);
 }
 
 void WebRtcOffer::keyFramesOnly(bool only)
@@ -524,6 +560,29 @@ WebRtcOffer::Refused WebRtcOffer::refused() const
 int WebRtcOffer::libraryCallsUnderOwnLock()
 {
     return rtcseam::callsUnderOwnLock();
+}
+
+quint64 WebRtcOffer::packetsCame()
+{
+    return packetsHanded.load(std::memory_order_acquire);
+}
+
+quint64 WebRtcOffer::keyRequestsSent()
+{
+    return keyRequestsMade.load(std::memory_order_acquire);
+}
+
+WebRtcOffer::KeyFrameAsks WebRtcOffer::keyFrameAsks()
+{
+    // (Under the seam's lock, so that the count and the moments go together.)
+    const Held lock(keyAsksLock);
+    KeyFrameAsks said;
+    said.count = keyAsks;
+    const quint64 kept = std::min<quint64>(said.count, keyAskedAtUs.size());
+    for (quint64 at = said.count - kept; at < said.count; ++at) {
+        said.atUs.append(keyAskedAtUs[at % keyAskedAtUs.size()]);
+    }
+    return said;
 }
 
 QByteArray WebRtcOffer::remoteDescription() const
@@ -591,13 +650,14 @@ void WebRtcOffer::drain()
         events = std::exchange(m_mailbox->channelEvents, {});
         pictures = m_mailbox->pictures.take();
         wantKey = std::exchange(m_mailbox->wantKey, false);
+        if (wantKey) {
+            // (Asked of the far end now, below: the pace counts from here, as WebRtcReceiver's. Outside review of
+            // 0.2.1, 5.2.)
+            m_mailbox->pictures.askWentAt(base::steadyNowUs());
+        }
     }
     if (wantKey && m_track >= 0) {
-        intoLibrary();
-        if (rtcIsOpen(m_track)) {
-            intoLibrary();
-            rtcRequestKeyframe(m_track);
-        }
+        askTheFarEnd(m_track);
     }
     // What is said may close this one from where it is told (a QObject that ends it): nothing more is
     // told after that.

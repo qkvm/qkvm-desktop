@@ -473,7 +473,42 @@ void ControllerGoodbyes::clearSetupOverride(SetupClearing clearing)
     state->line = line;
     state->until = QDeadlineTimer(within);
     QTimer::singleShot(within, line, [this, state] { clearingOver(state, false); });
+    // A computer known by its controller alone (it gives no number) is cleared only where the controller's list still
+    // has it alone, as the driver's own judgement requires of it: another node of the chassis may have taken the place
+    // since, and gives no number either (the seventh re-check of the outside review of 0.2.1, x1.4).
+    if (redfish::marksOf(state->what.machine).server == redfish::saidNone && !state->what.clearedMeanwhile) {
+        readTheList(state);
+        return;
+    }
     readBeforeClearing(state);
+}
+
+void ControllerGoodbyes::readTheList(const std::shared_ptr<Clearing>& state)
+{
+    if (state->what.systemsPlace.isEmpty()) {
+        clearingOver(state, false); // (where it keeps its computers is not known: nothing is sent to one that is none)
+        return;
+    }
+    DeviceAsker::Ask read;
+    read.path = state->what.systemsPlace;
+    read.largest = largestReplyBytes;
+    read.sent = {{"Accept"_ba, "application/json"_ba}};
+    state->line->send(read, state->what.token, [this, state](const base::Result<DeviceAsker::Reply>& reply) {
+        if (state->over) {
+            return;
+        }
+        if (!reply) {
+            clearingOver(state, false); // (not read: nothing is sent)
+            return;
+        }
+        const base::Result<QJsonObject> list =
+            redfish::resourceFrom(state->what.systemsPlace, reply.value().status, reply.value().body);
+        if (!list || redfish::soleMember(list.value()) != state->what.system) {
+            clearingOver(state, false); // (not read, or no longer alone at its place: nothing is sent)
+            return;
+        }
+        readBeforeClearing(state);
+    });
 }
 
 std::optional<QJsonObject> ControllerGoodbyes::systemIn(const Clearing& state,
@@ -514,6 +549,27 @@ void ControllerGoodbyes::readBeforeClearing(const std::shared_ptr<Clearing>& sta
         }
         const std::optional<QJsonObject> system = systemIn(*state, reply);
         if (!system) {
+            clearingOver(state, false);
+            return;
+        }
+        if (state->what.clearedMeanwhile) {
+            // The watch saw it cleared by somebody after the change was made: this press has nothing to clear, and
+            // what stands now, "Disabled" or an override of the very bytes of the press's own, is somebody else's
+            // (the sixth re-check of the outside review of 0.2.1, v1.1).
+            clearingOver(state, true);
+            return;
+        }
+        if (state->what.keptForEveryBoot && redfish::overrideOff(*system) == std::optional<bool>(true)) {
+            // It was seen kept for every boot, and this read is the first to see it off: somebody cleared it, as no
+            // boot does, and "Disabled" would write over what another tool sets between this read and that change (the
+            // seventh re-check of the outside review of 0.2.1, v1.1).
+            clearingOver(state, true);
+            return;
+        }
+        if (state->what.anotherSeen && !redfish::overrideOff(*system).has_value()) {
+            // The press's last read that showed an override showed another tool's, and this one says nothing of it:
+            // left as it is, as the press's own clearing leaves it, and its record stands (the seventh re-check of the
+            // outside review of 0.2.1, t1.2).
             clearingOver(state, false);
             return;
         }
@@ -966,13 +1022,16 @@ void RedfishDevice::signInLineGone(int attempt)
 void RedfishDevice::askRoot(DeviceAsker& line, bool vital,
                             std::function<void(base::Result<QJsonObject>, bool lineEnds)> done)
 {
-    // One board answered it in 12 to 20.5 seconds (ROOT_WAIT_TIMES). (A line the controller closed while it sat
-    // unused: Qt asks a GET once more itself.)
+    // One board answered it in 12 to 20.5 seconds (ROOT_WAIT_TIMES). (A line the controller closed before it answered:
+    // a GET is asked once more, by Qt over HTTPS, over plain HTTP by the line of the program's own.)
     DeviceAsker::Ask rootAsked;
     rootAsked.path = QString(root);
     rootAsked.largest = largestReplyBytes;
     rootAsked.sent = {{"Accept"_ba, "application/json"_ba}};
     rootAsked.quietMs = m_pace.rootUnsignedMs;
+    // (What goes only on its line, a password, goes behind this one's answer and no other question's: the fifth
+    // re-check of the outside review of 0.2.1, 1.3.)
+    rootAsked.beforeAPassword = true;
     line.send(rootAsked, {}, [this, vital, done = std::move(done)](const base::Result<Reply>& reply) {
         if (!reply) {
             done(vital ? failed(reply.error()) : reply.error(), false);
@@ -1043,9 +1102,9 @@ void RedfishDevice::sendSignIn(DeviceAsker* line, bool compared, int attempt)
     // Waited for as every family's sign-in is (the web's WAITS x SIGN_IN_PATIENCE): some devices hold a
     // no back on purpose, and a no heard as none would have the password go out again at the next look.
     login.quietMs = m_pace.signInQuietMs;
-    // On the connection the root was just read and compared on, and on no other (outside review of 0.2.0, 5.4): one
-    // made anew for it is stopped before a byte goes (over HTTPS; over plain HTTP nothing tells that, and the root's
-    // own answer said its line goes on).
+    // On the connection the root was just read and compared on, and on no other (outside review of 0.2.0, 5.4): over
+    // HTTPS one made anew for it is stopped before a byte goes, and over plain HTTP it goes on the line of the
+    // program's own that the root's answer came on, or nowhere (DeviceAsker::keepToOneConnection).
     login.onItsLine = true;
     auto out = std::make_shared<SignInOut>();
     out->attempt = attempt;
@@ -1194,6 +1253,14 @@ void RedfishDevice::signedIn(const base::Result<QByteArray>& token)
 struct RedfishDevice::Held {
     std::function<void(base::Result<Reply>)> done;
     bool out = false; // sent, its answer not come yet: its time is the answer's to keep then
+    // Its computer is being read anew before it goes (askAgainBefore), and its time came meanwhile: it is answered as
+    // too late as that read ends, not before, so that what the read shows is kept in mind by whoever clears after it
+    // (the sixth re-check of the outside review of 0.2.1, t1.2: a clearing began while the read was out, and was
+    // done before it showed another tool's choice). Not for longer than Pace::readGraceMs: the read is the whole of the
+    // discovery after a 401 (the root, the list, the computers, the chassis), each part held to its own time, and the
+    // clearing waits for it (the seventh re-check, x1.2).
+    bool reading = false;
+    bool late = false;
 
     bool over() const { return !done; }
     void answer(base::Result<Reply> reply)
@@ -1222,12 +1289,20 @@ void RedfishDevice::request(const Ask& question, std::function<void(base::Result
     // that (outside review of the fuzz work, round 3, L3 and L4).
     auto held = std::make_shared<Held>();
     held->done = std::move(done);
-    QTimer::singleShot(static_cast<int>(std::clamp<qint64>(question.by - now(), 0, std::numeric_limits<int>::max())),
-                       Qt::PreciseTimer, this, [held, command = question.command] {
-                           if (!held->out) {
-                               held->answer(tooLate(command));
-                           }
-                       });
+    QTimer::singleShot(
+        static_cast<int>(std::clamp<qint64>(question.by - now(), 0, std::numeric_limits<int>::max())), Qt::PreciseTimer,
+        this, [this, held, command = question.command] {
+            if (held->reading) {
+                held->late = true; // (answered as that read ends: askAgainBefore; or, if it does not, after its grace)
+                QTimer::singleShot(m_pace.readGraceMs, Qt::PreciseTimer, this, [held, command] {
+                    if (held->reading && std::exchange(held->late, false)) {
+                        held->answer(tooLate(command));
+                    }
+                });
+            } else if (!held->out) {
+                held->answer(tooLate(command));
+            }
+        });
     Tries tries;
     tries.held = held;
     request(question, [held](base::Result<Reply> reply) { held->answer(std::move(reply)); }, tries);
@@ -1272,7 +1347,12 @@ void RedfishDevice::request(const Ask& question, std::function<void(base::Result
             const bool judgedThere = used == m_checkedToken && question.decidedFor == m_checkedPlace;
             const bool listedForIt =
                 tries.listedAnew || (question.listedFrom >= 0 && m_checkedListedAt >= question.listedFrom);
-            if (question.command && !m_machine.isEmpty() && (!judgedThere || (m_checkedAlone && !listedForIt))) {
+            // (A command held to what its computer still shows, refused with a 401 and asked again: that is read anew
+            // under the new session first, and looked at again; the second re-check of the outside review of 0.2.1,
+            // r1.1. Ask::stillAsDecided.)
+            const bool readAgain = question.stillAsDecided && tries.refused && !tries.listedAnew;
+            if (question.command &&
+                (readAgain || (!m_machine.isEmpty() && (!judgedThere || (m_checkedAlone && !listedForIt))))) {
                 askAgainBefore(question, std::move(done), tries);
                 return;
             }
@@ -1291,9 +1371,14 @@ void RedfishDevice::request(const Ask& question, std::function<void(base::Result
                     done(tooLate(question.command));
                     return;
                 }
+                const int most = static_cast<int>(std::min<qint64>(left, std::numeric_limits<int>::max()));
                 if (!question.command) {
-                    const int most = static_cast<int>(std::min<qint64>(left, std::numeric_limits<int>::max()));
                     sent.wholeMs = sent.wholeMs > 0 ? std::min(sent.wholeMs, most) : most;
+                } else {
+                    // A command goes out by its time, on a line made for it too: one that has to wait for a new
+                    // connection past that time is stopped there, before a byte of it goes (the seventh re-check of the
+                    // outside review of 0.2.1, x1.6: the time was looked at just before it was handed over).
+                    sent.outBy = QDeadlineTimer(most, Qt::PreciseTimer);
                 }
             }
             // (Told just before it is handed to its line, each time: Ask::goingOut.)
@@ -1371,7 +1456,8 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
     // Signed in anew since the computer was found to be this one, or found since at another place, or found on an older
     // list than the command's own: which server answers is asked under this session, on its controller's list read
     // anew, before the command goes (another server at the address does not know the session before; and another node
-    // of the controller may stand where the card's computer stood).
+    // of the controller may stand where the card's computer stood). A command held to what its computer still shows
+    // (Ask::stillAsDecided) is looked at again on that read, and sent only where it still shows it.
     if (tries.asked >= mostAsked) {
         done(base::Error{"action_failed",
                          "Nothing was sent: the controller at this address signed this program in anew "
@@ -1381,16 +1467,31 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
     const auto notSent = [](const base::Error& why) {
         return nothingSent(why, "which server answers could not be read");
     };
-    find(true, [this, question, tries, done = std::move(done), notSent](const base::Result<Places>& places) {
+    // (Its time, where it has one, that comes while this reads is kept as that read ends: Held::reading. Told before
+    // anything else is done with what the read came to.)
+    if (tries.held) {
+        tries.held->reading = true;
+    }
+    const auto readEnds = [held = tries.held, command = question.command] {
+        if (held) {
+            held->reading = false;
+            if (std::exchange(held->late, false)) {
+                held->answer(tooLate(command));
+            }
+        }
+    };
+    find(true, [this, question, tries, done = std::move(done), notSent, readEnds](const base::Result<Places>& places) {
         if (!places) {
+            readEnds();
             done(notSent(places.error()));
             return;
         }
         const QString found = places.value().system;
         checkedRead(found, true,
-                    [this, question, tries, done, notSent, found](const base::Result<QJsonObject>& judged,
-                                                                  const Checked& /*under*/) {
+                    [this, question, tries, done, notSent, found, readEnds](const base::Result<QJsonObject>& judged,
+                                                                            const Checked& /*under*/) {
                         if (!judged) {
+                            readEnds();
                             done(notSent(judged.error()));
                             return;
                         }
@@ -1398,6 +1499,7 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
                             // The card's computer is at another place now (its controller numbered its computers anew,
                             // or moved a node): what was decided for the place before is sent to neither (outside
                             // review 2, 3.1: it went to the place before, where another computer stood).
+                            readEnds();
                             done(base::Error{
                                 "action_failed",
                                 "Nothing was sent: the controller lists this card's server at another place now than "
@@ -1405,6 +1507,20 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
                                 "Try again."});
                             return;
                         }
+                        if (tries.held && tries.held->over()) {
+                            // (Answered as too late meanwhile, after its grace: what the read comes to is looked at by
+                            // nobody, and nothing of it is sent. The seventh re-check, x1.2.)
+                            readEnds();
+                            return;
+                        }
+                        if (question.stillAsDecided) {
+                            if (std::optional<base::Error> changed = question.stillAsDecided(judged.value())) {
+                                readEnds();
+                                done(*changed);
+                                return;
+                            }
+                        }
+                        readEnds();
                         Tries again = tries;
                         ++again.asked;
                         again.listedAnew = true;
@@ -1607,9 +1723,9 @@ void RedfishDevice::whichComputer(const QJsonObject& rootSaid, std::function<voi
             done(listsNoComputer());
             return;
         }
-        const std::optional<double> count = redfish::number(listed.value().value("Members@odata.count"_L1), 0, 1e9);
-        const bool alone =
-            all.size() == 1 && !listed.value().contains("Members@odata.nextLink"_L1) && (!count || *count <= 1);
+        // (The rule the goodbyes' clearing holds to as well: redfish::soleMember, the seventh re-check of the outside
+        // review of 0.2.1, x1.4.)
+        const bool alone = !redfish::soleMember(listed.value()).isEmpty();
         const QString number = redfish::marksOf(m_machine).server;
         if (alone || !number.startsWith(u"server:"_s) || number == redfish::saidNone) {
             // (Listed alone; or no number of its computer kept to look for: the first, judged as it is.)
@@ -1676,6 +1792,9 @@ void RedfishDevice::nextComputer(const std::shared_ptr<ComputerSearch>& search)
             nextComputer(search);
             return;
         }
+        // (What it shows of its override is kept in mind by a press that has this place: the seventh re-check of the
+        // outside review of 0.2.1, t1.2.)
+        keepInMind(place, computer.value());
         if (redfish::serverNumber(computer.value()) == search->number) {
             // Read on past the first that gives its number: where another of them gives it too (boards whose maker
             // gave them one number for all, a placeholder that passes for one), which is the card's cannot be told,
@@ -1700,6 +1819,9 @@ void RedfishDevice::placesOf(const QJsonObject& rootSaid, const QString& system,
                  done(computer.error());
                  return;
              }
+             // (What it shows of its override is kept in mind by a press that has this place: the seventh re-check of
+             // the outside review of 0.2.1, t1.2: a discovery after a 401 read it, and let it go.)
+             keepInMind(system, computer.value());
              // The chassis and the controller the computer names as its own, taken first (an iDRAC lists every disk
              // enclosure as a chassis too); the first the root lists only where it names none of its own, and none
              // where that cannot be read.
@@ -2664,7 +2786,7 @@ void RedfishDevice::act(const Action& what, std::function<void(base::Result<Done
         pressing->kind = what.kind;
         pressing->done = std::move(done);
         m_pressing.append(pressing);
-        startIntoSetup(pressing);
+        startIntoSetup(pressing, what.askedOn);
         return;
     }
     static const QStringList buttons{u"reboot"_s,         u"power_on"_s,  u"power_off"_s, u"atx_power"_s,

@@ -197,7 +197,8 @@ private:
     void askWhetherItIsThere(qint64 everyMs);
     // What came of it: its greeting (`there`), or the line's end (`why`).
     void greetingCame(bool there, std::optional<DeviceLine::End> why = std::nullopt);
-    // A wait after ends in a row stands, for a session that ended with `code`.
+    // What the screen holds against the next session (standing(), whose code is `code`) is the wait after ends in a
+    // row. Asked only of what stands: it says nothing of when the wait ends, which is the screen's.
     bool inACutWait(const QString& code) const;
     qint64 now() const { return m_clock.elapsed(); }
     SignInPacing& pacing() const;
@@ -216,10 +217,13 @@ private:
     int m_failures = 0; // sessions in a row that found it down
     int m_cuts = 0;     // ends in a row of sessions that served
     qint64 m_cutAt = -1;
-    // What it is said to do from its second end in a row on (the web's _cut_said), and until when the wait after the
-    // last of them stands (its _cut_error's hold).
+    // What it is said to do from its second end in a row on (the web's _cut_said), and whether what its screen holds
+    // against the next session now is the wait after the last of them (the web's `standing is self._cut_error`). The
+    // wait itself is the screen's alone, as long as standing() says it: no deadline of this driver's beside it, which
+    // ran out some microseconds before the screen's and said "offline" meanwhile at the end of nearly every such wait
+    // (2026-11-28).
     QString m_cutSaid;
-    qint64 m_cutWaitUntil = -1;
+    bool m_cutWaits = false;
     bool m_looking = false;
     // The greeting asked while a password waits: its line, what came of it so far, when the server was last heard (or
     // its greeting last asked), its time, whether nothing answered there the last time, and the certificate's error

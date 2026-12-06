@@ -5,6 +5,7 @@
 
 #include <QByteArray>
 #include <QByteArrayView>
+#include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QList>
 #include <QObject>
@@ -122,6 +123,10 @@ public:
         qint64 mostBytesASecond = qint64{1024} * 1024;
         int mostMessagesASecond = 2000;
     };
+    // The most a message's frame says before what it carries (WebSocket's: two bytes, eight of its length and four that
+    // hide it). A line's socket may hold the largest frame and this beside it (device_line.cpp's readBufferFor), on a
+    // raw line too: what a kvmd stream holds over plain HTTP counts it (test_core_kvmd_stream's statedHeldBytes).
+    static constexpr qint64 mostFrameHeadBytes = 14;
 
     // Why a line ended by itself.
     enum class End {
@@ -140,6 +145,7 @@ public:
         Misbehaved,                 // it sent what a KVM has no reason to send
         TakesNothing,               // more waits to go to it than may
         Late,                       // what was said to it has waited to leave for longer than may
+        Unasked, // something came on it before the question it was to carry went (askBytes): nothing of that went
     };
     Q_ENUM(End)
 
@@ -207,6 +213,13 @@ public:
     // (End::Fell) was closed by the KVM, and did not fall without a word. For whoever tells the two apart (a Proxmox
     // guest's console, whose line that falls is a failure of contact, and whose goodbye is none: review cx3-3, L3).
     bool saidGoodbye() const { return m_saidGoodbye; }
+    // Of a line that fell: something that came on it went with it, not handed out (its reader held it back, or there
+    // was no room for it here as its end came). Not read on after the end: what a device says last before it closes,
+    // beyond the room here then, or all of it on a line held back, is never heard, a goodbye behind it neither
+    // (saidGoodbye false: as a line that fell without a word). Told so here, never taken for nothing that came: an
+    // answer up to the line's end is no whole one then (OwnLineReply). (The outside review of 0.2.1, 1.14, as 0.2.0's
+    // 2.4: a drain bounded in time and size would read it; not made in 0.2.1.)
+    bool fellUnread() const { return m_fellUnread; }
     // Says one text, as one message, and has the socket's thread hand it to Windows at once. Only on a line the
     // KVM has let in: before that and after its end nothing is sent, and the answer is false.
     // So it is where the text would be more than may wait to go, and where something written
@@ -228,8 +241,30 @@ public:
     // Only after close(), which pushes out what was said, Windows goes on delivering. That nothing came for too long
     // is noticed by whoever watches the line (`heard`).
     bool say(const QByteArray& text);
-    // The same for a message of bytes, which a KVM tells from a text by its kind.
-    bool sayBytes(const QByteArray& bytes);
+    // The same for a message of bytes, which a KVM tells from a text by its kind. Given `by`, it goes out by then or
+    // not at all, and nothing behind it: the line's own thread looks at it the moment before it would give its socket
+    // the message, the one place it leaves this program (the web's _TooLate, raised where the bytes of a request go
+    // out), and where it is past, gives the socket nothing more and resets the line, which ends Late with pastItsTime()
+    // true. How late this thread says it is no matter: the time is looked at where the bytes go (keys over plain HTTP
+    // within half a second of the read of their KVM's switch: DeviceAsker::Ask::outBy; the outside review of 0.2.1).
+    bool sayBytes(const QByteArray& bytes, QDeadlineTimer by = QDeadlineTimer(QDeadlineTimer::Forever));
+    // It ended Late (`ended`) for a message said with a time that had passed where its socket was to be given it
+    // (sayBytes' `by`): that message, and what was said behind it, never went.
+    bool pastItsTime() const;
+    // Whether its socket's thread has given its socket any of what was said on it beyond `mark` (mark()): counted there
+    // before the socket has it, so that false is that none of it went, whatever the line came to since.
+    bool givenPast(qint64 mark) const;
+    // Says a question on a raw line in the clear, as sayBytes does, where nothing that came on the line is left that
+    // its reader was not handed: none here, none with the socket's thread, and none with Windows as that thread hands
+    // it the question. Otherwise the line ends (`ended`, Unasked: from inside this call where that is seen here, else a
+    // turn of the loop later), and not a byte of the question has gone: what a device sent before it was asked is never
+    // handed out as if it answered. (What is on its way to this PC at that moment, nobody here can tell from an
+    // answer.) Whoever asks looks at what was handed out before. False, and nothing said: any other line.
+    // Given `by`, it goes out by then or not at all, as a message of sayBytes' does.
+    bool askBytes(const QByteArray& question, QDeadlineTimer by = QDeadlineTimer(QDeadlineTimer::Forever));
+    // Whether a question of this many bytes can be said on a raw line held to these limits at all, with nothing else
+    // waiting: one that is larger ends the line (End::TakesNothing).
+    static bool mayCarry(qsizetype length, const Limits& limits);
     // How long the oldest of what was said has waited in this program to leave for the KVM, in milliseconds: 0 where
     // nothing waits (what Windows took left at once, as far as this program sees). For whoever says some things
     // within a shorter time than Limits::lateAfterMs and others within that (a server's console: keys and the
@@ -304,7 +339,8 @@ private:
         qint64 atMs = 0;
     };
 
-    bool sayAs(quint8 kind, const QByteArray& what);
+    bool sayAs(quint8 kind, const QByteArray& what, QDeadlineTimer by = QDeadlineTimer(QDeadlineTimer::Forever),
+               bool asks = false);
     void ask();
     void read();
     // What the answer to the asking says: nothing where it is "you are in".
@@ -319,9 +355,9 @@ private:
     // Hands bytes to the socket's thread, and notes when: every byte goes through here. (Qt may keep `bytes`
     // themselves, shared, until they have left; of `copied`, a copy is made for that thread, which writes it over once
     // Qt has made its own of it, and whoever made them may write them over at once: the asking, which says who asks.)
-    void write(const QByteArray& bytes);
+    void write(const QByteArray& bytes, QDeadlineTimer by = QDeadlineTimer(QDeadlineTimer::Forever));
     void writeCopied(QByteArrayView copied);
-    void hand(QByteArray bytes, bool wiped);
+    void hand(QByteArray bytes, bool wiped, QDeadlineTimer by, bool asks = false);
     void noteWritten();
     // Lets go of the notes of what has left since.
     void forgetWhatLeft();
@@ -348,6 +384,7 @@ private:
     void wireEncrypted(const QByteArray& der, bool changed);
     void wireCame();
     void wireLate();
+    void wireUnasked();
     // What came is taken from the socket's thread into m_came; and how much of it waits here is told back, with room
     // asked for where that thread waits for it.
     void takeWhatCame();
@@ -388,6 +425,7 @@ private:
     QByteArray m_protocol;
     QByteArray m_text;
     int m_fragmentedKind = 0;
+    bool m_handingOut = false; // a raw line's takeRaw is handing a piece out
     bool m_live = false;
     bool m_receivesText = false;  // receiveText, with a subprotocol or without
     bool m_receivesBytes = false; // receiveBytes, and receiveRaw
@@ -406,6 +444,7 @@ private:
     bool m_answered = false;
     bool m_gone = false;
     bool m_saidGoodbye = false; // saidGoodbye
+    bool m_fellUnread = false;  // fellUnread
     qint64 m_toSkip = 0;        // what is left of the message under way, which is thrown away unread
     bool m_heldBack = false;    // holdBack
     // The second that is being counted in, and the messages and bytes that came in it.

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <new>
 #include <span>
 // Built with the standard library's own checks in every build, as server_screen.cpp is (core/CMakeLists.txt).
 #if !_MSVC_STL_HARDENING_ARRAY || !_MSVC_STL_HARDENING_SPAN || !_MSVC_STL_HARDENING_VECTOR
@@ -53,6 +54,16 @@ bool mostOf(std::span<const aspeed::Rect> changed, const aspeed::Picture& pictur
     return all > 0 && 2 * area >= all;
 }
 
+// A test's word that one of the two locks is let go of (ForTests::beforeALockIsLetGo), as WatchedLock tells: none where
+// it has none.
+std::function<void()> toldOf(const std::function<void(bool)>& told, bool in)
+{
+    if (!told) {
+        return {};
+    }
+    return [told, in] { told(in); };
+}
+
 // Rows `top` to `top + high` of a picture, from `left` to `left + wide`, copied into another of the same size.
 void copy(const aspeed::Picture& from, aspeed::Picture& into, int left, int wide, int top, int high)
 {
@@ -68,8 +79,13 @@ void copy(const aspeed::Picture& from, aspeed::Picture& into, int left, int wide
 
 } // namespace
 
-ScreenReader::ScreenReader(QObject* home, std::function<void()> ready, int mostResizesASecond)
-    : m_mostResizes(mostResizesASecond), m_home(home), m_ready(std::move(ready))
+ScreenReader::ScreenReader(QObject* home, std::function<void()> ready, int mostResizesASecond, ForTests forTests)
+    : m_mostResizes(mostResizesASecond), m_whileReading(std::move(forTests.whileReading)),
+      m_beforeMakingAScreen(std::move(forTests.beforeMakingAScreen)),
+      m_betweenTheLocks(std::move(forTests.betweenTheLocksOfAHandOver)),
+      m_roomForTheChanges(std::move(forTests.whereRoomIsMadeForTheChanges)),
+      m_in(toldOf(forTests.beforeALockIsLetGo, true)), m_out(toldOf(forTests.beforeALockIsLetGo, false)), m_home(home),
+      m_ready(std::move(ready))
 {}
 
 ScreenReader::~ScreenReader() = default;
@@ -131,12 +147,25 @@ void ScreenReader::run()
                 item = std::move(m_waiting.front());
                 m_waiting.pop_front();
                 if (!item.still && item.session != m_screenOf) {
-                    // A session's frames go into a picture of its own.
+                    // A session's frames go into a picture of its own. One that memory refuses is no picture: the frame
+                    // is not read, and that is said, below (readOne); the next frame tries again. (Made outside the try
+                    // below, its refusal left this thread and the program: outside review of 0.2.1, 5.1.)
                     old = std::move(m_screen);
-                    m_screen = std::make_unique<aspeed::Screen>();
-                    m_screenOf = item.session;
                     m_resized.clear();
                     m_refused = false;
+                    try {
+                        if (m_beforeMakingAScreen) {
+                            m_beforeMakingAScreen();
+                        }
+                        m_screen = std::make_unique<aspeed::Screen>();
+                        if (m_whileReading) {
+                            m_screen->whileReading([told = m_whileReading] { told(ServerScreen::Reading::decoding); });
+                        }
+                        m_screenOf = item.session;
+                    } catch (...) {
+                        m_screen.reset();
+                        m_screenOf = 0;
+                    }
                 }
             }
         }
@@ -154,6 +183,14 @@ void ScreenReader::run()
         } catch (...) {
             try {
                 if (!item.still) {
+                    // A frame that was read into the picture and not handed over (its copy failed) took what it changed
+                    // with it: nothing says of it to the next hand-over, which would tell the screen only what it
+                    // itself changed. So what the screen holds is not known any more, and the next goes over whole (the
+                    // outside re-check of 0.2.1, n5.1).
+                    {
+                        const std::scoped_lock held(m_out);
+                        m_theirs = {};
+                    }
                     handOver(item.session, Read{base::Error{"no_memory", "There was no memory to read it into"}},
                              nullptr, false);
                 }
@@ -170,6 +207,12 @@ void ScreenReader::readOne(Item& item)
 {
     if (m_refused) {
         return; // (the session was left for its sizes: nothing more of it is read)
+    }
+    if (m_screen == nullptr) {
+        throw std::bad_alloc(); // (no picture to read it into: said as memory's refusal, in run())
+    }
+    if (m_whileReading) {
+        m_whileReading(ServerScreen::Reading::begins);
     }
     aspeed::Screen& screen = *m_screen;
     const bmc::aspeed::FrameHeader& header = item.frame.header;
@@ -197,7 +240,7 @@ void ScreenReader::makeStill(const Item& item)
     QByteArray made;
     if (m_screen != nullptr && m_screenOf == item.session && !m_refused) {
         const aspeed::Picture& picture = m_screen->picture();
-        made = base::screen::still<QByteArray>(picture.width, picture.height, picture.rgb, item.asked);
+        made = stillOf(picture, item.asked);
     }
     const std::scoped_lock held(m_out);
     if (m_home == nullptr || item.session <= m_endedOut) {
@@ -232,21 +275,39 @@ void ScreenReader::handOver(std::uint64_t session, Read read, const aspeed::Scre
         all = all || anew || mostOf(screen->changed(), picture);
         whole = whole || all;
         if (whole) {
-            copied = picture.rgb;
+            copied = copiedWhole(picture);
         }
     }
-    const std::scoped_lock held(m_out);
+    if (m_betweenTheLocks) {
+        m_betweenTheLocks();
+    }
+    std::unique_lock held(m_out);
     if (m_home == nullptr || session <= m_endedOut) {
         return;
+    }
+    if (screen != nullptr && !whole) {
+        const aspeed::Picture& picture = screen->picture();
+        if (m_handedOf != session || m_handedStale || picture.width != m_handed.width ||
+            picture.height != m_handed.height) {
+            // What was here went to the screen between the two locks, and the picture goes over whole after all: copied
+            // here outside the lock (only this thread changes the picture), where it was copied under it, 6 MB at 1080p
+            // and 25 MB at 4K with the screen's take waiting for it (outside review of 0.2.1, 5.12). Whole from here,
+            // so that it is not looked at again.
+            held.unlock();
+            copied = copiedWhole(picture);
+            whole = true;
+            held.lock();
+            if (m_home == nullptr || session <= m_endedOut) {
+                return;
+            }
+        }
     }
     handOverOf(session);
     if (screen != nullptr) {
         const aspeed::Picture& picture = screen->picture();
-        const bool sized = picture.width == m_handed.width && picture.height == m_handed.height;
-        if (whole || m_handedStale || !sized) {
-            if (!whole) {
-                copied = picture.rgb; // (what was here went to the screen meanwhile: rare, and copied here after all)
-            }
+        // (Held since it was looked at, above: where the picture does not go over whole, the hand-over is of this
+        // session, as sized as the picture, and the screen holds the newest of it: nothing is copied under the lock.)
+        if (whole) {
             m_handed.width = picture.width;
             m_handed.height = picture.height;
             m_handed.rgb = std::move(copied);
@@ -275,6 +336,22 @@ void ScreenReader::handOver(std::uint64_t session, Read read, const aspeed::Scre
     }
     m_reads.push_back(std::move(read));
     tell();
+}
+
+std::vector<std::uint8_t> ScreenReader::copiedWhole(const aspeed::Picture& picture) const
+{
+    if (m_whileReading) {
+        m_whileReading(ServerScreen::Reading::copyingWhole);
+    }
+    return picture.rgb;
+}
+
+QByteArray ScreenReader::stillOf(const aspeed::Picture& picture, int asked) const
+{
+    if (m_whileReading) {
+        m_whileReading(ServerScreen::Reading::makingAStill);
+    }
+    return base::screen::still<QByteArray>(picture.width, picture.height, picture.rgb, asked);
 }
 
 void ScreenReader::handOverOf(std::uint64_t session)
@@ -307,23 +384,50 @@ ScreenReader::Taken ScreenReader::take(std::uint64_t session, aspeed::Picture& i
     if (m_handedOf != session) {
         return taken;
     }
+    // Room for what the picture is to tell of its changes, one rectangle for each row of eight at the most, made first:
+    // memory that refuses it throws here, with the frames' completions and the stills still where they are, to be taken
+    // by the next take, and not after they were moved out of the reader and went with the unwinding (the third re-check
+    // of the outside review of 0.2.1, t5.2).
+    if (!m_handedStale && !m_handed.rgb.empty()) {
+        if (m_roomForTheChanges) {
+            m_roomForTheChanges();
+        }
+        taken.changed.reserve(std::max<std::size_t>(m_spans.size(), 1));
+        // ...and for the spans as a hand-over of the picture itself leaves them (a row for each row of eight of it,
+        // below): where publishing a taller picture had left them short, growing them there was refused once more
+        // after the completions were moved out and the picture swapped, and they went with the unwinding (the fifth
+        // re-check of the outside review of 0.2.1, t5.2).
+        if (m_roomForTheChanges) {
+            m_roomForTheChanges();
+        }
+        m_spans.reserve(rowsOf(m_handed.height));
+    }
     taken.reads = std::exchange(m_reads, {});
     taken.stills = std::exchange(m_stills, {});
     if (m_handedStale || m_handed.rgb.empty()) {
         return taken; // (the screen has the newest picture already, and nothing of it changed since)
     }
-    const bool all = std::ranges::all_of(
-        m_spans, [this](const std::pair<int, int>& span) { return span.first == 0 && span.second == m_handed.width; });
-    if (all || into.width != m_handed.width || into.height != m_handed.height) {
-        // All of it to be told: the screen is handed the picture itself, not a copy (6 MB at 1080p, not copied on its
-        // thread). What is left here is what the screen had: brought up to the picture whole by the next frame.
-        taken.changed.push_back({0, 0, m_handed.width, m_handed.height});
-        std::swap(into, m_handed);
-        m_handedStale = true;
-        m_theirs = {into.width, into.height};
-        m_spans.assign(rowsOf(into.height), {into.width, 0});
-        return taken;
+    // What the spans would copy: a span of a row of eight is the changes of that row from the leftmost to the
+    // rightmost, so that two narrow changes at the two sides of a 4K screen were most of it, copied here row by row
+    // (some 24 MB on this thread, under the lock; outside review of 0.2.1, 5.12). From an eighth of the picture on,
+    // the screen is handed the picture itself: what is copied here, under the lock, is less than an eighth of it
+    // (under 3.2 MB of a 4K screen's 25 MB, under 0.8 MB of 1080p's 6 MB; from half, as before, it was up to 12 MB:
+    // the review of the 0.2.1 round, L5). What that costs a frame of which an eighth to a half changed since the
+    // screen last took: nothing on the screen's thread, and the reader's next frame copies the picture whole before
+    // the lock (6 MB at 1080p, 25 MB at 4K, on the reader's thread, which under the lock then copies nothing), as
+    // after a frame that changed most of it. The screen still takes one whole picture each time, never a part of one.
+    std::uint64_t spanned = 0;
+    for (std::size_t row = 0; row < m_spans.size(); ++row) {
+        const auto [from, to] = m_spans[row];
+        const int high = std::min(8, m_handed.height - static_cast<int>(row) * 8);
+        spanned += to > from && high > 0 ? static_cast<std::uint64_t>(to - from) * static_cast<std::uint64_t>(high) : 0;
     }
+    const auto area = static_cast<std::uint64_t>(std::max(m_handed.width, 0)) *
+                      static_cast<std::uint64_t>(std::max(m_handed.height, 0));
+    const bool sameSize = into.width == m_handed.width && into.height == m_handed.height;
+    // Handed the picture itself where an eighth of it or more is told of (as a frame that changed most of it goes over
+    // whole, mostOf), or where the screen's own is of another size: the picture is whole then, and so is what is told.
+    const bool handed = !sameSize || (area > 0 && 8 * spanned >= area);
     for (std::size_t row = 0; row < m_spans.size(); ++row) {
         const auto [from, to] = m_spans[row];
         if (to <= from) {
@@ -331,13 +435,33 @@ ScreenReader::Taken ScreenReader::take(std::uint64_t session, aspeed::Picture& i
         }
         const int top = static_cast<int>(row) * 8;
         const int high = std::min(8, m_handed.height - top);
-        copy(m_handed, into, from, to - from, top, high);
+        if (!handed) {
+            copy(m_handed, into, from, to - from, top, high);
+            taken.copiedBytes +=
+                std::uint64_t{3} * static_cast<std::uint64_t>(to - from) * static_cast<std::uint64_t>(high);
+        }
         aspeed::Rect* const last = taken.changed.empty() ? nullptr : &taken.changed.back();
         if (last != nullptr && last->x == from && last->width == to - from && last->y + last->height == top) {
             last->height += high;
         } else {
             taken.changed.push_back({from, top, to - from, high});
         }
+    }
+    if (handed) {
+        if (!sameSize) {
+            // (Another size, or none yet: nothing the screen holds is of this picture, so all of it is told.)
+            taken.changed.assign(1, {0, 0, m_handed.width, m_handed.height});
+        }
+        // What the screen is told changed is what its spans say, not the picture whole: the screen's picture was this
+        // one but for them (the second re-check of the outside review of 0.2.1, n5.2: two narrow changes at the two
+        // sides of the picture, over an eighth of its rows, were told as all of it, and a screen shown in the engine
+        // uploads what it is told changed: 6 MB at 1080p, 25 MB at 4K, for a few hundred bytes of change). What is left
+        // here is what the screen had: brought up to the picture whole by the next frame, before the lock.
+        std::swap(into, m_handed);
+        m_handedStale = true;
+        m_theirs = {into.width, into.height};
+        m_spans.assign(rowsOf(into.height), {into.width, 0});
+        return taken;
     }
     std::ranges::fill(m_spans, std::pair{m_handed.width, 0});
     return taken;

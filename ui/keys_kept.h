@@ -2,8 +2,11 @@
 
 #include <cstdint>
 #include <set>
+#include <utility>
+#include <vector>
 
 #include <QObject>
+#include <QString>
 #include <QTimer>
 
 namespace qkvm::ui {
@@ -42,6 +45,17 @@ public:
     void controlBegan();
     void controlEnded();
 
+    // Something pressed from here may still be down on `machine` (by its key on the wall: Live::leftDown), or not any
+    // more (keyboard and mouse were taken anew there). One thing for the whole program, as what is down here is: kept
+    // however that machine was left, and known in every window, until then (the outside review of 0.2.1, 4.12: a
+    // window that showed another machine forgot it, and keys from elsewhere went beside what was still down).
+    // `mark`: which machine the key's tile was at as it was pressed (MachineActions::markOf: the machine the wall named
+    // there, and where it is reached), so that a tile pointed at another machine is not held to what is down on the
+    // one before, and keyboard and mouse taken on the one now there do not make the one before known to be clear (the
+    // outside re-check of 0.2.1, n4.5). Empty: not known, which is taken for any (warned of rather than not).
+    void setMayBeDown(const QString& machine, const QString& mark, bool mayBe);
+    bool mayBeDownOn(const QString& machine, const QString& mark = {}) const;
+
 signals:
     void changed();
 
@@ -49,6 +63,8 @@ private:
     void forgetLater();
 
     std::set<std::uint16_t> m_down;
+    // Each as the key of a machine's tile and the machine's mark.
+    std::vector<std::pair<QString, QString>> m_mayBeDown;
     int m_controlling = 0;
     QTimer m_forget;
 };

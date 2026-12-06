@@ -40,7 +40,9 @@ setup made of them by tools/build_setup.ps1, never handed out. Steps 54 and 55 t
 -Setup is the setup to try (qKVM-Desktop-<version>-windows-setup.exe, as tools/build_setup.ps1 makes it);
 -OlderSetup one of an earlier version, which is installed first so that the upgrade is a real one. Each step writes
 one JSON file into -Out (NN-<step>.json: passed, what was seen, each failure), and the setups' logs beside them;
-summary.json at the end. Steps:
+summary.json at the end. A step during which the machine's clock moved (stepped by more than 2 s, or its offset from UTC
+changed) fails, is marked clockMoved in its JSON and in summary.json, and the run stops after it (stoppedAfter in
+summary.json): run the suite again once the clock is set. Steps:
   00 preflight             Windows, x64 or Arm64 (the PC's kind), a standard user, nothing installed; both setups'
                            versions (older first); on Windows on Arm, Windows 11 and an older setup that installs there
   01 first-install         the older setup, silent: no administrator asked for (no consent prompt seen), exit 0,
@@ -354,7 +356,15 @@ step's JSON names it.
 Steps 22 to 24 press the setup's own buttons through UI Automation, as a person would: run the test in the signed-in
 session with its desktop there (not in a remote desktop that was closed), and touch nothing while they run. Each step's
 JSON keeps what the setup's windows showed before each press, and what they showed last where a press never came.
-Step 15 sees an update across a change of Qt only where the two setups' Qt libraries differ. Two releases of the same Qt
+Each call of UI Automation's (steps 22 to 24, 37, 50 and 52) is made on a thread of its own and bounded: a look that
+does not come back within 5 s finds nothing (counted, automationLate), and a call still out after 120 s (past the
+longest wait of the setup's own during which its pages take no message, a minute and its flush's tries) ends the setup
+it was made at and fails the step, saying what it was.
+A file that a look at a folder cannot read (Windows refuses it past 10 s: its delete pending, or held) or a folder it
+cannot list ends no run: the look says why in its place, which equals no sum and no other look, and the step fails
+naming it, whichever look it was.
+Step 15 sees an update across a change of Qt only where the two setups' Qt libraries differ, each read by its look (where
+one could not be read, the step fails, and says it did not see one). Two releases of the same Qt
 (0.1.2 and 0.2.0 ship the same Qt6Core.dll) cannot show it: there the step judges the rest, passes on it, and names what
 it did not see in its JSON and the summary (notSeen), which the release's record repeats. To see it, make the newer setup
 from a copy of its package of the PC's kind in which one byte is appended to Qt6Core.dll (an overlay that Windows' loader leaves alone),
@@ -513,6 +523,8 @@ $Out = (Resolve-Path -LiteralPath $Out).Path
 if (@(Get-ChildItem -LiteralPath $Out -Force).Count) { throw "$Out is not empty: each run writes its results into a new folder." }
 
 $results = New-Object System.Collections.ArrayList
+# (What the looks of the step under way could not read: Add-Unread, Write-Step.)
+$unread = New-Object System.Collections.ArrayList
 
 function Get-Sha256([string] $File) {
     <# A file's SHA-256. One that cannot be read at that moment (a setup this test has just ended still closing it, or
@@ -522,6 +534,36 @@ function Get-Sha256([string] $File) {
         try { return (Get-FileHash -LiteralPath $File -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant() }
         catch { if ($try -ge 40) { throw }; Start-Sleep -Milliseconds 250 }
     }
+}
+
+function Get-SumOrWhy([string] $File) {
+    <# A file's SHA-256 (Get-Sha256, which tries for 10 s), for a look at a folder that an uninstall may still be
+    removing; where Windows still refuses to let the file be read then (its delete pending, or held), why, as "not read
+    at <the suite's clock> s: ...", which no sum and no other look equals, so that the step that judges it fails, naming
+    it, and the run goes on (Add-Unread: whatever the step does with the look). Any other error is thrown on. #>
+    try { return (Get-Sha256 $File) }
+    catch {
+        # (Get-FileHash says a file it cannot open by an error of its own, FileReadError, which wraps nothing.)
+        if (-not (Test-Refusal $_.Exception) -and [string] $_.FullyQualifiedErrorId -notlike 'FileReadError,*') { throw }
+        $why = "not read at $([Math]::Round((Get-Clock), 3)) s: $($_.Exception.Message)"
+        Add-Unread $File $why
+        return $why
+    }
+}
+
+function Test-NotRead([string] $Sum) {
+    <# Whether what a look says of a file is no sum but why it has none: "not read at ..." (Get-SumOrWhy) or "not listed
+    at ..." (Get-Installed, Get-FolderSums). Such a mark equals no sum and no other mark, so that a step that wants a
+    file the same fails on it; and where a step wants a file changed, it is no change (step 15 took one for a change of
+    Qt; a review of 0.2.1). #>
+    return $Sum.StartsWith('not ', [StringComparison]::Ordinal)
+}
+
+function Add-Unread([string] $What, [string] $Why) {
+    <# A file that a look could not read, or a folder it could not list (why: its mark), kept for the step's Write-Step,
+    which fails the step naming it: in whichever look it was, and whatever the step then does with that look (compares
+    it, keeps it as the version to come back to, or passes it by). (M1, as above.) #>
+    [void] $script:unread.Add([pscustomobject]@{ What = $What; Why = $Why })
 }
 
 function Get-KindOfMachine([int] $Number) {
@@ -619,21 +661,83 @@ function Get-SetupProcessesLeft {
 # Windows 10 test VMs start from their snapshot with the clock 8 h fast and are stepped back some minutes later, and step
 # 20 on one of them read a setup's 14 s as -28786 s (2026-11-23). What has the wall clock's times only (a setup's log,
 # a process's start, the notes the program reads) cannot be held so: a step during which the wall clock moved more than
-# 2 s against the monotonic one fails, saying so (Write-Step), never judged as if nothing had happened.
+# 2 s against the monotonic one fails, saying so (Write-Step), never judged as if nothing had happened. And the run
+# stops there, once that step's record and the summary are written: Stop-Tree and Get-SetupProcesses take a process for
+# a setup's child only where it began no more than those 2 s before the setup by the wall clock (a review of
+# 0.2.1: a step back of 1 to 2 s between the two starts, which stops no run, dropped the child), so that a step
+# back of more between the two left the child running, which no later step may run beside (a review of
+# 0.2.0). A change of the offset of this
+# machine's local time from UTC (its time zone, daylight saving) is a move too: a setup's log has local times
+# (Get-LogSeconds; L2). Such a step is marked clockMoved in its record and in the summary, which says where the run
+# stopped (stoppedAfter), so that a runner and a person see at once that its failure is the clock's. (2 s whatever the
+# step's length, L4: Windows' time service slews an offset of up to a second into the clock over time, never at once,
+# and steps it beyond that, so that no slew fails a step and every step it makes of more than 2 s does; the two clocks
+# drift apart by far less over the longest step, which each step's record keeps, clockDrift.)
 $Clock = [Diagnostics.Stopwatch]::StartNew()
 $ClockWallBegan = [DateTime]::UtcNow
 $ClockShift = 0.0
+# (Where the wall clock stood against the monotonic one as the setup being run began: Invoke-Setup sets it.)
+$ClockShiftAtSetup = 0.0
+# (Those 2 s: a move of the wall clock that Write-Step lets through, and the most a child may seem to begin before its
+# parent where the clock was set back by that much, Stop-Tree and Get-SetupProcesses: Get-ClockBack.)
+$ClockMoveSeconds = 2
 function Get-Clock { return $script:Clock.Elapsed.TotalSeconds }
 function Get-ClockShift { return ([DateTime]::UtcNow - $script:ClockWallBegan).TotalSeconds - $script:Clock.Elapsed.TotalSeconds }
+function Get-ClockBack {
+    <# How far the wall clock was set back since the setup being run began (Invoke-Setup), in seconds, $ClockMoveSeconds
+    at the most (0 where it was not): by as much a child may seem to begin before its parent (Stop-Tree,
+    Get-SetupProcesses). Never more: on a clock that held still, a process that began before its "parent" is another's
+    whose parent's number was taken by the setup (outside review of 0.2.1, 5.4: the 2 s were let through whatever the
+    clock did); and a setback that was done before the setup began moved the starts of the setup and of its children
+    alike (the outside review of 0.2.1, 5.4, once more: it was counted from the run's beginning, and let an unrelated process in). #>
+    return [Math]::Min([double] $script:ClockMoveSeconds, [Math]::Max(0.0, -((Get-ClockShift) - $script:ClockShiftAtSetup)))
+}
+function Get-UtcOffset {
+    <# The offset of this machine's local time from UTC now, as Windows says it: .NET keeps the zone it read once until it
+    is told to forget it. #>
+    [TimeZoneInfo]::ClearCachedData()
+    return [TimeZoneInfo]::Local.GetUtcOffset([DateTime]::UtcNow)
+}
+$ClockOffset = Get-UtcOffset
+# A call of UI Automation's at a setup's windows (a look, each given at most [QkvmVm]::AutomationMs, or a press, never
+# waited for) still out after this long has hung: Invoke-Setup ends the setup it was made at ('automation-hung'), and
+# Write-Step fails the step with what it was, never a step held by it. (Inno Setup's pages take no message while its
+# script waits, and a look made as such a wait begins waits all of it out: the wait for the program to close, at most a
+# minute (UpdateWaitMs), and the wait for the starts of the program made during the copy, at most a minute from the
+# copy's end (StartsEndMs), with the flush's tries of about 5 s after it (FlushTries); on the test VMs, 19 s in step 52
+# (2026-11-24: the flush's tries, and the start held until the suite's own watch let it go). 120 s is the longest of
+# them, some 65 s, and nearly as long again: room for a loaded VM, on which the flush and that watch slow down; a
+# review of 0.2.1.)
+$AutomationHungSeconds = 120
+$automationHung = New-Object System.Collections.ArrayList
 
 function Write-Step([string] $Number, [string] $Name, [DateTime] $Began, [System.Collections.ArrayList] $Failures, $Seen, [string] $NotSeen = '') {
     <# -NotSeen: what of the step these two setups could not show, and why; the rest was judged. It is said in the step's
-    JSON, in the summary (notSeen) and in its last line, and fails nothing. #>
+    JSON, in the summary (notSeen) and in its last line, and fails nothing. Where the clock moved during the step (above),
+    the step fails, is marked clockMoved, and the run stops here, the summary written. And a call of UI Automation's that
+    hung during the step (Invoke-Setup) fails it, saying what it was; the looks that came back past their bound, which
+    found nothing, are counted (automationLate). And a file that a look of the step could not read, or a folder it could
+    not list (Add-Unread), fails it, named once (where the look that judged it has not named it already, Add-NotRead). #>
+    foreach ($hung in @($script:automationHung)) {
+        [void] $Failures.Add("UI Automation did not come back within $AutomationHungSeconds s from $($hung): the setup it was at was ended there, and the step judged what that left")
+    }
+    $script:automationHung.Clear()
+    foreach ($one in @($script:unread)) {
+        if (-not @($Failures | Where-Object { ([string] $_).Contains($one.Why) }).Count) { [void] $Failures.Add("$($one.What) could not be read as the step looked ($($one.Why))") }
+    }
+    $script:unread.Clear()
+    $late = if ('QkvmVm' -as [type]) { [QkvmVm]::TakeLate() } else { 0 }
     $shift = Get-ClockShift
     $moved = $shift - $script:ClockShift
     $script:ClockShift = $shift
-    if ([Math]::Abs($moved) -gt 2) {
-        [void] $Failures.Add("the wall clock was moved by $([Math]::Round($moved)) s during this step (Windows' time service sets it): the times this step read from setup logs and from Windows cannot be judged; run the suite once the machine's clock is set")
+    $offsetWas = $script:ClockOffset
+    $offset = Get-UtcOffset
+    $script:ClockOffset = $offset
+    $clockMoved = $null
+    if ([Math]::Abs($moved) -gt $ClockMoveSeconds -or $offset -ne $offsetWas) {
+        $clockMoved = [ordered]@{ seconds = [Math]::Round($moved, 1); utcOffsetMinutesBefore = [int] $offsetWas.TotalMinutes; utcOffsetMinutes = [int] $offset.TotalMinutes }
+        $how = if ($offset -ne $offsetWas) { "the offset of this machine's local time from UTC changed from $($clockMoved.utcOffsetMinutesBefore) to $($clockMoved.utcOffsetMinutes) min during this step (its time zone, or daylight saving)" } else { "the wall clock was moved by $([Math]::Round($moved)) s during this step (Windows' time service sets it)" }
+        [void] $Failures.Add("${how}: the times this step read from setup logs and from Windows cannot be judged, and a process a setup started may have been left running, never taken for its child, so the run stops after this step; run the suite again once the machine's clock is set")
     }
     $step = [ordered]@{
         step = "$Number-$Name"; passed = ($Failures.Count -eq 0)
@@ -641,11 +745,37 @@ function Write-Step([string] $Number, [string] $Name, [DateTime] $Began, [System
         failures = @($Failures); seen = $Seen
     }
     if ($NotSeen) { $step.notSeen = $NotSeen }
+    # (How far the wall clock went from the monotonic one during the step, in seconds: the record behind the 2 s.)
+    $step.clockDrift = [Math]::Round($moved, 3)
+    if ($clockMoved) { $step.clockMoved = $clockMoved }
+    if ($late) { $step.automationLate = $late }
     $step | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $Out "$Number-$Name.json") -Encoding UTF8
     $entry = [ordered]@{ step = $step.step; passed = $step.passed; failures = $Failures.Count }
     if ($NotSeen) { $entry.notSeen = $NotSeen }
+    if ($clockMoved) { $entry.clockMoved = $clockMoved.seconds }
     [void] $results.Add($entry)
     Write-Output ("{0} {1}-{2}{3}{4}" -f $(if ($step.passed) { 'passed:' } else { 'FAILED:' }), $Number, $Name, $(if ($Failures.Count) { ': ' + ($Failures -join '; ') } else { '' }), $(if ($NotSeen) { " (not seen: $NotSeen)" } else { '' }))
+    if ($clockMoved) {
+        [void] (Write-Summary "$Number-$Name")
+        Write-Output "Stopped after $Number-$Name, during which the clock moved: $Out"
+        exit 1
+    }
+}
+
+function Write-Summary([string] $StoppedAfter = '') {
+    <# summary.json: the machine, the setups, the steps not run (notRun), those part of which these setups could not
+    show (notSeen), those during which the clock moved (clockMoved), where the run stopped for that (stoppedAfter, only
+    where it did), whether every step passed, and each step's entry. What it wrote. #>
+    $notRun = @($results | Where-Object { $_.Contains('notRun') } | ForEach-Object { $_.step })
+    $notSeen = @($results | Where-Object { $_.Contains('notSeen') } | ForEach-Object { $_.step })
+    $clockMoved = @($results | Where-Object { $_.Contains('clockMoved') } | ForEach-Object { $_.step })
+    $summary = [ordered]@{ machine = $Machine; windows = "$os"; kind = $PcKind; hypervisor = $Hypervisor; setup = $newVersion; olderSetup = $oldVersion; notRun = $notRun; notSeen = $notSeen
+        clockMoved = $clockMoved }
+    if ($StoppedAfter) { $summary.stoppedAfter = $StoppedAfter }
+    $summary.passed = (@($results | Where-Object { -not $_.passed }).Count -eq 0)
+    $summary.steps = @($results)
+    $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Out 'summary.json') -Encoding UTF8
+    return $summary
 }
 
 function Write-NotRun([string] $Number, [string] $Name, [string] $Why) {
@@ -667,9 +797,22 @@ function Test-SetupRunning { return (Test-Mutex $SetupMutex) }
 
 # A look that Windows refuses is "not yet", not the end of the suite: a file Windows is still deleting (an uninstaller
 # that removes itself, its delete pending) answers Test-Path with access denied, which this script's Stop made a
-# terminating error (seen once on a Windows 11 test VM in step 43, the uninstall itself having succeeded).
+# terminating error (seen once on a Windows 11 test VM in step 43, the uninstall itself having succeeded). Only such
+# refusals are taken so (Test-Refusal): any other error, the script's own among them (a name misspelled in a
+# condition), ends the suite at once, as it did before a54391ce (a review of 0.2.0).
+function Test-Refusal($Exception) {
+    <# Whether an error is Windows refusing a look, or a look finding gone what it looked at: access denied, a file in
+    use, not there or being deleted (IOException and its kinds), a path that is not there (PowerShell's
+    ItemNotFoundException: a folder removed between two looks), a CIM query refused; as itself or wrapped (a .NET
+    method's error comes as a MethodInvocationException). #>
+    for ($at = $Exception; $null -ne $at; $at = $at.InnerException) {
+        if ($at -is [UnauthorizedAccessException] -or $at -is [IO.IOException] -or $at -is [Management.Automation.ItemNotFoundException] -or
+            $at.GetType().FullName -ceq 'Microsoft.Management.Infrastructure.CimException') { return $true }
+    }
+    return $false
+}
 function Test-Condition([scriptblock] $Condition) {
-    try { return [bool] (& $Condition) } catch { return $false }
+    try { return [bool] (& $Condition) } catch { if (Test-Refusal $_.Exception) { return $false }; throw }
 }
 function Wait-Until([scriptblock] $Condition, [int] $Seconds) {
     $until = (Get-Clock) + $Seconds
@@ -678,6 +821,11 @@ function Wait-Until([scriptblock] $Condition, [int] $Seconds) {
         Start-Sleep -Milliseconds 250
     }
     return (Test-Condition $Condition)
+}
+function Test-GoneOrEmpty([string] $Folder) {
+    <# Whether a folder is gone, or holds nothing at any depth: what an uninstall leaves of its folder once it has ended
+    (a file whose delete is still pending is listed). #>
+    return (-not (Test-Path -LiteralPath $Folder) -or -not @(Get-ChildItem -LiteralPath $Folder -Recurse -Force).Count)
 }
 
 function Get-ProgramProcesses {
@@ -707,11 +855,14 @@ function Stop-Program([int] $Within = 10) {
 
 function Stop-Tree([int] $Id, [DateTime] $Since = [DateTime]::MinValue, [Nullable[DateTime]] $Listed = $null, [switch] $FromList) {
     <#
-    Ends the process and what it started, children first. A child only where it began at or after its parent: Windows
-    keeps a process's ParentProcessId after its parent has ended, and the parent's number may since be another's, the
-    setup's among them, whose "children" are then older programs of the person's (review T1). And each only while its
-    number is still the process it was: one that began before $Since (its parent's start) is another's by now.
-    (Windows keeps those starts by the wall clock: a step during which that clock moved fails in Write-Step.)
+    Ends the process and what it started, children first. A child only where it began after its parent, or no more
+    before it than the wall clock was set back during the run (Get-ClockBack): Windows keeps a process's ParentProcessId after its parent has ended, and the
+    parent's number may since be another's, the setup's among them, whose "children" are then older programs of the
+    person's (review T1). And each only while its number is still the process it was: one that began earlier than that
+    before $Since (its parent's start) is another's by now. (Windows keeps those starts by the wall clock: a step back of
+    it between the two starts makes a child seem to begin before its parent; by up to $ClockMoveSeconds it stops no run,
+    and is let through here, a review of 0.2.1, by as much as it was set back; by more, the step fails in Write-Step and
+    the run stops. On a clock that held still, none is: outside review of 0.2.1, 5.4.)
     #>
     # (Held open by its handle from here on: while it is held, its number is its own, and it is told and ended by that
     # handle, never by the number again. A child is ended only where the process its number opens began when Windows'
@@ -731,7 +882,7 @@ function Stop-Tree([int] $Id, [DateTime] $Since = [DateTime]::MinValue, [Nullabl
     }
     try {
         if ($null -eq $began) { return }
-        if ($began -lt $Since) { return }
+        if (($Since - $began).TotalSeconds -gt (Get-ClockBack)) { return }
         if ($FromList) {
             if ($null -eq $Listed) { return }
             $opened = $began.ToUniversalTime().Ticks
@@ -755,7 +906,9 @@ function Invoke-Setup([string] $File, [string] $Arguments, [int] $Seconds = 300,
     copies leaves the folder half one version, and the steps after it fail for that; review V1), nor $Patient (called
     as $During is) says to wait, and never later than an hour past $Seconds. Nor is it waited for there once its log
     has not grown for 5 minutes: it is ended then, 'stalled', and the step fails and the run goes on (a run of the
-    suite waited on one setup for hours; V1b).
+    suite waited on one setup for hours; V1b). Nor once a call of UI Automation's made during its run ($During's, at its
+    windows) has been out $AutomationHungSeconds: it is ended then, 'automation-hung', and Write-Step fails the step
+    saying what the call was.
     #>
     $start = New-Object System.Diagnostics.ProcessStartInfo
     $start.FileName = $File
@@ -763,12 +916,17 @@ function Invoke-Setup([string] $File, [string] $Arguments, [int] $Seconds = 300,
     $start.UseShellExecute = $false
     $began = [DateTime]::UtcNow
     $t0 = Get-Clock
+    # (Where the wall clock stood against the monotonic one as this setup begins: a child of it may seem to begin before it
+    # only by as much as the clock was set back from here on, Get-ClockBack; outside review of 0.2.1, 5.4, once more.)
+    $script:ClockShiftAtSetup = Get-ClockShift
     $process = [Diagnostics.Process]::Start($start)
     $consent = $false
     $ended = $null
     $logged = if ($Arguments -match '/LOG="([^"]+)"') { $Matches[1] } else { '' }
     $length = -1
     $grew = $t0
+    # (The calls of UI Automation's made from here on are this run's: QkvmVm's type is there from steps 18 on.)
+    $automationAfter = if ('QkvmVm' -as [type]) { [QkvmVm]::CallsMade() } else { -1 }
     while (-not $process.HasExited) {
         if (Get-Process -Name consent -ErrorAction SilentlyContinue) { $consent = $true }
         $gone = (Get-Clock) - $t0
@@ -778,6 +936,10 @@ function Invoke-Setup([string] $File, [string] $Arguments, [int] $Seconds = 300,
             if ($size -ne $length) { $length = $size; $grew = Get-Clock }
         }
         if ($During -and (& $During $process $gone)) { Stop-Tree $process.Id; $ended = 'killed'; break }
+        if ($automationAfter -ge 0) {
+            $hung = [QkvmVm]::HungAfter($automationAfter, $AutomationHungSeconds * 1000)
+            if ($hung) { Stop-Tree $process.Id; $ended = 'automation-hung'; [void] $script:automationHung.Add($hung); break }
+        }
         if ($gone -gt $Seconds) {
             $stalled = $logged -and ((Get-Clock) - $grew) -ge $StallSeconds
             $waits = -not $stalled -and $gone -lt $Seconds + 3600 -and (($logged -and (Test-Copying $logged)) -or ($Patient -and (& $Patient $process $gone)))
@@ -791,11 +953,28 @@ function Invoke-Setup([string] $File, [string] $Arguments, [int] $Seconds = 300,
 }
 
 function Get-Installed {
-    <# The program's folder, file by file with its SHA-256, and its Settings > Apps entries. #>
+    <# The program's folder, file by file with its SHA-256, and its Settings > Apps entries. A file that Windows refuses
+    to let be read, or a folder in it that it refuses to list, as an uninstall still at work leaves one (its delete
+    pending), is said so in what this gives (Get-SumOrWhy; "(not listed)"), never the end of the run: the step fails,
+    naming it (Add-NotRead where the step judges the look, and Write-Step in any case: Add-Unread). The looks so
+    exposed: after an uninstall that was to be refused and was not (steps 10, 25, 32, 45), and after a wait for an
+    uninstalled folder to go that ran out (step 11). #>
     $files = [ordered]@{}
-    if (Test-Path -LiteralPath $App) {
-        foreach ($file in Get-ChildItem -LiteralPath $App -Recurse -File -Force | Sort-Object FullName) {
-            $files[$file.FullName.Substring($App.Length + 1).Replace('\', '/')] = [ordered]@{ sha256 = Get-Sha256 $file.FullName; written = $file.LastWriteTimeUtc.ToString('o') }
+    try {
+        if (Test-Path -LiteralPath $App) {
+            foreach ($file in @(Get-ChildItem -LiteralPath $App -Recurse -File -Force | Sort-Object FullName)) {
+                $files[$file.FullName.Substring($App.Length + 1).Replace('\', '/')] = [ordered]@{ sha256 = Get-SumOrWhy $file.FullName; written = $file.LastWriteTimeUtc.ToString('o') }
+            }
+        }
+    } catch {
+        if (-not (Test-Refusal $_.Exception)) { throw }
+        $why = $_.Exception.Message
+        # (Gone by then, it holds nothing.)
+        $gone = $false
+        try { $gone = -not (Test-Path -LiteralPath $App) } catch { if (-not (Test-Refusal $_.Exception)) { throw } }
+        if (-not $gone) {
+            $files['(not listed)'] = [ordered]@{ sha256 = "not listed at $([Math]::Round((Get-Clock), 3)) s: $why"; written = '' }
+            Add-Unread $App $files['(not listed)'].sha256
         }
     }
     $entry = $null
@@ -811,9 +990,19 @@ function Get-Installed {
         StartMenu = (Test-Path -LiteralPath $StartMenuEntry); Desktop = (Test-Path -LiteralPath $DesktopEntry) }
 }
 
+function Add-NotRead($State, [System.Collections.ArrayList] $Failures) {
+    <# A failure for each file of a look by Get-Installed that Windows refused to let be read, or the folder it refused to
+    list, saying why. #>
+    foreach ($path in @($State.Files.Keys)) {
+        $sum = [string] $State.Files[$path].sha256
+        if (Test-NotRead $sum) { [void] $Failures.Add("$path could not be read as the step looked ($sum)") }
+    }
+}
+
 function Test-Installed([string] $Version, [System.Collections.ArrayList] $Failures) {
     <# The installed program as a setup of $Version leaves it: exactly the package's files, the marker, the uninstaller. #>
     $state = Get-Installed
+    Add-NotRead $state $Failures
     if (-not $state.Entry) { [void] $Failures.Add('there is no entry in Settings > Apps for the user') }
     else {
         if ($state.Entry.DisplayName -ne 'qKVM Desktop' -or $state.Entry.Publisher -ne 'qKVM') { [void] $Failures.Add("the Settings > Apps entry is $($state.Entry.DisplayName) of $($state.Entry.Publisher)") }
@@ -951,6 +1140,7 @@ function Test-Earlier($Earlier, [System.Collections.ArrayList] $Failures) {
     and nothing more (nothing set aside, no marker of an update, nothing a copy made), its Settings > Apps entry as it
     was (0.2.0's staged install, put back where the copy did not complete). #>
     $now = Get-Installed
+    Add-NotRead $now $Failures
     foreach ($path in $Earlier.Files.Keys) {
         if (-not $now.Files.Contains($path)) { [void] $Failures.Add("$path of the earlier version is gone") }
         elseif ($now.Files[$path].sha256 -ne $Earlier.Files[$path].sha256) { [void] $Failures.Add("$path is not the earlier version's") }
@@ -1602,10 +1792,16 @@ if ((Read-Log '15-update-across-qt') -notmatch 'Waited \d+ ms for the starts of 
 $after = Get-Installed
 $newQt = if ($after.Files.Contains('Qt6Core.dll')) { $after.Files['Qt6Core.dll'].sha256 } else { '' }
 # (Where the two setups ship the same Qt, as 0.1.2 and 0.2.0 do, the update is not one across a change of Qt: the rest
-# of the step is judged, and what was not seen is said. The head of this test says how to make the newer one's differ.)
+# of the step is judged, and what was not seen is said. The head of this test says how to make the newer one's differ.
+# Where a look could not read Qt6Core.dll, before the update (Reset-ToOlder's) or after it, neither is known: the step
+# fails naming the file (Write-Step), says what it did not see, and never takes that for a change of Qt; a review
+# of 0.2.1.)
 $notSeen15 = ''
+$qtChanged15 = $false
 if (-not $olderQt -or -not $newQt) { [void] $failures.Add('Qt6Core.dll is not in the older install or the new one') }
+elseif ((Test-NotRead $olderQt) -or (Test-NotRead $newQt)) { $notSeen15 = 'an update across a change of Qt: Qt6Core.dll could not be read at a look of this step, to tell whether the two setups ship the same' }
 elseif ($newQt -eq $olderQt) { $notSeen15 = 'an update across a change of Qt: the two setups ship the same Qt6Core.dll (the head of this test says how to make the newer one''s differ)' }
+else { $qtChanged15 = $true }
 if (-not $script:aside15 -or -not $script:absent15) { [void] $failures.Add('the program''s file was not set aside for the copy, with the update check in its place') }
 if (Test-Path -LiteralPath $aside) { [void] $failures.Add('the set-aside copy of the program is still there after the update') }
 if ($script:took15) { [void] $failures.Add('a start during the copy took the program''s mutex while the setup held its own') }
@@ -1616,7 +1812,7 @@ if ((Read-Log '15-update-across-qt') -notmatch $StartedLine) {
 $how = Stop-Program
 $state = Test-Installed $newVersion $failures
 Test-Data $failures
-Write-Step '15' 'update-across-qt' $began $failures ([ordered]@{ run = $run; qtChanged = [bool] ($olderQt -and $newQt -and $newQt -ne $olderQt)
+Write-Step '15' 'update-across-qt' $began $failures ([ordered]@{ run = $run; qtChanged = $qtChanged15
     startsDuringCopy = $script:starts15; startsFindingNoProgram = $script:refused15; heldStart = $script:held15; heldLetGoAfterTheCopy = $script:let15
     ended = $how; files = $state.Files.Count }) $notSeen15
 
@@ -1784,27 +1980,64 @@ public static class QkvmVm {
         }
         return "";
     }
+    // A press of a button by UI Automation (a task dialog's, which is no window of its own): from a thread of its own,
+    // never waited for, as what it starts in the setup (a wait, a box) would hold this script; a call while it is out.
     public static void Press(AutomationElement button) {
+        long call = BeginCall("a press of a button by UI Automation");
         Thread pressing = new Thread(delegate () {
-            try { ((InvokePattern) button.GetCurrentPattern(InvokePattern.Pattern)).Invoke(); } catch (Exception) { }
+            try { ((InvokePattern) button.GetCurrentPattern(InvokePattern.Pattern)).Invoke(); } catch (Exception) { } finally { EndCall(call); }
         });
         pressing.IsBackground = true;
-        pressing.Start();
+        try { pressing.Start(); } catch (Exception) { EndCall(call); }
     }
+    // Every call of UI Automation's, a look or a press, while it is out: its number, when it began (by a monotonic clock of
+    // its own) and what it is. UI Automation waits at a window whose thread stopped pumping amid a call for as long as
+    // that lasts, for ever at one that never pumps again; a call still out long after its bound has hung: Invoke-Setup
+    // ends the setup it was made at and Write-Step fails the step saying so, so that it never holds the suite.
+    sealed class Call { public long Number; public long Began; public string What; }
+    static readonly System.Collections.Generic.List<Call> calls = new System.Collections.Generic.List<Call>();
+    static readonly System.Diagnostics.Stopwatch callClock = System.Diagnostics.Stopwatch.StartNew();
+    static long callsMade = 0;
+    static int late = 0;
+    // (Public for tools/test_vm_scripts.ps1 alone, which holds a call out by them, as a look that never comes back holds
+    // one, to see Invoke-Setup's watch end a setup for it; nothing of this suite calls them but the type itself.)
+    public static long BeginCall(string what) {
+        lock (calls) {
+            Call call = new Call(); call.Number = ++callsMade; call.Began = callClock.ElapsedMilliseconds; call.What = what;
+            calls.Add(call);
+            return call.Number;
+        }
+    }
+    public static void EndCall(long number) { lock (calls) { calls.RemoveAll(delegate (Call call) { return call.Number == number; }); } }
+    // How many calls were made so far: those made from now on have greater numbers.
+    public static long CallsMade() { lock (calls) { return callsMade; } }
+    // The first call made after call `after` that has been out `ms` or more: what it is, and for how long; "" where none.
+    public static string HungAfter(long after, long ms) {
+        lock (calls) {
+            foreach (Call call in calls) {
+                long away = callClock.ElapsedMilliseconds - call.Began;
+                if (call.Number > after && away >= ms) return call.What + ", out for " + (away / 1000) + " s";
+            }
+        }
+        return "";
+    }
+    // How many looks did not come back within their bound (each found nothing then) since this was last asked.
+    public static int TakeLate() { lock (calls) { int count = late; late = 0; return count; } }
     // Every look of UI Automation's, bounded as the Win32 looks are (each within a second, SMTO_ABORTIFHUNG): made on a
     // thread of its own, given at most `ms`, and what it found then is all there is (nothing where it found nothing in
     // time); a thread that does not come back is left to end by itself, in the background, and the script goes on. A
     // look at a window whose thread waits without pumping a message, or one of qKVM held still by the test, can wait
     // for ever: the first VM run hung on Windows 10 there (outside review of 0.1.2's VM test, i020).
     public const int AutomationMs = 5000;
-    static T Bounded<T>(Func<T> look, T none, int ms) {
+    static T Bounded<T>(Func<T> look, T none, int ms, string what) {
         T found = none;
+        long call = BeginCall(what);
         Thread looking = new Thread(delegate () {
-            try { T seen = look(); lock (typeof(QkvmVm)) { found = seen; } } catch (Exception) { }
+            try { T seen = look(); lock (typeof(QkvmVm)) { found = seen; } } catch (Exception) { } finally { EndCall(call); }
         });
         looking.IsBackground = true;
-        looking.Start();
-        if (!looking.Join(ms)) return none;
+        try { looking.Start(); } catch (Exception) { EndCall(call); return none; }
+        if (!looking.Join(ms)) { lock (calls) { late++; } return none; }
         lock (typeof(QkvmVm)) { return found; }
     }
     // The first enabled button UI Automation names in a top-level window whose name, without its & sign, begins with
@@ -1818,7 +2051,7 @@ public static class QkvmVm {
                 if (said.Replace("&", "").StartsWith(name, StringComparison.OrdinalIgnoreCase) && element.Current.IsEnabled) return element;
             }
             return null;
-        }, null, ms);
+        }, null, ms, "a look by UI Automation for the button " + name + " in the window 0x" + top.ToInt64().ToString("X"));
     }
     // Every name UI Automation gives inside a top-level window, in its order (a task dialog's words); none where the
     // look took longer than `ms`.
@@ -1829,7 +2062,7 @@ public static class QkvmVm {
                 names.Add(element.Current.Name ?? "");
             }
             return names.ToArray();
-        }, new string[0], ms);
+        }, new string[0], ms, "a look by UI Automation at the words in the window 0x" + top.ToInt64().ToString("X"));
     }
     // (Windows' own look at a setup's windows, which never waits on one: V1b. UI Automation named the buttons of Inno
     // Setup's wizard no buttons where it reached them by their window's handle, and a look at the loader's window,
@@ -1935,6 +2168,7 @@ function Stop-ById([int] $Id) {
 
 function Test-Unchanged($Before, [System.Collections.ArrayList] $Failures) {
     $after = Get-Installed
+    Add-NotRead $after $Failures
     if (($Before.Files | ConvertTo-Json -Depth 4) -ne ($after.Files | ConvertTo-Json -Depth 4) -or ($Before.Entry | ConvertTo-Json) -ne ($after.Entry | ConvertTo-Json)) {
         [void] $Failures.Add('the setup changed something')
     }
@@ -1951,9 +2185,10 @@ function Test-SameStart([DateTime] $Began, $Listed) {
 
 function Get-SetupProcesses([int] $SetupId) {
     <# The setup's process and those it started, and they in turn, by Windows' list (at most 16): a process is taken
-    for a child only where it began at or after its parent, as Stop-Tree takes one (Windows keeps a parent's number
-    after it has ended, and it may since be another's); and, opened again by its number, only where it is still the
-    process the list named: one that ended between the list and the opening, its number taken by another program, is
+    for a child only where it began after its parent, or no more before it by the wall clock than that was set back
+    during the run (Get-ClockBack: a step back that stops no run), as Stop-Tree takes one (Windows keeps a parent's number after it has ended, and
+    it may since be another's); and, opened again by its number, only where it is still the process the list named:
+    one that ended between the list and the opening, its number taken by another program, is
     never taken for the setup's, so that no press is aimed at another program's windows (outside review of 0.1.2's
     VM test, i020). Inno Setup runs its wizard in a second process, setup.tmp in a folder is-*.tmp, that the setup's
     own file starts (V1b). #>
@@ -1970,7 +2205,7 @@ function Get-SetupProcesses([int] $SetupId) {
         if ($id -ne $SetupId -and -not (Test-SameStart $began $queued[1])) { continue }
         [void] $ids.Add($id)
         foreach ($child in @(Get-CimInstance Win32_Process -Filter "ParentProcessId = $id")) {
-            if ($null -ne $child.CreationDate -and $child.CreationDate -ge $began -and -not $ids.Contains([int] $child.ProcessId)) { $next.Enqueue(@([int] $child.ProcessId, $child.CreationDate)) }
+            if ($null -ne $child.CreationDate -and ($began - $child.CreationDate).TotalSeconds -le (Get-ClockBack) -and -not $ids.Contains([int] $child.ProcessId)) { $next.Enqueue(@([int] $child.ProcessId, $child.CreationDate)) }
         }
     }
     return @($ids)
@@ -2089,11 +2324,25 @@ function Invoke-SetupByHand([string] $Log, [object[]] $Presses, [int] $Seconds =
 }
 
 function Test-StartedAgain([string] $LogName, [System.Collections.ArrayList] $Failures, [bool] $Expected) {
-    <# Whether the setup started the program at its end (its log, and the program's mutex), as $Expected says. #>
+    <# Whether the setup started the program at its end (its log, and the program's mutex), as $Expected says. Where it
+    must not have, every look at the mutex for 5 s has been made and found none: a look that Windows refuses sees
+    nothing, and is never taken for "not started" (a review of 0.2.0). #>
     $said = (Read-Log $LogName) -match $StartedLine
-    $running = Wait-Until { Test-ProgramRunning } $(if ($Expected) { 30 } else { 5 })
-    if ($Expected -and (-not $said -or -not $running)) { [void] $Failures.Add('the setup did not start the program again') }
-    if (-not $Expected -and ($said -or $running)) { [void] $Failures.Add('the setup started the program, which was not running before it') }
+    if ($Expected) {
+        $running = Wait-Until { Test-ProgramRunning } 30
+        if (-not $said -or -not $running) { [void] $Failures.Add('the setup did not start the program again') }
+        return
+    }
+    $running = $false
+    $refused = ''
+    $until = (Get-Clock) + 5
+    while (-not $running -and -not $refused) {
+        try { $running = Test-ProgramRunning } catch { if (-not (Test-Refusal $_.Exception)) { throw }; $refused = $_.Exception.Message }
+        if ((Get-Clock) -ge $until) { break }
+        Start-Sleep -Milliseconds 250
+    }
+    if ($said -or $running) { [void] $Failures.Add('the setup started the program, which was not running before it') }
+    elseif ($refused) { [void] $Failures.Add("whether the setup started the program could not be seen: Windows refused a look at its mutex ($refused)") }
 }
 
 # (The new version first: 17 left nothing installed.)
@@ -3173,11 +3422,24 @@ $uninstalled = Invoke-Setup (Join-Path $App 'unins000.exe') "$SilentArguments /L
 [void] (Wait-Until { -not (Test-Path -LiteralPath $App) } 30)
 if ($uninstalled.Exit -ne 0 -or (Test-Path -LiteralPath $UserKey)) { [void] $failures.Add("qKVM Desktop could not be uninstalled first ($($uninstalled.Exit))") }
 function Get-FolderSums([string] $Folder) {
-    <# Every file under $Folder, by its path within it, with its SHA-256; and every folder within it, by its path. #>
+    <# Every file under $Folder, by its path within it, with its SHA-256; and every folder within it, by its path. A file
+    or folder that Windows refuses to let be read or listed is said so, as Get-Installed says it (step 39 after a wait
+    for an uninstalled folder that ran out), never the end of the run: the step fails, naming it (Add-Unread). #>
     $sums = [ordered]@{}
-    if (Test-Path -LiteralPath $Folder) {
-        foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Recurse -Force | Sort-Object FullName)) {
-            $sums[$item.FullName.Substring($Folder.Length + 1)] = $(if ($item.PSIsContainer) { 'folder' } else { Get-Sha256 $item.FullName })
+    try {
+        if (Test-Path -LiteralPath $Folder) {
+            foreach ($item in @(Get-ChildItem -LiteralPath $Folder -Recurse -Force | Sort-Object FullName)) {
+                $sums[$item.FullName.Substring($Folder.Length + 1)] = $(if ($item.PSIsContainer) { 'folder' } else { Get-SumOrWhy $item.FullName })
+            }
+        }
+    } catch {
+        if (-not (Test-Refusal $_.Exception)) { throw }
+        $why = $_.Exception.Message
+        $gone = $false
+        try { $gone = -not (Test-Path -LiteralPath $Folder) } catch { if (-not (Test-Refusal $_.Exception)) { throw } }
+        if (-not $gone) {
+            $sums['(not listed)'] = "not listed at $([Math]::Round((Get-Clock), 3)) s: $why"
+            Add-Unread $Folder $sums['(not listed)']
         }
     }
     return $sums
@@ -3223,7 +3485,7 @@ if ($removed.Exit -ne 0) { [void] $failures.Add("the uninstall from that folder 
 # second, then deletes unins000.exe (Setup.Uninstall.pas, DeleteUninstallDataFiles), so that it is still there as that
 # process ends. b5235009 looked at the folder then. And until the folder is gone or empty: a file whose delete is still
 # pending is listed, and its sum cannot be read; what is left after the wait is judged below.)
-[void] (Wait-Until { -not (Test-Path -LiteralPath $empty) -or -not @(Get-ChildItem -LiteralPath $empty -Recurse -Force).Count } 30)
+[void] (Wait-Until { Test-GoneOrEmpty $empty } 30)
 $leftInEmpty = @((Get-FolderSums $empty).Keys)
 if ($leftInEmpty.Count) { [void] $failures.Add("the uninstall left in that folder: $($leftInEmpty -join ', ')") }
 Remove-Item -LiteralPath $empty -Recurse -Force -ErrorAction SilentlyContinue
@@ -3476,8 +3738,10 @@ foreach ($case in $cases44) {
         $went = [string] (Get-ItemProperty -LiteralPath $UserKey).InstallLocation
         if ($went) {
             [void] (Invoke-Setup (Join-Path $went 'unins000.exe') "$SilentArguments /LOG=`"$(Get-Log "$logName-uninstall")`"" 180)
-            # (Until the folder is gone or empty, not only its uninstaller: the looks below are at that folder.)
-            [void] (Wait-Until { -not (Test-Path -LiteralPath $went) -or -not @(Get-ChildItem -LiteralPath $went -Recurse -Force).Count } 30)
+            # (Until the folder it went into is gone or empty, not only its uninstaller, and so is the folder that
+            # the looks below are at, $case.Dir: the same folder, unless the setup went elsewhere. A file whose delete
+            # is still pending in either is listed, and a look at it is refused.)
+            [void] (Wait-Until { (Test-GoneOrEmpty $went) -and (Test-GoneOrEmpty $case.Dir) } 30)
         }
     }
     if ($case.Name -like 'below-shared*') {
@@ -4184,9 +4448,7 @@ Write-Step '55' 'other-kind-cut-put-back' $began $failures ([ordered]@{ run = $r
     copyFails = [ordered]@{ run = $failed; held = 'qkvm-desktop.exe'; putBackRunsAs = $backRunsAs; version = $backVersion }; ended = $how; finish = $finish })
 }
 
-$notRun = @($results | Where-Object { $_.Contains('notRun') } | ForEach-Object { $_.step })
-$notSeen = @($results | Where-Object { $_.Contains('notSeen') } | ForEach-Object { $_.step })
-$summary = [ordered]@{ machine = $Machine; windows = "$os"; kind = $PcKind; hypervisor = $Hypervisor; setup = $newVersion; olderSetup = $oldVersion; notRun = $notRun; notSeen = $notSeen
-    passed = (@($results | Where-Object { -not $_.passed }).Count -eq 0); steps = @($results) }
-$summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Out 'summary.json') -Encoding UTF8
+$summary = Write-Summary
+$notRun = @($summary.notRun)
+$notSeen = @($summary.notSeen)
 if ($summary.passed) { Write-Output "All $($results.Count - $notRun.Count) steps run passed$(if ($notRun.Count) { ", $($notRun.Count) not run ($($notRun -join ', '))" })$(if ($notSeen.Count) { ", part of $($notSeen.Count) not seen with these setups ($($notSeen -join ', '))" }): $Out" } else { Write-Output "Not all steps passed: $Out"; exit 1 }

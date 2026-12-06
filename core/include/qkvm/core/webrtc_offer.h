@@ -94,8 +94,8 @@ public:
     // kind (text with a NUL), or larger than the channel takes.
     bool send(int channel, const QByteArray& bytes);
     // The same, also after the stop word (never after close()): only for a letting go of what this side pressed,
-    // which the far end still does over a session another took over from it (a JetKVM's hand-over, rule 28 of the
-    // web's FOR-THE-DESKTOP-APP). Nothing else goes after the stop word.
+    // which the far end still does over a session another took over from it (a JetKVM's hand-over, in the web app's
+    // guide for clients). Nothing else goes after the stop word.
     bool sendLettingGo(int channel, const QByteArray& bytes);
     // What a channel holds that has not left this PC yet, in bytes (0 where it is closed or there is none).
     qint64 bufferedAmount(int channel) const;
@@ -114,6 +114,21 @@ public:
 
     // Test seam (M-D4), as WebRtcReceiver's: library calls made with a lock of these files held.
     static int libraryCallsUnderOwnLock();
+    // Test seams (the second re-check of the outside review of 0.2.1, r5.4), as WebRtcReceiver's keyRequestsSent and
+    // keyFrameAsks, read by tests only, of the mailboxes of every offer: how many requests for a key frame they put to
+    // the library, not only decided; and each time one decided to ask the far end (its pace let it: a loss, a window's
+    // wish, a wish that waited), and the moment it decided it at, on this PC's steady clock: how many in all, and the
+    // moments of the last 64, oldest first. Nothing of the program reads them.
+    static quint64 keyRequestsSent();
+    // ...and how many RTP packets the mailboxes of every offer were handed, on the library's thread, whole pictures or
+    // not: a test that holds the interface thread in a stall knows that no packet is on its way where this has not
+    // moved for as long as the pace of asking lasts (WebRtcReceiver::packetsCame's).
+    static quint64 packetsCame();
+    struct KeyFrameAsks {
+        quint64 count = 0;
+        QList<qint64> atUs;
+    };
+    static KeyFrameAsks keyFrameAsks();
     // Test seam (2e, the second reading): the far end's description as the library holds it, the addresses
     // it was handed among them, as it reads them. Empty before an answer.
     QByteArray remoteDescription() const;
@@ -127,6 +142,7 @@ signals:
     void failed(const QString& reason);
 
 private:
+    friend class WebRtcOfferTestAccess;
     struct Mailbox;
     void drain();
     void sayTheOffer();

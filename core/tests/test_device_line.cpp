@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -10,6 +11,8 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QMetaObject>
@@ -547,15 +550,143 @@ private:
     std::shared_ptr<Said> m_said = std::make_shared<Said>();
 };
 
-// Whether the far end hears the line reset within 3 s, while this thread neither turns its loop nor touches the line:
-// so where it does, the line's own thread reset it, of its own accord (this thread's looks, say() or the line's watch,
-// would end the line too, and have that thread reset it then).
-bool resetBeforeThisThreadLooks(const FarEndOnItsOwnThread& device)
+// Waits on this thread, with its loop not turning (as a busy thread's), until `done` says so: a minute at the most on
+// the PC's own clock, against a hang alone (no verdict here is how long anything took); whether it did.
+template <typename Done>
+bool untilWithoutTheLoop(const Done& done)
 {
-    for (int waited = 0; device.end().isEmpty() && waited < 3000; ++waited) {
+    QElapsedTimer waiting;
+    waiting.start();
+    while (!done()) {
+        if (waiting.elapsed() > 60'000) {
+            return false;
+        }
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
+    return true;
+}
+
+// Turns this thread's loop until `done` says so, for as long as `count` keeps changing: false only where it stood still
+// for a minute (what is waited for hung), never because a loaded PC took longer over it.
+template <typename Done, typename Count>
+bool untilDoneWhileItMoves(const Done& done, const Count& count)
+{
+    QElapsedTimer still;
+    still.start();
+    auto last = count();
+    while (!done()) {
+        QTest::qWait(10);
+        if (const auto now = count(); now != last) {
+            last = now;
+            still.restart();
+        } else if (still.elapsed() > 60'000) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// A line's thread held where a case holds it, as Windows holds it while it judges a certificate, until the case lets
+// it go: a gate, not a time (a minute at the most, against a hang alone, and then said: timedOut). When it was held
+// and when it went on, on the clock of nowNs, as Held; shared with that thread, which may go on after the case.
+struct Gate {
+    std::atomic<qint64> fromNs{0};
+    std::atomic<qint64> untilNs{0};
+    std::atomic<bool> timedOut{false};
+    std::mutex lock;
+    std::condition_variable opened;
+    bool shut = true; // (under `lock`)
+
+    void holdHere()
+    {
+        fromNs = nowNs();
+        {
+            std::unique_lock held(lock);
+            if (!opened.wait_for(held, std::chrono::minutes(1), [this] { return !shut; })) {
+                timedOut = true;
+            }
+        }
+        untilNs = nowNs();
+    }
+    void letGo()
+    {
+        {
+            const std::scoped_lock held(lock);
+            shut = false;
+        }
+        opened.notify_all();
+    }
+};
+
+// The one line's thread that runs now held at its next turn (lines::askEach) until the case lets it go: once it is
+// held, its gate; none where there was not one such thread, or it was not held within a minute.
+std::shared_ptr<Gate> holdTheLinesThread()
+{
+    auto gate = std::make_shared<Gate>();
+    if (qkvm::core::lines::askEach([gate] { gate->holdHere(); }) != 1) {
+        return {};
+    }
+    if (!untilWithoutTheLoop([&gate] { return gate->fromNs.load() != 0; })) {
+        gate->letGo();
+        return {};
+    }
+    return gate;
+}
+
+// Messages of `size` bytes said on `line` one at a time until one waits in its socket (Windows would not take all of
+// it, and it is the only one the socket was given), then `behind` more behind it; and the line's thread held there:
+// its gate; none where none came to wait so in 2000. That one waits is looked at where that thread is held after each
+// (holdTheLinesThread), which hands Windows nothing while it is held: what it said it had handed by then
+// (HandedToWindows) is all it has. Each is said before that hold is asked for, and so taken by that thread before it
+// (both are calls posted to it, in their order). Where all that was said had gone to Windows, that thread is let go
+// and the next said. Each of `behind` is said while it is held so, and it is let go and held again after that: it has
+// taken that one with the one before still in the socket, which is so still at that hold (where that one had gone
+// meanwhile, the next is said, and so on). No verdict here is how long anything took. (2026-11-27: one at a time
+// until the line said one waited, a turn of the loop apart. On a loaded PC the line's thread had not taken the one said
+// last by then: what waited in this program was taken for what waits in the socket, Windows took it all at that
+// thread's next turn, nothing waited at the hold, nothing could be late, and the case hung, 3 of 40 runs on a test VM
+// among four copies. Outside review of 0.2.1.)
+std::shared_ptr<Gate> holdWithOneInTheSocket(DeviceLine& line, const HandedToWindows& handed, int size, int behind)
+{
+    for (int one = 0; one < 2000; ++one) {
+        if (!line.say(QByteArray(size, 'k'))) {
+            return {};
+        }
+        std::shared_ptr<Gate> held = holdTheLinesThread();
+        if (held == nullptr) {
+            return {};
+        }
+        const qint64 upToIt = line.mark(); // (all that was said, this one with it)
+        for (int more = 0; more < behind && handed.inAll() < upToIt; ++more) {
+            const bool saidIt = line.say(QByteArray(size, 'k'));
+            held->letGo();
+            held = saidIt ? holdTheLinesThread() : nullptr;
+            if (held == nullptr) {
+                return {};
+            }
+        }
+        if (handed.inAll() < upToIt) {
+            return held;
+        }
+        held->letGo();
+    }
+    return {};
+}
+
+// Whether the far end hears the line reset (a minute at the most, against a hang alone), while this thread neither
+// turns its loop nor touches the line: so where it does, the line's own thread reset it, of its own accord (this
+// thread's looks, say() or the line's watch, would end the line too, and have that thread reset it then).
+bool resetBeforeThisThreadLooks(const FarEndOnItsOwnThread& device)
+{
+    untilWithoutTheLoop([&device] { return !device.end().isEmpty(); });
     return device.end() == "reset"_ba;
+}
+
+// What a case that wanted the line reset says where the far end heard otherwise.
+QString notReset(const FarEndOnItsOwnThread& device)
+{
+    return device.end().isEmpty() ? u"the far end heard nothing of the line's end in a minute: it hung"_s
+                                  : u"the far end heard \"%1\""_s.arg(QString::fromLatin1(device.end()));
 }
 
 // What Qt's loop on Windows says of a socket's message (qeventdispatcher_win.cpp: WM_QT_SOCKETNOTIFIER, which is
@@ -672,6 +803,100 @@ private slots:
         QTRY_COMPARE(ended.size(), 1);
         QCOMPARE(endOf(ended), DeviceLine::End::NotLetIn);
         QVERIFY(in.isEmpty());
+    }
+
+    void aLineOfASubprotocolIsLetInOnlyInWebSocketsOwnWords_data()
+    {
+        QTest::addColumn<QByteArray>("protocol");
+        QTest::addColumn<QByteArray>("besides");
+        QTest::addColumn<bool>("letIn");
+        for (const QByteArray& protocol : {"binary"_ba, "janus-protocol"_ba}) {
+            const QByteArray its = "Sec-WebSocket-Protocol: " + protocol + "\r\n";
+            const QByteArray upgrade = "Upgrade: websocket\r\n"_ba;
+            const QByteArray connection = "Connection: Upgrade\r\n"_ba;
+            QTest::addRow("%s, as it should be", protocol.constData())
+                << protocol << upgrade + connection + its << true;
+            QTest::addRow("%s, no word that it upgrades", protocol.constData())
+                << protocol << connection + its << false;
+            QTest::addRow("%s, no word of the connection", protocol.constData()) << protocol << upgrade + its << false;
+            QTest::addRow("%s, upgraded to another", protocol.constData())
+                << protocol << "Upgrade: h2c\r\n" + connection + its << false;
+            QTest::addRow("%s, an extension", protocol.constData())
+                << protocol << upgrade + connection + its + "Sec-WebSocket-Extensions: permessage-deflate\r\n"
+                << false;
+            QTest::addRow("%s, two marks", protocol.constData())
+                << protocol << upgrade + connection + its + "Sec-WebSocket-Accept: x\r\n"
+                << false;
+        }
+    }
+
+    // A line of a subprotocol (an AMI console's `binary`, Janus' own) is let in only by a 101 in WebSocket's own words:
+    // an upgrade to WebSocket, the connection said to upgrade, one mark, and no extension nobody asked for, as a line
+    // with none, and as the web's WebSocket library holds every line to. (Red before: those were looked at only on a
+    // server's live line and one with no subprotocol: the outside review of 0.2.1, 1.18.)
+    void aLineOfASubprotocolIsLetInOnlyInWebSocketsOwnWords()
+    {
+        QFETCH(QByteArray, protocol);
+        QFETCH(QByteArray, besides);
+        QFETCH(bool, letIn);
+        HandMadeLine device;
+        device.besides = besides;
+        DeviceLine line(signalling(device.address()), {});
+        if (protocol == "binary"_ba) {
+            line.receiveBytes(protocol);
+        } else {
+            line.receiveText(protocol);
+        }
+        const QSignalSpy in(&line, &DeviceLine::letIn);
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        line.open();
+        if (letIn) {
+            QTRY_COMPARE(in.size(), 1);
+            QVERIFY(ended.isEmpty());
+            return;
+        }
+        QTRY_COMPARE(ended.size(), 1);
+        QCOMPARE(endOf(ended), DeviceLine::End::NotLetIn);
+        QVERIFY(in.isEmpty());
+    }
+
+    void aMessageInPartsIsHeldToItsPartsOnALineThatTakesNoneOfIt_data()
+    {
+        QTest::addColumn<QByteArray>("said");
+        QTest::addColumn<bool>("misbehaves");
+        // (Bytes in two parts, which this line throws away; a short text, which it hears.)
+        QTest::newRow("a short text after a whole message in parts") << "\x02\x01x\x80\x01y\x81\x02hi"_ba << false;
+        QTest::newRow("a short text in the middle of a message in parts") << "\x02\x01x\x81\x02hi"_ba << true;
+        QTest::newRow("a part with no message begun") << "\x80\x01y\x81\x02hi"_ba << true;
+        QTest::newRow("bytes in the middle of a message in parts") << "\x02\x01x\x82\x01z"_ba << true;
+    }
+
+    // On a line that hears short texts alone (hearShortTexts) and throws away the rest, a message in parts is followed
+    // by its own parts alone, and a part follows only a message begun, as on a line that takes them: otherwise the line
+    // ends, the device misbehaving, and nothing of it is heard. (Red before: the short text in the middle was handed
+    // out, and a part with nothing begun passed over: the outside review of 0.2.1, 1.19.)
+    void aMessageInPartsIsHeldToItsPartsOnALineThatTakesNoneOfIt()
+    {
+        QFETCH(QByteArray, said);
+        QFETCH(bool, misbehaves);
+        HandMadeLine device;
+        DeviceLine line(signalling(device.address()), {});
+        line.hearShortTexts(64);
+        const QSignalSpy in(&line, &DeviceLine::letIn);
+        const QSignalSpy texts(&line, &DeviceLine::textCame);
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        line.open();
+        QTRY_COMPARE(in.size(), 1);
+        device.sendRaw(said);
+        if (misbehaves) {
+            QTRY_COMPARE(ended.size(), 1);
+            QCOMPARE(endOf(ended), DeviceLine::End::Misbehaved);
+            QVERIFY(texts.isEmpty());
+        } else {
+            QTRY_COMPARE(texts.size(), 1);
+            QCOMPARE(texts.at(0).at(0).toByteArray(), "hi"_ba);
+            QVERIFY(ended.isEmpty());
+        }
     }
 
     void bytesOrTooMuchTextEndALineThatReadsText_data()
@@ -918,6 +1143,99 @@ private slots:
         QVERIFY(ended.isEmpty());
     }
 
+    // A message said with a time (sayBytes' `by`) goes out by then or not at all, and that is looked at by the line's
+    // own thread, where it goes out, however soon it was said here: said in its time, the line's thread held past it
+    // before it takes it (as Windows or a busy PC may hold it), none of it goes, nothing is given the socket, and the
+    // line ends Late, past its time. Said with time to spare, it goes. (The outside review of 0.2.1: over plain HTTP
+    // a key's time was kept by a timer on the interface thread, and the thread that writes could write it later.)
+    void aMessageSaidInItsTimeIsNotGivenItsSocketPastIt()
+    {
+        RawPeer peer;
+        DeviceLine::Where where;
+        where.address = peer.address();
+        // (Nothing waits longer than its own limit before its time here: the message's time alone ends it.)
+        DeviceLine::Limits limits;
+        limits.lateAfterMs = 30'000;
+        DeviceLine line(where, limits);
+        line.receiveRaw();
+        const QSignalSpy in(&line, &DeviceLine::letIn);
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        line.open();
+        QTRY_COMPARE(in.size(), 1);
+        const qint64 first = line.mark();
+        QVERIFY(line.sayBytes("first"_ba, QDeadlineTimer(10'000, Qt::PreciseTimer)));
+        QTRY_COMPARE(peer.heard, "first"_ba);
+        QVERIFY(line.givenPast(first));
+        // Held past its time before the line's thread takes it.
+        const std::shared_ptr<Gate> held = holdTheLinesThread();
+        QVERIFY(held != nullptr);
+        const qint64 late = line.mark();
+        QVERIFY(line.sayBytes("late"_ba, QDeadlineTimer(200, Qt::PreciseTimer)));
+        QTest::qWait(500);
+        held->letGo();
+        QTRY_COMPARE(ended.size(), 1);
+        QCOMPARE(ended.at(0).at(0).value<DeviceLine::End>(), DeviceLine::End::Late);
+        QVERIFY(line.pastItsTime());
+        QVERIFY(!line.givenPast(late));
+        QTest::qWait(300);
+        QCOMPARE(peer.heard, "first"_ba);
+    }
+
+    // A line reset from its own thread (cut, or ended) while its socket's thread is past its last look for that and
+    // about to give the socket a message: it is looked at once more, under the lock the message is counted under, and
+    // where the line was reset by then the message goes nowhere, and is not counted as given. So what givenPast says
+    // of a line that has ended stays so, and a question of which nothing was given then may be asked on another line
+    // (OwnLineReply: keys, which would be typed twice otherwise). That thread is put aside right there
+    // (lines::aboutToGive) until the line is cut. (The outside review of 0.2.1.)
+    void aLineResetAsItsThreadIsAboutToGiveAMessageGivesNothing_data()
+    {
+        QTest::addColumn<bool>("cut");
+        QTest::newRow("cut meanwhile") << true;
+        QTest::newRow("not cut") << false; // (put aside alone, it goes: the case holds that thread where it gives)
+    }
+
+    void aLineResetAsItsThreadIsAboutToGiveAMessageGivesNothing()
+    {
+        QFETCH(bool, cut);
+        RawPeer peer;
+        DeviceLine::Where where;
+        where.address = peer.address();
+        DeviceLine::Limits limits;
+        limits.lateAfterMs = 120'000; // (nothing is late here)
+        DeviceLine line(where, limits);
+        line.receiveRaw();
+        const QSignalSpy in(&line, &DeviceLine::letIn);
+        line.open();
+        QTRY_COMPARE(in.size(), 1);
+        const auto aside = std::make_shared<Gate>();
+        qkvm::core::lines::aboutToGive([aside] {
+            aside->holdHere();
+            return true;
+        });
+        const auto noMore = qScopeGuard([aside] {
+            aside->letGo();
+            qkvm::core::lines::aboutToGive({});
+        });
+        const qint64 before = line.mark();
+        QVERIFY(line.sayBytes("keys"_ba));
+        QVERIFY2(untilWithoutTheLoop([&aside] { return aside->fromNs.load() != 0; }),
+                 "the line's thread was never about to give the message in a minute: it hung");
+        QVERIFY(!line.givenPast(before));
+        if (cut) {
+            line.cut();
+        }
+        aside->letGo();
+        if (cut) {
+            QTRY_VERIFY_WITH_TIMEOUT(peer.ended, 20'000);
+            QVERIFY(!line.givenPast(before));
+            QCOMPARE(peer.heard, QByteArray());
+        } else {
+            QTRY_COMPARE_WITH_TIMEOUT(peer.heard, "keys"_ba, 20'000);
+            QVERIFY(line.givenPast(before));
+        }
+        QVERIFY(!aside->timedOut);
+    }
+
     void aRawLineToNobodyIsNotReached()
     {
         quint16 nobody = 0;
@@ -1039,7 +1357,12 @@ private slots:
         QVERIFY2(device.waiting() > qint64{16} * 1024 * 1024, QByteArray::number(device.waiting()));
         line.holdBack(false);
         QCOMPARE(came.size(), 1); // (not from inside)
-        QTRY_COMPARE_WITH_TIMEOUT(came.size(), messages, 20000);
+        // (However long a loaded PC takes over 32 MB, over TLS under the sanitizer or on Windows on Arm, 2026-11-19 and
+        // 11-23: 285 of them in the 20 s this had. A line that stands still fails it.)
+        const auto allCame = [&came] { return came.size() == messages; };
+        const auto howMany = [&came] { return came.size(); };
+        const bool moved = untilDoneWhileItMoves(allCame, howMany);
+        QVERIFY2(moved, qPrintable(u"the line stood still a minute after it was let go: %1 came"_s.arg(came.size())));
         for (int one = 0; one < messages; ++one) {
             QCOMPARE(came.at(one), QByteArray::number(one).rightJustified(8, '0'));
         }
@@ -1126,7 +1449,11 @@ private slots:
         // line is held back until it holds all its room and Qt has decrypted as much again, its own bound, in records
         // sent one by one, so that Qt's TLS has nothing of a record left; then that socket below fills to its bound
         // with records the first of which is so long that Qt's fourth read leaves those 14 bytes with more of their
-        // record to come, and Windows holds more; then the line is let go.
+        // record to come, and Windows holds more; then the line is let go. Where that socket below stands is seen, by
+        // what the line's thread says Qt holds there (lines::whatWaitsHidden): full at the bound before the line is let
+        // go, and the piece once Qt's TLS has read what it would, so that the case is the one it means, on a PC however
+        // busy (outside review of 8053a53c, L1: taken from 300 ms of quiet, a thread put aside longer let go too soon),
+        // and fails, not passes for nothing, with a Qt that reads otherwise (L2).
         QFETCH(bool, roomFilled);
         QVERIFY(QTest::qWaitFor([] { return qkvm::core::lines::running() == 0; }, 10'000)); // (this line's alone)
         HandMadeLine device(true);
@@ -1136,7 +1463,8 @@ private slots:
         limits.mostMessagesASecond = 20000;
         // The bound, as the line sets it (a whole frame of the largest message: readBufferFor), which is also the room
         // the line has, and Qt's own bound on what it decrypts; what Qt's TLS reads at a time, which is also the most a
-        // record carries; and what is left of the bound once Qt has read that as often as it fits.
+        // record carries (Qt 6.12's: what it holds there before and after says whether Qt still does); and what is left
+        // of the bound once Qt has read that as often as it fits.
         const qint64 bound = limits.largestFrameBytes + 14;
         constexpr qint64 aRead = 16384;
         const qint64 reads = bound / aRead;
@@ -1156,34 +1484,38 @@ private slots:
             }
         });
         // What the line's thread does: each look at the room (as it takes what came, which over TLS is each time Qt has
-        // decrypted something), each word of Windows' that more came, and the room it finds first once it goes on from
-        // where it is put aside below.
+        // decrypted something), and the last room it found; whether it found Qt's socket below full at the bound at a
+        // word of Windows' that more came; and the room it finds first, and what Qt holds hidden then, once it goes on
+        // from where it is put aside below.
         struct Seen {
             std::atomic<int> takings{0};
-            std::atomic<int> moreCame{0};
-            std::atomic<qint64> lastCameNs{0};
+            std::atomic<qint64> lastRoom{-1};
+            std::atomic<bool> fullAtAWord{false};
             std::atomic<bool> wentOn{false};
             std::atomic<qint64> roomThen{-1};
+            std::atomic<qint64> hiddenThen{-1};
         };
         const auto seen = std::make_shared<Seen>();
         qkvm::core::lines::afterTheRoom([seen](qint64 room) {
             seen->takings.fetch_add(1);
+            seen->lastRoom.store(room);
             if (seen->wentOn.load()) {
                 qint64 none = -1;
                 seen->roomThen.compare_exchange_strong(none, room);
             }
             return false;
         });
-        qkvm::core::lines::afterALook([seen](const void* message) {
-            if (socketSays(message, FD_READ)) {
-                seen->moreCame.fetch_add(1);
-                seen->lastCameNs.store(nowNs());
+        qkvm::core::lines::whatWaitsHidden([seen, bound](const void* message, bool taking, qint64 hidden) {
+            if (taking && seen->wentOn.load()) {
+                qint64 none = -1;
+                seen->hiddenThen.compare_exchange_strong(none, hidden);
+            } else if (!taking && hidden == bound && socketSays(message, FD_READ)) {
+                seen->fullAtAWord.store(true);
             }
-            return false;
         });
         const auto noMore = qScopeGuard([] {
             qkvm::core::lines::afterTheRoom({});
-            qkvm::core::lines::afterALook({});
+            qkvm::core::lines::whatWaitsHidden({});
             qkvm::core::lines::beforeALook({});
         });
         line.open();
@@ -1215,7 +1547,7 @@ private slots:
         // leaves `besides` fewer, so that Qt's last read of 16 KiB falls short of its record by more than the piece.
         const qint64 left = ((reads - 2) * besides) + ((besides - piece) / 2);
         const qint64 firstCarries = aRead - left - besides;
-        QVERIFY2(reads >= 3 && besides > piece && besides < 256, QByteArray::number(besides));
+        QVERIFY2(reads >= 3 && piece > 0 && besides > piece && besides < 256, QByteArray::number(besides));
         // What Qt decrypts of those before it waits for the rest, and what the line holds then of the message under
         // way: so much that that fills its room to the byte, or a thousand bytes.
         const qint64 decrypted = firstCarries + ((reads - 2) * aRead);
@@ -1251,27 +1583,25 @@ private slots:
         for (qint64 one = 0; one < fullRecords; ++one) {
             const qint64 onTheLine = recordTaken(stream.mid(first.size() + (one * aRead), aRead));
             QCOMPARE(onTheLine, aRead + besides);
+            if (one == 0) {
+                QCOMPARE(seen->lastRoom.load(), bound); // (the room the line had, all of it: the bound laid out by)
+            }
         }
         // Then the records that fill the socket below, and more: Qt decrypts none of them, and once Windows says more
-        // came while that socket is full, it takes no more from Windows and hears nothing more of it.
+        // came while that socket is full, Qt, finding it so, takes no more from Windows and hears nothing more of it.
+        // That is seen, as the line's thread says what that socket holds at such a word.
         const int takenBefore = seen->takings.load();
-        const int cameBefore = seen->moreCame.load();
         QCOMPARE(record(stream.mid(at, firstCarries)), firstCarries + besides);
         device.sendRaw(stream.sliced(at + firstCarries));
         device.pushOut();
-        QVERIFY2(QTest::qWaitFor(
-                     [&seen, cameBefore] {
-                         return seen->moreCame.load() >= cameBefore + 2 &&
-                                nowNs() - seen->lastCameNs.load() > qint64{300'000'000};
-                     },
-                     10'000),
-                 "Windows went on saying that more came");
+        QVERIFY2(QTest::qWaitFor([&seen] { return seen->fullAtAWord.load(); }, 10'000),
+                 "Qt's socket below never stood full at the line's bound as Windows said that more came");
         QCOMPARE(seen->takings.load(), takenBefore);
         QCOMPARE(came.size(), 1);
         // Let go, the line reads what it held and gives its room back, and its thread takes all Qt had decrypted; that
         // read has Qt look at the socket below by a call of its own, before which that thread is put aside until the
         // line's own thread has done with all it was handed (a call posted to it behind that has come back): then the
-        // line holds `holds` bytes, and nothing waits for it, as Qt's TLS reads to the piece.
+        // line holds `holds` bytes, and nothing waits for it, as Qt's TLS reads to the piece, which it leaves there.
         qkvm::core::lines::beforeALook([seen](const void* message) {
             if (message != nullptr) {
                 return false; // (a message of Windows')
@@ -1286,11 +1616,125 @@ private slots:
             return true;
         });
         line.holdBack(false);
-        QTRY_VERIFY_WITH_TIMEOUT(seen->roomThen.load() >= 0, 10'000);
+        QTRY_VERIFY_WITH_TIMEOUT(seen->roomThen.load() >= 0 && seen->hiddenThen.load() >= 0, 10'000);
         QCOMPARE(seen->roomThen.load(), bound - holds);
+        QCOMPARE(seen->hiddenThen.load(), piece);
         // ...and all of it comes, in its order. (Half a megabyte in all: here in a second at the most. A line that
         // stood still is said within the program's own time, with the twice as long that Qt then waits to say whether
         // more time would have done.)
+        QTRY_COMPARE_WITH_TIMEOUT(came.size(), messages, 5000);
+        for (int one = 0; one < messages; ++one) {
+            QCOMPARE(came.at(one), QByteArray::number(one).rightJustified(8, '0'));
+        }
+        QVERIFY(ended.isEmpty());
+    }
+
+    void aLineOverTlsWhoseBoundIsALittleOver16KiBReadsOn()
+    {
+        // A line whose largest frame and its 14 bytes come a little over the 16 KiB Qt's TLS reads at a time, by fewer
+        // bytes than a record has besides what it carries (16380 and 14: 16394), had a bound that the head of a whole
+        // record fills: held back until its room and Qt's decrypted bound are full, in records sent one by one, its
+        // socket below then filled to the bound with the head of a record, Windows holding more; let go, Qt's TLS read
+        // 16 KiB of it and waited for the rest, more than was left there, taking nothing more from Windows, as that
+        // socket had been full, and decrypted nothing, so nothing came to the line's thread to tell Qt to read on: the
+        // line stood still (outside review of 8053a53c, L3: held by a comment alone). readBufferFor makes such a bound
+        // that of the largest record, and all comes. The bound is the line's own, the room it has at first.
+        QVERIFY(QTest::qWaitFor([] { return qkvm::core::lines::running() == 0; }, 10'000)); // (this line's alone)
+        HandMadeLine device(true);
+        device.besides += "Sec-WebSocket-Protocol: binary\r\n";
+        DeviceLine::Limits limits;
+        limits.mostBytesASecond = qint64{64} * 1024 * 1024;
+        limits.mostMessagesASecond = 20000;
+        limits.largestFrameBytes = 16380;
+        constexpr qint64 aRead = 16384; // (what Qt's TLS reads at a time, and the most a record carries)
+        DeviceLine::Where where = signalling(device.address());
+        where.knownByCertificate = true;
+        where.certificate = firstsSha256();
+        DeviceLine line(where, limits);
+        line.receiveBytes("binary"_ba);
+        const QSignalSpy in(&line, &DeviceLine::letIn);
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        QList<QByteArray> came;
+        connect(&line, &DeviceLine::bytesCame, this, [&came, &line](const QByteArray& bytes) {
+            came.append(bytes.first(std::min<qsizetype>(bytes.size(), 8)));
+            if (came.size() == 1) {
+                line.holdBack(true);
+            }
+        });
+        // Each look at the room, and the last room found; and whether Qt's socket below stood full at the bound at a
+        // word of Windows' that more came.
+        struct Seen {
+            std::atomic<int> takings{0};
+            std::atomic<qint64> lastRoom{-1};
+            std::atomic<qint64> bound{-1};
+            std::atomic<bool> fullAtAWord{false};
+        };
+        const auto seen = std::make_shared<Seen>();
+        qkvm::core::lines::afterTheRoom([seen](qint64 room) {
+            seen->takings.fetch_add(1);
+            seen->lastRoom.store(room);
+            return false;
+        });
+        qkvm::core::lines::whatWaitsHidden([seen](const void* message, bool taking, qint64 hidden) {
+            if (!taking && hidden == seen->bound.load() && socketSays(message, FD_READ)) {
+                seen->fullAtAWord.store(true);
+            }
+        });
+        const auto noMore = qScopeGuard([] {
+            qkvm::core::lines::afterTheRoom({});
+            qkvm::core::lines::whatWaitsHidden({});
+        });
+        line.open();
+        QTRY_COMPARE(in.size(), 1);
+        const auto recordTaken = [&device, &seen](const QByteArray& bytes) {
+            const int before = seen->takings.load();
+            const qint64 hidden = device.hiddenSoFar();
+            device.sendRaw(bytes);
+            device.pushOut();
+            const qint64 onTheLine = device.hiddenSoFar() - hidden;
+            const bool taken = QTest::qWaitFor([&seen, before] { return seen->takings.load() > before; }, 5000);
+            return taken ? onTheLine : qint64{-1};
+        };
+        // The first message alone, which holds the line back; and what the device sends: messages of bytes, each
+        // beginning with its number, in frames of 4004 bytes, half a megabyte of them.
+        const QByteArray first = "\x82\x08"_ba + QByteArray(8, '0');
+        QVERIFY2(recordTaken(first) > 0, "the first record was never taken");
+        QTRY_COMPARE(came.size(), 1);
+        QByteArray stream = first;
+        int messages = 1;
+        while (stream.size() < first.size() + (32 * aRead)) {
+            constexpr qsizetype length = 4000;
+            stream.append('\x82');
+            stream.append(static_cast<char>(126));
+            stream.append(static_cast<char>((length >> 8) & 0xFF));
+            stream.append(static_cast<char>(length & 0xFF));
+            stream.append(QByteArray::number(messages).rightJustified(8, '0'));
+            stream.append(QByteArray(length - 8, 'x'));
+            ++messages;
+        }
+        // Full records, one by one, as long as the line takes its room of them and Qt decrypts its bound of them; the
+        // first tells the bound, the room the line has then (none of it held).
+        const qint64 firstTaken = recordTaken(stream.mid(first.size(), aRead));
+        QVERIFY2(firstTaken > aRead, "the first full record was never taken");
+        const qint64 bound = seen->lastRoom.load();
+        seen->bound.store(bound);
+        qInfo() << "the bound:" << bound << "a full record on the line:" << firstTaken;
+        const qint64 fullRecords = ((2 * bound) + aRead - 1) / aRead;
+        QVERIFY2(bound > aRead && fullRecords >= 2 && first.size() + ((fullRecords + 8) * aRead) < stream.size(),
+                 QByteArray::number(bound));
+        for (qint64 one = 1; one < fullRecords; ++one) {
+            QCOMPARE(recordTaken(stream.mid(first.size() + (one * aRead), aRead)), firstTaken);
+        }
+        // Then the rest: Qt decrypts none of it, and its socket below fills to the bound as Windows says more came.
+        const int takenBefore = seen->takings.load();
+        device.sendRaw(stream.sliced(first.size() + (fullRecords * aRead)));
+        device.pushOut();
+        QVERIFY2(QTest::qWaitFor([&seen] { return seen->fullAtAWord.load(); }, 10'000),
+                 "Qt's socket below never stood full at the line's bound as Windows said that more came");
+        QCOMPARE(seen->takings.load(), takenBefore);
+        QCOMPARE(came.size(), 1);
+        // Let go: all of it comes, in its order.
+        line.holdBack(false);
         QTRY_COMPARE_WITH_TIMEOUT(came.size(), messages, 5000);
         for (int one = 0; one < messages; ++one) {
             QCOMPARE(came.at(one), QByteArray::number(one).rightJustified(8, '0'));
@@ -1346,17 +1790,166 @@ private slots:
         QCOMPARE(static_cast<quint8>(heard.at(10)), quint8{0x88});
     }
 
+    // The outside review of 0.2.1, 1.15, the rest of it: the socket's thread takes what was said a few times over in
+    // one call of its own (eight takings) and then asks itself to come back for the rest. A line closed and thrown away
+    // while that thread is at its eighth taking had its end posted behind it and ahead of that call's return: the end
+    // ran first, and the goodbye, said and not taken yet, went with what waited. The thread is put aside at each of
+    // the eight messages it hands over (lines::aboutToGive, a step at a time: one message is said for each taking), and
+    // once more where its call has taken all eight and is about to ask itself to come back (lines::aboutToRepost: the
+    // second re-check of the outside review of 0.2.1, r1.9, which counted the messages handed to the socket for the
+    // takings, and a socket that holds one gives the next from a turn of the loop of its own, outside the call). The
+    // line is closed and thrown away there, and the thread is let go: all eight and the goodbye reach the device, in
+    // order, each as it was said. Nothing here is aged by this case's own waits: the line is given the time a slow
+    // PC takes (the limits that look at how long something waited).
+    void aGoodbyeSaidWhileTheSocketsThreadIsAtItsEighthTakingStillGoesBeforeTheLineEnds()
+    {
+        struct Steps {
+            std::mutex lock;
+            std::condition_variable moved;
+            int arrived = 0;
+            int released = 0;
+            bool atTheRepost = false;
+            bool repostReleased = false;
+            bool timedOut = false;
+        };
+        constexpr int takings = 8;
+        HandMadeLine device;
+        device.besides += "Sec-WebSocket-Protocol: binary\r\n";
+        DeviceLine::Limits limits;
+        limits.lateAfterMs = 10 * 60 * 1000;
+        limits.goodbyeWithinMs = 10 * 60 * 1000;
+        auto line = std::make_unique<DeviceLine>(signalling(device.address()), limits);
+        line->receiveBytes("binary"_ba);
+        const QSignalSpy in(line.get(), &DeviceLine::letIn);
+        line->open();
+        QTRY_COMPARE(in.size(), 1);
+        const qsizetype heardBefore = device.afterAsking().size();
+        const auto steps = std::make_shared<Steps>();
+        // (Each message handed over from here on, the first eight held until the case lets that one go.)
+        qkvm::core::lines::aboutToGive([steps] {
+            std::unique_lock held(steps->lock);
+            const int mine = ++steps->arrived;
+            steps->moved.notify_all();
+            if (mine <= takings &&
+                !steps->moved.wait_for(held, std::chrono::minutes(1), [&] { return steps->released >= mine; })) {
+                steps->timedOut = true;
+            }
+            return false;
+        });
+        // (And once, where the call that took the eight is about to ask for the rest.)
+        qkvm::core::lines::aboutToRepost([steps] {
+            std::unique_lock held(steps->lock);
+            steps->atTheRepost = true;
+            steps->moved.notify_all();
+            if (!steps->moved.wait_for(held, std::chrono::minutes(1), [&] { return steps->repostReleased; })) {
+                steps->timedOut = true;
+            }
+            return true;
+        });
+        const auto noMore = qScopeGuard([steps] {
+            qkvm::core::lines::aboutToGive({});
+            qkvm::core::lines::aboutToRepost({});
+            {
+                const std::scoped_lock held(steps->lock);
+                steps->released = 1'000;
+                steps->repostReleased = true;
+            }
+            steps->moved.notify_all();
+        });
+        const auto arrivedBy = [&steps](int number) {
+            return untilWithoutTheLoop([&steps, number] {
+                const std::scoped_lock held(steps->lock);
+                return steps->arrived >= number;
+            });
+        };
+        const auto letGoOf = [&steps](int number) {
+            {
+                const std::scoped_lock held(steps->lock);
+                steps->released = number;
+            }
+            steps->moved.notify_all();
+        };
+        QVERIFY(line->sayBytes("m1"_ba));
+        for (int taking = 1; taking < takings; ++taking) {
+            QVERIFY2(arrivedBy(taking), "the line's thread never handed a message over in a minute: it hung");
+            // (Said while that thread holds the one before: it takes it next, in the same call of its own.)
+            QVERIFY(line->sayBytes("m"_ba + QByteArray::number(taking + 1)));
+            letGoOf(taking);
+        }
+        QVERIFY2(arrivedBy(takings), "the line's thread never came to its eighth message in a minute: it hung");
+        letGoOf(takings);
+        // Its call has taken all eight and is about to ask itself to come back: put aside there.
+        QVERIFY2(untilWithoutTheLoop([&steps] {
+                     const std::scoped_lock held(steps->lock);
+                     return steps->atTheRepost;
+                 }),
+                 "the line's thread never came to ask itself to come back after eight takings in a minute");
+        // Closed and thrown away there: its goodbye is said and not taken, and its end is posted ahead of the call that
+        // is asked for.
+        QVERIFY(line->close());
+        line.reset();
+        {
+            const std::scoped_lock held(steps->lock);
+            steps->repostReleased = true;
+        }
+        steps->moved.notify_all();
+        QTRY_VERIFY_WITH_TIMEOUT(device.ended(), 20'000);
+        QVERIFY(!steps->timedOut);
+        // Eight messages of two bytes, and the goodbye (two bytes, four that hide it, two), each as a caller hides it:
+        // read as the device reads them, and each in the order it was said (the pair of two bytes that a reordering
+        // would swap are the same size). Each as the kind of frame it is, and as it is sent: a message is a binary
+        // frame (0x82), the goodbye a close (0x88), each hidden (the mask bit) and of two bytes; where the messages
+        // went as text frames, a console that wants binary ones would turn them away, and the decoded words alone
+        // would be the same (the third re-check of the outside review of 0.2.1, t1.7).
+        const QByteArray heard = device.afterAsking().mid(heardBefore);
+        QCOMPARE(heard.size(), qsizetype{72}); // (nine of eight bytes)
+        QStringList said;
+        qsizetype at = 0;
+        while (at + 6 <= heard.size()) {
+            const auto opcode = static_cast<quint8>(heard.at(at));
+            const auto second = static_cast<quint8>(heard.at(at + 1));
+            const qsizetype size = second & 0x7f;
+            QVERIFY2((second & 0x80) != 0, "a frame that was not hidden (masked) as a caller's must be");
+            QCOMPARE(size, qsizetype{2});
+            QByteArray message;
+            for (qsizetype place = 0; place < size && at + 6 + place < heard.size(); ++place) {
+                message.append(static_cast<char>(heard.at(at + 6 + place) ^ heard.at(at + 2 + (place % 4))));
+            }
+            if (opcode == 0x88) {
+                said.append(u"goodbye"_s);
+            } else if (opcode == 0x82) {
+                said.append(u"binary "_s + QString::fromLatin1(message));
+            } else {
+                said.append(u"opcode %1"_s.arg(static_cast<int>(opcode), 2, 16));
+            }
+            at += 6 + size;
+        }
+        QCOMPARE(at, heard.size());
+        const QStringList want{u"binary m1"_s, u"binary m2"_s, u"binary m3"_s, u"binary m4"_s, u"binary m5"_s,
+                               u"binary m6"_s, u"binary m7"_s, u"binary m8"_s, u"goodbye"_s};
+        QCOMPARE(said, want);
+    }
+
     void whatWaitedTooLongIsNotHandedOnWhereTheLinesOwnThreadWasHeldPastIt_data()
     {
         QTest::addColumn<bool>("muchWaits");
         QTest::addColumn<bool>("looked");
-        QTest::newRow("behind much that waits") << true << true;
-        QTest::newRow("where the one said last alone waits") << false << true;
+        QTest::addColumn<int>("behind"); // (said after the one that waits alone, one at a time as it)
+        QTest::newRow("behind much that waits") << true << true << 0;
+        QTest::newRow("where the one said last alone waits") << false << true << 0;
         // (Outside review of tls, L3: the guards behind the look before Qt, on their own. Without that look, Qt hands
         // on what its socket holds at the first word of Windows' it acts on; that is one message, and it is found late
         // as it leaves.)
-        QTest::newRow("behind much that waits, no look before Qt") << true << false;
-        QTest::newRow("where the one said last alone waits, no look before Qt") << false << false;
+        QTest::newRow("behind much that waits, no look before Qt") << true << false << 0;
+        QTest::newRow("where the one said last alone waits, no look before Qt") << false << false << 0;
+        // (2026-11-27: one more said behind the one that waits, a moment after it. Given to the socket while it held
+        // the first, both would leave at Windows' word: the socket is given one message at a time, and only while it
+        // holds nothing. Behind much that waits that is seen only where Windows' word comes to that thread before the
+        // call that takes what was said last, which the case cannot choose: the removal of that rule went uncaught in
+        // 3 of 8 runs once the hold was a gate, caught in 3 of 3 with the old hold of 700 ms. Here nothing waits to be
+        // taken by then.)
+        QTest::newRow("where one waits behind the one said first") << false << true << 1;
+        QTest::newRow("where one waits behind the one said first, no look before Qt") << false << false << 1;
     }
 
     void whatWaitedTooLongIsNotHandedOnWhereTheLinesOwnThreadWasHeldPastIt()
@@ -1373,14 +1966,20 @@ private slots:
         // review 2, 2.3: what went to Windows is seen where that thread hands it on, HandedToWindows, and the far end
         // is held to that by count; and that the line was found late on that thread, by the far end's reset before
         // this thread does anything with the line, whose own looks would find it late too.)
+        // (2026-11-27: what is said comes to be late only where the case says so, never by how long a loaded PC takes
+        // over saying it: the limit is a minute, and the line's clocks are moved on past it while its thread is held,
+        // lines::clocksAhead, as a hold that long would. The hold is a gate the case opens once the far end took all
+        // that Windows had for it, not a time.)
         QFETCH(bool, muchWaits);
         QFETCH(bool, looked);
+        QFETCH(int, behind);
         QVERIFY(QTest::qWaitFor([] { return qkvm::core::lines::running() == 0; }, 10'000)); // (this line's alone)
         FarEndOnItsOwnThread device;
         const HandedToWindows handed;
         DeviceLine::Limits limits;
-        limits.lateAfterMs = 300;
+        limits.lateAfterMs = 60'000;
         limits.mostUnsentBytes = qint64{64} * 1024 * 1024;
+        const auto clocksBack = qScopeGuard([] { qkvm::core::lines::clocksAhead(0); });
         DeviceLine line(signalling(device.address()), limits);
         const QSignalSpy ended(&line, &DeviceLine::ended);
         line.open();
@@ -1388,37 +1987,39 @@ private slots:
         const qint64 asked = line.mark(); // (the asking: all that was said on it before it was let in)
         const int size = muchWaits ? 100 : 1000;
         const qint64 onTheLine = size + 8; // (its beginning, the four bytes that hide it, and itself, at the most)
+        std::shared_ptr<Gate> held;
         if (muchWaits) {
             for (int one = 0; one < 3000; ++one) {
                 QVERIFY(line.say(QByteArray(size, 'k')));
             }
+            held = holdTheLinesThread();
+            QVERIFY2(held != nullptr, "the line's thread was not held");
         } else {
-            // One at a time, until one waits in this program: Windows took each before it. (The one that waits is
-            // what the socket holds, the only one it was given: it is counted as waiting, and nothing is said behind
-            // it, which is seen below.)
-            for (int one = 0; one < 2000 && line.waitedMs() == 0; ++one) {
-                QVERIFY(line.say(QByteArray(size, 'k')));
-                QTest::qWait(5);
-            }
-            QVERIFY(line.waitedMs() > 0);
+            // One at a time, until one waits in the socket: Windows took each before it. (The one that waits is what
+            // the socket holds, the only one it was given; `behind` are said behind it, and none of them goes, which
+            // is seen below.) Held there.
+            held = holdWithOneInTheSocket(line, handed, size, behind);
+            QVERIFY2(held != nullptr, "no message came to wait in the socket, or the line's thread was not held");
         }
+        const auto open = qScopeGuard([held] { held->letGo(); });
         const qint64 said = line.mark();
         // Held there, past lateAfterMs.
         qkvm::core::lines::looksBeforeQt(looked);
         const auto lookAgain = qScopeGuard([] { qkvm::core::lines::looksBeforeQt(true); });
-        const int heldMs = limits.lateAfterMs + 400;
-        const std::vector<std::shared_ptr<Held>> holding = holdLinesThreads(heldMs, 1);
-        QVERIFY(!holding.empty());
-        const std::shared_ptr<Held>& held = holding.front();
-        // The way comes back; and this thread busy until well after that thread has gone on.
+        // The way comes back: the far end takes all that Windows had for it (all that thread handed it before the hold,
+        // which it hands no more of while it is held), and Windows has room again. The line's clocks moved on past
+        // lateAfterMs, that thread goes on; and this thread is busy until well after that.
         device.startReading();
-        QThread::msleep(static_cast<unsigned long>(heldMs) + 300);
-        QVERIFY(held->untilNs.load() != 0);
+        QVERIFY2(untilWithoutTheLoop([&] { return device.heard() >= handed.inAll() - asked; }),
+                 "the far end never took all that Windows had for it: it hung");
+        qkvm::core::lines::clocksAhead(limits.lateAfterMs + 1000);
+        held->letGo();
         // Found late on that thread as it went on, and reset there: the far end hears the reset while this thread has
         // done nothing with the line since. Then what is said on the line is not said.
-        QVERIFY2(resetBeforeThisThreadLooks(device), qPrintable(u"the far end heard \"%1\""_s.arg(device.end())));
+        QVERIFY2(resetBeforeThisThreadLooks(device), qPrintable(notReset(device)));
+        QVERIFY(held->untilNs.load() != 0 && !held->timedOut);
         QVERIFY(!line.say("x"_ba));
-        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 20'000); // (against a hang alone)
         QCOMPARE(ended.at(0).at(0).value<DeviceLine::End>(), DeviceLine::End::Late);
         // What went to Windows after that thread went on: nothing after the look, one message at the most without it.
         // And the far end heard no more than had gone to Windows: after the look, no more than had gone before.
@@ -1435,9 +2036,10 @@ private slots:
         if (!muchWaits) {
             // All but the one the socket held went to Windows before the hold (and some of that one, where Windows had
             // room for part of it), and after the look nothing more. (Without the look, the rest of it may have gone,
-            // late, as it ended the line.)
+            // late, as it ended the line.) And what was said behind it, none of it.
             const qint64 missing = said - handed.inAll();
-            QVERIFY2((looked ? missing > 0 : missing >= 0) && missing <= onTheLine, qPrintable(seen));
+            QVERIFY2((looked ? missing > 0 : missing >= 0) && missing <= (1 + behind) * onTheLine, qPrintable(seen));
+            QVERIFY2(missing >= behind * onTheLine, qPrintable(seen));
         }
     }
 
@@ -1506,10 +2108,13 @@ private slots:
         FarEndOnItsOwnThread device;
         const HandedToWindows handed;
         DeviceLine::Limits limits;
-        // (Long enough that nothing is late before that thread is put aside: much said in a breath takes a while on a
-        // slow PC, and the look itself would find it late first, a road of the case above.)
-        limits.lateAfterMs = 1500;
+        // (Nothing is late before that thread is put aside, however long a loaded PC takes over saying much in a
+        // breath: the look itself would find it late first, a road of the case above. 1500 ms was not enough on the
+        // builders' VMs, 2026-11-19 and 11-24: the line's own thread found it late before Windows' word came. A minute,
+        // and the line's clocks moved on past it while that thread is put aside, as the case above.)
+        limits.lateAfterMs = 60'000;
         limits.mostUnsentBytes = qint64{64} * 1024 * 1024;
+        const auto clocksBack = qScopeGuard([] { qkvm::core::lines::clocksAhead(0); });
         DeviceLine line(signalling(device.address()), limits);
         const QSignalSpy ended(&line, &DeviceLine::ended);
         line.open();
@@ -1524,39 +2129,41 @@ private slots:
             }
             QTest::qWait(200);
             QVERIFY2(line.waitedMs() >= 150, QByteArray::number(line.waitedMs()).constData());
-        } else {
-            for (int one = 0; one < 2000 && line.waitedMs() == 0; ++one) {
-                QVERIFY(line.say(QByteArray(size, 'k')));
-                QTest::qWait(5);
-            }
-            QVERIFY(line.waitedMs() > 0);
         }
-        // Put aside at Windows' word that it has room again, once the far end reads again: past lateAfterMs.
-        const auto aside = std::make_shared<Held>();
-        const int asideMs = limits.lateAfterMs + 400;
-        qkvm::core::lines::afterALook([aside, asideMs](const void* message) {
+        // One at a time, until one waits in the socket, as the case above, with the line's thread held there until it
+        // is put aside below: Windows' word that it has room again is then to come.
+        std::shared_ptr<Gate> held;
+        if (!muchWaits) {
+            held = holdWithOneInTheSocket(line, handed, size, 0);
+            QVERIFY2(held != nullptr, "no message came to wait in the socket, or the line's thread was not held");
+        }
+        // Put aside at Windows' word that it has room again, once the far end reads again, until the case lets it go:
+        // past lateAfterMs, by the line's clocks moved on meanwhile.
+        const auto aside = std::make_shared<Gate>();
+        const auto open = qScopeGuard([aside] { aside->letGo(); });
+        qkvm::core::lines::afterALook([aside](const void* message) {
             if (!socketSays(message, FD_WRITE)) {
                 return false;
             }
-            aside->fromNs = nowNs();
-            QThread::msleep(static_cast<unsigned long>(asideMs));
-            aside->untilNs = nowNs();
+            aside->holdHere();
             return true;
         });
         const auto noMore = qScopeGuard([] { qkvm::core::lines::afterALook({}); });
+        if (held != nullptr) {
+            held->letGo();
+        }
         device.startReading();
         // (This thread busy until well after that thread went on: its own watch would find the line late first.)
-        for (int waited = 0; aside->fromNs.load() == 0 && waited < 3000; ++waited) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        QVERIFY2(aside->fromNs.load() != 0, "Windows' word that it had room again never came to the line's thread");
-        QThread::msleep(static_cast<unsigned long>(asideMs) + 300);
-        QVERIFY(aside->untilNs.load() != 0);
+        QVERIFY2(untilWithoutTheLoop([&aside] { return aside->fromNs.load() != 0; }),
+                 "Windows' word that it had room again never came to the line's thread in a minute: it hung");
+        qkvm::core::lines::clocksAhead(limits.lateAfterMs + 1000);
+        aside->letGo();
         // Found late on that thread as it went on, and reset there, while this thread has done nothing with the line
         // since; then what is said on the line is not said.
-        QVERIFY2(resetBeforeThisThreadLooks(device), qPrintable(u"the far end heard \"%1\""_s.arg(device.end())));
+        QVERIFY2(resetBeforeThisThreadLooks(device), qPrintable(notReset(device)));
+        QVERIFY(aside->untilNs.load() != 0 && !aside->timedOut);
         QVERIFY(!line.say("x"_ba));
-        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(ended.count(), 1, 20'000); // (against a hang alone)
         QCOMPARE(ended.at(0).at(0).value<DeviceLine::End>(), DeviceLine::End::Late);
         // No more than the one message its socket held went to Windows after that thread went on; and the far end
         // heard no more than went to Windows.
@@ -1592,37 +2199,34 @@ private slots:
         line.open();
         QTRY_VERIFY(line.isIn());
         const qint64 asked = line.mark(); // (the asking)
-        for (int one = 0; one < 2000 && line.waitedMs() == 0; ++one) {
-            QVERIFY(line.say(QByteArray(1000, 'k')));
-            QTest::qWait(5);
-        }
-        QVERIFY(line.waitedMs() > 0);
-        const auto aside = std::make_shared<Held>();
+        // One at a time, until one waits in the socket (holdWithOneInTheSocket), with the line's thread held there
+        // until it is put aside below.
+        const std::shared_ptr<Gate> held = holdWithOneInTheSocket(line, handed, 1000, 0);
+        QVERIFY2(held != nullptr, "no message came to wait in the socket, or the line's thread was not held");
+        // (Put aside until the case lets it go, after the cut: a gate, not a time, 2026-11-27.)
+        const auto aside = std::make_shared<Gate>();
+        const auto open = qScopeGuard([aside] { aside->letGo(); });
         qkvm::core::lines::afterALook([aside](const void* message) {
             if (!socketSays(message, FD_READ)) {
                 return false;
             }
-            aside->fromNs = nowNs();
-            QThread::msleep(1000);
-            aside->untilNs = nowNs();
+            aside->holdHere();
             return true;
         });
         const auto noMore = qScopeGuard([] { qkvm::core::lines::afterALook({}); });
+        held->letGo();
         device.send("\x81\x01x"_ba); // (a short text, which the line throws away)
-        for (int waited = 0; aside->fromNs.load() == 0 && waited < 3000; ++waited) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        QVERIFY2(aside->fromNs.load() != 0, "Windows' word that something came never reached the line's thread");
+        QVERIFY2(untilWithoutTheLoop([&aside] { return aside->fromNs.load() != 0; }),
+                 "Windows' word that something came never reached the line's thread in a minute: it hung");
         device.startReading();
-        for (int waited = 0; device.heard() == 0 && waited < 500; ++waited) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        QVERIFY(device.heard() > 0); // (what Windows held: its room is free again, and it says so behind)
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        QVERIFY2(untilWithoutTheLoop([&device] { return device.heard() > 0; }),
+                 "the far end took nothing of what Windows held in a minute: it hung");
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // (its room is free again, and it says so behind)
         QVERIFY(aside->untilNs.load() == 0);
         line.cut();
-        QTRY_COMPARE_WITH_TIMEOUT(device.end(), "reset"_ba, 5000);
-        QVERIFY(aside->untilNs.load() != 0);
+        aside->letGo();
+        QTRY_COMPARE_WITH_TIMEOUT(device.end(), "reset"_ba, 20'000); // (against a hang alone)
+        QVERIFY(aside->untilNs.load() != 0 && !aside->timedOut);
         const qint64 before = handed.before(aside->untilNs.load());
         const QString seen = u"%1 bytes handed to Windows after the line was cut, %2 before; %3 reached the far end "
                              "after the asking"_s.arg(handed.inAll() - before)
@@ -1660,47 +2264,39 @@ private slots:
         line.open();
         QTRY_VERIFY(line.isIn());
         const qint64 asked = line.mark(); // (the asking)
-        // One at a time, until one waits in this program: the socket holds it, and Windows has no room for it.
-        for (int one = 0; one < 2000 && line.waitedMs() == 0; ++one) {
-            QVERIFY(line.say(QByteArray(1000, 'k')));
-            QTest::qWait(5);
-        }
-        QVERIFY(line.waitedMs() > 0);
-        // Put aside at Windows' word that it has room again, once the far end reads, until it is let go on.
-        const auto aside = std::make_shared<Held>();
-        const auto goOn = std::make_shared<std::atomic<bool>>(false);
-        qkvm::core::lines::beforeALook([aside, goOn](const void* message) {
+        // One at a time, until one waits in the socket, and Windows has no room for it (holdWithOneInTheSocket), with
+        // the line's thread held there until it is put aside below.
+        const std::shared_ptr<Gate> held = holdWithOneInTheSocket(line, handed, 1000, 0);
+        QVERIFY2(held != nullptr, "no message came to wait in the socket, or the line's thread was not held");
+        // Put aside at Windows' word that it has room again, once the far end reads, until it is let go on (a gate,
+        // with a minute's bound against a hang alone).
+        const auto aside = std::make_shared<Gate>();
+        qkvm::core::lines::beforeALook([aside](const void* message) {
             if (!socketSays(message, FD_WRITE)) {
                 return false;
             }
-            aside->fromNs = nowNs();
-            for (int waited = 0; !goOn->load() && waited < 5000; ++waited) {
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            aside->untilNs = nowNs();
+            aside->holdHere();
             return true;
         });
-        const auto noMore = qScopeGuard([goOn] {
-            goOn->store(true);
+        const auto noMore = qScopeGuard([aside] {
+            aside->letGo();
             qkvm::core::lines::beforeALook({});
         });
+        held->letGo();
         device.startReading();
-        for (int waited = 0; aside->fromNs.load() == 0 && waited < 3000; ++waited) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        QVERIFY2(aside->fromNs.load() != 0, "Windows' word that it had room again never came to the line's thread");
+        QVERIFY2(untilWithoutTheLoop([&aside] { return aside->fromNs.load() != 0; }),
+                 "Windows' word that it had room again never came to the line's thread in a minute: it hung");
         if (cut) {
             line.cut();
         }
-        goOn->store(true);
-        for (int waited = 0; aside->untilNs.load() == 0 && waited < 3000; ++waited) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        QVERIFY(aside->untilNs.load() != 0);
+        aside->letGo();
+        QVERIFY2(untilWithoutTheLoop([&aside] { return aside->untilNs.load() != 0; }),
+                 "the line's thread never went on: it hung");
+        QVERIFY(!aside->timedOut);
         if (cut) {
-            QTRY_COMPARE_WITH_TIMEOUT(device.end(), "reset"_ba, 5000);
+            QTRY_COMPARE_WITH_TIMEOUT(device.end(), "reset"_ba, 20'000); // (against a hang alone)
         } else {
-            QTRY_VERIFY_WITH_TIMEOUT(handed.inAll() > handed.before(aside->untilNs.load()), 3000);
+            QTRY_VERIFY_WITH_TIMEOUT(handed.inAll() > handed.before(aside->untilNs.load()), 20'000);
         }
         const qint64 before = handed.before(aside->untilNs.load());
         const QString seen = u"%1 bytes handed to Windows after that thread went on, %2 before; %3 reached the far end "
@@ -1775,6 +2371,207 @@ private slots:
         QVERIFY2(handed.inAll() == handedBefore, qPrintable(seen));
         QVERIFY2(in ? device.heard() == 0 : device.askingCame() == 0, qPrintable(seen));
         QCOMPARE(device.end(), "reset"_ba);
+    }
+
+    void aLinesThreadKeepsItsLoopUntilThePostOfItsEndIsOver_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::newRow("thrown away neither closed nor cut") << u"thrown away"_s; // (kvmd's AwakeLine goes so)
+        QTest::newRow("closed, and thrown away before it has gone") << u"closed"_s;
+        QTest::newRow("cut, and thrown away") << u"cut"_s;
+        QTest::newRow("ended by the device, and thrown away") << u"ended by the device"_s;
+        QTest::newRow("thrown away while Windows holds its thread") << u"held"_s;
+    }
+
+    void aLinesThreadKeepsItsLoopUntilThePostOfItsEndIsOver()
+    {
+        // A line that goes posts its end to its socket's thread, which ends that thread (Wire::end). Qt's post
+        // (QCoreApplication::postEvent) puts the call in that thread's list and only then, outside its own lock, wakes
+        // that thread's loop: where the thread took the call meanwhile, ended, and let go of its loop, Qt woke a loop
+        // that was gone (an access violation in ~DeviceLine, one run of 450 of test_engine_native_video's
+        // aStallOfAHundredMsLosesNoPicture on the build box, three at a time with real windows, 2026-11-24: in that
+        // loop's wake-up, on what was let go). The thread that posts is held here right after the call is in that
+        // list, as Windows may hold it inside Qt's post (lines::afterAPostThatMayEndIt), until the line's thread has
+        // taken its end and is ending, and a second more: that thread does not let go of its loop meanwhile, however
+        // the line went. And the line's end waits for none of that thread's (a thread Windows holds: the line goes at
+        // once all the same, and the thread ends once Windows lets it go).
+        //
+        // That hold alone, after the whole post, shows that the lock is held from then on, not that the post was made
+        // under it: an end posted first and the lock taken after (the line posting its end itself and then
+        // letGo(thread, {}), or letGo taking the lock after the post) is held there too, as the poster takes the lock
+        // long before the line's thread can take its end and end (outside review of 2f2d1552, L1). So the poster is
+        // also held under that lock right before the end is posted (lines::beforeAPostThatMayEndIt), for a second by
+        // the clock: the line's thread does not begin to end meanwhile, which one that had its end already does well
+        // within that (and then waits in its count-out for this lock). The end is posted after the lock is taken, and
+        // the lock is still held after the post: the post was made under it.
+        // (aCallThatMayEndALinesThreadIsPostedUnderTheLockThatThreadTakesAsItEnds holds a poster inside the post.)
+        QFETCH(QString, how);
+        QVERIFY(QTest::qWaitFor([] { return qkvm::core::lines::running() == 0; }, 10'000)); // (this line's alone)
+        FarEndOnItsOwnThread device;
+        DeviceLine::Limits limits;
+        limits.lateAfterMs = 60'000; // (nothing is late here)
+        auto line = std::make_unique<DeviceLine>(signalling(device.address()), limits);
+        QSignalSpy ended(line.get(), &DeviceLine::ended);
+        line->open();
+        QTRY_VERIFY(line->isIn());
+        device.startReading();
+        std::vector<std::shared_ptr<Held>> holding;
+        if (how == u"closed"_s) {
+            QVERIFY(line->close()); // (the device never answers its goodbye: the line has not gone)
+        } else if (how == u"cut"_s) {
+            line->cut();
+        } else if (how == u"ended by the device"_s) {
+            device.endItsSide();
+            QTRY_COMPARE(ended.count(), 1);
+            QCOMPARE(endOf(ended), DeviceLine::End::Fell);
+        } else if (how == u"held"_s) {
+            holding = holdLinesThreads(1000, 1);
+            QVERIFY(!holding.empty());
+        }
+        struct Seen {
+            std::atomic<bool> before{false};              // the poster was held under the lock before the post
+            std::atomic<bool> endingBeforeThePost{false}; // and the line's thread began to end meanwhile
+            std::atomic<bool> posted{false};
+            std::atomic<bool> loopAtThePost{false}; // the line's thread had its loop as the poster was held
+            std::atomic<bool> ending{false};        // it took its end and began to end meanwhile
+            std::atomic<bool> loopKept{false};      // and still had its loop a second after that
+        };
+        const auto seen = std::make_shared<Seen>();
+        const bool waitForIt = how != u"held"_s;
+        qkvm::core::lines::beforeAPostThatMayEndIt([seen, waitForIt](const QThread* thread) {
+            seen->before = true;
+            if (!waitForIt) {
+                return true; // (a thread Windows holds takes nothing meanwhile, its end or any other)
+            }
+            // (By the clock, as below. Nothing but its end ends a line's thread: Wire::end.)
+            const qint64 heldBy = nowNs() + qint64{1'000'000'000};
+            while (!thread->isFinished() && nowNs() < heldBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->endingBeforeThePost = thread->isFinished();
+            return true;
+        });
+        qkvm::core::lines::afterAPostThatMayEndIt([seen, waitForIt](const QThread* thread) {
+            seen->posted = true;
+            seen->loopAtThePost = thread->eventDispatcher() != nullptr;
+            if (!waitForIt) {
+                return true; // (a thread Windows holds takes its end only once Windows lets it go)
+            }
+            // (By the clock: a sleep of Windows' may run 15.6 ms.)
+            const qint64 endingBy = nowNs() + qint64{5'000'000'000};
+            while (!thread->isFinished() && nowNs() < endingBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->ending = thread->isFinished();
+            // (A thread that is not held lets go of its loop within microseconds of its beginning to end.)
+            const qint64 keptBy = nowNs() + qint64{1'000'000'000};
+            while (thread->eventDispatcher() != nullptr && nowNs() < keptBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->loopKept = thread->eventDispatcher() != nullptr;
+            return true;
+        });
+        const auto noMore = qScopeGuard([] {
+            qkvm::core::lines::beforeAPostThatMayEndIt({});
+            qkvm::core::lines::afterAPostThatMayEndIt({});
+        });
+        QElapsedTimer went;
+        went.start();
+        line.reset();
+        const qint64 wentMs = went.elapsed();
+        QVERIFY2(seen->posted.load(), "no end was posted to the line's thread");
+        if (waitForIt) {
+            QVERIFY2(seen->ending.load(), "the line's thread did not take its end and begin to end in 5 s");
+            QVERIFY2(seen->loopAtThePost.load() && seen->loopKept.load(),
+                     "the line's thread ended, and let go of its loop, while its end was still being posted to it: "
+                     "Qt's post wakes that loop after the call is in its list");
+            QVERIFY2(!seen->endingBeforeThePost.load(),
+                     "the line's thread began to end while the poster held the lock its end is posted under, before "
+                     "that post: the end was posted before the lock was taken");
+            QVERIFY2(seen->before.load(), "the line's end was not posted under the lock (lines::letGo with its end)");
+        } else {
+            QVERIFY(seen->before.load());
+            QVERIFY(holding.front()->untilNs.load() == 0); // (still held as the line went)
+            QVERIFY2(wentMs < 500, qPrintable(u"the line took %1 ms to go, its thread held"_s.arg(wentMs)));
+            QVERIFY(seen->loopAtThePost.load());
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(qkvm::core::lines::running() == 0, 5000); // (and the thread ends after the post)
+    }
+
+    void aCallThatMayEndALinesThreadIsPostedUnderTheLockThatThreadTakesAsItEnds_data()
+    {
+        QTest::addColumn<bool>("asItsEnd");
+        QTest::newRow("its end, as its line lets go of it (lines::letGo)") << true;
+        QTest::newRow("a call by which it may end (lines::postWhatMayEndIt)") << false;
+    }
+
+    void aCallThatMayEndALinesThreadIsPostedUnderTheLockThatThreadTakesAsItEnds()
+    {
+        // What lines::letGo and lines::postWhatMayEndIt are given to post is posted under the lock a line's thread
+        // takes as it ends, before Qt lets go of its loop (aLinesThreadKeepsItsLoopUntilThePostOfItsEndIsOver says
+        // why). Here that post is the case's own, with no seam: a call that ends the thread as Wire::end does, and the
+        // poster then held inside the post itself, right after the call is in the thread's list, as Windows may hold
+        // it inside Qt's post, until the thread has taken the call and is ending, and a second more. The thread does
+        // not let go of its loop meanwhile: the post was made under that lock, wherever the lock is taken (outside
+        // review of 2f2d1552, L1: a lock taken after the post, or let go of around it).
+        QFETCH(bool, asItsEnd);
+        QVERIFY(QTest::qWaitFor([] { return qkvm::core::lines::running() == 0; }, 10'000)); // (this one's alone)
+        QThread* const thread = qkvm::core::lines::aThreadOfItsOwn(u"qKVM device line"_s, u"127.0.0.1:9"_s);
+        QVERIFY(thread != nullptr);
+        auto* const there = new QObject; // NOLINT(cppcoreguidelines-owning-memory): let go of on that thread, below
+        there->moveToThread(thread);
+        struct Seen {
+            std::atomic<bool> posted{false};
+            std::atomic<bool> ending{false};   // the thread took the call and began to end as the poster was held
+            std::atomic<bool> loopKept{false}; // and still had its loop a second after that
+        };
+        const auto seen = std::make_shared<Seen>();
+        // Where the case's own post was not made (a failure before it; a letGo or postWhatMayEndIt that never makes
+        // it), the thread is ended all the same, so that no later case waits 10 s for it and fails, and the first
+        // failure stays the one in the log (outside review of 34f3c923, L2). By nothing the case tests: `there` let
+        // go of by a post that does not end the thread, and then the thread told to quit, which wakes its loop only
+        // under Qt's own lock, the one the thread leaves its loop under (QThread::exit), so never a loop that is gone.
+        const auto endedAnyway = qScopeGuard([thread, there, seen] {
+            if (!seen->posted.load()) {
+                there->deleteLater();
+                thread->quit();
+            }
+        });
+        // (Qt wakes no loop that is not there yet: the thread makes it as it begins.)
+        QVERIFY(QTest::qWaitFor([thread] { return thread->eventDispatcher() != nullptr; }, 5000));
+        const auto post = [thread, there, seen] {
+            QMetaObject::invokeMethod(
+                there,
+                [there] {
+                    there->deleteLater();
+                    there->thread()->quit();
+                },
+                Qt::QueuedConnection);
+            seen->posted = true;
+            // (By the clock: a sleep of Windows' may run 15.6 ms.)
+            const qint64 endingBy = nowNs() + qint64{5'000'000'000};
+            while (!thread->isFinished() && nowNs() < endingBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->ending = thread->isFinished();
+            // (A thread that is not held lets go of its loop within microseconds of its beginning to end.)
+            const qint64 keptBy = nowNs() + qint64{1'000'000'000};
+            while (thread->eventDispatcher() != nullptr && nowNs() < keptBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->loopKept = thread->eventDispatcher() != nullptr;
+        };
+        if (asItsEnd) {
+            qkvm::core::lines::letGo(thread, post);
+        } else {
+            qkvm::core::lines::postWhatMayEndIt(thread, post);
+        }
+        QVERIFY2(seen->posted.load(), "what was given to post was not posted");
+        QVERIFY2(seen->ending.load(), "the thread did not take the call and begin to end in 5 s");
+        QVERIFY2(seen->loopKept.load(),
+                 "the thread ended, and let go of its loop, while the call that ended it was still being posted to "
+                 "it: that post was not made under the lock the thread takes as it ends");
+        QTRY_VERIFY_WITH_TIMEOUT(qkvm::core::lines::running() == 0, 5000); // (and the thread ends after the post)
     }
 
     void whatIsSaidBeforeALineIsLetInIsNotHeldToTheLateLimit()

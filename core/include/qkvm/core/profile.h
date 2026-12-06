@@ -25,6 +25,9 @@ QString alertPicturesFolder(const QString& settings);
 // The file whose lock says which copy of the program writes the profile (ui/win/profile_lock.h, from 0.2.0 on): it
 // holds nothing, and a version that does not lock it passes it by.
 QString runningFile(const QString& settings);
+// The KVMs of this PC's own wall that showed several inputs, by where they showed them (SeveralInputsSeen, from 0.2.1
+// on): a version that does not know it passes it by.
+QString severalInputsFile(const QString& settings);
 
 // --- The way back (SPEC.md section 11.2, from 0.1.2 on) --------------------------------------------------------------
 

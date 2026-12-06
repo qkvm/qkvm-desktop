@@ -64,6 +64,11 @@ public:
     bool wishAsks(qint64 nowUs);
     // How long until the pace allows asking, in microseconds; 0 where it does now.
     qint64 paceLeftUs(qint64 nowUs) const;
+    // An asking decided earlier (`lostAndAsks`, on the library's thread) goes to the far end only now (its owner's
+    // interface thread, which may have been away): the pace counts from now, where that is later. Without it a window's
+    // wish was let through as the pace since the decision ran out, milliseconds after the late one went (outside review
+    // of 0.2.1, 5.2).
+    void askWentAt(qint64 nowUs);
     // All that waits, oldest first.
     QList<Picture> take();
     // When the newest whole picture became whole, kept or not; 0 before the first.

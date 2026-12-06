@@ -112,6 +112,27 @@ public:
         int againEveryMs = 0; // read back this often while it does not show off
         QString sessionPlace;
         int signOutWithinMs = 0;
+        // The press's watch read this program's own override, kept for every boot, cleared by somebody after the change
+        // was made (and not only queued): nothing of the press's is left to clear, and nothing is sent, whatever the
+        // read before shows now: what stands is not the press's (the sixth re-check of the outside review of 0.2.1,
+        // v1.1). The read is made all the same, for the server's identity, and `then` is told as for another tool's
+        // override in its place.
+        bool clearedMeanwhile = false;
+        // The press saw this program's own override kept for every boot after its restart, the change made and not only
+        // queued: a read of the goodbyes that shows "Disabled" is somebody's clearing, as no boot clears such an
+        // override, and nothing is sent over it, as when the watch saw it (the seventh re-check of the outside review
+        // of 0.2.1, v1.1: the goodbye that was first to see it cleared wrote "Disabled" over what another tool set
+        // between its read and its change).
+        bool keptForEveryBoot = false;
+        // The last override a read of the press showed was another tool's (the press's t1.2): where the goodbyes' read
+        // says nothing of the override, nothing is sent, as the press's own clearing leaves it (the seventh re-check
+        // of the outside review of 0.2.1, t1.2).
+        bool anotherSeen = false;
+        // Where the controller lists its computers, as the driver found it: where it is known by its controller alone
+        // (its computer gives no number), the goodbyes read that list anew under the session, and clear only where it
+        // still lists this computer alone, as the driver's own judgement requires (the seventh re-check of the outside
+        // review of 0.2.1, x1.4). Empty where the driver found none: then nothing is sent to such a computer.
+        QString systemsPlace;
         std::function<void(bool off, bool oursFirst)> then;
     };
     void clearSetupOverride(SetupClearing clearing);
@@ -142,6 +163,9 @@ private:
     // refusal: outside review of 0.2.0's Redfish fixes, L9); read back; its end, the session given back after it. The
     // computer as an answer shows it, where it is the server the clearing is for.
     void readBeforeClearing(const std::shared_ptr<Clearing>& state);
+    // A computer known by its controller alone: its controller's list read first, and the clearing goes on only where
+    // it lists that computer alone at its place (SetupClearing::systemsPlace).
+    void readTheList(const std::shared_ptr<Clearing>& state);
     void sendClearing(const std::shared_ptr<Clearing>& state, const QByteArray& mark, bool meant);
     void readClearingBack(const std::shared_ptr<Clearing>& state);
     void clearingOver(const std::shared_ptr<Clearing>& state, bool off);
@@ -344,6 +368,11 @@ public:
         // settings: none, the program's own (SetupOverrides::program()).
         int setupClearWithinMs = 30'000;
         std::shared_ptr<SetupOverrides> overrides;
+        // A command held to a time (Ask::by) whose computer is read anew before it goes (after a 401) and is still
+        // being looked for when that time comes: waited for this much longer, and no longer, so that what that read
+        // shows is kept in mind before the clearing begins; then the command is answered as too late all the same, and
+        // the rest of that read is no more waited for (the seventh re-check of the outside review of 0.2.1, x1.2).
+        int readGraceMs = 10'000;
     };
 
     // The way into one session of the controller's console (AMI's firmware), as ServerScreen::WayIn takes it
@@ -494,6 +523,13 @@ private:
         // it (a start into BIOS setup's queued mark, which must be written down first: review cx2 of outside review 2,
         // L2 and L3). None: it goes.
         std::function<std::optional<base::Error>()> goingOut;
+        // A command: what its computer, read anew right before it goes, must still show (an error where it does not:
+        // it is not sent, and answered with it). Looked at on every read of which server answers before it goes, and
+        // where the controller refused it with a 401, that read is made under the new session before it is asked again
+        // (a restart into BIOS setup: the server's power and its boot override, as the read right before the first
+        // try; the second re-check of the outside review of 0.2.1, r1.1; and the change of the override and its
+        // clearing, as the read before theirs showed it: the seventh re-check, x1.7). None: as ever.
+        std::function<std::optional<base::Error>(const QJsonObject& computer)> stillAsDecided;
         // Answered by then (this driver's clock), or not at all (0: whenever). Never sent at or after it; where it is
         // no command, its answer held to what is left of it when it goes; and where a sign-in, the read of which
         // server answers before a command, or the same question asked again after a 401 would take it past that, it
@@ -727,7 +763,9 @@ private:
     // (`meant`: the change is sent as meant whatever the state); the override set, and seen set; the restart; the
     // start watched until the server has taken the override, or the press's time is over; the override cleared again
     // (`left`: nothing where it was, else what is to be said of it); the press's end.
-    void startIntoSetup(const std::shared_ptr<Pressing>& pressing);
+    // `askedOn`: the power its question was asked in (Action::askedOn), which the power read right before the change is
+    // held to; nothing: decided by that read alone.
+    void startIntoSetup(const std::shared_ptr<Pressing>& pressing, std::optional<bool> askedOn);
     void setupRead(const std::shared_ptr<Setup>& setup, bool meant);
     void setTheOverride(const std::shared_ptr<Setup>& setup, const QByteArray& mark, bool meant);
     void lookForTheOverride(const std::shared_ptr<Setup>& setup, qint64 until);
@@ -742,7 +780,27 @@ private:
     // nothing restarted; but an override that stood before the press and still shows is restarted into, `note` said
     // beside it.
     void failedAfterAll(const std::shared_ptr<Setup>& setup, const QString& failure, const QString& note);
+    // The server restarted (or switched on) into its setup: its power read anew first, and the command sent only where
+    // it is still as the press decided it (sendTheRestart; the outside re-check of 0.2.1, n1.1), and its override
+    // still the one this press set (the second re-check of the outside review of 0.2.1, r1.1).
     void restartIntoSetup(const std::shared_ptr<Setup>& setup);
+    void sendTheRestart(const std::shared_ptr<Setup>& setup);
+    // Why the restart is not to go, by its computer as read right before it (its power, its boot override); nothing:
+    // it goes. Notes what that read shows on the press, as every read after its change does.
+    std::optional<base::Error> notToRestart(const std::shared_ptr<Setup>& setup, const QJsonObject& computer);
+    // What a read of a computer shows of its boot override is kept in mind by every press under way at that place whose
+    // change may have gone out (Setup::keepInMind): the press's own reads do so themselves, and so do the discovery's,
+    // which reads the same computer anew after a 401 (placesOf, nextComputer; the seventh re-check of the outside
+    // review of 0.2.1, t1.2).
+    void keepInMind(const QString& place, const QJsonObject& system);
+    // Whether the clearing is not to be sent over what this read of the computer shows, and what is then said of the
+    // override (`left`: nothing where there is nothing to clear). Nothing at all: it is to be sent. Asked of the
+    // clearing's own read, and of the read made anew where the clearing is asked again after a 401 (x1.7).
+    std::optional<std::optional<QString>> notToClear(const std::shared_ptr<Setup>& setup, const QJsonObject& computer);
+    // ...and the press ended for that: nothing sent, the override cleared where it is this press's, and said.
+    void refuseTheRestart(const std::shared_ptr<Setup>& setup, const base::Error& why);
+    // Its time over before the restart went: nothing sent, the override cleared, and said.
+    void tooLateToRestart(const std::shared_ptr<Setup>& setup);
     void watchTheStart(const std::shared_ptr<Setup>& setup);
     void setupEnds(const std::shared_ptr<Setup>& setup);
     void clearTheOverride(const std::shared_ptr<Setup>& setup, std::function<void(std::optional<QString> left)> then);

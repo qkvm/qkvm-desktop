@@ -1,0 +1,12 @@
+core/tests/data/api_v1.json is a copy, byte for byte, of the web app's app/qkvm/api_v1.json as qKVM 0.4.0 was
+released with it (web-040 95056b25, the public tag v0.4.0). SHA-256:
+19c135e4ceec16ed9d6404d80d3f6a7f5660832459a67799dbb2c6aa09d734ae
+
+It is what a client of a qKVM wall may rely on under /api/v1/: each request with its method, path, query, body fields
+and codes; within v1 things are only added. core/tests/test_server_api.cpp (test_core_server_api) has every request
+the program's server client can send made against a stand-in, and fails on one that is not in this file as it is sent
+(its method and path, a query or body field the file does not name, or one it names as needed left out), and on a code
+of a server's that the program treats specially which the file does not list.
+
+When the web's file changes for a release this program is to speak to, it is copied here again whole, and this note
+says from where.

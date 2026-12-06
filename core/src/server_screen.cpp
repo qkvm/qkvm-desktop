@@ -93,6 +93,7 @@ std::pair<QString, QString> saidOf(DeviceLine::End why)
         return {u"dropped"_s, u"The controller's console could not be opened"_s};
     case DeviceLine::End::Fell:
         return {u"dropped"_s, u"The controller closed its console"_s};
+    case DeviceLine::End::Unasked: // (on no line that asks nothing so: DeviceLine::askBytes)
     case DeviceLine::End::Misbehaved:
         return {u"bad_response"_s, u"The controller's console sent what this program does not accept"_s};
     case DeviceLine::End::TakesNothing:
@@ -344,6 +345,14 @@ bool taken(const Seat& seat)
     return seat.out || !seat.waiting.empty();
 }
 
+// What the reader is told for a test: where a frame's reading is (Limits::whileAFrameIsRead), and nothing else.
+ScreenReader::ForTests readersSeams(const ServerScreen::Limits& limits)
+{
+    ScreenReader::ForTests seams;
+    seams.whileReading = limits.whileAFrameIsRead;
+    return seams;
+}
+
 } // namespace
 
 void ConsoleSeats::makeRoom()
@@ -392,8 +401,9 @@ ServerScreen::Asker ConsoleSeats::asker(std::function<std::optional<Of>()> of, S
 }
 
 ServerScreen::ServerScreen(Asker asker, Shown shown, Limits limits, QObject* parent)
-    : ServerConsole(parent), m_asker(std::move(asker)), m_shown(std::move(shown)), m_limits(limits),
-      m_reader(std::make_shared<ScreenReader>(this, [this] { takeReads(); }, limits.mostResizesASecond))
+    : ServerConsole(parent), m_asker(std::move(asker)), m_shown(std::move(shown)), m_limits(std::move(limits)),
+      m_reader(std::make_shared<ScreenReader>(
+          this, [this] { takeReads(); }, m_limits.mostResizesASecond, readersSeams(m_limits)))
 {
     m_clock.start();
     m_turn = aNewTurn();

@@ -8,13 +8,24 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <qkvm/base/clock.h>
 #include <qkvm/core/webrtc_offer.h>
 #include <thread>
 
+// What the tests may call of an offer that nothing else may (a friend of it, as LiveLinkTestAccess is of a link): the
+// timer's own call, made by hand, so that what it asks is known to come before the drain and not after.
+namespace qkvm::core {
+class WebRtcOfferTestAccess {
+public:
+    static void wishThatWaitedIsDue(WebRtcOffer& offer) { offer.askAWishThatWaits(); }
+};
+} // namespace qkvm::core
+
 using namespace Qt::StringLiterals;
 using namespace qkvm;
 using core::WebRtcOffer;
+using core::WebRtcOfferTestAccess;
 using core::testing::JetKvmPeerByHand;
 Q_DECLARE_METATYPE(qkvm::core::WebRtcOffer::Said)
 
@@ -111,6 +122,68 @@ void busyFor(int ms)
     const qint64 until = base::steadyNowUs() + qint64{ms} * 1000;
     while (base::steadyNowUs() < until) {
     }
+}
+
+// The moment the newest asking for a key frame was decided, on this PC's steady clock; 0 where none was.
+qint64 newestAskUs()
+{
+    const WebRtcOffer::KeyFrameAsks asks = WebRtcOffer::keyFrameAsks();
+    return asks.atUs.isEmpty() ? 0 : asks.atUs.constLast();
+}
+
+// This thread held in a stall (no event is run, so that no drain is) while the library's thread decides to ask for a
+// key frame, which it does where more pictures than may wait came with no key frame among them to build on. The far
+// end, which sends from a thread of its own, is then told to stop at once.
+bool stalledUntilALossIsDecided(JetKvmPeerByHand& peer)
+{
+    const quint64 before = WebRtcOffer::keyFrameAsks().count;
+    const qint64 until = base::steadyNowUs() + 20'000'000;
+    while (WebRtcOffer::keyFrameAsks().count <= before) {
+        if (base::steadyNowUs() > until) {
+            return false;
+        }
+        std::this_thread::yield();
+    }
+    peer.film().sending = false;
+    return true;
+}
+// ...and this thread held on until no packet came for as long as the pace of asking lasts and a little more: no packet
+// the far end sent before it stopped is then on its way to decide another asking, and what is asked next is asked by
+// this test's call and by nothing else (the second re-check of the outside review of 0.2.1, r5.3: a fixed 300 ms stood
+// for that silence, and a packet that came after it moved the pace). The packet counter is what it goes by; a packet
+// that comes begins the wait again.
+bool quietForThePace(qint64 paceUs)
+{
+    for (int tries = 0; tries < 50; ++tries) {
+        const quint64 packets = WebRtcOffer::packetsCame();
+        busyFor(static_cast<int>(paceUs / 1000) + 50);
+        if (WebRtcOffer::packetsCame() == packets) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A call queued behind what was queued before it: once it has run, so has the drain the library's thread posted in the
+// stall.
+bool drained()
+{
+    const auto behind = std::make_shared<bool>(false);
+    QMetaObject::invokeMethod(QCoreApplication::instance(), [behind] { *behind = true; }, Qt::QueuedConnection);
+    return QTest::qWaitFor([&] { return *behind; }, 30'000);
+}
+
+// In the stall, with the far end quiet for the pace after it (no asking of its own that was sent can be on its way
+// still): the offer has put nothing to the library, and the far end has heard nothing. Where the asking is sent in the
+// stall and not at the drain, a count from before the stall is one just the same (the fifth re-check of the outside
+// review of 0.2.1, u5.6).
+void nothingWasAskedInTheStall(const JetKvmPeerByHand& peer, quint64 sentBefore, int heardBefore)
+{
+    QVERIFY2(WebRtcOffer::keyRequestsSent() == sentBefore,
+             qPrintable(u"the library was asked %1 times in the stall, where the drain waited for this thread"_s.arg(
+                 WebRtcOffer::keyRequestsSent() - sentBefore)));
+    QVERIFY2(peer.plis.load() == heardBefore,
+             qPrintable(u"the far end heard %1 asking(s) in the stall"_s.arg(peer.plis.load() - heardBefore)));
 }
 } // namespace
 
@@ -651,6 +724,110 @@ private slots:
         }
     }
 
+    // The second re-check of the outside review of 0.2.1, r5.4 (as test_native_video's case of the same words for a
+    // kvmd KVM, which does not reach this separately written offering side): a loss the library's thread decided to ask
+    // a key frame for, whose drain this thread has not run (it is held), and a window's wish asked here once the pace
+    // since that deciding is over, are one asking of the far end, not two a few microseconds apart: the window's takes
+    // the loss's with it. Counted where the library is asked (WebRtcOffer::keyRequestsSent) and where the far end
+    // hears it. (Red before the fix of the outside re-check of 0.2.1, 5.2, and with the first `wantKey = false` of
+    // requestKey taken away: two.)
+    void aLossAskedAndAWishAskedBeforeTheDrainIsOneAsking()
+    {
+        QVERIFY(JetKvmPeerByHand::filmIsThere());
+        JetKvmPeerByHand peer;
+        QVERIFY(peer.filmLoaded());
+        WebRtcOffer offer(jetKvmSetup());
+        int pictures = 0;
+        connect(&offer, &WebRtcOffer::pictureCame, this, [&](const QByteArray&, bool, qint64) { ++pictures; });
+        QVERIFY(connectTo(offer, peer));
+        QTRY_VERIFY_WITH_TIMEOUT(pictures >= 40, 15000);
+        const qint64 paceUs = qint64{jetKvmSetup().pictures.keyAskEveryMs} * 1000;
+        // (The pace since the newest asking over first, so that the loss's asking is let.)
+        QVERIFY(QTest::qWaitFor([&] { return base::steadyNowUs() - newestAskUs() >= paceUs; }, 30'000));
+        // (Taken before the stall, so that an asking made during it is counted too: the fourth re-check of the outside
+        // review of 0.2.1, u5.6.)
+        const int heardBefore = peer.plis;
+        const quint64 sentBefore = WebRtcOffer::keyRequestsSent();
+        QVERIFY2(stalledUntilALossIsDecided(peer), "hung: the offer decided no asking in the stall");
+        QVERIFY2(quietForThePace(paceUs), "packets kept coming for a second after the far end was told to stop");
+        nothingWasAskedInTheStall(peer, sentBefore, heardBefore);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        // The second window's wish, the pace being over: asked here and now, with the drain still waiting for this
+        // thread.
+        offer.requestKey();
+        const quint64 sentAtOnce = WebRtcOffer::keyRequestsSent() - sentBefore;
+        QVERIFY2(sentAtOnce == 1, qPrintable(u"the window's wish was asked %1 times as it was made"_s.arg(sentAtOnce)));
+        QVERIFY2(drained(), "the drain was not run within 30 s");
+        // What the offer put to the library is told by the offer, whatever the library makes of two asks at once.
+        QCOMPARE(WebRtcOffer::keyRequestsSent() - sentBefore, quint64{1});
+        QTRY_VERIFY_WITH_TIMEOUT(peer.plis > heardBefore, 5000);
+        QCOMPARE(peer.plis.load() - heardBefore, 1);
+    }
+
+    // The third re-check of the outside review of 0.2.1, t5.5: a loss alone, with no wish, is asked of the far end once
+    // the drain has run. The two cases around this one pass as well where a loss is decided and its asking never queued
+    // (the wish alone is then the one that is made), and this is what they lean on. (Planted: the loss decided, its
+    // asking not queued: red here. And, the fourth re-check, u5.6, counted from before the stall: the library's thread
+    // asking the far end itself where it decides, which the asking after the drain adds to: red here, and in the two
+    // cases around it.)
+    void aLossAloneIsAskedOfTheFarEndOnceTheDrainRuns()
+    {
+        QVERIFY(JetKvmPeerByHand::filmIsThere());
+        JetKvmPeerByHand peer;
+        QVERIFY(peer.filmLoaded());
+        WebRtcOffer offer(jetKvmSetup());
+        int pictures = 0;
+        connect(&offer, &WebRtcOffer::pictureCame, this, [&](const QByteArray&, bool, qint64) { ++pictures; });
+        QVERIFY(connectTo(offer, peer));
+        QTRY_VERIFY_WITH_TIMEOUT(pictures >= 40, 15000);
+        const qint64 paceUs = qint64{jetKvmSetup().pictures.keyAskEveryMs} * 1000;
+        QVERIFY(QTest::qWaitFor([&] { return base::steadyNowUs() - newestAskUs() >= paceUs; }, 30'000));
+        // (Taken before the stall, so that an asking made during it is counted too: the fourth re-check of the outside
+        // review of 0.2.1, u5.6.)
+        const int heardBefore = peer.plis;
+        const quint64 sentBefore = WebRtcOffer::keyRequestsSent();
+        QVERIFY2(stalledUntilALossIsDecided(peer), "hung: the offer decided no asking in the stall");
+        QVERIFY2(quietForThePace(paceUs), "packets kept coming for a second after the far end was told to stop");
+        // Nothing was asked in the stall: the drain waited for this thread. (Counted from before it, the one asking
+        // there is would be one asking where it was sent in the stall and none at the drain: the fifth re-check of the
+        // outside review of 0.2.1, u5.6.)
+        nothingWasAskedInTheStall(peer, sentBefore, heardBefore);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        QVERIFY2(drained(), "the drain was not run within 30 s");
+        QCOMPARE(WebRtcOffer::keyRequestsSent() - sentBefore, quint64{1});
+        QTRY_VERIFY_WITH_TIMEOUT(peer.plis > heardBefore, 5000);
+        QCOMPARE(peer.plis.load() - heardBefore, 1);
+    }
+
+    // ...and a wish the pace refused, asked by the timer once the pace is over, takes the loss's asking with it too
+    // (the timer's call is made by hand here, so that it comes before the drain and not after it, which a timer and a
+    // posted call leave to the platform). The wish is refused only where it is made within the pace of the loss's
+    // asking: a PC that stops this thread for as long as that pace between the stall and the wish (a loaded one, a
+    // virtual one) misses the window with code that is right, and that round is made again, and not failed (the third
+    // re-check of the outside review of 0.2.1, t5.6: five times at the most; the fifth, t5.6: ten, and judged by what
+    // came of the wish and not by the time that went by after it). The seventh, t5.6: ten rounds of the same four
+    // seconds are ten chances for the same stop of this thread, and a machine that stops it for longer than the pace
+    // fails them all with code that is right; each round that missed has a pace twice the one before it, so that the
+    // window outgrows the stop (four, eight and sixteen seconds), and what a stop of a quarter of a minute does is
+    // no failure.
+    void aLossAskedAndAWishThatWaitedIsOneAsking()
+    {
+        int paceMs = 4'000;
+        for (int round = 0; round < 3; ++round, paceMs *= 2) {
+            bool missedTheWindow = false;
+            oneRoundOfALossAndAWishThatWaited(paceMs, missedTheWindow);
+            if (QTest::currentTestFailed() || !missedTheWindow) {
+                return;
+            }
+        }
+        QFAIL("every one of three rounds, with a pace of four, eight and sixteen seconds, found the pace of the loss's "
+              "asking over before the wish was made: this thread was stopped for longer than a quarter of a minute");
+    }
+
     // M-D4 for the offering side: key frames asked and rpc messages sent every millisecond for 20 s,
     // against pictures at 60 a second and the peer's messages, with a watchdog on the Qt loop: the
     // library is never called with a lock of ours held.
@@ -701,6 +878,55 @@ private slots:
         QVERIFY2(pictures > 300, qPrintable(QString::number(pictures)));
         offer.close();
         QCOMPARE(WebRtcOffer::libraryCallsUnderOwnLock() - before, 0);
+    }
+
+private:
+    // One round of the case above, with a pace of `paceMs` between askings: `missedTheWindow` where this thread was
+    // held for as long as that pace between the stall and the wish (the wish may then have been let, and nothing is
+    // judged of it), and the round is to be made again, with a longer one.
+    void oneRoundOfALossAndAWishThatWaited(int paceMs, bool& missedTheWindow)
+    {
+        QVERIFY(JetKvmPeerByHand::filmIsThere());
+        JetKvmPeerByHand peer;
+        QVERIFY(peer.filmLoaded());
+        // (A pace of four seconds and not one: the window between the stall and the wish, where the wish is refused, is
+        // four times the time a loaded or virtual PC may stop this thread; the sixth re-check of the outside review of
+        // 0.2.1, t5.6. And longer where that was missed: the seventh.)
+        WebRtcOffer::Setup setup = jetKvmSetup();
+        setup.pictures.keyAskEveryMs = paceMs;
+        WebRtcOffer offer(setup);
+        int pictures = 0;
+        connect(&offer, &WebRtcOffer::pictureCame, this, [&](const QByteArray&, bool, qint64) { ++pictures; });
+        QVERIFY(connectTo(offer, peer));
+        QTRY_VERIFY_WITH_TIMEOUT(pictures >= 40, 15000);
+        const qint64 paceUs = qint64{setup.pictures.keyAskEveryMs} * 1000;
+        QVERIFY(QTest::qWaitFor([&] { return base::steadyNowUs() - newestAskUs() >= paceUs; }, paceMs + 30'000));
+        // (Taken before the stall, so that an asking made during it is counted too: the fourth re-check of the outside
+        // review of 0.2.1, u5.6.)
+        const int heardBefore = peer.plis;
+        const quint64 sentBefore = WebRtcOffer::keyRequestsSent();
+        QVERIFY2(stalledUntilALossIsDecided(peer), "hung: the offer decided no asking in the stall");
+        const qint64 decidedAt = newestAskUs();
+        // The window's wish, within the pace of the loss's asking: refused, and kept for when the pace is over. What is
+        // judged is what came of it, and not the time that went by after the call: a pause after a call that was right
+        // to refuse the wish does not make the round be made again (the fifth re-check of the outside review of 0.2.1,
+        // t5.6). A wish that was let is the pace over before it was made, where the call was over at the pace or past
+        // it, and the round is made again; where the call was over within it, a wish that was let was asked within it.
+        offer.requestKey();
+        // (Judged by when the asking was made, as the offer noted it, and not by when this thread looked after the
+        // call: a pause between the two does not make an early asking a late one; the sixth, t5.6.)
+        if (WebRtcOffer::keyRequestsSent() != sentBefore) {
+            QVERIFY2(newestAskUs() - decidedAt >= paceUs, "the wish was asked within the pace of the loss's asking");
+            missedTheWindow = true;
+            return;
+        }
+        QVERIFY2(quietForThePace(paceUs), "packets kept coming for a second after the far end was told to stop");
+        WebRtcOfferTestAccess::wishThatWaitedIsDue(offer);
+        QCOMPARE(WebRtcOffer::keyRequestsSent() - sentBefore, quint64{1});
+        QVERIFY2(drained(), "the drain was not run within 30 s");
+        QCOMPARE(WebRtcOffer::keyRequestsSent() - sentBefore, quint64{1});
+        QTRY_VERIFY_WITH_TIMEOUT(peer.plis > heardBefore, 5000);
+        QCOMPARE(peer.plis.load() - heardBefore, 1);
     }
 };
 QTEST_GUILESS_MAIN(TestWebRtcOffer)

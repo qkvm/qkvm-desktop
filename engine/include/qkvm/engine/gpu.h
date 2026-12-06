@@ -146,8 +146,14 @@ public:
     // was. For tests. Any thread.
     virtual void failTextures(int count) = 0;
     // Each packet of a screen sent as what changed of it (Codec::Rgb) holds its screen `ms` longer as it is applied,
-    // from now on (0: as long as it takes): a busy server's screen, for tests. Any thread.
+    // from now on (0: as long as it takes): a busy server's screen, for tests. A packet held so is let go of as soon as
+    // this is asked again with 0: a hold the test ends itself, `ms` only against a test that hung. Any thread.
     virtual void slowApplying(int ms) = 0;
+    // How many packets are being held so just now (slowApplying): a test waits for the one it holds. Any thread.
+    virtual int applyingHeld() const = 0;
+    // How many packets the streams' decoding took up, to decode or to apply, since this Gpu exists: for a test that
+    // sees whether one was taken up where none may be (a stream taken away: outside review of 0.2.1, 5.6). Any thread.
+    virtual std::uint64_t packetsTaken() const = 0;
     // How often the device was lost and made anew since this Gpu exists. Any thread.
     virtual std::uint64_t timesRecovered() const = 0;
     // Of the card stills that are key frames (Options::stillsAtOnce), since this was last asked: the most decoded at

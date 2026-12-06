@@ -38,8 +38,14 @@ public:
     // nothing was done, and the box that listed it closes.
     static constexpr const char* moved = "moved";
 
-    // The images that can be mounted on it and what is mounted, asked of the machine now.
-    virtual void askMedia(const QString& machine, std::function<void(base::Result<MediaList>)> done) = 0;
+    // The images that can be mounted on it and what is mounted, asked of the machine now. `target`: the machine the box
+    // was opened for (Machine::target), which a server 0.4.0 lists for alone, asking nothing of the machine where the
+    // tile is at another by then (409 machine_changed: the box closes, and the wall is asked for again), on every list
+    // the box asks; empty: none is sent, as before (a server before 0.4.0). Of this PC's own wall: what its card named
+    // the KVM by as the box opened (Machine::ownMark), which it lists alone, machine_changed where an edit made it
+    // another since (the outside review of 0.2.1, 4.2); a box is held to MediaList::boundTo from its first list on.
+    virtual void askMedia(const QString& machine, const QString& target,
+                          std::function<void(base::Result<MediaList>)> done) = 0;
     // (The mark of the list the image was picked from is the mount's own: MediaMount::listed.)
     virtual void mountMedia(const QString& machine, const MediaMount& mount,
                             std::function<void(base::Result<MediaDone>)> done) = 0;

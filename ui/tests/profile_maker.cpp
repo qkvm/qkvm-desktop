@@ -49,6 +49,12 @@
 #include <qkvm/core/profile.h>
 #define QKVM_PROFILE_RECORDS_ITS_VERSION 1
 #endif
+// (The KVMs kept as ones that showed several inputs, from 0.2.1 on: a version before keeps none.)
+#if __has_include(<qkvm/core/several_inputs_seen.h>)
+#include <qkvm/core/kvmd_device.h>
+#include <qkvm/core/several_inputs_seen.h>
+#define QKVM_PROFILE_KEEPS_SEVERAL_INPUTS 1
+#endif
 
 #include "app_lock.h"
 #include "memory_secrets.h"
@@ -737,6 +743,18 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
                                              {u"queued"_s, queued(left)}});
         }
     }
+    // And (from 0.2.1 on) the build server's kvmd kept as one that showed several inputs (SeveralInputsSeen), as the
+    // wall notes it from its driver: by its id, at where it is and what it is known by.
+    QJsonArray madeSeveral;
+#ifdef QKVM_PROFILE_KEEPS_SEVERAL_INPUTS
+    {
+        const core::OwnKvm& build = kvms.at(0).kvm;
+        core::SeveralInputsSeen several(core::profile::severalInputsFile(settingsFile));
+        several.note(build.id, core::KvmdDevice::keyOf(build.address, build.knownByCertificate, build.certificate));
+        check(QFile::exists(several.file()), u"which KVMs showed several inputs was not written"_s);
+        madeSeveral.append(QJsonObject{{u"id"_s, build.id}, {u"address"_s, build.address}});
+    }
+#endif
     // An update handed over to Setup ("Install and restart"), and Setup's log of it: the note in the form this
     // version's Updates::noteHandOver writes it (a Setup's start alone runs that), the log as Setup writes one. The
     // log is Setup's file, not the program's, and the repository keeps no .log (tools/check_staged.py): made.json
@@ -841,6 +859,8 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
                   {u"incidents"_s, madeIncidents},
                   {u"alert"_s, madeAlert},
                   {u"setup_overrides"_s, madeOverrides},
+                  // (From 0.2.1 on: the KVMs kept as ones that showed several inputs.)
+                  {u"several_inputs"_s, madeSeveral},
                   {u"update"_s, QJsonObject{{u"from"_s, QStringLiteral(QKVM_DESKTOP_VERSION)},
                                             {u"to"_s, to},
                                             {u"setup_log"_s, setupsLog}}},

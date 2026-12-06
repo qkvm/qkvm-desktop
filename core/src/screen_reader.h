@@ -14,6 +14,9 @@
 #include <qkvm/base/result.h>
 #include <qkvm/bmc/ami_console.h>
 #include <qkvm/bmc/aspeed.h>
+#include <qkvm/core/server_screen.h>
+
+#include "watched_lock.h"
 
 namespace qkvm::core {
 
@@ -30,7 +33,9 @@ namespace qkvm::core {
 // * What was read goes back through a picture of its own, the hand-over: the screen as the newest frame left it, and
 //   what changed of it since it was last taken, row of eight pixels by row. Where all of it changed, the screen is
 //   handed that picture itself (no copy on its thread), and a picture that goes over whole is copied before the lock
-//   the screen takes with. A screen whose thread was busy is handed,
+//   the screen takes with. What changed of a frame of which less than half changed is copied into the hand-over under
+//   that lock, and so, rarely, is the picture whole (handOver): a take of the screen's waits for either copy. A
+//   screen whose thread was busy is handed,
 //   when it takes, the screen as it stands and all that changed since it last took it: the frames read meanwhile are
 //   one picture to it (the older pictures are dropped for the newest, as the engine's streams drop them), and nothing
 //   that changed is lost, so that what its live hands on stays whole and in order.
@@ -62,11 +67,35 @@ public:
         std::vector<Read> reads;
         std::vector<Still> stills;
         std::vector<bmc::aspeed::Rect> changed;
+        // How many bytes of the picture this take copied, under the lock: none where the screen was handed the picture
+        // itself, and what changed (three bytes a pixel) where it was copied into the screen's. For a test to tell
+        // the one from the other (the outside re-check of 0.2.1, n1.9).
+        std::uint64_t copiedBytes = 0;
+    };
+
+    // For tests: where a frame's reading is (ServerScreen::Limits::whileAFrameIsRead); and, on whichever thread is
+    // about to let go of one of the two locks here (true: what waits to be read, m_in; false: what was read, m_out),
+    // with it still held, a word (WatchedLock). Each call of the screen's takes each of them once at the most and lets
+    // go of it once, as it is over: one that waited for a frame or a still under way let go of it before then.
+    struct ForTests {
+        std::function<void(ServerScreen::Reading)> whileReading;
+        std::function<void(bool in)> beforeALockIsLetGo;
+        // On the reading's own thread, as a session's picture is about to be made: one that throws is memory refusing
+        // it (outside review of 0.2.1, 5.1).
+        std::function<void()> beforeMakingAScreen;
+        // On the reading's own thread, in a frame's hand-over, after it has looked at what the screen last took and let
+        // go of the lock, before it takes it again to hand the frame over: a screen that takes there is what the second
+        // look is for (outside review of 0.2.1, 5.12).
+        std::function<void()> betweenTheLocksOfAHandOver;
+        // In take(), where room is made, before anything waiting is taken out: first for the list of what changed, then
+        // for the spans (the hand-over's rows, grown where a taller picture is handed over): one that throws is memory
+        // refusing it (the third re-check of the outside review of 0.2.1, t5.2; the fifth, t5.2: the second room).
+        std::function<void()> whereRoomIsMadeForTheChanges;
     };
 
     // `home`: the screen. `ready` is called as its own, on its thread, a turn of its loop after something was read or
     // made; never once `home` is gone, or detach() was said.
-    ScreenReader(QObject* home, std::function<void()> ready, int mostResizesASecond);
+    ScreenReader(QObject* home, std::function<void()> ready, int mostResizesASecond, ForTests forTests = {});
     ~ScreenReader();
     ScreenReader(const ScreenReader&) = delete;
     ScreenReader& operator=(const ScreenReader&) = delete;
@@ -106,11 +135,19 @@ private:
     // With m_out held: the hand-over is of `session` from now on; and the screen is told, once until it takes.
     void handOverOf(std::uint64_t session);
     void tell();
+    // The picture copied whole for the screen, and a card's still made of it (on the reading's own thread, each told to
+    // a test first: m_whileReading, copyingWhole and makingAStill).
+    std::vector<std::uint8_t> copiedWhole(const bmc::aspeed::Picture& picture) const;
+    QByteArray stillOf(const bmc::aspeed::Picture& picture, int asked) const;
 
     const int m_mostResizes;
+    const std::function<void(ServerScreen::Reading)> m_whileReading; // (a test's: on the reading's own thread)
+    const std::function<void()> m_beforeMakingAScreen;               // (a test's: the same)
+    const std::function<void()> m_betweenTheLocks;                   // (a test's: the same)
+    const std::function<void()> m_roomForTheChanges;                 // (a test's: where take() makes room)
 
     // What waits to be read, and whether a thread runs it: under m_in.
-    std::mutex m_in;
+    WatchedLock m_in;
     std::deque<Item> m_waiting;
     bool m_running = false;
     bool m_detached = false;
@@ -124,7 +161,7 @@ private:
     bool m_refused = false;
 
     // What was read, for the screen to take: under m_out.
-    std::mutex m_out;
+    WatchedLock m_out;
     QObject* m_home;
     std::function<void()> m_ready;
     bool m_told = false;

@@ -456,12 +456,25 @@ private slots:
         Desk desk;
         desk.view.connectTo(server.address());
         QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        const int keptBefore = desk.secrets.keeps;
         desk.view.signIn({}, u"the right one"_s, {}, true);
         QTRY_VERIFY(desk.view.problem().contains(u"two-factor"_s));
+        // (Its session, asked to be kept signed in, was never kept with Windows' secrets: the fifth re-check of the
+        // outside review of 0.2.1, v3.9; it was kept, then forgotten, and a cut between the two, or a forget that
+        // failed, left a session that can only set up two-factor sign-in.)
+        QCOMPARE(desk.secrets.keeps, keptBefore);
         QCOMPARE(desk.wall.machines()->rowCount(), 0);
         QVERIFY(!desk.actions.allowed());
         QVERIFY(std::none_of(server.asked.cbegin(), server.asked.cend(),
                              [](const Asked& asked) { return asked.path == "/api/v1/wall"; }));
+        // The session of that sign-in is let go of: the server named again is asked who is signed in without it (beside
+        // the fourth re-check of the outside review of 0.2.1: it was kept, and went with every question after).
+        const qsizetype before = server.asked.size();
+        desk.view.connectTo(server.address());
+        QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        const auto asked = server.asked.mid(before);
+        QVERIFY(std::ranges::any_of(asked, [](const Asked& one) { return one.path == "/api/v1/session"; }));
+        QVERIFY(std::ranges::none_of(asked, [](const Asked& one) { return one.headers.contains("cookie"); }));
     }
 
     void backgroundMonitoringStopsWhenTheAccountBecomesADisplayLink()

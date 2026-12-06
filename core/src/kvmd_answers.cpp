@@ -214,13 +214,97 @@ QString hostnameFrom(const QJsonObject& said)
     return plain(said.value("hostname"_L1));
 }
 
+int inputsListed(const QJsonObject& switchState)
+{
+    const QJsonArray ports = at(switchState, {"model"_L1, "ports"_L1}).toArray();
+    const QJsonArray links = at(switchState, {"video"_L1, "links"_L1}).toArray();
+    return static_cast<int>(std::min<qsizetype>(std::max(ports.size(), links.size()), mostPorts));
+}
+
+namespace {
+
+// Whether kvmd says its state is in step with its switch: not said, or said with a plain yes (a null is no yes, and
+// neither is a summary that is no object: the outside review of 0.2.1, 2.6).
+bool inStep(const QJsonObject& switchState)
+{
+    const QJsonValue summary = switchState.value("summary"_L1);
+    const QJsonValue synced = summary.toObject().value("synced"_L1);
+    return summary.isUndefined() || (summary.isObject() && (synced.isUndefined() || synced == QJsonValue(true)));
+}
+
+// The name of the error kvmd says in this answer, in its own error object ({"ok": false, "result": {"error": ...}});
+// nothing where the answer is none such.
+QString kvmdError(const QByteArray& answer)
+{
+    const QJsonDocument read = QJsonDocument::fromJson(answer);
+    const QJsonObject said = read.object();
+    if (!read.isObject() || said.value("ok"_L1) != QJsonValue(false)) {
+        return {};
+    }
+    const QJsonValue name = at(said, {"result"_L1, "error"_L1});
+    return name.isString() ? name.toString() : QString();
+}
+
+// Whether a 200's state of its switch is the empty one of a kvmd that has none (stock kvmd answers so then, and while
+// its switch starts, and after one was unplugged): no units and no ports (each an empty list, or not said, but one of
+// them said), no video links (an empty list, or not said), no port on screen (kvmd's -1, or not said), not said out of
+// step. Anything else is a switch that is there, or one not found whole yet: so is one where any of those is said in
+// another shape (links that are no list, a port on screen, or one said as no number: the outside review of 0.2.1, 2.6).
+bool noSwitchThere(const QJsonObject& switchState)
+{
+    const QJsonValue model = switchState.value("model"_L1);
+    if (!model.isObject()) {
+        return false;
+    }
+    const auto emptyOrUnsaid = [](const QJsonValue& in, QLatin1StringView key) {
+        return in.isUndefined() || (in.isObject() && (!in.toObject().contains(key) ||
+                                                      in.toObject().value(key) == QJsonValue(QJsonArray{})));
+    };
+    const QJsonObject of = model.toObject();
+    const QJsonValue summary = switchState.value("summary"_L1);
+    const QJsonValue shown = summary.toObject().value("active_port"_L1);
+    const bool noneShown =
+        summary.isUndefined() ||
+        (summary.isObject() && (shown.isUndefined() || (shown.isDouble() && shown.toDouble() == -1)));
+    return (of.contains("ports"_L1) || of.contains("units"_L1)) && emptyOrUnsaid(model, "ports"_L1) &&
+           emptyOrUnsaid(model, "units"_L1) && emptyOrUnsaid(switchState.value("video"_L1), "links"_L1) && noneShown &&
+           inStep(switchState);
+}
+
+} // namespace
+
+std::optional<SwitchSaid> switchSaid(int httpStatus, const QByteArray& answer)
+{
+    if (httpStatus == 200) {
+        const QJsonDocument read = QJsonDocument::fromJson(answer);
+        const QJsonObject whole = read.object();
+        const QJsonValue result = whole.value("result"_L1);
+        // (Its error object at a 200 is no answer, nor is one whose `ok` is anything but a plain yes, or not said: a
+        // string, a number, a null. The outside review of 0.2.1, 2.6.)
+        const QJsonValue ok = whole.value("ok"_L1);
+        if (!read.isObject() || !(ok.isUndefined() || ok == QJsonValue(true)) || !result.isObject()) {
+            return std::nullopt;
+        }
+        return SwitchSaid{noSwitchThere(result.toObject()), result.toObject()};
+    }
+    // (A 404 in kvmd's own words for a route it has not got: its NotFoundError, or its web server's plain words. Its
+    // error object naming another trouble is no such word: the outside review of 0.2.1, 2.6.)
+    if (httpStatus == 404 && (answer.trimmed() == "404: Not Found" || kvmdError(answer) == "NotFoundError"_L1)) {
+        return SwitchSaid{true, {}};
+    }
+    if (httpStatus == 503 && kvmdError(answer) == "UnavailableError"_L1) {
+        return SwitchSaid{true, {}};
+    }
+    return std::nullopt;
+}
+
 std::optional<Ports> portsFrom(const QJsonObject& switchState)
 {
     const QJsonArray ports = at(switchState, {"model"_L1, "ports"_L1}).toArray();
     const QJsonArray links = at(switchState, {"video"_L1, "links"_L1}).toArray();
-    const int count = static_cast<int>(std::min<qsizetype>(std::max(ports.size(), links.size()), mostPorts));
+    const int count = inputsListed(switchState);
     const std::optional<int> shown = whole(at(switchState, {"summary"_L1, "active_port"_L1}), 0, mostPorts);
-    if (count < 2 || !shown || *shown >= count) {
+    if (count < 2 || !shown || *shown >= count || !inStep(switchState)) {
         return std::nullopt;
     }
     Ports all;

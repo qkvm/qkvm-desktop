@@ -1,5 +1,7 @@
 #include "keys_kept.h"
 
+#include <algorithm>
+
 namespace qkvm::ui {
 
 KeysKept::KeysKept(int forgetAfterMs, QObject* parent) : QObject(parent)
@@ -29,6 +31,44 @@ void KeysKept::letGo(std::uint16_t usage)
         if (m_down.empty()) {
             m_forget.stop();
         }
+        emit changed();
+    }
+}
+
+namespace {
+
+// Of one machine's tile: the same mark, or one of them not known.
+bool sameMark(const QString& one, const QString& other)
+{
+    return one.isEmpty() || other.isEmpty() || one == other;
+}
+
+} // namespace
+
+bool KeysKept::mayBeDownOn(const QString& machine, const QString& mark) const
+{
+    return std::ranges::any_of(m_mayBeDown, [&](const std::pair<QString, QString>& one) {
+        return one.first == machine && sameMark(one.second, mark);
+    });
+}
+
+void KeysKept::setMayBeDown(const QString& machine, const QString& mark, bool mayBe)
+{
+    if (machine.isEmpty()) {
+        return;
+    }
+    if (mayBe) {
+        if (!mayBeDownOn(machine, mark)) {
+            m_mayBeDown.emplace_back(machine, mark);
+            emit changed();
+        }
+        return;
+    }
+    const auto gone = std::ranges::remove_if(m_mayBeDown, [&](const std::pair<QString, QString>& one) {
+        return one.first == machine && sameMark(one.second, mark);
+    });
+    if (!gone.empty()) {
+        m_mayBeDown.erase(gone.begin(), gone.end());
         emit changed();
     }
 }

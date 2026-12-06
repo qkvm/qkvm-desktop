@@ -3,13 +3,16 @@
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <utility>
 
 #include <QByteArray>
 #include <QDateTime>
 #include <QHash>
 #include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -18,7 +21,7 @@
 
 namespace qkvm::core {
 
-// The screen watches of this PC's own wall (the web's screens.py; its 0.3.0 row in FOR-THE-DESKTOP-APP): an alert where
+// The screen watches of this PC's own wall (the web's screens.py, and its guide for clients, 0.3.0): an alert where
 // a KVM's computer has shown no picture for some minutes, or its screen has not changed, set per KVM (minutes, 0 to
 // 1440; 0: not watched), each with the picture that set it off kept beside it, and a "back to normal" when it is over.
 //
@@ -40,9 +43,11 @@ namespace qkvm::core {
 // KVM, replaced by the next alert's, deleted after Times::keepDays days (looked for at the first round, and every hour
 // from then) and when the KVM leaves the wall; and which watches went off and are not over, with the last of what was
 // told of each KVM, so that "back to normal" is told after a restart too, and its Details can say it. Read and written
-// in a thread of its own, one thing at a time, never on this one (review 4's LOW 5): until what stands is read back,
-// no round is made and nothing is written, and it is said (readBack) once it is in. As this goes, a round's comparing
-// stops after the picture in hand, and its file thread is waited for Times::filesWithinMs at the most; what is left
+// in threads of their own, never on this one (review 4's LOW 5): what stands is read in one, written in a second (one
+// content waiting at a time, the newest) and each KVM's pictures kept in a third of its own, one thing at a time in
+// each (the sixth re-check of the outside review of 0.2.1, u5.1, u5.2, w5.5). Until what stands is read back, no round
+// is made and nothing is written, and it is said (readBack) once it is in. As this goes, a round's comparing stops
+// after the picture in hand, and its file threads are waited for Times::filesWithinMs at the most in all; what is left
 // there then is the program's application object's to see to the end of.
 //
 // On the interface thread.
@@ -76,6 +81,21 @@ public:
         std::function<void()> whileComparing;
         // Told in its file thread as each thing done there begins (a test's: which thread, or one that takes long).
         std::function<void()> whileFiling;
+        // The same where the state file is written (it has a thread of its own, and a picture that is slow to keep
+        // holds it up no longer: the sixth re-check of the outside review of 0.2.1, u5.1; a test's): told once the
+        // write has taken the content it is to write, so that what is held there is a write in hand, and the next
+        // content waits behind it (the seventh re-check of the outside review of 0.2.1, x5.9).
+        std::function<void()> whileSaving;
+        // What is to be written "soon" (the state of alerts said, pictures that were not kept) waits this long for what
+        // else is found, so that the whole history is put together once for many pictures kept one by one, and not once
+        // for each (the seventh re-check, v5.2).
+        int writeWithinMs = 250;
+        // What the state file is at the most as it is written, and what a start reads of it at the most: more than is
+        // written, since a file of an earlier build had no bound, and one over what is written is read all the same and
+        // written shorter at the next write (the seventh re-check of the outside review of 0.2.1, w5.1). The kept KVMs
+        // and their histories make some 50 MB at the very most. (A test's: a file as big as these is minutes in Debug.)
+        qint64 mostWriteBytes = 1'000'000;
+        qint64 mostReadBytes = qint64{64} * 1024 * 1024;
         // What its file thread still does is waited for this long at the most as this goes.
         int filesWithinMs = 2000;
         // A JPEG as fingerprint gives it; nothing where it is none, or larger than mostPixels (shrinkWith).
@@ -135,6 +155,19 @@ public:
     void roundNow() { round(); }
     // Whether a round's comparing is under way (a test waits for it).
     bool isComparing() const { return m_comparing; }
+    // Whether what a round went to tell is still on its way: its pictures are being kept before it is said (`alerted`).
+    // A round is over, and nothing more of it will be told, once neither this nor isComparing says yes: a test that
+    // takes what a round told does so then, and not after a time that a slow machine can outrun (the second re-check
+    // of the outside review of 0.2.1, r5.2).
+    bool isTelling() const { return m_telling > 0 || m_writeSoon; }
+    // Whether a thing of any of its file threads (a read, a write, a picture kept) is still to be done or being done.
+    bool isFiling() const { return m_outstanding->load() > 0; }
+    // How many times the whole history was put together to be written (a test's: a burst of alerts does it once, and
+    // not once for each; the sixth re-check of the outside review of 0.2.1, v5.2, and pictures kept one by one, the
+    // seventh, v5.2).
+    quint64 historiesMade() const { return m_made; }
+    // How many KVMs it keeps a count of leaving the wall for (a test's: it does not grow with every KVM that left).
+    qsizetype epochsKept() const { return m_epoch.size(); }
 
     // How long a watch waits, from what a card keeps: 0 (off) for what is no whole number above 0, mostMinutes at
     // the most (the web's `minutes`).
@@ -170,6 +203,19 @@ private:
         std::optional<qint64> darkSince;
         QSet<QString> told;
         QList<Event> said; // newest first
+        // Alerts found and not yet said, by watch: how many, and whether the watch stands in the file: before the first
+        // of them, and after each of them said (the sixth re-check of the outside review of 0.2.1, w5.2: the file holds
+        // what was said, so that what was found and not said is told again at the next start; the seventh, w5.2, u5.1).
+        QHash<QString, std::pair<int, bool>> unsaid;
+    };
+    // The state file's next content, one for the folder at a time: what is written is the newest at the moment its
+    // thread gets to it (w5.5).
+    struct Snapshot {
+        std::mutex lock;
+        QByteArray bytes;
+        QString path;
+        QString folder;
+        bool queued = false;
     };
 
     void round();
@@ -178,15 +224,57 @@ private:
     QList<Event> dark(const Watched& each, Machine& machine, qint64 now);
     QList<Event> same(const Watched& each, Machine& machine, const std::optional<Seen>& seen,
                       const std::optional<QByteArray>& found, qint64 now);
-    // The events of a round told: their pictures kept first (in its thread), then said, and what stands written.
-    void tell(QList<Event> events, QHash<QString, Seen> pictures);
-    void toldNow(const QList<Event>& events);
+    // The events of a round: all of them in the history and in the file at once, in the order found, with the stamp of
+    // the picture that is to be kept for each (once for the round: the fifth re-check of the outside review of 0.2.1,
+    // v5.2; and nothing found is left out of the history or the file by a handler of an alert that ends the program,
+    // v5.1, nor is a recovery found while an outage's picture is being kept lost with the program, u5.1); then said,
+    // each after its picture is kept, in its KVM's order.
+    void tell(QList<Event> events, const QHash<QString, Seen>& pictures);
+    // `events` said, each where its KVM is still the one they were found for (`epochs`: how often it had left the wall
+    // when they were found, by KVM), looked at before each one. `notKept`: stamps of pictures that could not be kept:
+    // told without them, and the history says so.
+    void say(QList<Event> events, const QStringList& notKept, const QHash<QString, quint64>& epochs);
+    // Those that have no picture to keep and no earlier alert of their KVM on its way.
+    void sayNow(const QList<Event>& events);
+    // The alerts of one KVM that have a picture to keep, or follow one that has, kept in its file thread and said then
+    // (`found`: the pictures of the round, by KVM and watch).
+    void queueTelling(const QString& machine, QList<Event> events, const QHash<QString, Seen>& found);
+    // Something of a KVM is on its way (a picture being kept, an alert being said): what is taken off the wall
+    // meanwhile is of nobody when it comes (the epoch it was begun in).
+    quint64 beginTelling(const QString& machine);
+    void endTelling(const QString& machine, quint64 epoch);
+    bool isTellingOf(const QString& machine) const;
+    // `events` found for `machine` and kept, said now or held back while an alert of its own is being said (t5.3).
+    void deliver(const QString& machine, quint64 epoch, const QList<Event>& events, const QStringList& notKept);
+    // One KVM's alerts being said are over: what was found for it meanwhile is said now, in the order found (t5.3).
+    QList<std::function<void()>> stopSaying(const QString& machine);
+    static void runHeld(const QPointer<ScreenWatch>& self, const QList<std::function<void()>>& held);
     void write();
+    // The same, once the event loop is next at hand: one writing for many callers (v5.2).
+    void writeSoon();
+    // The file's content: the history of each KVM but its oldest `dropOldest` entries, of all KVMs together, and what
+    // stands as it was said (the seventh re-check of the outside review of 0.2.1, x5.1).
+    QByteArray snapshotBytes(qsizetype dropOldest) const;
     // What stands in `folder`, read in its thread; and taken in on this one.
-    static QHash<QString, Machine> stateIn(const QString& folder);
+    static QHash<QString, Machine> stateIn(const QString& folder, qint64 mostBytes);
     void takeIn(const QString& folder, QHash<QString, Machine> machines);
-    // `task` in its file thread, after Times::whileFiling.
-    void filing(std::function<void()> task);
+    // The newest picture a KVM's history names is kept in its folder: where the folder is looked into and it is not
+    // there, the history names none (looked at after the start's reading, and not before it: x5.6).
+    void dropMissing(const QString& folder, const QList<std::pair<QString, QString>>& missing);
+    // The pictures of a KVM that left the wall, up to the stamp `upTo`, removed in `where` (its own thread where one of
+    // its pictures may be being kept: x5.2).
+    void removeKept(const QString& machine, qint64 upTo, QThreadPool* where);
+    // `task` in a file thread (`where`: the KVM's own for its pictures; none: the common one), after
+    // Times::whileFiling.
+    void filing(std::function<void()> task, QThreadPool* where = nullptr);
+    // The thread that keeps one KVM's pictures, in the order they were found: a picture slow to keep holds up that
+    // KVM's alerts and no other's (u5.2), and not those of one put back under its id (the seventh, u5.2: it is the
+    // thread of the KVM and of how often it had left the wall).
+    QThreadPool* laneOf(const QString& machine);
+    // That thread where there is one, none where there is not.
+    QThreadPool* laneIfAny(const QString& machine) const;
+    // A KVM's thread is let go of once it has nothing more to keep (it is made again where it has).
+    void dropLane(const QString& machine, quint64 epoch);
     qint64 now() const;
     QDateTime wallNow() const;
 
@@ -195,11 +283,26 @@ private:
     std::function<QList<Watched>()> m_who;
     QHash<QString, Machine> m_machines;
     QSet<QString> m_watched;
-    QSet<QString> m_going; // KVMs that left the wall: their pictures go at the next round
     QTimer m_rounds;
+    QTimer m_writeTimer; // (what is written "soon": writeSoon)
     bool m_comparing = false;
+    int m_telling = 0; // alerts being kept, to be said (tell, say)
+    // The same by KVM and by how often it had left the wall when they began: what waits for its own picture holds back
+    // only the later alerts of its own KVM (the fourth re-check of the outside review of 0.2.1, u5.2), and not those of
+    // one put back under its id (the fifth, u5.2). And how often each left the wall, so that an alert on its way is not
+    // said of one put back under its id (the fourth, u5.3): kept only of a KVM on the wall or with something on its
+    // way, and not of every one that left (the fifth, v5.8).
+    QHash<std::pair<QString, quint64>, int> m_tellingOf;
+    QHash<QString, quint64> m_epoch;
     std::optional<qint64> m_sweptAt; // none: not yet in this run (the first round sweeps)
     qint64 m_stamped = 0;
+    // Alerts being said that were found together, by KVM (how many): what is found for such a KVM meanwhile is said
+    // after them, in the order it was found (t5.3).
+    QHash<QString, int> m_sayingNow;
+    QHash<QString, QList<std::function<void()>>> m_held;
+    bool m_writeSoon = false;
+    bool m_tooBigSaid = false;
+    quint64 m_made = 0;
     // While what stands is read: what is to be written once it is in, and the KVMs that left the wall meanwhile.
     bool m_reading = false;
     bool m_writeOnceRead = false;
@@ -207,6 +310,11 @@ private:
     // Its files, one thing at a time (its own: handed to the program's application object where it is not done as
     // this goes); and the comparing, in the program's pool, told to stop as this goes.
     std::unique_ptr<QThreadPool> m_files = std::make_unique<QThreadPool>();
+    // The state file's own thread and each KVM's picture thread (u5.1, u5.2), and what is left to do in all three.
+    std::unique_ptr<QThreadPool> m_state = std::make_unique<QThreadPool>();
+    QHash<std::pair<QString, quint64>, QThreadPool*> m_lanes; // (this watch's children: ended with it, or handed over)
+    std::shared_ptr<Snapshot> m_snapshot = std::make_shared<Snapshot>();
+    std::shared_ptr<std::atomic<int>> m_outstanding = std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<std::atomic<bool>> m_stop = std::make_shared<std::atomic<bool>>(false);
 };
 

@@ -114,7 +114,7 @@ inline base::Result<RedfishDevice::Identity> identified(RedfishDevice& device)
     if (!answers.isEmpty()) {
         return base::Error{"at_once", "The answer came before the call came back."};
     }
-    if (!QTest::qWaitFor([&] { return !answers.isEmpty(); }, 30000)) {
+    if (!turnUntil([&] { return !answers.isEmpty(); }, 30000)) {
         return base::Error{"never", "The call was never answered."};
     }
     return answers.takeFirst();

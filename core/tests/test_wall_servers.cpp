@@ -481,7 +481,7 @@ private slots:
         QVERIFY(QTest::qWaitFor(
             [&] {
                 picture = answerTo<core::Snapshot>(
-                    [&](auto done) { own.wall.askSnapshot(added.value().id, 320, 0, std::move(done)); });
+                    [&](auto done) { own.wall.askSnapshot(added.value().id, 320, 0, {}, std::move(done)); });
                 return picture.ok() || picture.error().code != "no_stream";
             },
             20000));
@@ -553,6 +553,40 @@ private slots:
         QVERIFY(kvmOf(own.wall, id.value()).value_or(OwnKvm{}).serverPlace == at);
     }
 
+    // The review of the 0.2.1 round, L3: the server a card's driver takes at its first look, where none was kept, is no
+    // change of where the card is reached: what its card is known by on the wall (Machine::ownMark) stays as it was, so
+    // a large view, a Media box and an action asked before go on as they were (an action asked with the mark before is
+    // not refused as not where it was). A change from one server kept to another still is one
+    // (whatWasAskedOfAServerGoesNowhereOnceItsControllerIsKeptForAnother, test_local_wall).
+    void theServerItsDriverTakesAtItsFirstLookChangesNotWhatItsCardIsKnownBy()
+    {
+        OwnWall own;
+        RedfishByHand bmc(Layout::Ami, tls("first"));
+        OwnKvm server;
+        server.address = bmc.address().toString();
+        server.kind = u"redfish"_s;
+        server.name = u"db-01"_s;
+        server.knownByCertificate = true;
+        server.certificate = sha256Of("first");
+        const base::Result<QString> id = own.wall.add(server, u"secret"_s);
+        QVERIFY(id.ok());
+        const OwnKvm unknown = kvmOf(own.wall, id.value()).value_or(OwnKvm{});
+        QVERIFY(unknown.machine.isEmpty());
+        const QString before = own.wall.markOf(unknown);
+        QCOMPARE(cameTo(own.wall, id.value(), u"online"_s).state, u"online"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(kvmOf(own.wall, id.value()).value_or(OwnKvm{}).machine, bothOf(bmc), 10000);
+        QCOMPARE(own.wall.markOf(kvmOf(own.wall, id.value()).value_or(OwnKvm{})), before);
+        const base::Result<core::Wall> wall =
+            answerTo<core::Wall>([&](auto done) { own.wall.askWall(std::move(done)); });
+        QVERIFY(wall.ok());
+        QCOMPARE(wall.value().machines.value(0).ownMark, before);
+        core::Action asked = core::Action::plain(u"no_such_button"_s);
+        asked.ownMark = before;
+        const base::Result<core::Done> answered =
+            answerTo<core::Done>([&](auto done) { own.wall.act(id.value(), asked, std::move(done)); });
+        QVERIFY2(codeOf(answered) != core::notWhereItWas, codeOf(answered).c_str());
+    }
+
     void anotherServerAtItsAddressIsSentNothing()
     {
         // W7 (the web's test_which_server_answers.py, test_a_server_that_took_the_address_is_sent_neither_the_password_
@@ -614,11 +648,12 @@ private slots:
 
     void whereItsComputerIsGoesWithItsCardAndHoldsTheNextRun()
     {
-        // The triage's scenario of the outside review of 0.2.0, 5.2, across a start of the program (outside review of
-        // its Redfish fixes, M1): added where its controller lists two computers, the card's found by its number; the
-        // wall keeps where its computer is, and that its controller lists several, with the card, from one run to the
-        // next. In the next run its node is pulled, and the other, off and giving no number, is the only one listed:
-        // nothing is pressed there (before: the next run's driver knew nothing of where it was, and pressed it).
+        // A controller of two computers whose card's node is pulled, the other left as the only one listed (the outside
+        // review of 0.2.0, 5.2), across a start of the program (outside review of its Redfish fixes, M1): added where
+        // its controller lists two computers, the card's found by its number; the wall keeps where its computer is,
+        // and that its controller lists several, with the card, from one run to the next. In the next run its node is
+        // pulled, and the other, off and giving no number, is the only one listed: nothing is pressed there (before:
+        // the next run's driver knew nothing of where it was, and pressed it).
         QTemporaryDir folder;
         const QString file = folder.filePath(u"settings.json"_s);
         RedfishByHand bmc(Layout::Ami, tls("first"));
@@ -809,10 +844,11 @@ private slots:
 
     void aCardThatKeepsNoPlacePressesNoNodeOfNoNumberUntilItsComputerGivesItsNumber()
     {
-        // The triage's scenario of the outside review of 0.2.0, 5.2, for a card that keeps no place (outside review of
-        // its Redfish fixes, round 2, L1 a): one of 0.1.2, one that went back to 0.1.2, which drops it at its next
-        // writing, and came up again, or, as here, one from a file of the wall, which carries the numbers and no place.
-        // Its controller lists two computers, and its node A is pulled before this version read A giving its number.
+        // A controller of two computers whose card's node is pulled, the other left as the only one listed (the outside
+        // review of 0.2.0, 5.2), for a card that keeps no place (outside review of its Redfish fixes, round 2, L1 a):
+        // one of 0.1.2, one that went back to 0.1.2, which drops it at its next writing, and came up again, or, as
+        // here, one from a file of the wall, which carries the numbers and no place. Its controller lists two
+        // computers, and its node A is pulled before this version read A giving its number.
         // Node B, off and giving no number, is the only one listed: nothing is pressed there, in this run or the next
         // (before: listed alone, B passed in every run). A back, on and giving its number: found where it is, and kept;
         // from then on it is pressed off and giving none, as the owner's boards are.

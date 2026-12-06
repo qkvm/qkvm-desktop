@@ -53,7 +53,7 @@ class JetKvmDevice;
 // * Its way in, step by step, in the video's diagnostics (VideoDiagnostics, numbers only): asked, the offer
 //   sent, the answer, `rpc` open and the first picture, each with the ms since start().
 //
-// Keys and the mouse (rule 28 of the web's FOR-THE-DESKTOP-APP, part 3; jetkvm.py's _choose_road, _hid_report,
+// Keys and the mouse (the web app's guide for clients on a JetKVM's `hidrpc`; jetkvm.py's _choose_road, _hid_report,
 // _hid_keyboard, _keep_alive, _send_let_go, _let_go_at_hand_over, _settle_owed), as the JetKVM's own page sends
 // them, over its binary `hidrpc` channel (jetkvm_keys.cpp):
 // * The road: once `rpc` is open, `01 01` every shakeEveryMs on `hidrpc` until the JetKVM answers `01 01`, for

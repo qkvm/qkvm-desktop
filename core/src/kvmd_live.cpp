@@ -775,8 +775,8 @@ void KvmdLive::askControl(Handle* handle, bool on)
             // has landed by then (the KVM's goodbye came behind it), or went with the line, which
             // is said first. Whatever is sent to the machine next waits for this word (a typed
             // text, a key combination, a saved action: MachineControl::textAfterRelease), and so
-            // does not land beside a key that is still on its way up (rule 27 of the web's
-            // FOR-THE-DESKTOP-APP). Within the line's time for a goodbye, at the most.
+            // does not land beside a key that is still on its way up (the web app's guide for
+            // clients: keyboard and mouse are handed over whole). Within the line's time for a goodbye, at the most.
             const auto left = std::make_shared<bool>(false);
             *left = giveBack([still = QPointer<Handle>(handle), left] {
                 if (still != nullptr) {

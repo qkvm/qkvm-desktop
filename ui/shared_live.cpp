@@ -26,7 +26,7 @@ public:
         if (line != nullptr)
             line->close();
     }
-    void start(core::WallSource& source, QObject& lifetime, const QString& machine);
+    void start(core::WallSource& source, QObject& lifetime, const QString& machine, const QString& target);
     void attach(SharedLiveHandle& handle);
     void detach(SharedLiveHandle& handle);
     void resize();
@@ -301,13 +301,13 @@ void SharedLiveGroup::end(const QString& code, const QString& message)
     }
 }
 
-void SharedLiveGroup::start(core::WallSource& source, QObject& lifetime, const QString& machine)
+void SharedLiveGroup::start(core::WallSource& source, QObject& lifetime, const QString& machine, const QString& target)
 {
     connect(&lifetime, &QObject::destroyed, this, [this] {
         if (line == nullptr)
             end(u"desktop:source_closed"_s, tr("The source was closed while connecting."));
     });
-    source.openLive(machine, need(), [self = QPointer<SharedLiveGroup>(this)](auto result) {
+    source.openLive(machine, target, need(), [self = QPointer<SharedLiveGroup>(this)](auto result) {
         if (self == nullptr || self->finished)
             return;
         if (!result) {
@@ -392,10 +392,12 @@ SharedLive::~SharedLive()
 }
 
 void SharedLive::open(const QString& identity, core::WallSource& source, QObject& lifetime, const QString& machine,
-                      core::Live::Need need, Done done)
+                      const QString& target, core::Live::Need need, Done done)
 {
-    // Length-prefix the identity so machine names cannot collide with another source.
-    const auto key = QString::number(identity.size()) + u':' + identity + machine;
+    // Length-prefix the identity so machine names cannot collide with another source, and the machine so that the
+    // machine at its tile (the last part) cannot collide with another name.
+    const auto key =
+        QString::number(identity.size()) + u':' + identity + QString::number(machine.size()) + u':' + machine + target;
     auto group = m_groups.value(key);
     const bool created = group == nullptr;
     if (created) {
@@ -409,9 +411,9 @@ void SharedLive::open(const QString& identity, core::WallSource& source, QObject
     QTimer::singleShot(0, this, [delivery, done = std::move(done)]() mutable { done(std::move(*delivery)); });
     *delivery = std::make_unique<SharedLiveHandle>(*group, need);
     if (created) {
-        QTimer::singleShot(0, group, [group, &source, life = QPointer<QObject>(&lifetime), machine] {
+        QTimer::singleShot(0, group, [group, &source, life = QPointer<QObject>(&lifetime), machine, target] {
             if (life != nullptr && !group->finished)
-                group->start(source, *life, machine);
+                group->start(source, *life, machine, target);
             else if (!group->finished)
                 group->end(u"desktop:source_closed"_s, tr("The source was closed."));
         });

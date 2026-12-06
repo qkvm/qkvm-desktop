@@ -92,6 +92,16 @@ public:
     Q_INVOKABLE void cardAction(const QString& machine);
     // And of the open box: that these keys be sent, that this text be typed, or that it be closed.
     Q_INVOKABLE void sendKeys(const QString& keys);
+    // Ctrl+Alt+Del ("ctrlAltDel") or Alt+F4 ("altF4") asked for in a machine's large view, with the chord the keyboard
+    // on the screen pressed (USB numbers), or none from the bar's buttons: whether they are the program's to ask about,
+    // in this view's question, and to send as an action named for the computer on screen (a qKVM server 0.4.0's
+    // machine: MachineActions, which takes them with takeViewKeysWith). False: the large view's own to ask about and to
+    // send over its live line, as before; so where nothing takes them.
+    Q_INVOKABLE bool askViewKeys(const QString& machine, const QString& which, const QVariantList& chord);
+    void takeViewKeysWith(std::function<bool(const QString&, const QString&, const QList<int>&)> take)
+    {
+        m_viewKeys = std::move(take);
+    }
     Q_INVOKABLE void typeText(const QString& text, bool enter);
     Q_INVOKABLE void openText(const QString& machine) { emit textFormAsked(machine); }
     Q_INVOKABLE void loadClipboard();
@@ -151,6 +161,7 @@ private:
     QVariantMap m_run;
     Notices m_notices;
     std::function<QString()> m_clipboard;
+    std::function<bool(const QString&, const QString&, const QList<int>&)> m_viewKeys;
     MediaView m_media;
 };
 

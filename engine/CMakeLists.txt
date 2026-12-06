@@ -61,5 +61,24 @@ target_include_directories(test_engine_decode_pool PRIVATE src)
 # A card's still made smaller, by itself, with FFmpeg's headers (it is the engine's own, in src).
 qkvm_add_test(test_engine_shrink SOURCES tests/test_shrink.cpp LIBRARIES qkvm_engine qkvm_ffmpeg)
 target_include_directories(test_engine_shrink PRIVATE src)
+# The watcher a test program of the engine that waits on Windows or on the engine's own ending begins (tests/stand_still.h:
+# test_engine_realtime does), so that one that stands still is ended inside CTest's limit with its threads' places said.
+# Tried by this one, on a child of its own that stands still and one that goes on.
+qkvm_add_test(test_engine_stand_still SOURCES tests/test_stand_still.cpp LIBRARIES qkvm_engine)
 qkvm_add_test(test_engine_scene SOURCES tests/test_scene.cpp LIBRARIES qkvm_engine qkvm_clips dxgi)
 target_compile_definitions(test_engine_scene PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# Its limit under the address sanitizer is a measured one. Gate int1202m (2026-12-04) ended it at the two minutes of
+# every program with 51 of its 85 cases done, on a day the VM that runs the gate was slow all through (tiny programs
+# took 20 to 36 s more than their 0.3 s). The program alone on that VM takes 36 to 41 s; beside 24 busy processes 46 s,
+# beside 48 106 s, beside 72 184.6 s, and beside 96 (four for each of its 24 processors) 237.6 and 231.2 s. The limit is
+# about 57% above the worst of them: 360. Debug and Release keep the two minutes (Debug took 46.4 s in that gate).
+# (tools/test_review_guards.ps1 holds each preset to it, from CTest's own list.)
+set_tests_properties(test_engine_scene PROPERTIES TIMEOUT "$<IF:$<CONFIG:RelWithDebInfo>,360,120>")
+# Whether the engine does in time what test_engine_scene and test_engine_decode_pool show it does: judged by the clock,
+# so run alone (RUN_SERIAL), never beside other test programs, where a busy PC's holding of a thread would be taken for
+# a slow engine. (The pool is the engine's own, in src. tools/test_review_guards.ps1 holds it to RUN_SERIAL in every
+# preset, from CTest's own list.)
+qkvm_add_test(test_engine_realtime SOURCES tests/test_engine_realtime.cpp LIBRARIES qkvm_engine qkvm_clips)
+target_include_directories(test_engine_realtime PRIVATE src)
+target_compile_definitions(test_engine_realtime PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+set_tests_properties(test_engine_realtime PROPERTIES RUN_SERIAL TRUE)

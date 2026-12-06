@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <utility>
 
 #include <QByteArray>
 #include <QList>
@@ -55,6 +56,16 @@ public:
     virtual bool isStale() const = 0;
     virtual void look() = 0;
     virtual void afterLook(int withinMs, std::function<void(bool stillLooking)> then) = 0;
+    // Which input is on its screen, asked anew for whoever holds keyboard and mouse on it (LocalWall::askStatusAt): a
+    // look, as look(), and `then` once that is known, as soon as it is, and not only once every other part of the look
+    // is in; or after `withinMs`, whichever is first: told whether it was read by then (false: the limit came first,
+    // and the input it says is as known before; the review of the 0.2.1 re-check's fixes, M2). A family that reads no
+    // switch of its own: once the look is over, as afterLook.
+    virtual void lookAtItsInput(int withinMs, std::function<void(bool read)> then)
+    {
+        look();
+        afterLook(withinMs, [then = std::move(then)](bool stillLooking) { then(!stillLooking); });
+    }
     // A picture of its screen for a card `width` pixels wide. Nobody waits long for it.
     virtual void askSnapshot(int width, std::function<void(base::Result<Snapshot>)> done) = 0;
     // Has the KVM do something. The answer comes when it has done it.

@@ -15,6 +15,33 @@ $failures = 0
 function Check([bool] $Condition, [string] $Message) {
     if (-not $Condition) { Write-Host "FAIL: $Message"; $script:failures++ }
 }
+# The words of a command release_commands.ps1 printed, as PowerShell itself reads them (a path or a place is a single-quoted
+# literal there, its quotes taken off and a doubled one made one): none where it is not one plain command of words and
+# names of parameters, which is then a check that fails.
+function Get-PrintedWords([string] $Line) {
+    $errors = $null
+    $ast = [Management.Automation.Language.Parser]::ParseInput($Line, [ref] $null, [ref] $errors)
+    $statements = @($ast.EndBlock.Statements)
+    if ($errors.Count -or $statements.Count -ne 1 -or $statements[0] -isnot [Management.Automation.Language.PipelineAst] -or
+        $statements[0].PipelineElements.Count -ne 1 -or $statements[0].PipelineElements[0] -isnot [Management.Automation.Language.CommandAst]) {
+        return @()
+    }
+    $words = [Collections.Generic.List[string]]::new()
+    foreach ($element in $statements[0].PipelineElements[0].CommandElements) {
+        if ($element -is [Management.Automation.Language.CommandParameterAst]) { $words.Add($element.Extent.Text) }
+        elseif ($element -is [Management.Automation.Language.StringConstantExpressionAst]) { $words.Add($element.Value) }
+        elseif ($element -is [Management.Automation.Language.ArrayLiteralAst] -and
+            @($element.Elements | Where-Object { $_ -isnot [Management.Automation.Language.StringConstantExpressionAst] }).Count -eq 0) {
+            # (Places with a comma between them and no space, as a native command is handed them: one word.)
+            $words.Add(($element.Elements | ForEach-Object { $_.Value }) -join ',')
+        } else { return @() }
+    }
+    return $words.ToArray()
+}
+# Whether a printed command has the parameter -Feed as a word of its own, as PowerShell reads the line: a folder named
+# ` -Feed ` has the same letters inside its one quoted word, and is no parameter (the third re-check of the outside
+# review of 0.2.1, t5.8: the line was told apart by looking for those letters in it).
+function Test-PrintedFeed([string] $Line) { return @(Get-PrintedWords $Line) -ccontains '-Feed' }
 $work = Join-Path (Split-Path -Parent $PSScriptRoot) "build/release-tests/$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $work | Out-Null
 $signer = [Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
@@ -114,7 +141,15 @@ function New-Published([string] $Name, [scriptblock] $Change = {}, [switch] $Shi
         $record['dependencies'] = [ordered]@{ ffmpeg = [ordered]@{ record = $second; recordSha256 = Get-Sha256 (Join-Path $run $FFmpegRecordName) } }
         $record.packages[0]['manifestSha256'] = $manifests['x64']
         $record.packages[1]['manifestSha256'] = $manifests['arm64']
-        $record.setup['made'] = [ordered]@{ packages = @([ordered]@{ architecture = 'x64'; manifestSha256 = $manifests['x64'] }, [ordered]@{ architecture = 'arm64'; manifestSha256 = $manifests['arm64'] }) }
+        # (What build_setup.ps1's record, which the build record keeps as setup.made, says of the setup it made and of the
+        # packages it was made of, and each kind's beta audit of the run, audit-beta-<kind>.json, of the setup it checked:
+        # release_commands.ps1 holds the setup to both, outside review of 0.2.1, 5.7.)
+        $setupAsMade = [ordered]@{ name = $setupName; bytes = $record.setup.bytes; sha256 = $record.setup.sha256 }
+        $record.setup['made'] = [ordered]@{ setup = $setupAsMade
+            packages = @([ordered]@{ architecture = 'x64'; manifestSha256 = $manifests['x64'] }, [ordered]@{ architecture = 'arm64'; manifestSha256 = $manifests['arm64'] }) }
+        foreach ($kind in 'x64', 'arm64') {
+            [ordered]@{ setup = $setupAsMade } | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath (Join-Path $run "audit-beta-$kind.json") -Encoding utf8
+        }
         # (And the record of the ARM64 ZIP's start checks, made on Windows on Arm, as release_files.ps1 keeps it with the
         # run: review armp-1 M3; made by the export's tools, which the run's build record names: review r2 of arm and
         # armp, L2.)
@@ -312,19 +347,25 @@ try {
     $commands = Invoke-Line @('-File', "$PSScriptRoot/release_commands.ps1", '-Run', $printed.Run, '-Files', $printed.Files, '-Bucket', 'qkvm-downloads', '-Feed', $realFeed, '-SetupFeed', $realSetupFeed,
         '-Arm64Feed', $realArmFeed, '-Arm64SetupFeed', $realArmSetupFeed, '-Records', $printed.Records)
     $checks = @($commands.Said -split "`n" | Where-Object { $_ -like 'pwsh -File tools\verify_release.ps1 *' })
-    $line = @($checks | Where-Object { $_ -like '* -Feed *' })
-    $draftLine = @($checks | Where-Object { $_ -notlike '* -Feed *' })
+    $line = @($checks | Where-Object { Test-PrintedFeed $_ })
+    $draftLine = @($checks | Where-Object { -not (Test-PrintedFeed $_) })
     Check ($commands.Ended -eq 0 -and $checks.Count -eq 2 -and $line.Count -eq 1 -and $draftLine.Count -eq 1) "release_commands.ps1 prints the draft's check and the last one ($($commands.Said))"
     if ($draftLine.Count -eq 1) {
         # The draft's check, run as printed: its folder (made here as gh release download makes it, the release files
         # alone) and the direct host's place, swapped for this PC's own, in the one quoted word it is printed as.
         $draft = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath $printed.Files).Path) 'draft-v0.1.0'
-        Check ($draftLine[0].Contains(" -From `"$draft,https://download.qkvm.com/desktop/0.1.0`" ") -and $draftLine[0].EndsWith(' -RequireSignature')) "the draft's check names its folder and the direct host in one word, and no feed ($($draftLine[0]))"
+        # (The word is read as PowerShell reads it, not looked for as printed: a folder with an apostrophe in its name is
+        # printed with that apostrophe doubled, and is the same word.)
+        $printedWords = @(Get-PrintedWords $draftLine[0])
+        $fromAt = [Array]::IndexOf($printedWords, '-From')
+        Check ($fromAt -ge 0 -and $fromAt + 1 -lt $printedWords.Count -and
+            $printedWords[$fromAt + 1] -ceq "$draft,https://download.qkvm.com/desktop/0.1.0" -and
+            $draftLine[0].EndsWith(' -RequireSignature')) "the draft's check names its folder and the direct host in one word (a literal, as release_commands.ps1 says every path), and no feed ($($draftLine[0]))"
         New-Item -ItemType Directory -Path $draft | Out-Null
         foreach ($file in Get-ChildItem -LiteralPath $printed.Files) { Copy-Item -LiteralPath $file.FullName -Destination $draft }
         $asRun = $draftLine[0].Replace('https://download.qkvm.com/desktop/0.1.0', "$host_/printed/mirror")
-        $words = @([regex]::Matches($asRun, '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
-        Check ($words[0] -ceq 'pwsh' -and $words[1] -ceq '-File') "the draft's check is run by pwsh -File ($asRun)"
+        $words = @(Get-PrintedWords $asRun)
+        Check ($words.Count -gt 1 -and $words[0] -ceq 'pwsh' -and $words[1] -ceq '-File') "the draft's check is run by pwsh -File ($asRun)"
         Push-Location (Split-Path -Parent $PSScriptRoot)
         try { $result = Invoke-Line @($words[1..($words.Count - 1)]) } finally { Pop-Location }
         Check ($result.Ended -eq 0 -and $result.Said -match '2 place\(s\)' -and $result.Said.Contains("--- $draft") -and
@@ -333,6 +374,43 @@ try {
         Push-Location (Split-Path -Parent $PSScriptRoot)
         try { $result = Invoke-Line @($words[1..($words.Count - 1)]) } finally { Pop-Location }
         Check ($result.Ended -ne 0 -and $result.Said -match "FAIL: $([regex]::Escape($zipName)) is the one written") "the draft's check as printed fails on a file of the draft ($($result.Said))"
+    }
+    # The same, where the release files are in a folder with an apostrophe in its name (a person's name: O'Brien): the
+    # printed word has it doubled, and is read back as the folder it is (the second re-check of the outside review of
+    # 0.2.1, r5.6).
+    $apostrophe = Join-Path $work "o'brien"
+    New-Item -ItemType Directory -Path "$apostrophe/published" | Out-Null
+    foreach ($file in Get-ChildItem -LiteralPath $printed.Files) { Copy-Item -LiteralPath $file.FullName -Destination "$apostrophe/published" }
+    $quoted = Invoke-Line @('-File', "$PSScriptRoot/release_commands.ps1", '-Run', $printed.Run, '-Files', "$apostrophe/published", '-Bucket', 'qkvm-downloads', '-Feed', $realFeed, '-SetupFeed', $realSetupFeed,
+        '-Arm64Feed', $realArmFeed, '-Arm64SetupFeed', $realArmSetupFeed, '-Records', $printed.Records)
+    $quotedDraft = @($quoted.Said -split "`n" | Where-Object { $_ -like 'pwsh -File tools\verify_release.ps1 *' -and -not (Test-PrintedFeed $_) })
+    Check ($quoted.Ended -eq 0 -and $quotedDraft.Count -eq 1) "release_commands.ps1 prints the draft's check for a folder with an apostrophe in its name ($($quoted.Said))"
+    if ($quotedDraft.Count -eq 1) {
+        $quotedWords = @(Get-PrintedWords $quotedDraft[0])
+        $quotedFrom = [Array]::IndexOf($quotedWords, '-From')
+        $quotedFolder = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath "$apostrophe/published").Path) 'draft-v0.1.0'
+        Check ($quotedDraft[0].Contains("o''brien") -and $quotedFrom -ge 0 -and $quotedFrom + 1 -lt $quotedWords.Count -and
+            $quotedWords[$quotedFrom + 1] -ceq "$quotedFolder,https://download.qkvm.com/desktop/0.1.0") "the draft's check names a folder with an apostrophe as that folder, the apostrophe doubled in print ($($quotedDraft[0]))"
+    }
+    # And where the folder's name holds ` -Feed ` (December -Feed builds): the same letters as the parameter, inside the one
+    # quoted word of the path, which the draft's check is told apart from the last one by words and not by letters (the
+    # third re-check of the outside review of 0.2.1, t5.8: the draft's check was taken for the last one and dropped).
+    $optionLike = Join-Path $work 'December -Feed builds'
+    New-Item -ItemType Directory -Path "$optionLike/published" | Out-Null
+    foreach ($file in Get-ChildItem -LiteralPath $printed.Files) { Copy-Item -LiteralPath $file.FullName -Destination "$optionLike/published" }
+    $optioned = Invoke-Line @('-File', "$PSScriptRoot/release_commands.ps1", '-Run', $printed.Run, '-Files', "$optionLike/published", '-Bucket', 'qkvm-downloads', '-Feed', $realFeed, '-SetupFeed', $realSetupFeed,
+        '-Arm64Feed', $realArmFeed, '-Arm64SetupFeed', $realArmSetupFeed, '-Records', $printed.Records)
+    $optionedChecks = @($optioned.Said -split "`n" | Where-Object { $_ -like 'pwsh -File tools\verify_release.ps1 *' })
+    $optionedDraft = @($optionedChecks | Where-Object { -not (Test-PrintedFeed $_) })
+    $optionedLast = @($optionedChecks | Where-Object { Test-PrintedFeed $_ })
+    Check ($optioned.Ended -eq 0 -and $optionedChecks.Count -eq 2 -and $optionedDraft.Count -eq 1 -and $optionedLast.Count -eq 1) "release_commands.ps1 prints the draft's check and the last one for a folder with ' -Feed ' in its name ($($optioned.Said))"
+    if ($optionedDraft.Count -eq 1) {
+        $optionedWords = @(Get-PrintedWords $optionedDraft[0])
+        $optionedFrom = [Array]::IndexOf($optionedWords, '-From')
+        $optionedFolder = Join-Path (Split-Path -Parent (Resolve-Path -LiteralPath "$optionLike/published").Path) 'draft-v0.1.0'
+        Check ($optionedFrom -ge 0 -and $optionedFrom + 1 -lt $optionedWords.Count -and
+            $optionedWords[$optionedFrom + 1] -ceq "$optionedFolder,https://download.qkvm.com/desktop/0.1.0" -and
+            $optionedDraft[0].Contains(' -Feed builds')) "the draft's check names a folder with ' -Feed ' in its name as that folder in one word ($($optionedDraft[0]))"
     }
     if ($line.Count -eq 1) {
         $swaps = [ordered]@{
@@ -348,8 +426,8 @@ try {
             Check (([regex]::Matches($asRun, [regex]::Escape("$($swap.Key)") + '(?=[ ,]|$)')).Count -eq 1) "the printed check names $($swap.Key) once ($asRun)"
             $asRun = [regex]::Replace($asRun, [regex]::Escape("$($swap.Key)") + '(?=[ ,]|$)', $swap.Value.Replace('$', '$$'))
         }
-        $words = @([regex]::Matches($asRun, '"[^"]*"|\S+') | ForEach-Object { $_.Value.Trim('"') })
-        Check ($words[0] -ceq 'pwsh' -and $words[1] -ceq '-File') "the check is run by pwsh -File ($asRun)"
+        $words = @(Get-PrintedWords $asRun)
+        Check ($words.Count -gt 1 -and $words[0] -ceq 'pwsh' -and $words[1] -ceq '-File') "the check is run by pwsh -File ($asRun)"
         Push-Location (Split-Path -Parent $PSScriptRoot)
         try { $result = Invoke-Line @($words[1..($words.Count - 1)]) } finally { Pop-Location }
         Check ($result.Ended -eq 0 -and $result.Said -match '2 place\(s\) and the four feeds' -and $result.Said.Contains("--- $($printed.Served)") -and

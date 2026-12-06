@@ -60,8 +60,10 @@ ProxmoxDevice::Pace quickWithPlaces()
 
 // Rule 30: a guest of Proxmox is the one it was added for, by the number it gives for itself (its SMBIOS UUID), asked
 // afresh before anything is decided or sent (proxmox_device.h). Ported from the web's tests of it
-// (../app/tests/test_proxmox.py of web 0.3.1, from test_a_vm_given_a_deleted_guests_number_... on), and its row
-// FX-B2 of FOR-THE-DESKTOP-APP.md. (Its power buttons and its console ask the same: their own steps' tests.)
+// (../app/tests/test_proxmox.py of web 0.3.1, from test_a_vm_given_a_deleted_guests_number_... on), and what the web
+// told its clients of that change of 2026-10-19 (`another_machine` from every action and in the status, where another
+// virtual machine has the guest's number or gives none where the guest gave one). (Its power buttons and its console
+// ask the same: their own steps' tests.)
 class TestProxmoxSameGuest : public QObject {
     Q_OBJECT
 

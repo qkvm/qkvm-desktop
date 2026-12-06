@@ -416,6 +416,34 @@ private slots:
         QVERIFY(ui::cardFor(server, &status, 0, false).powerNote.isEmpty());
     }
 
+    void aBoardThatSaysOffBesideAVideoNoLookHasSeenIsNotSaidToBeOff()
+    {
+        // The third re-check of the outside review of 0.2.1, t2.1: another computer came onto the KVM's screen, and no
+        // look since has said its video (its signal and size were let go of): its board's "off" may be of a running
+        // machine, and the card says "Power unknown", never "Power off". Once a look has said that there is no picture,
+        // the board is believed. (Planted: no look at videoUnsure: "Power off" is said.)
+        core::Status status = live();
+        status.powerIsKnown = true;
+        status.power = false;
+        status.signal.reset();
+        status.width = 0;
+        status.height = 0;
+        status.ports = {core::Port{u"PC"_s, false}, core::Port{u"Server"_s, false}};
+        status.shownPort = 1;
+        status.videoUnsure = true;
+        const WallTile unsure = ui::cardFor(kvm(), &status, 7, false);
+        QVERIFY2(unsure.meta.endsWith(u" · Power unknown"_s), qPrintable(unsure.meta));
+        QVERIFY2(!unsure.meta.contains(u"Power off"_s), qPrintable(unsure.meta));
+        // Where its switch was not read it says nothing of the power, and still not that it is off.
+        status.ports.clear();
+        status.shownPort = -1;
+        QVERIFY2(!ui::cardFor(kvm(), &status, 7, false).meta.contains(u"Power off"_s), "off, with no input read");
+        // A look that has said no picture since: believed.
+        status.videoUnsure = false;
+        status.signal = false;
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"Power off"_s);
+    }
+
     void aFingerbotIsSaidAndItsBatteryWhereThatIsLow()
     {
         // As the page's footer says it (app.js, machineText), after the power light and before the USB: shown on the
@@ -492,6 +520,33 @@ private slots:
         const QVariantMap third = card.ports[2].toMap();
         QCOMPARE(third[u"hint"_s].toString(), u"Port 3 of Build server: nothing connected"_s);
         QCOMPARE(third[u"empty"_s].toBool(), true);
+    }
+
+    // Where its keys and text would name no computer on its screen (core::aimed gives none), its card says so, and its
+    // large view offers no Ctrl+Alt+Del, Alt+F4 or Type text then, as the page's renderControl offers none while no
+    // input is lit: several inputs and which is on screen not known, or a server 0.4.0's machine not heard of yet.
+    void aMachineWhoseKeysWouldNameNoComputerOnScreenSaysSo()
+    {
+        core::Status shown = live();
+        shown.ports = {{QString(), false}, {QString(), false}};
+        shown.shownPort = 0;
+        core::Status unknown = live();
+        unknown.severalInputs = true;
+        core::Machine own = kvm();
+        own.own = true;
+        QVERIFY(!ui::cardFor(own, &shown, 7, false).keysUnnamed);
+        QVERIFY(ui::cardFor(own, &unknown, 7, false).keysUnnamed);
+        QVERIFY(!ui::cardFor(own, nullptr, 7, false).keysUnnamed);
+        const core::Status single = live();
+        QVERIFY(!ui::cardFor(own, &single, 7, false).keysUnnamed);
+        core::Machine named = kvm();
+        named.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        QVERIFY(!ui::cardFor(named, &shown, 7, false).keysUnnamed);
+        QVERIFY(ui::cardFor(named, &unknown, 7, false).keysUnnamed);
+        QVERIFY(ui::cardFor(named, nullptr, 7, false).keysUnnamed);
+        // (A server before 0.4.0 names none, and is sent its keys as before.)
+        QVERIFY(!ui::cardFor(kvm(), &unknown, 7, false).keysUnnamed);
+        QVERIFY(!ui::cardFor(kvm(), nullptr, 7, false).keysUnnamed);
     }
 
     void aServerShowsHowItIsDoingInPlaceOfAPicture()

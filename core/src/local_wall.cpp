@@ -20,6 +20,7 @@
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/kvm_probe.h>
+#include <qkvm/core/profile.h>
 #include <qkvm/core/proxmox_device.h>
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/setup_overrides.h>
@@ -33,8 +34,6 @@ namespace qkvm::core {
 
 namespace {
 
-// How often it is looked whether pictures are still kept for somebody.
-constexpr int tidyEveryMs = 30'000;
 // The pace a wall's pictures are asked at where nobody chose another: the server's own.
 constexpr double everySeconds = 1;
 
@@ -57,9 +56,71 @@ base::Error busyWith(const QString& called)
             u"Something else is being done to %1 at this moment. Wait for it to finish."_s.arg(called).toStdString()};
 }
 
+std::string notSavedHead(const char* what)
+{
+    return std::string(what) + " could not be saved (";
+}
+
+constexpr std::string_view notSavedTail = "), so nothing was changed.";
+
 base::Error notSaved(const char* what, const base::Error& why)
 {
-    return {"not_saved", std::string(what) + " could not be saved (" + why.message + "), so nothing was changed."};
+    return {"not_saved", notSavedHead(what) + why.message + std::string(notSavedTail)};
+}
+
+// The reason inside what notSaved says, as it was given to it: the words between its brackets (where there are no
+// such words, all of them).
+std::string reasonOfNotSaved(const char* what, const base::Error& saidNotSaved)
+{
+    const std::string head = notSavedHead(what);
+    const std::string& said = saidNotSaved.message;
+    if (said.size() >= head.size() + notSavedTail.size() && said.starts_with(head) && said.ends_with(notSavedTail)) {
+        return said.substr(head.size(), said.size() - head.size() - notSavedTail.size());
+    }
+    return said;
+}
+
+// A change that was refused, and whose refusal could not put back the password that was kept for the device as it was
+// (it was taken out of the store before the list was written, and the store would not take it in again): the device
+// is as it was, and has no password kept. (The second re-check of the outside review of 0.2.1, r2.1.)
+base::Error notSavedAndPasswordGone(const char* what, const base::Error& why)
+{
+    return {"password_not_kept", std::string(what) + " could not be saved (" + why.message +
+                                     "), and the password kept until now could not be put back: it has to be typed "
+                                     "again."};
+}
+
+// A change that was refused, after which the store could not be read to see whether the password kept for the device
+// as it was is still kept (it is not taken for none: the sixth re-check of the outside review of 0.2.1, v2.5).
+base::Error notSavedAndPasswordUnsure(const char* what, const base::Error& why)
+{
+    return {"password_not_kept", std::string(what) + " could not be saved (" + why.message +
+                                     "), and the store could not be read to see whether the password kept until now "
+                                     "is still kept: if the card asks for a password, it has to be typed again."};
+}
+
+// A change that was refused, after which the password the store kept for the device at another address or
+// certificate (what a settings file put back left under its id) could not be put back, or could not be read to see
+// whether it is still kept: it is not the password of the device as it is, and is said all the same (the seventh
+// re-check of the outside review of 0.2.1, x2.2).
+base::Error notSavedAndAnotherPlacesPasswordGone(const char* what, const base::Error& why, bool unsure)
+{
+    return {"password_not_kept",
+            std::string(what) + " could not be saved (" + why.message +
+                (unsure ? "), and the store could not be read to see whether the password it kept for this device "
+                          "at another address or certificate is still kept: "
+                        : "), and the password the store kept for this device at another address or certificate "
+                          "could not be put back: ") +
+                "it has to be typed again if the device is put back there."};
+}
+
+// A change that is saved, whose new password is not: the list stands as written, with the user as it is now, and no
+// password is kept for it. (The second re-check of the outside review of 0.2.1, r2.5: it was said to have changed
+// nothing.)
+base::Error savedWithoutItsPassword(const char* what, const base::Error& why)
+{
+    return {"password_not_kept", std::string(what) + " was saved, but its password could not be kept (" + why.message +
+                                     "): it has to be typed again."};
 }
 
 base::Error onTheWall()
@@ -399,6 +460,26 @@ QByteArrayView recordFor(QByteArrayView secret, const OwnKvm& kvm)
     return {};
 }
 
+// Whether a secret of the store holds a password: something past the three lines of a record, or of either of two
+// kept together. A secret that is no record of this version's is taken as holding one: it is not looked at further.
+bool holdsAPassword(QByteArrayView secret)
+{
+    const auto pastItsLines = [](QByteArrayView record) {
+        qsizetype at = -1;
+        for (int line = 0; line < 3; ++line) {
+            at = record.indexOf('\n', at + 1);
+            if (at < 0) {
+                return true;
+            }
+        }
+        return record.size() > at + 1;
+    };
+    if (const auto two = recordsIn(secret)) {
+        return pastItsLines(two->first) || pastItsLines(two->second);
+    }
+    return !secret.isEmpty() && pastItsLines(secret);
+}
+
 // What is kept for a KVM's password while a change takes it elsewhere: the record kept for it as it
 // was and the one for it as it is to be, in one secret of two (secretMarkOfTwo), put together in room
 // that is asked for once and written over when this goes, as KeptAs.
@@ -492,20 +573,69 @@ bool saysAnother(const std::optional<base::Error>& said, const base::Error& now)
     return !said || said->code != now.code || said->message != now.message;
 }
 
-QString newId(const QList<OwnKvm>& beside, const QJsonArray& keptAside)
+// How many ids a store that cannot say whether it holds a record under one is asked about in turn, before there is
+// no id: an answer, a record or none, ends the turn (the seventh re-check of the outside review of 0.2.1, x2.8).
+constexpr int maxIdsOfAStoreThatDoesNotSay = 8;
+// And how many ids are asked about in all, whatever the store says of them: one that holds a record under every id,
+// or answers every second one, has no id to give either, and the add does not wait for one for ever.
+constexpr int maxIdsAskedAbout = 64;
+
+base::Result<QString> newId(const QList<OwnKvm>& beside, const QJsonArray& keptAside, SecretStore& secrets)
 {
     // Eight of 0-9 and a-f, and not one that is taken: by a KVM of the wall, or by one the file keeps
-    // that this build does not read (its secret is kept under it).
+    // that this build does not read (its secret is kept under it), or by a record in the store that no card of this
+    // list has: the store is the Windows account's, and what another list of that account keeps there (a copy of the
+    // settings, another profile), or what a card taken off left, is not to be written over by a new card's password,
+    // nor read as its own (the fifth re-check of the outside review of 0.2.1, u2.6: the lists alone were looked at).
+    // A store that cannot say is asked again with another id, a few times in turn; then there is no id, and the add is
+    // refused (the sixth re-check of the outside review of 0.2.1, u2.6: the ninth id stood, unasked, and a password
+    // kept after could have written over a record that was there).
+    int unsaid = 0;
+    int asked = 0;
     for (;;) {
         const QString id = u"%1"_s.arg(QRandomGenerator::system()->generate(), 8, 16, QLatin1Char('0'));
         const bool taken = std::ranges::any_of(beside, [&id](const OwnKvm& one) { return one.id == id; }) ||
                            std::ranges::any_of(keptAside, [&id](const QJsonValue& one) {
                                return one.toObject()["id"_L1].toString() == id;
                            });
-        if (!taken) {
+        if (taken) {
+            continue;
+        }
+        base::Result<std::optional<QByteArray>> held = secrets.read(LocalWall::secretOf(id));
+        if (held && held.value()) {
+            wipeInPlace(*held.value());
+            unsaid = 0;
+        } else if (held) {
             return id;
+        } else if (++unsaid > maxIdsOfAStoreThatDoesNotSay) {
+            return base::Error{"secrets", "Windows could not say whether it keeps a password under the name the device "
+                                          "would have: " +
+                                              held.error().message};
+        }
+        if (++asked >= maxIdsAskedAbout) {
+            return base::Error{"secrets", "Windows keeps a password under the names that were drawn for the device, or "
+                                          "could not say whether it does"};
         }
     }
+}
+
+// Where a kvmd KVM of the wall is, as its driver is given it (driverFor), with its address as the settings keep it, by
+// which it is known across a start (KvmdDevice::keptKey, SeveralInputsSeen).
+KvmdDevice::Where kvmdWhereOf(const OwnKvm& kvm)
+{
+    KvmdDevice::Where where;
+    where.address = QUrl(kvm.address);
+    where.keptAs = kvm.address;
+    where.user = kvm.user;
+    where.knownByCertificate = kvm.knownByCertificate;
+    where.certificate = kvm.certificate;
+    return where;
+}
+
+// Whether a KVM of the wall runs kvmd: of none of the other families (driverFor's last).
+bool runsKvmd(const OwnKvm& kvm)
+{
+    return kvm.kind != "jetkvm"_L1 && kvm.kind != "vnc"_L1 && kvm.kind != "redfish"_L1 && kvm.kind != "proxmox"_L1;
 }
 
 } // namespace
@@ -534,6 +664,48 @@ LocalWall::LocalWall(Settings& settings, SecretStore& secrets, DriverPaces paces
     // A change of the wall's saved actions is a change of the wall, to whoever shows it.
     connect(&m_actions, &OwnActions::changed, this, &LocalWall::changed);
     m_clock.start();
+    // Which of its KVMs showed several inputs in a run before, by where they showed them (the outside review of 0.2.1;
+    // the web's several_inputs_at): read before any of them has a driver. The time a switch was watched saying it has
+    // none, grown alone, is written at most every half of the gap that ends a stretch of reads, and at the end.
+    if (!m_settings.file().isEmpty()) {
+        m_several = std::make_shared<SeveralInputsSeen>(profile::severalInputsFile(m_settings.file()),
+                                                        Settings::Patience{}, m_paces.kvmd.noSwitchGapMs / 2);
+    }
+    if (m_several && m_several->unread()) {
+        // Where it was there and could not be read (held past the settings' patience, damaged, a later version's),
+        // none of them is taken for one of a single input: each kvmd KVM of the wall is kept as one that may have
+        // several inputs, until its switch has said for the while that lets one go that it has none (the outside
+        // review of 0.2.1; SPEC 11.2).
+        QHash<QString, QByteArray> keys;
+        for (const OwnKvm& kvm : m_settings.remembered().kvms) {
+            if (runsKvmd(kvm)) {
+                keys.insert(kvm.id, KvmdDevice::keyOf(kvm.address, kvm.knownByCertificate, kvm.certificate));
+            }
+        }
+        qWarning(
+            "qKVM: which KVMs showed several inputs was not read: each of the wall's %lld PiKVM or GL.iNet KVMs is "
+            "taken for one that may have several inputs, and keys that name no computer are not sent to it until "
+            "its switch has said for ten minutes that it has none",
+            static_cast<long long>(keys.size()));
+        // (Where the wall's own list was not read whole either, nothing is written in its place in this run: a KVM of
+        // the wall that this start could not read is then kept so too, once read again. The outside review of 0.2.1,
+        // 2.2. Nor where settings that could not be read stand put aside beside these: their KVMs may be put back, and
+        // a record written now of the KVMs of these alone would have none of theirs.)
+        if (!m_settings.listReadWhole() || m_settings.keepsAsideWhatCouldNotBeRead()) {
+            m_several->writeNothing();
+        }
+        m_several->keepAsShown(keys);
+    } else if (m_several && m_settings.listReadWhole() && !m_settings.keepsAsideWhatCouldNotBeRead()) {
+        // Of the wall's KVMs alone, where its list was read whole: so that a file of a wall kept there before does not
+        // stay full of KVMs that are not on it (the outside review of 0.2.1, 2.14). Not while settings that could not
+        // be read stand put aside beside these: their list may be put back, and its cards with it, as the setup notes'
+        // prune holds (SetupOverrides::prune; the outside re-check of 0.2.1, n2.5).
+        QSet<QString> ids;
+        for (const OwnKvm& kvm : m_settings.remembered().kvms) {
+            ids.insert(kvm.id);
+        }
+        m_several->keepOnly(ids);
+    }
     for (const OwnKvm& kvm : m_settings.remembered().kvms) {
         // Held back for a twin when the program last ran: so from the start, its card saying so, until a sign lets go
         // of it, as in that run (from the third reading of the twins, L2). Its first asking comes as any first one.
@@ -566,10 +738,15 @@ LocalWall::LocalWall(Settings& settings, SecretStore& secrets, DriverPaces paces
             one.saidWhenAsked = heldBackFor(*twin);
         }
     }
-    m_tidy.setInterval(tidyEveryMs);
+    m_tidy.setInterval(std::max(1, m_own.tidyEveryMs));
     connect(&m_tidy, &QTimer::timeout, this, [this] {
         for (const Held& one : m_held) {
             one.device->tidy();
+        }
+        // (A writing of which KVMs showed several inputs that failed, written again: a change of it that could not be
+        // written is not left until another change or the end of the run.)
+        if (m_several) {
+            m_several->writeAgain();
         }
     });
     m_tidy.start();
@@ -613,6 +790,7 @@ bool LocalWall::keepsThatItWasAsked(const OwnKvm& kvm)
 
 void LocalWall::noteByItself(const QList<OwnKvm>& kvms, const QHash<QString, QString>& certificates)
 {
+    countServerChanges(this->kvms(), kvms);
     Remembered with = m_settings.remembered();
     with.kvms = kvms;
     with.kvmCertificates = certificates;
@@ -694,17 +872,24 @@ std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, co
                                    kvm.knownByCertificate, kvm.certificate, kvm.machine, kvm.bootOrderWas};
         return std::make_unique<ProxmoxDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.proxmox);
     }
-    KvmdDevice::Where where;
-    where.address = QUrl(kvm.address);
-    where.user = kvm.user;
-    where.knownByCertificate = kvm.knownByCertificate;
-    where.certificate = kvm.certificate;
     // (No password for a KVM that is said to be known by what is no certificate, whoever hands
     // one over: that is the wall's to keep, whatever a driver does with one.)
-    auto made = std::make_unique<KvmdDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.kvmd);
+    auto made = std::make_unique<KvmdDevice>(kvmdWhereOf(kvm), savedFor(kvm) ? password : QString(), m_paces.kvmd);
     // What outlives each of its drivers goes to the next one of the same KVM: that it showed several inputs (KvmdKept).
+    // And across a start (SeveralInputsSeen): the first driver of a run is told what a run before kept of it, where it
+    // is still at that address and known by that, with how long its switch was watched saying it has none, and whoever
+    // keeps it is told of every change from then on.
     if (!one.kvmd) {
         one.kvmd = std::make_shared<KvmdKept>();
+        if (m_several) {
+            if (m_several->shown(kvm.id, made->keptKey())) {
+                one.kvmd->shownSeveralBy = made->keptKey();
+                one.kvmd->noSwitchWatched = m_several->watchedNoSwitch(kvm.id, made->keptKey());
+            }
+            one.kvmd->changed = [several = m_several, id = kvm.id](const KvmdKept& now) {
+                several->note(id, now.shownSeveralBy, now.noSwitchWatchedNow());
+            };
+        }
     }
     made->keepWith(one.kvmd);
     return made;
@@ -980,6 +1165,10 @@ void LocalWall::heldBackOnALook(Held& one, const OwnKvm& twin)
 {
     if (const std::optional<OwnKvm> already = heldFor(one.id);
         one.heldBackByTwin && already && already->id == twin.id) {
+        // (Held for that one already. What this look showed, where that is another certificate than the hold was made
+        // for (its card renewed to it since), is what the hold is made for from now on; what that one is known by at
+        // any other time is not: markHeldFor. The outside re-check of 0.2.1, n2.4.)
+        markWhatTheHoldWasShown(one.id, twin.certificate);
         return;
     }
     if (!one.asked) {
@@ -990,7 +1179,7 @@ void LocalWall::heldBackOnALook(Held& one, const OwnKvm& twin)
     // Noted at once: whatever signs in to it from now on is held to that (judgeItsHttps). Its driver, which may be the
     // very one whose look this is, is let go of a turn of the loop later, and one with no password made.
     one.heldBackByTwin = true;
-    markHeldFor(one.id, twin.id);
+    markHeldFor(one.id, twin.id, twin.certificate);
     later([this, id = one.id, twinId = twin.id] {
         Held* still = held(id);
         const auto known = std::ranges::find_if(kvms(), [&id](const OwnKvm& kvm) { return kvm.id == id; });
@@ -1025,7 +1214,20 @@ std::optional<OwnKvm> LocalWall::heldFor(const QString& id) const
     return there == kvms().end() ? std::nullopt : std::optional<OwnKvm>(*there);
 }
 
-void LocalWall::markHeldFor(const QString& id, const QString& twin)
+void LocalWall::markWhatTheHoldWasShown(const QString& id, const QByteArray& shown)
+{
+    Remembered with = m_settings.remembered();
+    if (shown.isEmpty() || !with.kvmsHeldForATwin.contains(id) || with.kvmsHeldForATwinShown.value(id) == shown) {
+        return;
+    }
+    with.kvmsHeldForATwinShown.insert(id, shown);
+    m_settings.note(with);
+    // (Written soon, as a hold let go of: held for the older certificate a little longer on disk, no password goes
+    // anywhere for that.)
+    noteByItself(with.kvms, with.kvmCertificates);
+}
+
+void LocalWall::markHeldFor(const QString& id, const QString& twin, const QByteArray& shown)
 {
     Remembered with = m_settings.remembered();
     if (with.kvmsHeldForATwin.value(id) == twin) {
@@ -1033,8 +1235,10 @@ void LocalWall::markHeldFor(const QString& id, const QString& twin)
     }
     if (twin.isEmpty()) {
         with.kvmsHeldForATwin.remove(id);
+        with.kvmsHeldForATwinShown.remove(id);
     } else {
         with.kvmsHeldForATwin.insert(id, twin);
+        with.kvmsHeldForATwinShown.insert(id, shown);
     }
     m_settings.note(with);
     // A new hold is written at once: it holds this run already, and is kept "from the start of the next run" (SPEC 8)
@@ -1114,7 +1318,7 @@ void LocalWall::heldBackForItsTwin(Held& one, const OwnKvm& twin)
     one.heldBackByTwin = true;
     one.waitsToBeAsked = false;
     // (Kept with it, and which one it is held for, for the next start: from the third reading of the twins, L2.)
-    markHeldFor(one.id, twin.id);
+    markHeldFor(one.id, twin.id, twin.certificate);
     base::Error why = heldBackFor(twin);
     if (saysAnother(one.saidWhenAsked, why)) {
         noteThatOneCameToSomething();
@@ -1193,6 +1397,13 @@ void LocalWall::letGo(Held& one, const base::Error& why)
     // on, so that answer is nobody's; and those who asked are told by the wall, later, as
     // everything is answered.
     const auto owed = std::exchange(one.owed, {});
+    // What a look of it that ends before it is gone finds is no word to leave for the driver that comes after it, which
+    // has its own looks (KvmdKept: the sixth re-check of the outside review of 0.2.1, w2.3), but for one thing: that
+    // the KVM shows several inputs, which a look that ends late may be the first to see, and which is told to the
+    // driver that comes after it and to the next start (the seventh re-check of the outside review of 0.2.1, x2.3).
+    if (auto* kvmd = qobject_cast<KvmdDevice*>(one.device.get())) {
+        kvmd->retire();
+    }
     one.device.release()->deleteLater();
     // A look the wall's line began at this driver goes with it, and the KVM is not in the line any
     // more: the next asking looks at the driver it has from now on, at once. Whoever waited for
@@ -1200,10 +1411,10 @@ void LocalWall::letGo(Held& one, const base::Error& why)
     // fdbfe378, L1). One that waits in the line for its turn stays there: its turn looks at the
     // driver it has then.
     if (m_looksWaited.contains(one.id) && !m_looksDue.contains(one.id)) {
-        const QList<std::function<void()>> waiting = m_looksWaited.take(one.id).waiting;
+        const QList<std::function<void(bool)>> waiting = m_looksWaited.take(one.id).waiting;
         later([waiting] {
-            for (const std::function<void()>& tell : waiting) {
-                tell();
+            for (const std::function<void(bool)>& tell : waiting) {
+                tell(false);
             }
         });
     }
@@ -1226,7 +1437,7 @@ base::Result<void> LocalWall::remember(const QList<OwnKvm>& kvms, const char* wh
 }
 
 base::Result<void> LocalWall::remember(const QList<OwnKvm>& kvms, const QHash<QString, QString>& certificates,
-                                       const QSet<QString>& marks, const char* what)
+                                       const QSet<QString>& marks, const char* what, bool prune)
 {
     const Remembered before = m_settings.remembered();
     Remembered after = before;
@@ -1235,10 +1446,12 @@ base::Result<void> LocalWall::remember(const QList<OwnKvm>& kvms, const QHash<QS
     after.kvmPasswordsKept = marks;
     // A hold for a twin goes with the KVM it was of (taken off, or no longer a JetKVM over plain HTTP: moved onto
     // HTTPS). The one it was held for taken off, it goes over to another KVM of the wall still known by the
-    // certificate that one was known by (two kept both under one certificate: a PiKVM and its own VNC server, two
+    // certificate the hold was made for (two kept both under one certificate: a PiKVM and its own VNC server, two
     // displays behind one TLS proxy; outside review 2, 4.3), as a look anew would find that one behind its HTTPS; and
     // it goes only where none is: then no KVM of the wall is known by that certificate any more, and a look anew would
-    // find no twin either. As the file keeps it (settings.cpp).
+    // find no twin either. That certificate is the hold's own (Remembered::kvmsHeldForATwinShown), never the one the
+    // KVM it was held for is known by as it is taken off: a card renewed meanwhile had it go where another card was
+    // still known by the one shown (the outside review of 0.2.1, 2.3). As the file keeps it (settings.cpp).
     const auto ofTheList = [&kvms](const QString& id) -> const OwnKvm* {
         const auto there = std::ranges::find_if(kvms, [&id](const OwnKvm& kvm) { return kvm.id == id; });
         return there == kvms.end() ? nullptr : &*there;
@@ -1247,16 +1460,15 @@ base::Result<void> LocalWall::remember(const QList<OwnKvm>& kvms, const QHash<QS
         const OwnKvm* kvm = ofTheList(held.key());
         if (kvm == nullptr || kvm->kind != "jetkvm"_L1 || !kvm->address.startsWith("http://"_L1) ||
             held.value() == held.key()) {
+            after.kvmsHeldForATwinShown.remove(held.key());
             held = after.kvmsHeldForATwin.erase(held);
             continue;
         }
         if (ofTheList(held.value()) == nullptr) {
-            const QString twin = held.value();
-            const auto was = std::ranges::find_if(before.kvms, [&twin](const OwnKvm& one) { return one.id == twin; });
-            const std::optional<OwnKvm> still = was == before.kvms.end() || !was->knownByCertificate
-                                                    ? std::nullopt
-                                                    : knownBy(kvms, held.key(), was->certificate);
+            const std::optional<OwnKvm> still =
+                knownBy(kvms, held.key(), after.kvmsHeldForATwinShown.value(held.key()));
             if (!still) {
+                after.kvmsHeldForATwinShown.remove(held.key());
                 held = after.kvmsHeldForATwin.erase(held);
                 continue;
             }
@@ -1264,19 +1476,33 @@ base::Result<void> LocalWall::remember(const QList<OwnKvm>& kvms, const QHash<QS
         }
         ++held;
     }
+    for (auto shown = after.kvmsHeldForATwinShown.begin(); shown != after.kvmsHeldForATwinShown.end();) {
+        shown =
+            after.kvmsHeldForATwin.contains(shown.key()) ? std::next(shown) : after.kvmsHeldForATwinShown.erase(shown);
+    }
+    // (Counted before anything hears of the list: a change that is not written after all makes what was opened for that
+    // KVM go once, the strict side.)
+    countServerChanges(before.kvms, kvms);
     if (const base::Result<void> written = m_settings.remember(after); !written) {
         // What is remembered changes even when the writing fails: so it is changed back, and
         // the wall is what the file still says.
         static_cast<void>(m_settings.remember(before));
         return notSaved(what, written.error());
     }
+    if (prune) {
+        pruneSetupOverrides();
+    }
+    return {};
+}
+
+void LocalWall::pruneSetupOverrides()
+{
     // What stood for a server on no card any more of a start into BIOS setup, its doubt over, goes as the list changes
     // (SetupOverrides::prune): before 0.2.0 it stayed in its file for good. By the list the settings hold now, and only
     // where the start read theirs whole: a wall that began as new because its settings could not be read says nothing
     // of which servers are on no card (outside review of the prune, M2). Never one marked queued (round 2, M1).
     static_cast<void>(
         (m_paces.redfish.overrides ? *m_paces.redfish.overrides : SetupOverrides::program()).prune(m_settings));
-    return {};
 }
 
 void LocalWall::askWall(std::function<void(base::Result<Wall>)> done)
@@ -1301,6 +1527,7 @@ void LocalWall::askWall(std::function<void(base::Result<Wall>)> done)
         // (In the clear by the one rule for it, which the bar and its row in the settings say it by too.)
         machine.plain = kvm.isInTheClear();
         machine.own = true;
+        machine.ownMark = markOf(kvm);
         machine.noSignalMinutes = kvm.noSignalMinutes;
         machine.unchangedMinutes = kvm.unchangedMinutes;
         if (followedOntoHttps(kvm.id)) {
@@ -1319,6 +1546,20 @@ void LocalWall::askWall(std::function<void(base::Result<Wall>)> done)
 
 void LocalWall::askStatus(std::function<void(base::Result<QHash<QString, Status>>)> done)
 {
+    askStatusOf(std::nullopt, std::move(done));
+}
+
+void LocalWall::askStatusAt(const QStringList& machines, std::function<void(base::Result<QHash<QString, Status>>)> done)
+{
+    askStatusOf(machines, std::move(done));
+}
+
+void LocalWall::askStatusOf(const std::optional<QStringList>& only,
+                            std::function<void(base::Result<QHash<QString, Status>>)> done)
+{
+    // `only`: a look at these KVMs alone, however fresh what is known of them, and at nothing else of the wall; the
+    // answer is how every KVM is as last known all the same (the review of the 0.2.1 round, L2: keyboard and mouse held
+    // on a KVM with several inputs ask which it shows every second, which looked at every stale KVM of the wall).
     // A KVM whose state is no longer fresh is looked at, and the answer waits for those looks.
     // (Answered at once, an asking told what the look before it had found: a new KVM was
     // "connecting" until the wall asked again, seconds later, and every change came that late.)
@@ -1328,68 +1569,98 @@ void LocalWall::askStatus(std::function<void(base::Result<QHash<QString, Status>
         std::function<void(base::Result<QHash<QString, Status>>)> done;
         int looks = 0;
         bool over = false;
+        // The KVMs looked at for it, and those of them whose switch was read by the answer.
+        QSet<QString> looked;
+        QSet<QString> read;
     };
     const auto waiting = std::make_shared<Waiting>();
     waiting->done = std::move(done);
     // What is known of each by then, of the KVMs that are the wall's by then. Once: whichever
     // comes first, the last of the looks or the limit. (A driver that was let go is there for a
-    // turn of the loop longer than its wall may be.)
+    // turn of the loop longer than its wall may be.) Each says whether the input it shows was read for this answer: not
+    // where its look's switch had not answered by then, nor where it was not looked at and what is known of it is no
+    // longer fresh (Status::inputNotRead; the review of the 0.2.1 re-check's fixes, M2: a look that ended at its
+    // patience with the input known before held keyboard and mouse on it for ever).
     const auto answer = [wall = QPointer<LocalWall>(this), waiting] {
         if (wall == nullptr || std::exchange(waiting->over, true)) {
             return;
         }
         QHash<QString, Status> all;
         for (const Held& one : wall->m_held) {
-            all.insert(one.id, one.asked ? one.device->status() : wall->howItIsUnasked(one));
+            Status row = one.asked ? one.device->status() : wall->howItIsUnasked(one);
+            row.inputNotRead = waiting->looked.contains(one.id) ? !waiting->read.contains(one.id)
+                                                                : !one.asked || one.device->isStale();
+            all.insert(one.id, row);
         }
         waiting->done(all);
     };
-    // Those that were not asked yet what they are, are asked that first, with nothing that says
-    // who asks, and their drivers not at all: a few at a time, and the others when their turn
-    // comes (askThoseThatWait).
-    for (Held& one : m_held) {
-        one.waitsToBeAsked = !one.asked && one.asking == 0;
-    }
-    askThoseThatWait();
     QStringList stale;
-    for (Held& one : m_held) {
-        if (!one.asked) {
-            // The answer waits for an asking that is under way and holds a place, as it waits
-            // for a look: such a one may well end within the moment. And where the KVM has
-            // answered as one, for the first look of the driver it has from then on, which has
-            // its password. Not for one whose asking is not due yet, or waits its turn, or has
-            // gone on without its place (what is off does, for seconds): that one is told as
-            // it was last known, and the wall says by itself when it has come to something.
-            if (one.asking == 0 || !m_inAPlace.contains(one.asking)) {
+    if (only) {
+        // (One that was not asked yet what it is has no driver to look with: it is asked that by the wall's own turns.)
+        for (const QString& id : *only) {
+            if (const Held* one = held(id); one != nullptr && one->asked && !stale.contains(id)) {
+                m_lookAgain.insert(id); // (once, as its look begins)
+                stale.append(id);
+            }
+        }
+    } else {
+        // Those that were not asked yet what they are, are asked that first, with nothing that says
+        // who asks, and their drivers not at all: a few at a time, and the others when their turn
+        // comes (askThoseThatWait).
+        for (Held& one : m_held) {
+            one.waitsToBeAsked = !one.asked && one.asking == 0;
+        }
+        askThoseThatWait();
+        for (Held& one : m_held) {
+            if (!one.asked) {
+                // The answer waits for an asking that is under way and holds a place, as it waits
+                // for a look: such a one may well end within the moment. And where the KVM has
+                // answered as one, for the first look of the driver it has from then on, which has
+                // its password. Not for one whose asking is not due yet, or waits its turn, or has
+                // gone on without its place (what is off does, for seconds): that one is told as
+                // it was last known, and the wall says by itself when it has come to something.
+                if (one.asking == 0 || !m_inAPlace.contains(one.asking)) {
+                    continue;
+                }
+                ++waiting->looks;
+                waiting->looked.insert(one.id);
+                one.afterAsking.append([wall = QPointer<LocalWall>(this), id = one.id, waiting, answer,
+                                        patience = m_paces.kvmd.lookPatienceMs] {
+                    Held* now = wall != nullptr ? wall->held(id) : nullptr;
+                    const auto over = [waiting, answer, id](bool read) {
+                        if (read) {
+                            waiting->read.insert(id);
+                        }
+                        if (--waiting->looks == 0) {
+                            answer();
+                        }
+                    };
+                    if (now == nullptr || !now->asked) {
+                        over(false);
+                        return;
+                    }
+                    now->device->look();
+                    emit wall->looking(id);
+                    now->device->afterLook(patience, [over](bool stillLooking) { over(!stillLooking); });
+                });
                 continue;
             }
-            ++waiting->looks;
-            one.afterAsking.append([wall = QPointer<LocalWall>(this), id = one.id, waiting, answer,
-                                    patience = m_paces.kvmd.lookPatienceMs] {
-                Held* now = wall != nullptr ? wall->held(id) : nullptr;
-                const auto over = [waiting, answer](bool /*stillLooking*/) {
-                    if (--waiting->looks == 0) {
-                        answer();
-                    }
-                };
-                if (now == nullptr || !now->asked) {
-                    over(false);
-                    return;
-                }
-                now->device->look();
-                emit wall->looking(id);
-                now->device->afterLook(patience, over);
-            });
-            continue;
-        }
-        if (one.device->isStale()) {
-            stale.append(one.id);
+            // (And one that askStatusAt marked to be looked at however fresh, whose look has not begun.)
+            if (m_lookAgain.contains(one.id) || one.device->isStale()) {
+                stale.append(one.id);
+            }
         }
     }
     // Those whose state is no longer fresh are looked at a few in a turn of the loop, in the wall's order, and the
     // answer waits for every one of them (lookInTurns).
     waiting->looks += static_cast<int>(stale.size());
-    lookInTurns(stale, [waiting, answer] {
+    for (const QString& id : std::as_const(stale)) {
+        waiting->looked.insert(id);
+    }
+    lookInTurns(stale, [waiting, answer](const QString& machine, bool read) {
+        if (read) {
+            waiting->read.insert(machine);
+        }
         if (--waiting->looks == 0) {
             answer();
         }
@@ -1402,18 +1673,20 @@ void LocalWall::askStatus(std::function<void(base::Result<QHash<QString, Status>
     QTimer::singleShot(m_paces.kvmd.lookPatienceMs, this, answer);
 }
 
-void LocalWall::lookInTurns(const QStringList& machines, const std::function<void()>& overOne)
+void LocalWall::lookInTurns(const QStringList& machines,
+                            const std::function<void(const QString& machine, bool read)>& overOne)
 {
     // One line for the whole wall, whoever asked: a KVM that waits in it, or whose look from it is under way, is not
     // put in it again, and whoever asks now waits for that look as well; one asked for anew joins the end. So however
     // the askings come, no more than a few looks begin in a frame.
     for (const QString& machine : machines) {
+        std::function<void(bool)> over = [overOne, machine](bool read) { overOne(machine, read); };
         const auto there = m_looksWaited.find(machine);
         if (there == m_looksWaited.end()) {
             m_looksDue.append(machine);
-            m_looksWaited.insert(machine, LookDue{++m_looksSerial, {overOne}});
+            m_looksWaited.insert(machine, LookDue{++m_looksSerial, {std::move(over)}});
         } else {
-            there->waiting.append(overOne);
+            there->waiting.append(std::move(over));
         }
     }
     if (!m_looksTurn.isActive()) {
@@ -1439,7 +1712,9 @@ void LocalWall::beginDueLooks()
         const QString machine = m_looksDue.takeFirst();
         // Whoever waits for its look is told when it is over, or when its patience is: all who waited by then, once.
         // (By its number: what waits for a later look of the same KVM is that one's.)
-        const auto over = [wall = QPointer<LocalWall>(this), machine, serial = m_looksWaited.value(machine).serial] {
+        // (With whether its switch was read by then: Status::inputNotRead.)
+        const auto over = [wall = QPointer<LocalWall>(this), machine,
+                           serial = m_looksWaited.value(machine).serial](bool read) {
             if (wall == nullptr) {
                 return;
             }
@@ -1447,33 +1722,44 @@ void LocalWall::beginDueLooks()
             if (due == wall->m_looksWaited.constEnd() || due->serial != serial) {
                 return;
             }
-            const QList<std::function<void()>> waiting = wall->m_looksWaited.take(machine).waiting;
-            for (const std::function<void()>& one : waiting) {
-                one();
+            const QList<std::function<void(bool)>> waiting = wall->m_looksWaited.take(machine).waiting;
+            for (const std::function<void(bool)>& one : waiting) {
+                one(read);
             }
         };
         Held* one = held(machine);
         // Taken off the wall before its turn came, or its driver replaced by one that was not asked yet what it is:
         // nothing is begun, and nobody waits for it (told a turn of the loop later: never from inside an asking). One
-        // that a look of another asking found as it is meanwhile is not looked at again.
-        if (one == nullptr || !one->asked || !one->device->isStale()) {
-            later(over);
+        // that a look of another asking found as it is meanwhile is not looked at again, unless it is to be
+        // (askStatusAt): what that look read is fresh.
+        const bool again = m_lookAgain.remove(machine);
+        if (one == nullptr || !one->asked || (!again && !one->device->isStale())) {
+            const bool fresh = one != nullptr && one->asked;
+            later([over, fresh] { over(fresh); });
             continue;
         }
         // (Said as it begins, before the look itself: whoever times the turns times them from their beginning, and not
         // from the end of each look's first steps on this thread.)
         emit looking(machine);
-        one->device->look();
-        one->device->afterLook(m_paces.kvmd.lookPatienceMs, [over](bool /*stillLooking*/) { over(); });
+        if (again) {
+            // Asked about alone (askStatusAt: keyboard and mouse held on it, which input it shows asked about every
+            // second): over once its switch has said that, however long the rest of its look takes (the outside
+            // re-check of 0.2.1, n2.3: a slow /api/info held the answer, and keys held for the input shown before
+            // with it).
+            one->device->lookAtItsInput(m_paces.kvmd.lookPatienceMs, over);
+        } else {
+            one->device->look();
+            one->device->afterLook(m_paces.kvmd.lookPatienceMs, [over](bool stillLooking) { over(!stillLooking); });
+        }
         // (Also where its driver is let go meanwhile, which then says nothing of its look: the line does not keep it.)
-        QTimer::singleShot(m_paces.kvmd.lookPatienceMs, this, over);
+        QTimer::singleShot(m_paces.kvmd.lookPatienceMs, this, [over] { over(false); });
     }
     if (!m_looksDue.isEmpty()) {
         m_looksTurn.start(frameMs);
     }
 }
 
-void LocalWall::askSnapshot(const QString& machine, int width, double /*mayBeOldSeconds*/,
+void LocalWall::askSnapshot(const QString& machine, int width, double /*mayBeOldSeconds*/, const QString& /*target*/,
                             std::function<void(base::Result<Snapshot>)> done)
 {
     // (How old a picture may be is for a place that many look at through one program. Here one
@@ -1522,6 +1808,29 @@ void LocalWall::act(const QString& machine, const Action& what, std::function<vo
         later([done = std::move(done)] { done(unknown()); });
         return;
     }
+    // Held to the KVM its question was shown for (Action::ownMark), at the moment it would go: where an edit has made
+    // it another since (another address, user or certificate, and so another driver), nothing goes, however soon after
+    // the edit, before the windows have heard of it (the outside review of 0.2.1). (Asked without one: as before.)
+    if (const auto kvm = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+        !what.ownMark.isEmpty() && (kvm == kvms().end() || markOf(*kvm) != what.ownMark)) {
+        later([done = std::move(done)] { done(base::Error{notWhereItWas, notWhereItWasSaid}); });
+        return;
+    }
+    // Keys or a text for one computer of several go only to a driver that asks its KVM which is on screen right before
+    // them (a kvmd's): of any other family nothing is sent, as the web refuses them where its driver cannot (server.py,
+    // `reads_input`). (Only a kvmd's status lists inputs here: core::aimed names none for another.)
+    if (what.input && sendsKeys(what)) {
+        const auto kvm = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+        if (kvm == kvms().end() || kvm->kind != "kvmd"_L1) {
+            later([done = std::move(done)] {
+                done(base::Error{"input_changed",
+                                 "qKVM could not tell which computer it shows now (it has no inputs to "
+                                 "choose from), and keys and text go to the one on screen. Nothing "
+                                 "was sent: look at it again."});
+            });
+            return;
+        }
+    }
     if (!one->asked) {
         // Nothing is done to what was never asked what it is: nothing is sent to it at all.
         later([done = std::move(done)] { done(notAskedYet()); });
@@ -1556,6 +1865,7 @@ void LocalWall::act(const QString& machine, const Action& what, std::function<vo
             return;
         }
         asSaved.emplace(std::move(made).value());
+        asSaved->forInput(what.input, what.inputName);
     }
     one->busy = true;
     // Answered once, whatever replaces its driver or lets it go meanwhile (a KVM held back for its twin, the
@@ -1604,7 +1914,8 @@ void LocalWall::askSavedActions(std::function<void(base::Result<QList<SavedActio
     later([this, done = std::move(done)] { done(m_actions.handedOut()); });
 }
 
-void LocalWall::askWakeTargets(const QString& machine, std::function<void(base::Result<QList<WakeTarget>>)> done)
+void LocalWall::askWakeTargets(const QString& machine, const QString& /*target*/,
+                               std::function<void(base::Result<QList<WakeTarget>>)> done)
 {
     if (Held* one = held(machine)) {
         if (!one->asked) {
@@ -1617,7 +1928,8 @@ void LocalWall::askWakeTargets(const QString& machine, std::function<void(base::
     later([done = std::move(done)] { done(unknown()); });
 }
 
-void LocalWall::askConsole(const QString& /*machine*/, std::function<void(base::Result<QUrl>)> done)
+void LocalWall::askConsole(const QString& /*machine*/, const QString& /*target*/,
+                           std::function<void(base::Result<QUrl>)> done)
 {
     // (Whichever KVM it is: no driver of this PC's has such a pass made out.)
     later([done = std::move(done)] {
@@ -1655,16 +1967,27 @@ void LocalWall::arrange(const QStringList& machines, std::function<void(base::Re
     later([done = std::move(done), order = std::move(order)] { done(order); });
 }
 
-void LocalWall::openLive(const QString& machine, Live::Need need,
+void LocalWall::openLive(const QString& machine, const QString& /*target*/, Live::Need need,
                          std::function<void(base::Result<std::unique_ptr<Live>>)> done)
 {
-    // Handed over a turn later, as everything is answered, from the KVM as it is on the wall
-    // then: one that was taken off meanwhile is not there, and one whose driver was replaced
-    // is had live through the new one.
-    later([this, machine, need, done = std::move(done)] {
+    // Handed over a turn later, as everything is answered, from the KVM as it is on the wall then: one that was taken
+    // off meanwhile is not there. And one whose driver was replaced meanwhile (an edit between this call and its turn:
+    // another address, user or certificate, so another driver, or another guest) is no more the KVM it was asked for,
+    // and is not opened: its replacement is not had live for a window that asked for what stood there before (the
+    // second re-check of the outside review of 0.2.1, n2.8). It is held to what it was when this was asked (a wall that
+    // names no machine has no use for the `target` of a window: it is empty here).
+    const auto before = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+    const QString asked = before != kvms().end() ? markOf(*before) : QString();
+    later([this, machine, asked, need, done = std::move(done)] {
         Held* one = held(machine);
         if (one == nullptr) {
             done(unknown());
+            return;
+        }
+        if (const auto kvm =
+                std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+            kvm == kvms().end() || (!asked.isEmpty() && markOf(*kvm) != asked)) {
+            done(base::Error{notWhereItWas, notWhereItWasSaid});
             return;
         }
         if (!one->asked) {
@@ -1707,7 +2030,11 @@ base::Result<QString> LocalWall::add(OwnKvm kvm, const QString& password)
     if (!lines) {
         return certificateNotRead();
     }
-    kvm.id = newId(kvms(), m_settings.remembered().kvmsItDoesNotRead);
+    base::Result<QString> drawn = newId(kvms(), m_settings.remembered().kvmsItDoesNotRead, m_secrets);
+    if (!drawn) {
+        return notSaved("The new device", drawn.error());
+    }
+    kvm.id = drawn.value();
     // Whoever adds a KVM here has asked what answers at its address, and signed in once: it is
     // one that was asked, in this run. That is kept for the next only of a KVM over HTTPS.
     kvm.askedWhatItIs = keepsThatItWasAsked(kvm);
@@ -1958,6 +2285,43 @@ QString LocalWall::calledInASentence(const OwnKvm& kvm)
     return shown.isEmpty() || kvm.name == host ? host : shown;
 }
 
+QString LocalWall::markOf(const OwnKvm& kvm) const
+{
+    // (And the server or guest it is kept for, by how often it changed from one known to another: one signed in to for
+    // another at the same address is another to what was asked before, the outside review of 0.2.1, 2.7. Not by the
+    // numbers themselves: a driver that learns them where none was kept moved nothing, and nothing open then is lost,
+    // the review of the 0.2.1 round, L3.)
+    return QStringList{kvm.kind,
+                       kvm.address,
+                       kvm.user,
+                       kvm.knownByCertificate ? QString::fromLatin1(kvm.certificate.toHex()) : u"windows"_s,
+                       kvm.node,
+                       QString::number(kvm.vmid),
+                       QString::number(m_serverChanges.value(kvm.id))}
+        .join(u'\n');
+}
+
+void LocalWall::countServerChanges(const QList<OwnKvm>& before, const QList<OwnKvm>& after)
+{
+    for (const OwnKvm& now : after) {
+        const auto was = std::ranges::find_if(before, [&now](const OwnKvm& kvm) { return kvm.id == now.id; });
+        if (was == before.end() || was->machine.isEmpty()) {
+            continue;
+        }
+        // A server that gives no number of its own is known by its controller alone, and by where its controller keeps
+        // its computer: the same controller, and another place than the one kept, is another node of it (the outside
+        // review of 0.2.1, 2.7). A place found where none was kept, or one of a server that gives its number, which
+        // tells it wherever it stands, is no change.
+        const bool otherNode = was->machine == now.machine &&
+                               redfish::marksOf(now.machine).server == redfish::saidNone &&
+                               !was->serverPlace.place.isEmpty() && !now.serverPlace.place.isEmpty() &&
+                               was->serverPlace.place != now.serverPlace.place;
+        if (was->machine != now.machine || otherNode) {
+            ++m_serverChanges[now.id];
+        }
+    }
+}
+
 bool LocalWall::isStillTheOne(const OwnKvm& now, const OwnKvm& seen)
 {
     OwnKvm asSeen = now;
@@ -2027,6 +2391,10 @@ base::Result<void> LocalWall::remove(QString id)
     const auto gone = std::ranges::find_if(m_held, [&id](const Held& one) { return one.id == id; });
     letGo(*gone, unknown());
     m_held.erase(gone);
+    // (And whether it showed several inputs, kept across a start.)
+    if (m_several) {
+        m_several->note(id, {});
+    }
     // (And what its screen watches knew of it, and its picture; and, a server's, what stood for it of a start into BIOS
     // setup that may have left its override set, one the controller only queued too: it goes with its card, D1.)
     m_screens.forget(id);
@@ -2256,6 +2624,12 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     const WipedOnLeaving overKept(keptBefore);
     QString fromNowOn = password ? *password : passwordIn(keptBefore, *known);
     const WipedOnLeaving overFromNowOn(fromNowOn);
+    // A card that goes on, with none to take along, to lines that the store holds a password for already (a record
+    // kept for them, left by a settings backup put back: what a certificate somebody says yes to may be), has that
+    // one from now on, as its next asking reads the store (wasAsked), and its mark says so, and not that it has none
+    // (the seventh re-check of the outside review of 0.2.1, x2.4).
+    QString storedForIt = !password && goesAlong && fromNowOn.isEmpty() ? passwordIn(keptBefore, kvm) : QString();
+    const WipedOnLeaving overStoredForIt(storedForIt);
     // (A JetKVM that runs without one, taken onto HTTPS, has none to take along, and needs none: one that has
     // none kept by the wall's mark. One whose password is kept, and was not read back this once, is not moved
     // without it.)
@@ -2275,10 +2649,104 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     // back, the store holds the password for the KVM as the file has it (6.1).
     const QByteArrayView keptForIt = recordFor(keptBefore, *known);
     const bool moves = written && !keptForIt.isEmpty() && lines != savedFor(*known);
+    // A new user at the same address and certificate, given a password: the two are saved for the same, and cannot
+    // stand side by side as they do where it moves. The list is written first, and the password after it (below),
+    // and the one kept before, where there is one, is taken out of the store before the list: cut off between any
+    // two, the store holds no password beside a user it was not typed for (the one kept before beside the new user
+    // went to whatever answers at that address and certificate, a KVM put there anew among them: the outside re-check
+    // of 0.2.1, n2.1; and the new one beside the user before, where none was kept to be taken out: the fifth re-check
+    // of the outside review of 0.2.1, v2.1), and the one typed is typed again. Where the list or the password is not
+    // kept after all, what was there before is put back. (The outside review of 0.2.1, 2.8: the password first, the
+    // user as it was stood with the new password, and the one kept before was gone.)
+    // Only where the new record is saved for the same lines as the card has: where it goes to other lines (an address
+    // or a certificate), what the store holds under the id is saved for the lines of the card as it is, or for others
+    // that are read for neither, and the new record goes first and takes the place of it, as it does where one is kept.
+    // (A record kept for the place the card goes to, left by a settings backup put back after an earlier move, stood
+    // beside the new user when the list went first: the sixth re-check of the outside review of 0.2.1, w2.2.)
+    const bool listFirst = written && lines == savedFor(*known) && kvm.user != known->user;
+    // What is taken out first: the record kept for the KVM as it is. Where there is none, the store holds nothing that
+    // would stand beside the new user, and nothing is taken out or put back.
+    const bool takesOut = listFirst && !keptForIt.isEmpty();
+    // Whether that record holds a password: one kept for a KVM that runs without any is its lines alone, and a
+    // refusal to put it back loses no password (the sixth re-check of the outside review of 0.2.1, w2.4).
+    const std::optional<QByteArray> linesBefore = savedFor(*known);
+    const bool hadAPassword = linesBefore && keptForIt.size() > linesBefore->size();
+    // And whether what the store held holds a password for another place than the card is at (a record kept for the
+    // place it goes to, left by a settings backup put back): a new record of the move takes the place of it, and a
+    // refusal to put it back loses it, which is said too (the seventh re-check of the outside review of 0.2.1, x2.2).
+    const bool heldAnotherPlacesPassword = keptAny && !hadAPassword && holdsAPassword(keptBefore);
+    // What the store holds is put back as it was before this change, where this change had written or taken out
+    // something and the list is not written after all: the record kept, or none where none was. Whether that is so is
+    // read back from the store, and not taken from its answer to the putting back alone: a store that refuses it may
+    // hold the record all the same (it never went, or it is still there as it was), and one that takes it may not hold
+    // it. Where the password kept for the KVM as it is is not kept any more, it is said so (`password_not_kept`: it has
+    // to be typed again), whatever the store answered to the putting back (one that says it took it may not hold it:
+    // v2.2), and nothing where it is kept (the fifth re-check of the outside review of 0.2.1, v2.2 and v2.5). Where the
+    // store cannot be read after it, that is said, and it is not taken for none (the sixth re-check, v2.5). What is
+    // held after it is counted as a writing where it is not what was kept before, or is not known, and written over.
+    // (The KVM as it was, of its own: what `known` stands in is another list once this has been written down.)
+    OwnKvm was = *known;
+    const auto putBack = [&](const base::Error& whyNotSaved) -> std::optional<base::Error> {
+        if (keptAny) {
+            static_cast<void>(m_secrets.keep(secret, keptBefore));
+        } else {
+            m_secrets.forget(secret);
+        }
+        base::Result<std::optional<QByteArray>> now = m_secrets.read(secret);
+        QByteArray stays;
+        if (now && now.value()) {
+            stays = std::move(*now.value());
+        }
+        const WipedOnLeaving overStays(stays);
+        if (!now || stays != keptBefore) {
+            ++one->secretWrites;
+        }
+        if (!hadAPassword && !heldAnotherPlacesPassword) {
+            return std::nullopt;
+        }
+        if (!now) {
+            return hadAPassword ? notSavedAndPasswordUnsure(what, whyNotSaved)
+                                : notSavedAndAnotherPlacesPasswordGone(what, whyNotSaved, true);
+        }
+        // (Of two kept together, the record for the KVM as it is stands in them and is read: nothing is lost.)
+        if (stays == keptBefore || (hadAPassword && recordFor(stays, was) == keptForIt)) {
+            return std::nullopt;
+        }
+        return hadAPassword ? notSavedAndPasswordGone(what, whyNotSaved)
+                            : notSavedAndAnotherPlacesPasswordGone(what, whyNotSaved, false);
+    };
     std::optional<KeptAs> keptAs;
     std::optional<KeptTogether> keptBoth;
     if (written) {
         keptAs.emplace(*lines, fromNowOn);
+    }
+    if (takesOut) {
+        m_secrets.forget(secret);
+        // What the store holds now, read back, and written over on every way out: where Windows would not take the
+        // record out it is the old password again, in a copy of its own (the second re-check of the outside review of
+        // 0.2.1, r2.8).
+        base::Result<std::optional<QByteArray>> still = m_secrets.read(secret);
+        const bool stillThere = still && still.value().has_value();
+        QByteArray stillBytes;
+        if (stillThere) {
+            stillBytes = std::move(*still.value());
+        }
+        const WipedOnLeaving overStill(stillBytes);
+        if (stillThere) {
+            // (Windows did not take it out: nothing is changed.)
+            return notSaved(what, {"secrets", "the password kept until now could not be taken out of the store"});
+        }
+        if (!still) {
+            // The store did not say whether it is out: it may well be. Put back what was kept, which changes nothing
+            // where it was not taken out, so that the device as it is has its password whichever it was (the second
+            // re-check of the outside review of 0.2.1, r2.1: the old password was lost, and nothing was said of it).
+            // It is said to be gone only where the store does not hold it after that (v2.5: the putting back was
+            // refused, and the record had never gone).
+            const std::optional<base::Error> said = putBack(still.error());
+            return said ? *said : notSaved(what, still.error());
+        }
+    }
+    if (written && !listFirst) {
         const QByteArray* first = &keptAs->bytes();
         if (moves) {
             keptBoth.emplace(keptForIt, keptAs->bytes());
@@ -2294,6 +2762,9 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     }
     // (What is remembered is another list once it has been written down: the KVM as it was is
     // not looked at after this.)
+    const QList<OwnKvm> listBefore = kvms();
+    const QHash<QString, QString> certificatesBefore = m_settings.remembered().kvmCertificates;
+    const QSet<QString> marksBefore = m_settings.remembered().kvmPasswordsKept;
     QList<OwnKvm> with = kvms();
     with[place] = kvm;
     // The certificate itself that is kept beside it stays only while the KVM is known by the
@@ -2307,38 +2778,67 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     // to, with none kept for the KVM as it was), what the store holds is used for nothing from here
     // on, and no password is kept for it either. Otherwise the mark stays what it was.
     QSet<QString> marks = m_settings.remembered().kvmPasswordsKept;
-    if ((written && fromNowOn.isEmpty()) || (!written && goesAlong)) {
+    if ((written && fromNowOn.isEmpty()) || (!written && goesAlong && storedForIt.isEmpty())) {
         marks.remove(id);
-    } else if (written) {
+    } else if (written || !storedForIt.isEmpty()) {
         marks.insert(id);
     }
-    if (const base::Result<void> kept = remember(with, certificates, marks, what); !kept) {
+    // Where the list goes first, what stood for a server on no card of it (SetupOverrides::prune) goes after the new
+    // password is kept, and not before: the list put back where that is refused is the card's as it was, with its
+    // server and the note of its start into setup (the sixth re-check of the outside review of 0.2.1, w2.1).
+    if (const base::Result<void> kept = remember(with, certificates, marks, what, !listFirst); !kept) {
         // (The list and the marks are what the file still says: remember() put them back.) Nothing is kept again
         // where nothing was kept before; and where something was, that, whatever it held. (Where Windows does not
-        // take it back, the two kept together stay, which hold the one for the KVM as it is: keptBoth.)
-        if (written && !keptAny) {
-            m_secrets.forget(secret);
-        } else if (written) {
-            static_cast<void>(m_secrets.keep(secret, keptBefore));
-        }
-        // A writing is counted when it has happened: here only where what was kept before did
-        // not go back. Whoever read the KVM before this, and nothing else was changed, still
-        // has it as it is. (Read once more for that, and written over.)
-        if (written) {
-            QByteArray stays = m_secrets.kept(secret);
-            const WipedOnLeaving overStays(stays);
-            if (stays != keptBefore) {
-                ++one->secretWrites;
+        // take it back, the two kept together stay, which hold the one for the KVM as it is: keptBoth.) A writing is
+        // counted when it has happened: here only where what was kept before did not go back. Whoever read the KVM
+        // before this, and nothing else was changed, still has it as it is. Where the store holds nothing of the
+        // password kept for the KVM after that, it is said, and not only that the list was not written (the fifth
+        // re-check of the outside review of 0.2.1, v2.2). Where this change had written and taken out nothing (the new
+        // user, with none kept to take out: listFirst), there is nothing to put back.
+        if (written && (!listFirst || takesOut)) {
+            const base::Error why{"not_saved", reasonOfNotSaved(what, kept.error())};
+            if (const std::optional<base::Error> said = putBack(why)) {
+                return *said;
             }
         }
         return kept.error();
+    }
+    std::optional<base::Error> notKept;
+    if (listFirst) {
+        if (const base::Result<void> kept = m_secrets.keep(secret, keptAs->bytes()); !kept) {
+            if (remember(listBefore, certificatesBefore, marksBefore, what, false)) {
+                // (The list as it was, with what is kept for it: the one kept before, put back where it was taken out.
+                // Where the store takes that back no more than the new one, the password kept until now is gone, and
+                // that is said, as where it was taken out before the list was written (found at the merge of the
+                // fourth re-check of the outside review of 0.2.1: it was said only that nothing was saved).)
+                if (takesOut) {
+                    if (const std::optional<base::Error> said = putBack(kept.error())) {
+                        return *said;
+                    }
+                }
+                return notSaved(what, kept.error());
+            }
+            // (The list could not be put back either: it stands as written, the user is the new one, and none of the
+            // two passwords is kept beside it. The driver is made for it, with no password, and the card asks for
+            // one, and not a driver of the user before beside a list of the new one: the outside re-check of 0.2.1,
+            // n2.7.) That is a change that is saved, and not one that changed nothing, and it says so; and the mark
+            // that says a password is kept for it is taken away where the list can be written once more (the second
+            // re-check of the outside review of 0.2.1, r2.5). Where it cannot, the mark stays on the side of asking:
+            // the card has no password in any case, and asks for it.
+            notKept = savedWithoutItsPassword(what, kept.error());
+            QSet<QString> without = marks;
+            without.remove(id);
+            static_cast<void>(remember(with, certificates, without, what));
+        }
+        // (The list stands from here, with the new password kept or without it.)
+        pruneSetupOverrides();
     }
     if (moves) {
         // The KVM as it is from now on, alone. (Where Windows does not take that, the two kept together stay, and the
         // one for the KVM as it is is read of them: nothing is lost.)
         static_cast<void>(m_secrets.keep(secret, keptAs->bytes()));
     }
-    if (written) {
+    if (written && !notKept) {
         ++one->secretWrites;
     }
     if (anew) {
@@ -2348,7 +2848,8 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
         // again under a certificate somebody said yes to: the one that is kept, or was given,
         // stays in the store until it was.)
         one->asked = askedFromNowOn;
-        one->device = driverFor(*one, kvm, one->asked ? fromNowOn : QString());
+        const QString& forIt = fromNowOn.isEmpty() ? storedForIt : fromNowOn;
+        one->device = driverFor(*one, kvm, one->asked && !notKept ? forIt : QString());
         listenTo(*one);
         if (!one->asked) {
             // It is another to ask from now on: what an asking that is under way finds was
@@ -2362,6 +2863,9 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
         }
     }
     emit changed();
+    if (notKept) {
+        return *notKept;
+    }
     return {};
 }
 
@@ -2482,7 +2986,17 @@ bool LocalWall::ask(Held& one)
     m_askingsOut.insert(one.asking);
     // It holds a place for a short while. What has not ended by then goes on without it.
     m_inAPlace.insert(one.asking);
-    QTimer::singleShot(std::max(0, m_own.placeHeldMs), this, [this, number = one.asking] { leavesItsPlace(number); });
+    if (m_own.holdsAPlace) {
+        // (A test's: it says when the hold is over.)
+        m_own.holdsAPlace(one.id, [here = QPointer<LocalWall>(this), number = one.asking] {
+            if (here != nullptr) {
+                here->leavesItsPlace(number);
+            }
+        });
+    } else {
+        QTimer::singleShot(std::max(0, m_own.placeHeldMs), this,
+                           [this, number = one.asking] { leavesItsPlace(number); });
+    }
     // On lines that are held to what the KVM is known by, as its driver's are: what shows
     // another certificate than the one it came with, or one that Windows does not trust where
     // it is known by Windows' word, hears nothing, not the three questions either.
@@ -2659,6 +3173,12 @@ void LocalWall::wasAsked(const QString& id, quint64 number, const OwnKvm& askedA
         // (The one rule for what holds it back, judgeItsHttps's: twinBehind.)
         if (const std::optional<OwnKvm> twin = twinBehind(id, *overHttps)) {
             heldBackForItsTwin(*one, *twin);
+            // (A held KVM is looked at again by an asking like this one: where it showed a certificate, the hold is
+            // made for that one from now on, as a look of a driver's does: heldBackOnALook. The outside re-check of
+            // 0.2.1, n2.4.)
+            if (!overHttps->shown.isEmpty()) {
+                markWhatTheHoldWasShown(id, twin->certificate);
+            }
             for (const std::function<void()>& tell : waiting) {
                 tell();
             }
@@ -2871,6 +3391,7 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
     QList<base::Result<QString>> came;
     QList<qsizetype> taken; // their places in `came`
     QList<OwnKvm> tookIn;
+    QList<bool> wrote; // for each of them: whether its password was written (a row without one writes nothing)
     // What each password was kept as, written over when this is left (KeptAs): held in one place
     // each, never moved, until then.
     std::list<KeptAs> keptAs;
@@ -2979,12 +3500,18 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
             came.append(base::Result<QString>(certificateNotRead()));
             continue;
         }
-        kvm.id = newId(with, m_settings.remembered().kvmsItDoesNotRead);
+        base::Result<QString> drawn = newId(with, m_settings.remembered().kvmsItDoesNotRead, m_secrets);
+        if (!drawn) {
+            came.append(base::Result<QString>(notSaved("This device", drawn.error())));
+            continue;
+        }
+        kvm.id = drawn.value();
         const QString secret = secretOf(kvm.id);
         if (one.password.isEmpty()) {
-            // Taken without one: its card asks for it. (And nothing that was ever left in the
-            // store under this name is its password.)
-            m_secrets.forget(secret);
+            // Taken without one: its card asks for it. Nothing is written for it, and nothing is forgotten: the store
+            // held no record under this id when it was drawn (newId), and one that stands there by now is not this
+            // card's to take out, nor to take out again where the batch is not kept (the seventh re-check of the
+            // outside review of 0.2.1, x2.5).
             marks.remove(kvm.id);
         } else if (const base::Result<void> kept =
                        m_secrets.keep(secret, keptAs.emplace_back(*lines, one.password).bytes());
@@ -3006,6 +3533,7 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
         with.append(kvm);
         note(kvm, with.size() - 1);
         tookIn.append(kvm);
+        wrote.append(!one.password.isEmpty());
         taken.append(came.size());
         came.append(base::Result<QString>(kvm.id));
     }
@@ -3015,7 +3543,10 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
     // Written down once, for all of them, with their marks: a wall is never half written.
     if (const base::Result<void> kept = remember(with, certificates, marks, "The devices from the file"); !kept) {
         for (qsizetype index = 0; index < tookIn.size(); ++index) {
-            m_secrets.forget(secretOf(tookIn.at(index).id));
+            // (Only what this batch wrote: a row without a password wrote nothing.)
+            if (wrote.at(index)) {
+                m_secrets.forget(secretOf(tookIn.at(index).id));
+            }
             came[taken.at(index)] = base::Result<QString>(kept.error());
         }
         return came;

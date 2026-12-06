@@ -9,7 +9,10 @@
 #include <utility>
 
 #include <QElapsedTimer>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -155,7 +158,9 @@ struct Window {
             LivePicture::Around{[this]() -> engine::Scene* { return hasScene ? &scene : nullptr; },
                                 [this] { return ++lastNumber; },
                                 [this](const QString& key) { return ui::Reached{place, key, {}}; },
-                                {}},
+                                {},
+                                [this](const QString&) { return target; },
+                                [this](const QString&) { return where; }},
             pace);
         changed = std::make_unique<QSignalSpy>(live.get(), &LivePicture::changed);
     }
@@ -174,8 +179,12 @@ struct Window {
 
     StandIn server;
     core::ServerClient client;
-    // The place every key reaches: the server, until a test says another.
+    // The place every key reaches: the server, until a test says another. And the machine every key's tile is at, as
+    // the wall names it (none, as a server before 0.4.0, until a test says one).
     core::WallSource* place = &client;
+    QString target;
+    // And where every key's machine is reached, as the wall says it (MachineActions::whereOf).
+    QString where = u"here"_s;
     NotedScene scene;
     bool hasScene = true;
     quint32 lastNumber = 40;
@@ -209,7 +218,7 @@ public:
     bool byALine = false;
     int asked = 0;
 
-    void openLive(const QString& /*machine*/, core::Live::Need /*need*/,
+    void openLive(const QString& /*machine*/, const QString& /*target*/, core::Live::Need /*need*/,
                   std::function<void(base::Result<std::unique_ptr<core::Live>>)> done) override
     {
         ++asked;
@@ -227,7 +236,7 @@ public:
     }
     void askWall(std::function<void(base::Result<core::Wall>)> /*done*/) override {}
     void askStatus(std::function<void(base::Result<QHash<QString, core::Status>>)> /*done*/) override {}
-    void askSnapshot(const QString& /*machine*/, int /*width*/, double /*mayBeOldSeconds*/,
+    void askSnapshot(const QString& /*machine*/, int /*width*/, double /*mayBeOldSeconds*/, const QString& /*target*/,
                      std::function<void(base::Result<core::Snapshot>)> /*done*/) override
     {}
     void act(const QString& /*machine*/, const core::Action& /*what*/,
@@ -235,14 +244,29 @@ public:
     {}
     bool mayHaveBeenDone(const QString& /*machine*/, const base::Error& /*error*/) const override { return false; }
     void askSavedActions(std::function<void(base::Result<QList<core::SavedAction>>)> /*done*/) override {}
-    void askWakeTargets(const QString& /*machine*/,
+    void askWakeTargets(const QString& /*machine*/, const QString& /*target*/,
                         std::function<void(base::Result<QList<core::WakeTarget>>)> /*done*/) override
     {}
-    void askConsole(const QString& /*machine*/, std::function<void(base::Result<QUrl>)> /*done*/) override {}
+    void askConsole(const QString& /*machine*/, const QString& /*target*/,
+                    std::function<void(base::Result<QUrl>)> /*done*/) override
+    {}
     void arrange(const QStringList& /*machines*/, std::function<void(base::Result<QStringList>)> /*done*/) override {}
 
 private:
     QObject m_later; // what is answered later ends with this
+};
+
+// A place that hands over a line only when the test says so: what it was asked waits (`waiting`).
+class PlaceThatWaits : public PlaceThatSays {
+public:
+    std::function<void(base::Result<std::unique_ptr<core::Live>>)> waiting;
+
+    void openLive(const QString& /*machine*/, const QString& /*target*/, core::Live::Need /*need*/,
+                  std::function<void(base::Result<std::unique_ptr<core::Live>>)> done) override
+    {
+        ++asked;
+        waiting = std::move(done);
+    }
 };
 
 class EndsWhileClosed : public SilentLive {
@@ -262,7 +286,7 @@ public:
 class PlaceThatHandsOver : public PlaceThatSays {
 public:
     bool destructorRow = false;
-    void openLive(const QString&, core::Live::Need,
+    void openLive(const QString&, const QString&, core::Live::Need,
                   std::function<void(base::Result<std::unique_ptr<core::Live>>)> done) override
     {
         ++asked;
@@ -368,7 +392,7 @@ public:
 };
 class NativePlaceByHand : public PlaceThatSays {
 public:
-    void openLive(const QString&, core::Live::Need,
+    void openLive(const QString&, const QString&, core::Live::Need,
                   std::function<void(base::Result<std::unique_ptr<core::Live>>)> done) override
     {
         auto made = std::make_unique<NativeLiveByHand>();
@@ -943,6 +967,9 @@ private slots:
         QTest::newRow("no such machine") << 404 << QByteArray("not_found");
         QTest::newRow("not for this account") << 403 << QByteArray("not_allowed");
         QTest::newRow("not for anybody") << 403 << QByteArray("forbidden");
+        // (0.4.0) Its tile is at another machine than the views showed: no line opens by itself on the one there now;
+        // the wall is asked for again (ServerClient::wallToAskAgain), and a person opens it for the machine shown then.
+        QTest::newRow("another machine at its tile by now") << 409 << QByteArray("machine_changed");
     }
 
     void aNoIsANoWhileTheMachineStaysShown()
@@ -952,8 +979,12 @@ private slots:
         Window window([=](const Asked&) {
             return Answered{status, QByteArray("{\"code\": \"") + code + "\", \"message\": \"No\"}"};
         });
+        const QSignalSpy refused(window.live.get(), &LivePicture::refused);
         window.live->show(u"a"_s, 800, true);
         QTRY_COMPARE(window.server.asked.size(), 1);
+        // Why is said, once (L3 of the fresh review of the 0.4.0 manners).
+        QTRY_COMPARE(refused.count(), 1);
+        QCOMPARE(refused.at(0), (QVariantList{u"a"_s, QString::fromLatin1(code), u"No"_s}));
         // Well over the time after which a server that was not reached is asked again.
         QTest::qWait(600);
         QCOMPARE(window.server.asked.size(), 1);
@@ -966,6 +997,204 @@ private slots:
         window.live->show({}, 0, false);
         window.live->show(u"a"_s, 900, true);
         QTRY_COMPARE(window.server.asked.size(), 2);
+        QTRY_COMPARE(refused.count(), 2);
+    }
+
+    // L5 of the fresh review of the 0.4.0 manners: a machine its wall named in a shape this program does not know has
+    // no pass asked for it (ServerClient refuses it here), and that is a no, as a server's: not asked again, and said.
+    void aMachineItsWallNamedInAnotherShapeIsNotAskedForLive()
+    {
+        // (A mark two digits longer than a server makes it.)
+        const QByteArray wall =
+            QJsonDocument(QJsonObject{{u"devices"_s, QJsonArray{QJsonObject{
+                                                         {u"id"_s, u"a"_s},
+                                                         {u"target"_s, u"9f86d081884c7d659a2feaa0c55ad015ff"_s}}}}})
+                .toJson();
+        Window window(
+            [wall](const Asked& asked) { return asked.path == "/api/v1/wall" ? Answered{200, wall} : pass(asked); });
+        bool walled = false;
+        window.client.askWall([&](const base::Result<core::Wall>& wall) { walled = wall.ok(); });
+        QTRY_VERIFY(walled);
+        // (As the wall shown names it: core::wallFrom.)
+        window.target = QString::fromLatin1(core::unknownMark);
+        const QSignalSpy refused(window.live.get(), &LivePicture::refused);
+        window.live->show(u"a"_s, 800, true);
+        QTRY_COMPARE(refused.count(), 1);
+        QCOMPARE(refused.at(0).at(1).toString(), QString::fromLatin1(core::unknownMark));
+        QTest::qWait(600);
+        QCOMPARE(window.server.count("/api/v1/devices/a/live"), 0);
+        QCOMPARE(refused.count(), 1);
+    }
+
+    // L7 of the fresh review of the 0.4.0 manners: a line opened again after a drop is for the machine the tile was at
+    // as it came to be shown, as the page holds its LiveLine. Where the wall names another machine there by then (an
+    // admin pointed the tile elsewhere while the line was down), none is opened again by itself, as after a `gone`, and
+    // why is said; shown anew, the machine is had live as the one there then.
+    void aLineIsOpenedAgainOnlyForTheMachineItsTileWasAtAsItCameToBeShown()
+    {
+        Window window;
+        window.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        const QSignalSpy refused(window.live.get(), &LivePicture::refused);
+        QVERIFY(window.hasALive());
+        window.server.live.fallOver();
+        QTRY_COMPARE(window.server.live.lines, 2);
+        window.target = u"0123456789abcdef0123456789abcdef"_s;
+        window.server.live.fallOver();
+        QTRY_COMPARE(refused.count(), 1);
+        QCOMPARE(refused.at(0).at(0).toString(), u"a"_s);
+        QCOMPARE(refused.at(0).at(1).toString(), u"machine_changed"_s);
+        // Well over the time after which a line that ended is opened again.
+        QTest::qWait(600);
+        QCOMPARE(window.server.live.lines, 2);
+        QCOMPARE(window.server.count("/api/v1/devices/a/live"), 2);
+        window.live->show({}, 0, false);
+        window.live->show(u"a"_s, 800, true);
+        QTRY_COMPARE(window.server.live.lines, 3);
+        QCOMPARE(refused.count(), 1);
+    }
+
+    void aMachineReachedElsewhereSinceItCameToBeShownLeavesNothingUpAndIsNotOpenedAgain()
+    {
+        // (An edit of this PC's own KVM changes where it is reached, and nothing else the wall says of it: the outside
+        // review of 0.2.1, 4.2 and 4.7.)
+        Window window;
+        const QSignalSpy refused(window.live.get(), &LivePicture::refused);
+        QVERIFY(window.hasALive());
+        QCOMPARE(window.live->shownFor(u"a"_s).value_or(ui::ShownAs{{}, u"none"_s}).where, u"here"_s);
+        QVERIFY(!window.live->shownFor(u"a"_s).value_or(ui::ShownAs{{}, u"none"_s}).lost);
+        // Said again as the wall comes, reached elsewhere now: its last picture goes, and its line ends.
+        window.where = u"there"_s;
+        window.live->show(u"a"_s, 800, true);
+        QCOMPARE(window.live->stream(), 0U);
+        QVERIFY(window.live->wantsSnapshots());
+        QCOMPARE(window.scene.removed, (QList<engine::StreamId>{41}));
+        QVERIFY(window.live->live() == nullptr);
+        QTRY_VERIFY(!window.server.live.isConnected());
+        QCOMPARE(refused.count(), 1);
+        QCOMPARE(refused.at(0).at(0).toString(), u"a"_s);
+        QCOMPARE(refused.at(0).at(1).toString(), u"machine_changed"_s);
+        QVERIFY(window.live->shownFor(u"a"_s).value_or(ui::ShownAs{{}, u"none"_s}).lost);
+        // Not opened again while it stays shown, whatever is said of it, nor by its "Show here".
+        window.live->show(u"a"_s, 800, false);
+        window.live->show(u"a"_s, 800, true);
+        window.live->openAgain(u"a"_s);
+        QTest::qWait(600);
+        QCOMPARE(window.server.live.lines, 1);
+        QCOMPARE(window.server.count("/api/v1/devices/a/live"), 1);
+        QCOMPARE(refused.count(), 1);
+        // Shown anew: held to where it is now.
+        window.live->show({}, 0, false);
+        window.live->show(u"a"_s, 800, true);
+        QTRY_COMPARE(window.server.live.lines, 2);
+        QCOMPARE(window.live->shownFor(u"a"_s).value_or(ui::ShownAs{{}, u"none"_s}).where, u"there"_s);
+        QVERIFY(!window.live->shownFor(u"a"_s).value_or(ui::ShownAs{{}, u"none"_s}).lost);
+    }
+
+    // The outside re-check of 0.2.1, n4.6: what a view says of its line (pictures, bytes, codec, size, what it let go
+    // of) is of the machine it was opened for: a tile that came to name another machine takes it, with the picture and
+    // the line. (The second re-check of the outside review of 0.2.1, r4.11: a line that let pictures go is had, and
+    // what it let go is seen to be counted before the tile changes, or a run that dropped none proves nothing of its
+    // reset.)
+    void aTileThatCameToNameAnotherMachineShowsNothingOfTheLineOfTheOneBefore()
+    {
+        NativePlaceByHand place;
+        Window window(pass, {10, 100, 800, 5, 20, 20});
+        window.place = &place;
+        window.live->show(u"a"_s, 800, true);
+        QTRY_VERIFY(place.line != nullptr);
+        core::Live::Picture packet;
+        packet.h264 = true;
+        packet.keyFrame = true;
+        packet.data = "video"_ba;
+        emit place.line->pictureCame(packet);
+        QTRY_VERIFY(window.live->stream() != 0);
+        emit place.line->videoChanged({true, 1920, 1080});
+        place.line->letGo = 5;
+        QTRY_COMPARE(window.live->diagnostics()[u"dropped"_s].toULongLong(), 5ULL);
+        QTRY_VERIFY(window.live->diagnostics()[u"receivedPictures"_s].toULongLong() >= 1ULL);
+        QVERIFY(window.live->diagnostics()[u"receivedBytes"_s].toULongLong() > 0ULL);
+        QVERIFY(window.live->diagnostics()[u"hasPicture"_s].toBool());
+        QCOMPARE(window.live->diagnostics()[u"codec"_s].toString(), u"h264"_s);
+        window.where = u"there"_s;
+        window.live->show(u"a"_s, 800, true);
+        QVERIFY(window.live->live() == nullptr);
+        const QVariantMap now = window.live->diagnostics();
+        QCOMPARE(now[u"receivedPictures"_s].toULongLong(), 0ULL);
+        QCOMPARE(now[u"receivedBytes"_s].toULongLong(), 0ULL);
+        QVERIFY(!now[u"hasPicture"_s].toBool());
+        QVERIFY(!now[u"connected"_s].toBool());
+        QCOMPARE(now[u"codec"_s].toString(), u"unknown"_s);
+        QCOMPARE(now[u"width"_s].toInt(), 0);
+        QCOMPARE(now[u"height"_s].toInt(), 0);
+        QCOMPARE(now[u"dropped"_s].toULongLong(), 0ULL);
+    }
+
+    void aLineHandedOverForAMachineReachedElsewhereSinceItWasAskedForIsNotHad()
+    {
+        Window window;
+        PlaceThatWaits waits;
+        window.place = &waits;
+        const QSignalSpy refused(window.live.get(), &LivePicture::refused);
+        window.live->show(u"a"_s, 800, true);
+        QTRY_COMPARE(waits.asked, 1);
+        // Reached elsewhere while its line was on its way, and the window not told so yet (the outside review of
+        // 0.2.1, 4.7): the line is let go of as it comes, and is never had.
+        window.where = u"there"_s;
+        auto line = std::make_unique<SilentLive>();
+        const QPointer<SilentLive> handed = line.get();
+        std::exchange(waits.waiting, {})(std::unique_ptr<core::Live>(std::move(line)));
+        QVERIFY(handed == nullptr);
+        QVERIFY(window.live->live() == nullptr);
+        QCOMPARE(window.live->stream(), 0U);
+        QCOMPARE(refused.count(), 1);
+        QCOMPARE(refused.at(0).at(1).toString(), u"machine_changed"_s);
+        QVERIFY(window.live->shownFor(u"a"_s).value_or(ui::ShownAs{{}, u"none"_s}).lost);
+        QTest::qWait(600);
+        QCOMPARE(waits.asked, 1);
+        // Nor where its tile came to name another machine meanwhile.
+        window.live->show({}, 0, false);
+        window.where = u"here"_s;
+        window.live->show(u"a"_s, 800, true);
+        QTRY_COMPARE(waits.asked, 2);
+        window.target = u"0123456789abcdef0123456789abcdef"_s;
+        auto another = std::make_unique<SilentLive>();
+        const QPointer<SilentLive> handedAgain = another.get();
+        std::exchange(waits.waiting, {})(std::unique_ptr<core::Live>(std::move(another)));
+        QVERIFY(handedAgain == nullptr);
+        QVERIFY(window.live->live() == nullptr);
+        QCOMPARE(refused.count(), 2);
+    }
+
+    // The outside review of 0.2.1, 3.2: the pass is asked for the machine this view shows at the tile, as it took it
+    // when it was shown, and never for what an answer of the wall's that the client heard named (one asked before the
+    // sign-in that is there now, and come late, say): `?target=` the view's own, once and again after a drop.
+    void aPassIsAskedForTheMachineTheViewShowsWhateverTheClientHeardOfTheWall()
+    {
+        const QByteArray shown = "9f86d081884c7d659a2feaa0c55ad015";
+        const QByteArray heard = "0123456789abcdef0123456789abcdef";
+        const QByteArray wall = "{\"devices\": [{\"id\": \"a\", \"target\": \"" + heard + "\"}]}";
+        // (What it is, as a server that names its machines says it: the pass is asked after that word, once its wall
+        // was heard; the seventh re-check of the outside review of 0.2.1, r3.1.)
+        Window window([wall](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                return Answered{200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"};
+            }
+            return asked.path == "/api/v1/wall" ? Answered{200, wall} : pass(asked);
+        });
+        window.target = QString::fromLatin1(shown);
+        bool walled = false;
+        window.client.askWall([&](const base::Result<core::Wall>& answer) { walled = answer.ok(); });
+        QTRY_VERIFY(walled);
+        QVERIFY(window.hasALive());
+        window.server.live.fallOver();
+        QTRY_COMPARE(window.server.live.lines, 2);
+        QList<QByteArray> passes;
+        for (const Asked& one : std::as_const(window.server.asked)) {
+            if (one.path.startsWith("/api/v1/devices/a/live")) {
+                passes.append(one.path);
+            }
+        }
+        QCOMPARE(passes, QList<QByteArray>(2, "/api/v1/devices/a/live?target=" + shown));
     }
 
     void whatThisCopyOfTheProgramDoesNotSpeakToIsNotAskedAgainWhileTheMachineStaysShown_data()
@@ -990,6 +1219,8 @@ private slots:
         LivePicture live(LivePicture::Around{[&scene]() -> engine::Scene* { return &scene; },
                                              [&lastNumber] { return ++lastNumber; },
                                              [&place](const QString& key) { return ui::Reached{&place, key, {}}; },
+                                             {},
+                                             {},
                                              {}},
                          {10, 100, 800, 5, 20});
         live.show(u"a"_s, 800, true);
@@ -1328,6 +1559,8 @@ private slots:
         LivePicture live(LivePicture::Around{[&scene]() -> engine::Scene* { return &scene; },
                                              [&lastNumber] { return ++lastNumber; },
                                              [&own](const QString& key) { return ui::Reached{&own.wall, key, {}}; },
+                                             {},
+                                             {},
                                              {}},
                          LivePicture::Pace{10, 100, 800, 5, 20});
         const QSignalSpy changed(&live, &LivePicture::changed);
@@ -1376,6 +1609,8 @@ private slots:
         LivePicture live(LivePicture::Around{[&scene]() -> engine::Scene* { return &scene; },
                                              [&lastNumber] { return ++lastNumber; },
                                              [&own](const QString& key) { return ui::Reached{&own.wall, key, {}}; },
+                                             {},
+                                             {},
                                              {}},
                          LivePicture::Pace{10, 100, 800, 5, 20});
         live.show(own.id, 800, true);
@@ -1490,6 +1725,8 @@ private slots:
         LivePicture live(LivePicture::Around{[&scene]() -> engine::Scene* { return &scene; },
                                              [&lastNumber] { return ++lastNumber; },
                                              [&wall](const QString& key) { return wall.reach(key); },
+                                             {},
+                                             {},
                                              {}},
                          {10, 100, 800, 5, 20});
         const QSignalSpy liveChanged(&live, &LivePicture::liveChanged);

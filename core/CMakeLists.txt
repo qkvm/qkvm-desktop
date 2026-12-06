@@ -76,6 +76,7 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/server_types.h
     include/qkvm/core/settings.h
     include/qkvm/core/setup_overrides.h
+    include/qkvm/core/several_inputs_seen.h
     include/qkvm/core/strict_json.h
     include/qkvm/core/tls.h
     include/qkvm/core/vnc_auth.h
@@ -99,6 +100,7 @@ qt_add_library(qkvm_core STATIC
     src/kvmd_webrtc.cpp
     include/qkvm/core/video_diagnostics.h
     src/video_diagnostics.cpp
+    src/watched_lock.h
     src/exchange.cpp
     src/exchange_work.cpp
     src/kvm_adding.cpp
@@ -108,6 +110,7 @@ qt_add_library(qkvm_core STATIC
     src/kvmd_answers.cpp
     src/kvmd_console_line.cpp
     src/device_asker.cpp
+    src/own_line_reply.h src/own_line_reply.cpp
     src/sign_in_pacing.cpp
     src/pacing_file.cpp
     src/jetkvm_connection.cpp
@@ -152,6 +155,7 @@ qt_add_library(qkvm_core STATIC
     src/server_types.cpp
     src/settings.cpp
     src/setup_overrides.cpp
+    src/several_inputs_seen.cpp
     src/strict_json.cpp
     src/tls.cpp
     src/vnc_auth.cpp
@@ -291,10 +295,15 @@ qkvm_add_test(test_core_kvmd_answers SOURCES tests/test_kvmd_answers.cpp LIBRARI
 qkvm_add_test(test_core_kvmd_console_line
     SOURCES tests/test_kvmd_console_line.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 target_compile_definitions(test_core_kvmd_console_line PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# Measured with all of 0.2.1's cases in it (2026-11-29, 206 of them; its time is waited, not worked; the outside review
+# of 0.2.1: the sum of its parts was never measured): on the build box 143 s in Debug beside other jobs and 145 s under
+# the address sanitizer, 146 s in Debug on a test VM. 300, about twice that.
 qkvm_add_test(test_core_device_asker
-    SOURCES tests/test_device_asker.cpp tests/signer_far_away.h tests/signer_far_away.cpp
-    LIBRARIES qkvm_core qkvm_core_stand_in)
+    SOURCES tests/test_device_asker.cpp tests/signer_far_away.h tests/signer_far_away.cpp tests/held_at.h
+    tests/line_ends.h tests/line_ends.cpp tests/held_in_the_clear.h tests/held_in_the_clear.cpp
+    LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 300)
 target_compile_definitions(test_core_device_asker PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+target_include_directories(test_core_device_asker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src") # (own_line_reply.h)
 # What a manager that endOffThisThread ended leaves behind on the thread it was made on, looked at past the longest Qt
 # keeps an idle line, which the case measures (120 s is possible): 300.
 qkvm_add_test(test_core_network_end SOURCES tests/test_network_end.cpp LIBRARIES qkvm_core qkvm_core_stand_in
@@ -321,7 +330,10 @@ set_tests_properties(test_core_redfish_sign_in PROPERTIES TIMEOUT 220)
 # review of 0.2.0's area 5 and a restart given room in the tests whose subject is not its time. Two programs since: the
 # press itself, what is kept beside the settings and the way out (setup); and a change the controller only queued, its
 # task followed, and the prune of records (setup_queued). Measured on the loaded build box: see the commit. 400 each.
-set_tests_properties(test_core_redfish_setup test_core_redfish_setup_queued PROPERTIES TIMEOUT 400)
+# The setup program grew to 94 cases with the seventh re-check of the outside review of 0.2.1 (75 at gate int1202n):
+# 373 to 389 s of its 400 in gate int1202q's three builds on the gate VM. 700 for it, some 80% above the worst.
+set_tests_properties(test_core_redfish_setup PROPERTIES TIMEOUT 700)
+set_tests_properties(test_core_redfish_setup_queued PROPERTIES TIMEOUT 400)
 # A virtual machine on Proxmox VE (c9b, wave 2): what its API says, read without a network; and its driver against a
 # stand-in on this PC's loopback address (its token, its card, the guests a token may see).
 qkvm_add_test(test_core_proxmox_answers SOURCES tests/test_proxmox_answers.cpp LIBRARIES qkvm_core)
@@ -369,13 +381,26 @@ target_compile_definitions(test_core_proxmox_media PRIVATE QKVM_TESTDATA="${CMAK
 qkvm_add_test(test_core_jetkvm_device SOURCES tests/test_jetkvm_device.cpp LIBRARIES qkvm_core qkvm_core_stand_in
     TIMEOUT 160)
 target_compile_definitions(test_core_jetkvm_device PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
-# Measured: the address sanitizer's run took 90.6 to 91.3 s in gates 19 to 24 and 103.70 s in gate 26 (the PC
-# busy with six builders on its slow cores); 105.3 to 117.8 s in gate 31's three runs; 131 s alone in Debug once
-# the hold's rows came in (d8963b4), so about 160 s to be expected for the sanitizer's on a busy PC. 250, about
-# 57% above that.
+# Measured anew once the cases of a KVM of several inputs came in (the outside review of 0.2.1): on the build box
+# 210.2 s and 210.5 s (behind other jobs) under the address sanitizer, 197 s with real
+# windows, 165 to 216 s in Debug (the last two behind other jobs); 168 to 214 s in Debug on the test VMs.
+# About the same in every preset: the time is waited, not worked. 400, about 90% above the worst on the box, so that a
+# busy box stays well inside the gate's 85%.
 qkvm_add_test(test_core_kvmd_device SOURCES tests/test_kvmd_device.cpp LIBRARIES qkvm_core qkvm_core_stand_in
-    TIMEOUT 250)
+    TIMEOUT 400)
 target_compile_definitions(test_core_kvmd_device PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# How soon keys follow the read of a KVM's switch, and on which connection (the outside review of 0.2.1): apart from
+# test_core_kvmd_device, which stood near its limit then. Winsock's own for a server in the clear that lets callers in late
+# (held_in_the_clear.h).
+qkvm_add_test(test_core_kvmd_keys
+    SOURCES tests/test_kvmd_keys.cpp tests/held_in_the_clear.h tests/held_in_the_clear.cpp
+    LIBRARIES qkvm_core qkvm_core_stand_in ws2_32)
+target_compile_definitions(test_core_kvmd_keys PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+target_include_directories(test_core_kvmd_keys PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src") # (line_threads.h)
+# What the wall keeps across its starts of the KVMs that showed several inputs (settings.json.several-inputs; the outside
+# review of 0.2.1), and what that holds a KVM of the wall to at a start.
+qkvm_add_test(test_core_several_inputs SOURCES tests/test_several_inputs_seen.cpp
+    LIBRARIES qkvm_core qkvm_core_stand_in)
 # A kvmd KVM's power board, apart from the rest of its driver (whose program was at 59% of its limit, 148 s alone in
 # Debug on the slow cores, on 2026-11-05).
 qkvm_add_test(test_core_kvmd_board SOURCES tests/test_kvmd_board.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
@@ -396,9 +421,28 @@ qkvm_add_test(test_core_kvmd_input SOURCES tests/test_kvmd_input.cpp LIBRARIES q
 qkvm_add_test(test_core_typed_keys SOURCES tests/test_typed_keys.cpp LIBRARIES qkvm_core)
 qkvm_add_test(test_core_jetkvm_layouts SOURCES tests/test_jetkvm_layouts.cpp LIBRARIES qkvm_core)
 qkvm_add_test(test_core_kvmd_live SOURCES tests/test_kvmd_live.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
-qkvm_add_test(test_core_kvmd_stream SOURCES tests/test_kvmd_stream.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+# Measured (2026-11-28): 85 to 91 s of the 120 it had, alone on the build box and on a test VM; 88 to 94 s with two
+# copies at once on a test VM, 89 to 93 s on the build box beside another copy and other programs, 100 s under the
+# address sanitizer on a test VM, 92 to 93 s with the held case's fifth row and the sign-in line's own line. The
+# time is waited, not worked (about the same in every preset): the rate case counts six seconds of pictures in each of
+# its three rows, the held case holds and settles in each of its five, the flood case is slow over a hundred pictures in
+# each of four, and the silence and the video kept awake are waited out by the clock. Its limit was 180 then, the worst
+# of those 56% of it. In a whole gate (2026-11-29) it took 178 s in debug, 177 in release and 142 under the address
+# sanitizer, where three of the held case's rows failed and each waited out a quiet of half a minute: 99% of 180, so
+# that one more such wait would have been ended with none of its words said. 300, room for those and the gate's load:
+# since those rows were put right it takes 77 to 79 s alone on the build box, 80 to 91 s there under the address
+# sanitizer (2026-11-29), 89 to 95 s on the ARM test PC, and on a test VM 98 s in Debug, 107 under the sanitizer,
+# the held case's pieces waiting a second and a half for their word (2026-12-01).
+qkvm_add_test(test_core_kvmd_stream SOURCES tests/test_kvmd_stream.cpp tests/held_at.h tests/line_ends.h
+    tests/line_ends.cpp LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 300)
 target_compile_definitions(test_core_kvmd_stream PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
-qkvm_add_test(test_core_device_line SOURCES tests/test_device_line.cpp LIBRARIES qkvm_core)
+target_include_directories(test_core_kvmd_stream PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src") # (own_line_reply.h)
+# Measured: 63 to 66 s in Debug and 83 s under the address sanitizer on the build box (2026-11-29), 89 s and 96 s on a
+# test VM. A wait of its cases with the loop not turning is ended past a minute, most with words that it hung; one
+# against a hang with the loop turning fails at 20 s, and Qt goes on for three times that, by its turns, not by the
+# clock (some 75 s at the most). 300, room for two of either, as of two rows of a case (207 s on that VM, where a planted
+# fault had two run their minute; at 120 the program was ended before all of their words were said).
+qkvm_add_test(test_core_device_line SOURCES tests/test_device_line.cpp LIBRARIES qkvm_core TIMEOUT 300)
 target_compile_definitions(test_core_device_line PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 target_include_directories(test_core_device_line PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src") # (line_threads.h)
 # Every kind of device line while Windows judges its certificate and waits for a signer far away, and the program's
@@ -440,12 +484,21 @@ qkvm_add_test(test_core_rfb_screen_sweeps SOURCES tests/test_rfb_screen_sweeps.c
 target_include_directories(test_core_rfb_screen_sweeps PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 qkvm_add_test(test_core_live_link SOURCES tests/test_live_link.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 target_compile_definitions(test_core_live_link PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+target_include_directories(test_core_live_link PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src") # (line_threads.h)
 # (Walls of made-up KVMs, many of them waiting for one that is slow or away: more than two minutes
 # under the address sanitizer.) Measured: 131.3 to 168.8 s in gate 32's three runs; 209 s alone in Debug once the
 # twins' third look and the viewer's road came in (7935c55, 1c716a7), so about 256 s to be expected for the
-# sanitizer's. 420, about 64% above that.
+# sanitizer's. 420, about 64% above that. Since (2026-11-27, 196 cases): 334 s on the quiet build box and 345 s on
+# a test VM in Debug, 376 s in Release on the box (2026-11-18) and 379 s in Debug on the loaded box (past 85% of 420, which
+# the gate refuses); and slower still: 433 s under the address sanitizer on the box (2026-11-18, 176 cases) and 419.5 s
+# in Debug on the Arm test PC, four programs at once with real windows (leg25b). Its wait for an answer turns the loop
+# since (2026-11-27, turnUntil in place of Qt's 10 ms sleeps between turns): 296 s on the box, 290 s and 293 s
+# on two test VMs, two of them at once, and 318 s under the address sanitizer on the box. The rest is the cases' own pacing,
+# which is what they hold: the wall's askings some 1.5 to 2.5 s apart (a twin held back is watched across several: 57 s
+# for the three rows of aHeldBackJetKvmStaysHeld...), its windows of 6 s, the look bound of the walls of 64 (35 s for
+# two rows). 540: the worst seen before (433 s under the address sanitizer) at 80%, the worst since at 59%.
 qkvm_add_test(test_core_local_wall SOURCES tests/test_local_wall.cpp LIBRARIES qkvm_core qkvm_core_stand_in qkvm_webrtc qkvm_clips
-    TIMEOUT 420)
+    TIMEOUT 540)
 target_compile_definitions(test_core_local_wall PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # (A JetKVM's viewer by hand beside it, M6 2g: more sections than an object file holds by default.)
 target_compile_options(test_core_local_wall PRIVATE /bigobj)
@@ -486,10 +539,12 @@ qkvm_add_test(test_core_sealing SOURCES tests/test_sealing.cpp tests/windows_gcm
 qkvm_add_test(test_core_server_types SOURCES tests/test_server_types.cpp LIBRARIES qkvm_core)
 # A hundred and fifty questions to a made-up server, a good many of which wait out a time limit of
 # the client's (a picture that is too slow, an answer that dribbles): two minutes and more.
-# (200.77 to 205.13 s on 2026-10-26, and some 20 s more since the proxy test: 400.)
+# (200.77 to 205.13 s on 2026-10-26, and some 20 s more since the proxy test: 400. At 135 cases, with the seventh
+# re-check of the outside review of 0.2.1: 341 to 351 s in gate int1202q's three builds: 600, some 70% above.)
 qkvm_add_test(test_core_server_client
-    SOURCES tests/test_server_client.cpp tests/signer_far_away.h tests/signer_far_away.cpp
-    LIBRARIES qkvm_core qkvm_core_stand_in TIMEOUT 400)
+    SOURCES tests/test_server_client.cpp tests/signer_far_away.h tests/signer_far_away.cpp tests/held_at.h
+    tests/line_ends.h tests/line_ends.cpp
+    LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 600)
 target_compile_definitions(test_core_server_client PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # (Its cases make more sections than an object file holds by default.)
 target_compile_options(test_core_server_client PRIVATE /bigobj)
@@ -504,6 +559,12 @@ qkvm_add_test(test_core_server_client_turns SOURCES tests/test_server_client_tur
 # A machine's virtual media through a server: its list, a mount, an unmount, a deletion.
 qkvm_add_test(test_core_server_client_media SOURCES tests/test_server_client_media.cpp
     LIBRARIES qkvm_core qkvm_core_stand_in)
+# The released API as data (tests/data/api_v1.json, web 0.4.0's, api_v1-from.txt): every request the client can send is
+# one it promises, as it is sent, and every code of a server's the program treats specially is one it lists; the
+# client's own source and the views' that read a server's answers are looked through for that.
+qkvm_add_test(test_core_server_api SOURCES tests/test_server_api.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+target_compile_definitions(test_core_server_api PRIVATE QKVM_API_V1="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/api_v1.json"
+    QKVM_SOURCES="${CMAKE_SOURCE_DIR}")
 # An image carried through a server, streamed from its file: uploads that take seconds each, and a quarter of a
 # gigabyte through a stand-in that takes it as fast as it comes. 300 s.
 qkvm_add_test(test_core_server_client_upload SOURCES tests/test_server_client_upload.cpp
@@ -584,9 +645,19 @@ qkvm_add_test(test_core_jetkvm_upload SOURCES tests/test_jetkvm_upload.cpp tests
     tests/far_away_file.h tests/memory_secrets.h LIBRARIES qkvm_core qkvm_core_stand_in qkvm_webrtc qkvm_clips
     TIMEOUT 300)
 target_compile_definitions(test_core_jetkvm_upload PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# (Its cases run until they have done what they are there to do, however slow the PC: a minute and a half in all on the
+# build box, about a hundred seconds on a builder VM. The limit is there for a hang.)
 qkvm_add_test(test_engine_native_video SOURCES tests/test_native_video.cpp tests/janus_by_hand.h tests/film_sender.h
-    LIBRARIES qkvm_core qkvm_core_stand_in qkvm_webrtc qkvm_engine qkvm_clips TIMEOUT 180)
+    LIBRARIES qkvm_core qkvm_core_stand_in qkvm_webrtc qkvm_engine qkvm_clips TIMEOUT 300)
 target_compile_definitions(test_engine_native_video PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# Whether the native video keeps up in real time: its hand-over, a second window's opening, and how long a window's
+# wish that the pace refused waits. Judged by the clock, so run alone (RUN_SERIAL), never beside other test programs,
+# where a busy PC's holding of the interface thread would be taken for a late program. (tools/test_review_guards.ps1
+# holds it to RUN_SERIAL in every preset, from CTest's own list.)
+qkvm_add_test(test_engine_native_video_realtime SOURCES tests/test_native_video_realtime.cpp tests/janus_by_hand.h
+    tests/film_sender.h LIBRARIES qkvm_core qkvm_core_stand_in qkvm_webrtc qkvm_engine qkvm_clips)
+target_compile_definitions(test_engine_native_video_realtime PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+set_tests_properties(test_engine_native_video_realtime PROPERTIES RUN_SERIAL TRUE)
 
 qkvm_add_test(test_core_video_diagnostics SOURCES tests/test_video_diagnostics.cpp LIBRARIES qkvm_core)
 qkvm_add_test(test_core_updates SOURCES tests/test_updates.cpp tests/update_by_hand.h LIBRARIES qkvm_core bcrypt

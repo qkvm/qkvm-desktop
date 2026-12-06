@@ -36,6 +36,9 @@ public:
         QByteArray refusalBody;
         // The same, once the whole image was read.
         bool refusesAtTheEnd = false;
+        // A refusal whose answer says it is longer than what comes, with the line kept: one that falls silent after its
+        // number and the words that came (the outside re-check of 0.2.1, 3.6).
+        bool refusalStalls = false;
         // The line hung up on once this much came; and reading stopped once this much came (the line kept).
         qint64 hangUpAfter = -1;
         qint64 stopAfter = -1;
@@ -43,6 +46,9 @@ public:
         // address names another `listed` is refused at once, 409 "moved", before a byte of it is read; one that names
         // none is served as before. Empty: a server 0.3.1, which reads no `listed`.
         QByteArray listed;
+        // What answers is asked (GET /healthz, after contact was lost) and says it is a QKVM this program speaks to.
+        // Otherwise that is answered as any other question it does not know.
+        bool answersHealth = false;
     };
 
     explicit UploadByHand(Way way) : m_way(std::move(way))
@@ -169,10 +175,13 @@ private:
 
     void answer(QTcpSocket* line, int status, const QByteArray& body)
     {
+        const bool stalls = m_way.refusalStalls && status == m_way.refusal;
         line->write("HTTP/1.1 " + QByteArray::number(status) +
                     " X\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
-                    QByteArray::number(body.size()) + "\r\n\r\n" + body);
-        line->disconnectFromHost();
+                    QByteArray::number(body.size() + (stalls ? 64 : 0)) + "\r\n\r\n" + body);
+        if (!stalls) {
+            line->disconnectFromHost();
+        }
     }
 
     void read(QTcpSocket* line)
@@ -207,6 +216,10 @@ private:
             // this came after the 404 once, and was never reached.)
             if (first.startsWith("GET /api/v1/status")) {
                 line->abort();
+                return;
+            }
+            if (m_way.answersHealth && first.startsWith("GET /healthz")) {
+                answer(line, 200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})");
                 return;
             }
             if (!first.startsWith("POST ") || !first.contains("/media/upload?")) {

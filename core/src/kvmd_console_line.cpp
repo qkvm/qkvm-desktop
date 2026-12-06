@@ -72,6 +72,7 @@ Said saidOf(DeviceLine::End why)
         return {"bad_response", "The device did not open a line for keyboard and mouse"};
     case DeviceLine::End::Fell:
         return {"dropped", "The device closed the connection"};
+    case DeviceLine::End::Unasked: // (on no line that asks nothing so: DeviceLine::askBytes)
     case DeviceLine::End::Misbehaved:
         return {"dropped", "The device sent what this program does not accept"};
     case DeviceLine::End::TakesNothing:

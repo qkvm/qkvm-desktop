@@ -1671,6 +1671,57 @@ private slots:
         QVERIFY(core::Settings(file).remembered().kvmPasswordsKept.isEmpty());
     }
 
+    // A JetKVM held for another KVM of the list keeps with its hold the certificate that other one was known by when it
+    // was held ("held_for_twin_shown", from 0.2.1), and has it back so; a hold written without it, as 0.2.0 writes one,
+    // or with one of another shape, takes the certificate that other one is known by now, which is what 0.2.0 went by
+    // (the outside review of 0.2.1, 2.3: the hold went by whatever it was known by as it was taken off).
+    void aHoldKeepsTheCertificateItWasMadeForBesideIt()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        const core::OwnKvm twin = knownBy(exampleCertificate());
+        core::OwnKvm held;
+        held.id = u"0a1b2c3e"_s;
+        held.kind = u"jetkvm"_s;
+        held.address = u"http://192.168.1.21"_s;
+        const QByteArray madeFor(32, '\x5a');
+        QVERIFY(madeFor != twin.certificate);
+        core::Remembered what;
+        what.kvms = {twin, held};
+        what.kvmsHeldForATwin.insert(held.id, twin.id);
+        what.kvmsHeldForATwinShown.insert(held.id, madeFor);
+        QVERIFY(core::Settings(file).remember(what).ok());
+        QCOMPARE(core::Settings(file).remembered(), what);
+        QJsonObject document = QJsonDocument::fromJson(read(file)).object();
+        QJsonArray kvms = document[u"kvms"_s].toArray();
+        QJsonObject entry = kvms.at(1).toObject();
+        QCOMPARE(entry.value(u"held_for_twin"_s).toString(), twin.id);
+        QCOMPARE(entry.value(u"held_for_twin_shown"_s).toString(), QString::fromLatin1(madeFor.toHex()));
+        // As 0.2.0 writes it, and in shapes that are no SHA-256 of sixty-four letters.
+        for (const QJsonValue& shown :
+             {QJsonValue(QJsonValue::Undefined), QJsonValue(QString(63, u'5')), QJsonValue(QString(64, u'z')),
+              QJsonValue(QString(66, u'5')), QJsonValue(5), QJsonValue(QJsonValue::Null)}) {
+            if (shown.isUndefined()) {
+                entry.remove(u"held_for_twin_shown"_s);
+            } else {
+                entry[u"held_for_twin_shown"_s] = shown;
+            }
+            kvms[1] = entry;
+            document[u"kvms"_s] = kvms;
+            write(file, QJsonDocument(document).toJson());
+            const core::Remembered again = core::Settings(file).remembered();
+            QCOMPARE(again.kvmsHeldForATwin.value(held.id), twin.id);
+            QCOMPARE(again.kvmsHeldForATwinShown.value(held.id), twin.certificate);
+        }
+        // (Nor is the word taken where no hold stands beside it.)
+        entry[u"held_for_twin_shown"_s] = QString::fromLatin1(madeFor.toHex());
+        entry.remove(u"held_for_twin"_s);
+        kvms[1] = entry;
+        document[u"kvms"_s] = kvms;
+        write(file, QJsonDocument(document).toJson());
+        QVERIFY(core::Settings(file).remembered().kvmsHeldForATwinShown.isEmpty());
+    }
+
     void theCertificateItselfOfAKvmIsRememberedBesideItAndNothingElseOfTheFileIsOtherwise()
     {
         const QTemporaryDir folder;

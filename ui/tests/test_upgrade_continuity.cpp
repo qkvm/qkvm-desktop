@@ -30,6 +30,7 @@
 #include <qkvm/core/secrets.h>
 #include <qkvm/core/settings.h>
 #include <qkvm/core/setup_overrides.h>
+#include <qkvm/core/several_inputs_seen.h>
 #include <qkvm/core/sign_in_pacing.h>
 #include <qkvm/core/update_release.h>
 #include <qkvm/core/updates.h>
@@ -905,6 +906,63 @@ private slots:
         }
     }
 
+    // A KVM of this PC's own wall kept as one that showed several inputs (`settings.json.several-inputs`, from 0.2.1
+    // on: SeveralInputsSeen; the outside review of 0.2.1) stays so across a start of this build, its file byte for
+    // byte as it was: where the fixture holds one (made.json's `several_inputs`), and, for a fixture of a version
+    // before, which holds none, one put beside its settings, as 0.2.1 writes it for the KVM that every fixture has at
+    // one address, known by one certificate: its mark, the SHA-256 of "<that address> <that certificate's SHA-256>", is
+    // written out here, so that a build that makes another of that address (a Qt that writes a URL otherwise among
+    // them) takes nothing of what was kept, and fails here.
+    void aKvmKeptAsOneThatShowedSeveralInputsStaysSo_data() { fixtures(); }
+    void aKvmKeptAsOneThatShowedSeveralInputsStaysSo()
+    {
+        const Fixture fixture = TestUpgradeContinuity::fixture();
+        QVERIFY2(fixture.whole(), "the fixture of a published version is missing or incomplete");
+        Profile profile(fixture);
+        const QString file = core::profile::severalInputsFile(profile.settingsFile);
+        const QList<core::OwnKvm> kvms = core::Settings(profile.settingsFile).remembered().kvms;
+        const auto keyOf = [](const core::OwnKvm& kvm) {
+            return core::KvmdDevice::keyOf(kvm.address, kvm.knownByCertificate, kvm.certificate);
+        };
+        const auto bytesOf = [](const QString& at) {
+            QFile kept(at);
+            return kept.open(QIODevice::ReadOnly) ? kept.readAll() : QByteArray();
+        };
+        QStringList ids;
+        for (const QJsonValue one : fixture.made["several_inputs"_L1].toArray()) {
+            ids.append(one["id"_L1].toString());
+        }
+        if (ids.isEmpty()) {
+            QVERIFY(!QFile::exists(file));
+            const auto kvmd = std::ranges::find_if(
+                kvms, [](const core::OwnKvm& one) { return one.address == u"https://192.0.2.10"_s; });
+            QVERIFY(kvmd != kvms.end());
+            QVERIFY(kvmd->knownByCertificate);
+            QCOMPARE(kvmd->certificate.toHex(), "e623fcaada7fbf8bcc0ca3baade2d54084b24f6ab7b933794f2e4135519c0161"_ba);
+            QFile put(file);
+            const QByteArray whole =
+                "{\"shown\":{\"" + kvmd->id.toLatin1() +
+                "\":\"f58866b0b2ef0da21b5a262cc4c719eccb45b6b7addbe0510354aba6b5be47ce\"},\"version\":1}";
+            QVERIFY(put.open(QIODevice::WriteOnly) && put.write(whole) == whole.size());
+            put.close();
+            ids.append(kvmd->id);
+        }
+        const QByteArray before = bytesOf(file);
+        QVERIFY(!before.isEmpty());
+        {
+            core::Settings settings(profile.settingsFile);
+            core::testing::WallOfATest wall(settings, profile.secrets, core::KvmdDevice::Pace{});
+            QVERIFY(wall.kvms() == kvms);
+        }
+        QCOMPARE(bytesOf(file), before);
+        const core::SeveralInputsSeen kept(file);
+        for (const QString& id : std::as_const(ids)) {
+            const auto kvm = std::ranges::find_if(kvms, [&id](const core::OwnKvm& one) { return one.id == id; });
+            QVERIFY2(kvm != kvms.end(), qPrintable(id));
+            QVERIFY2(kept.shown(id, keyOf(*kvm)), qPrintable(id));
+        }
+    }
+
     // Every name the old version kept something under is one this build looks under: each secret's name in Windows'
     // Credential Manager, and each file of the profile.
     void everyNameIsOneTheProgramLooksUnder_data() { fixtures(false, true); }
@@ -924,6 +982,8 @@ private slots:
             QFileInfo(core::profile::versionFile(settings)).fileName(),
             // (And from 0.2.0 on, the file whose lock says which copy writes it: it holds nothing.)
             QFileInfo(core::profile::runningFile(settings)).fileName(),
+            // (And from 0.2.1 on, the KVMs kept as ones that showed several inputs.)
+            QFileInfo(core::profile::severalInputsFile(settings)).fileName(),
         };
         // (And the folders beside them: the screen watches' pictures, and the notes of an update.)
         const QString pictures = QFileInfo(core::profile::alertPicturesFolder(settings)).fileName() + u'/';

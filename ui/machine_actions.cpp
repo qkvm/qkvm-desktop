@@ -8,6 +8,7 @@
 #include <QRandomGenerator>
 
 #include <qkvm/core/kvmd_answers.h>
+#include <qkvm/core/server_client.h>
 
 #include "wall_cards.h"
 
@@ -27,8 +28,8 @@ QString words(const char* text)
 
 MachineActions::MachineActions(ActionsView& view, WallView& wall, WallMachines& machines, UnderWay& underWay,
                                QObject* parent)
-    : QObject(parent), m_view(view), m_media(view.media()), m_wall(wall), m_machines(machines), m_underWay(underWay),
-      m_bulk(waysOfARun())
+    : QObject(parent), m_view(view), m_media(view.media()), m_keysOf(&view), m_wall(wall), m_machines(machines),
+      m_underWay(underWay), m_bulk(waysOfARun())
 {
     connect(&m_view, &ActionsView::pickedAsked, this, &MachineActions::openPicked);
     connect(&m_view, &ActionsView::runStopAsked, &m_bulk, &BulkRun::stop);
@@ -58,20 +59,60 @@ MachineActions::MachineActions(ActionsView& view, WallView& wall, WallMachines& 
     // offered "Shut down", and a machine that left the wall has no menu.
     connect(&m_machines, &WallMachines::wallChanged, this, &MachineActions::fill);
     connect(&m_machines, &WallMachines::statusChanged, this, &MachineActions::fill);
+    connect(&m_machines, &WallMachines::statusChanged, this, &MachineActions::keepTheForm);
+    // Ctrl+Alt+Del and Alt+F4 of a machine's large view, where they go as an action (keysOfTheView).
+    m_view.takeViewKeysWith([this](const QString& key, const QString& which, const QList<int>& chord) {
+        return keysOfTheView(key, which, chord);
+    });
     // What the media box did may show on the machine's card: it is asked again soon.
     connect(m_view.media(), &MediaView::done, this, [this](const QString& key) { m_machines.lookAgainSoon(key); });
 }
 
 MachineActions::~MachineActions()
 {
-    // (Nothing of this wall's is held by the media box once this is gone.)
+    // (Nothing of this wall's is held by the media box once this is gone, nor by the view's keys: each reached only
+    // where it still stands, since a view may end before this does, as tests have it: an ASAN run found the view's
+    // keys reached so, as it once found the media box.)
     if (m_media != nullptr) {
         m_media->letGo();
     }
+    if (m_keysOf != nullptr) {
+        m_keysOf->takeViewKeysWith({});
+    }
     if (m_control != nullptr) {
-        m_control->cancelText(false);
+        // (Only what this one asked for: the controller may be another runner's now, with a text of its own pending.
+        // The seventh re-check of the outside review of 0.2.1, x4.6.)
+        m_control->cancelTextOf(this);
+        // (What a text, keys or a saved action says as it is called off is what its caller makes of that, and may end
+        // the controller: it is looked at again. The fifth re-check of the outside review of 0.2.1, v4.2. Of the
+        // refusals this program gives, none does: the one MachineActions gives tells the notices, and nothing more. Of
+        // the notices it tells from here: the views of the window end after this, as WallWindows has it.)
+        if (m_control != nullptr) {
+            m_control->dropUnderWayLook(this);
+        }
     }
     endAll();
+}
+
+void MachineActions::useControl(MachineControl& control)
+{
+    // (Bound to another one than before: the look of the first one is not to reach into this, which may end before it.
+    // The fifth re-check of the outside review of 0.2.1, v4.3. Only if it is this one's: another runner that took it
+    // since keeps it, and with it what waits to be had again there; and where it is this one's, what waits to be had
+    // again goes with it, for it would not be held to what is under way any more. The sixth, w4.4 and w4.5.)
+    if (m_control != nullptr && m_control != &control) {
+        // (What this one's Type text holds there is given back first, which nobody else would: the form's close goes to
+        // the controller that is bound then. The seventh re-check of the outside review of 0.2.1, x4.7. What that says
+        // as it is called off may end the controller: it is looked at again.)
+        m_control->cancelTextOf(this);
+        if (m_control != nullptr) {
+            m_control->dropUnderWayLook(this);
+        }
+    }
+    m_control = &control;
+    // (What any window sent to the machine, as the wall has it: keyboard and mouse are not taken again beside it.)
+    control.useUnderWayLook(
+        [this](const QString& machine) { return m_underWay.contains(m_machines.actionKey(machine)); }, this);
 }
 
 // --- each source by itself -----------------------------------------------------------------------------
@@ -230,7 +271,7 @@ void MachineActions::forget(const std::optional<QString>& only)
     const bool asked = m_asked && isOf(m_asked->source);
     const bool askedOfSeveral = m_askedOfSeveral && isOfAny(m_askedOfSeveral->sources);
     if (m_control != nullptr && (!only || asked || (m_formFor && isOf(m_formOf)))) {
-        m_control->cancelText(false);
+        m_control->cancelTextOf(this);
     }
     if (asked) {
         m_asked.reset();
@@ -255,8 +296,16 @@ void MachineActions::forget(const std::optional<QString>& only)
     if (m_entering && isOf(m_enteringOf)) {
         m_entering = false;
     }
-    if (m_view.media()->opened() && isOf(m_mediaFor)) {
-        m_view.media()->letGo();
+    // (Also where the box is closed and something it sent is still out: its answer would be told in the corner after
+    // this, under whoever sits here next. The outside re-check of 0.2.1, n4.4.)
+    // The box, and what it sent at an earlier opening, are each of the source they were made at: leaving one is not
+    // leaving the other (the second re-check of the outside review of 0.2.1, r4.6).
+    MediaView& media = *m_view.media();
+    if (media.opened() && isOf(media.source())) {
+        media.letGoOfTheBox();
+    }
+    if (media.hasSomethingOut() && isOf(media.outOf())) {
+        media.letGoOfWhatIsOut();
     }
     if (!only) {
         endAll();
@@ -293,6 +342,7 @@ void MachineActions::forgetTheRun()
     m_bulk.forget();
     m_runAt.clear();
     m_runSavedOf.reset();
+    m_runSeen.clear();
     m_view.showRun({});
 }
 
@@ -314,27 +364,35 @@ void MachineActions::open(const QString& machine)
 {
     const core::Machine* known = machineOf(machine);
     const Reached at = m_machines.reach(machine);
-    if (known == nullptr || !at || !mayActAt(at.source)) {
+    if (known == nullptr || !at || !mayActAt(at.source) || refusedAsNotShown(*known)) {
         return;
     }
     close();
     m_open = machine;
     m_openOf = at.source;
+    m_openTarget = known->target;
+    m_openWhere = whereOf(*known);
     m_menuSavedOf = at.source;
     fill();
     askForSaved(*at.place, at.source);
-    // A server's controller wakes nobody: only a KVM is asked whom it can wake.
+    // A server's controller wakes nobody: only a KVM is asked whom it can wake. The answer is this menu's, and no
+    // other's: not one opened since for the same key, whose tile may be at another machine by then (the fresh review of
+    // the second fix round, L3).
+    const quint64 opening = ++m_openings;
     if (known->hasPicture && supportsOn(machine, u"wol"_s)) {
-        at.place->askWakeTargets(at.machine, [guard = QPointer<MachineActions>(this), source = at.source,
-                                              turn = turnOf(at.source),
-                                              machine](const base::Result<QList<core::WakeTarget>>& targets) {
-            // Where they cannot be had, the menu is without them, as the page's is.
-            if (guard == nullptr || turn != guard->turnOf(source) || guard->m_open != machine || !targets) {
-                return;
-            }
-            guard->m_wake = targets.value();
-            guard->fill();
-        });
+        // (Of the machine the menu was opened for, as the page asks them: a server 0.4.0 names none of another put at
+        // its tile since, 409 machine_changed, and the wall fetched again closes the menu.)
+        at.place->askWakeTargets(at.machine, m_openTarget,
+                                 [guard = QPointer<MachineActions>(this), source = at.source, turn = turnOf(at.source),
+                                  machine, opening](const base::Result<QList<core::WakeTarget>>& targets) {
+                                     // Where they cannot be had, the menu is without them, as the page's is.
+                                     if (guard == nullptr || turn != guard->turnOf(source) ||
+                                         guard->m_open != machine || guard->m_openings != opening || !targets) {
+                                         return;
+                                     }
+                                     guard->m_wake = targets.value();
+                                     guard->fill();
+                                 });
     }
 }
 
@@ -366,7 +424,11 @@ void MachineActions::close()
     }
     m_open.clear();
     m_openOf.clear();
+    m_openTarget.clear();
+    m_openWhere.clear();
     m_several.clear();
+    m_severalTargets.clear();
+    m_severalWhere.clear();
     m_severalOf.clear();
     m_menuSavedOf.reset();
     m_menu = {};
@@ -385,6 +447,8 @@ void MachineActions::fill()
     if (m_open.isEmpty()) {
         return;
     }
+    // (Of the machine its tile was at as it opened, and of no other: where the wall names another there, the menu went,
+    // as the wall came: followTheWall.)
     const core::Machine* machine = machineOf(m_open);
     if (machine == nullptr) {
         close();
@@ -561,7 +625,8 @@ void MachineActions::openConsole(const QString& machine)
 {
     const core::Machine* known = machineOf(machine);
     const Reached at = m_machines.reach(machine);
-    if (known == nullptr || known->page.isEmpty() || !at) {
+    // (From a large view, only the console of the machine in its picture: refusedAsNotShown.)
+    if (known == nullptr || known->page.isEmpty() || !at || refusedAsNotShown(*known)) {
         return;
     }
     const auto status = m_machines.status().constFind(machine);
@@ -579,29 +644,43 @@ void MachineActions::openConsole(const QString& machine)
     m_enteringOf = at.source;
     const core::Machine whom = *known;
     const int notice = underWay(words("%1: %2…").arg(whom.name, words("Open console")), at.source);
-    at.place->askConsole(at.machine, [guard = QPointer<MachineActions>(this), source = at.source,
-                                      turn = turnOf(at.source), whom, notice](const base::Result<QUrl>& way) {
-        if (guard == nullptr || turn != guard->turnOf(source)) {
-            return;
-        }
-        guard->m_entering = false;
-        guard->over(notice);
-        Notices& notices = *guard->m_view.notices();
-        if (!way) {
-            notices.tell(Notices::Kind::Failed,
-                         words("%1: %2").arg(whom.name, QString::fromStdString(way.error().message)));
-            return;
-        }
-        // The pass leads into this machine's console, at the address the machine is opened at,
-        // and nowhere else: whatever the answer names, a browser is not sent elsewhere with it.
-        if (!core::sameSite(way.value(), whom.page)) {
-            notices.tell(
-                Notices::Kind::Failed,
-                words("%1: the server named a console that is not this machine's. Nothing was opened.").arg(whom.name));
-            return;
-        }
-        guard->browseTo(whom, way.value());
-    });
+    // (For the machine the menu or the large view showed: a server 0.4.0 hands no way into the console of another put
+    // at its tile since, 409 machine_changed, and the wall is fetched again.)
+    at.place->askConsole(
+        at.machine, whom.target,
+        [guard = QPointer<MachineActions>(this), source = at.source, turn = turnOf(at.source), whom,
+         notice](const base::Result<QUrl>& way) {
+            if (guard == nullptr || turn != guard->turnOf(source)) {
+                return;
+            }
+            guard->m_entering = false;
+            guard->over(notice);
+            Notices& notices = *guard->m_view.notices();
+            if (!way) {
+                notices.tell(Notices::Kind::Failed,
+                             words("%1: %2").arg(whom.name, QString::fromStdString(way.error().message)));
+                return;
+            }
+            // The pass leads into this machine's console, at the address the machine is opened at,
+            // and nowhere else: whatever the answer names, a browser is not sent elsewhere with it.
+            if (!core::sameSite(way.value(), whom.page)) {
+                notices.tell(Notices::Kind::Failed,
+                             words("%1: the server named a console that is not this machine's. Nothing was opened.")
+                                 .arg(whom.name));
+                return;
+            }
+            // Nor where the wall shows another machine at its tile by the time the pass comes, or the machine
+            // elsewhere, or not at all: the pass is of the one asked for, and no browser is sent with it (the outside
+            // review of 0.2.1, 4.5: a move within the same signed-in wall changes no turn).
+            if (guard->machineOf(whom.id) == nullptr || guard->elsewhere(whom)) {
+                notices.tell(Notices::Kind::Failed,
+                             words("%1: it is not the machine its console was asked for any more (another machine at "
+                                   "its tile, or another address). Nothing was opened.")
+                                 .arg(whom.name));
+                return;
+            }
+            guard->browseTo(whom, way.value());
+        });
 }
 
 void MachineActions::putInView(const core::Machine& machine, const QString& view)
@@ -612,7 +691,9 @@ void MachineActions::putInView(const core::Machine& machine, const QString& view
     }
     m_viewing = true;
     const int notice = underWay(words("%1: %2…").arg(machine.name, amtViewWord(view)), at.source);
-    at.place->setView(at.machine, view,
+    // (Sent with the PC its tile is at as the menu showed it: a server 0.4.0 changes nothing where it is another PC by
+    // then, 409 machine_changed.)
+    at.place->setView(at.machine, view, machine.target,
                       [guard = QPointer<MachineActions>(this), source = at.source, turn = turnOf(at.source),
                        key = machine.id, name = machine.name, notice](const base::Result<QString>& now) {
                           if (guard == nullptr) {
@@ -642,29 +723,83 @@ void MachineActions::putInView(const core::Machine& machine, const QString& view
 
 void MachineActions::openForm(const core::Machine& machine, const QString& kind)
 {
-    if (!supportsOn(machine.id, kind))
+    if (!supportsOn(machine.id, kind) || refusedAsNotShown(machine) || refusedAsUnknown(machine))
         return;
+    const auto status = m_machines.status().constFind(machine.id);
+    const std::optional<core::Status> seen =
+        status == m_machines.status().constEnd() ? std::nullopt : std::optional<core::Status>(*status);
+    // (Not opened where what is put into it could name no computer on the screen: it would not be sent, as the page
+    // holds it, unnamed.)
+    if (!core::aimed(core::Action::plain(kind), machine, seen ? &*seen : nullptr)) {
+        m_view.notices()->tell(Notices::Kind::Failed, words("%1: %2").arg(machine.name, words(core::inputUnknownSaid)));
+        return;
+    }
     close();
     if (kind == "text"_L1 && m_control != nullptr) {
-        m_control->pauseForText(machine.id);
+        m_control->pauseForText(machine.id, this);
     }
     m_formFor = machine;
     m_formOf = sourceOf(machine.id);
     m_formKind = kind;
+    m_formSeen = seen;
     m_view.showForm({{u"kind"_s, kind}, {u"machine"_s, machine.name}, {u"problem"_s, QString()}});
 }
 
 void MachineActions::closeForm(bool continuing)
 {
     if (!continuing && m_formKind == "text"_L1 && m_control != nullptr) {
-        m_control->cancelText();
+        m_control->cancelTextOf(this, true);
     }
     m_formFor.reset();
     m_formOf.clear();
+    m_formSeen.reset();
     m_formForSeveral.clear();
+    m_formSeveralSeen.clear();
     m_formSeveralOf.clear();
     m_formKind.clear();
     m_view.showForm({});
+}
+
+void MachineActions::keepTheForm()
+{
+    const auto amiss = [this](const core::Machine& asOpened, const core::Status* seen) {
+        const std::optional<core::Action> aim = core::aimed(core::Action::plain(m_formKind), asOpened, seen);
+        const core::Machine* now = machineOf(asOpened.id);
+        const auto status = m_machines.status().constFind(asOpened.id);
+        return aim && now != nullptr &&
+               core::aimedAmiss(*aim, *now, status == m_machines.status().constEnd() ? nullptr : &*status);
+    };
+    const bool one = m_formFor && amiss(*m_formFor, m_formSeen ? &*m_formSeen : nullptr);
+    const bool ofSeveral = std::ranges::any_of(m_formForSeveral, [&](const core::Machine& machine) {
+        const auto seen = m_formSeveralSeen.constFind(machine.id);
+        return amiss(machine, seen == m_formSeveralSeen.constEnd() ? nullptr : &*seen);
+    });
+    if (one || ofSeveral) {
+        closeForm();
+    }
+}
+
+bool MachineActions::elsewhere(const core::Machine& asOpened) const
+{
+    return movedOn(asOpened.id, asOpened.target) || movedAway(asOpened.id, whereOf(asOpened));
+}
+
+bool MachineActions::movedAway(const QString& key, const QString& openedWhere) const
+{
+    // (Of a wall that names no machine at its tiles as of one that does: this PC's own, whose KVM an edit put at
+    // another address, or a server before 0.4.0. Held so as the media box has been since the wave-1 review's
+    // finding 7.)
+    const core::Machine* now = machineOf(key);
+    return now != nullptr && whereOf(*now) != openedWhere;
+}
+
+bool MachineActions::movedOn(const QString& key, const QString& openedWith) const
+{
+    // (Every mark in a shape this program does not know is the one word core::unknownMark: two of them are never taken
+    // for one machine, the fresh review of the round's fixes, L6. What was opened for such a machine goes at every
+    // wall.)
+    const core::Machine* now = machineOf(key);
+    return now != nullptr && (now->target != openedWith || openedWith == QLatin1StringView(core::unknownMark));
 }
 
 void MachineActions::openMedia(const QString& machine)
@@ -674,19 +809,34 @@ void MachineActions::openMedia(const QString& machine)
     const core::Machine* known = machineOf(key);
     const Reached at = m_machines.reach(key);
     core::MediaPlace* place = at ? mediaOf(at.source) : nullptr;
-    if (known == nullptr || place == nullptr || !mayActAt(at.source)) {
+    // (Nor for a machine its wall names in a shape this program does not know: no list of it is asked, ServerClient.)
+    if (known == nullptr || place == nullptr || !mayActAt(at.source) || refusedAsUnknown(*known)) {
         return;
     }
     const QString name = known->name;
     m_mediaWhere = whereOf(*known);
+    // (0.4.0) And the machine its tile is at as it opens, which every list it asks names (the page's mediaDialog).
+    m_mediaTarget = known->target;
+    // Of this PC's own KVM, what its wall knows it by as the box opens (Machine::ownMark), which every list it asks
+    // names: its wall lists only that KVM, and the box binds itself to nothing else, also where the card was edited
+    // before this window heard of it (the outside review of 0.2.1, 4.2: the box bound itself to whatever its first list
+    // was of, and a mount went to the KVM the card was edited to).
+    const QString listedFor = known->own ? known->ownMark : m_mediaTarget;
     close();
-    m_mediaFor = at.source;
-    m_view.media()->open(place, at.machine, name, key, &m_underWay, m_machines.actionKey(key));
+    m_view.media()->open(place, at.machine, listedFor, name, key, &m_underWay, m_machines.actionKey(key), at.source);
 }
 
 QString MachineActions::whereOf(const core::Machine& machine)
 {
-    return machine.host + u'\n' + machine.page.toString(QUrl::FullyEncoded);
+    // (And of this PC's own KVM what its wall knows it by: an edit at the same address that pins another certificate,
+    // or signs in as another user, is another KVM to what was opened for it, as the web's target_of has it. The outside
+    // review of 0.2.1.)
+    return machine.host + u'\n' + machine.page.toString(QUrl::FullyEncoded) + u'\n' + machine.ownMark;
+}
+
+QString MachineActions::markOf(const core::Machine& machine)
+{
+    return machine.target + u'\n' + whereOf(machine);
 }
 
 core::MediaPlace* MachineActions::mediaOf(const QString& source) const
@@ -701,9 +851,9 @@ void MachineActions::keepTheMediaBox()
         return;
     }
     // Of a source whose media whoever sits here may have no longer, or of another place by now: it goes.
-    const core::MediaPlace* place = mediaOf(m_mediaFor);
+    const core::MediaPlace* place = mediaOf(media.source());
     const Reached at = m_machines.reach(media.key());
-    if (place == nullptr || place != media.place() || !at || at.source != m_mediaFor) {
+    if (place == nullptr || place != media.place() || !at || at.source != media.source()) {
         media.letGo();
     }
 }
@@ -718,19 +868,110 @@ void MachineActions::followTheWall()
         } else if (whereOf(*machine) != m_mediaWhere) {
             // At another address now (finding 7 of the wave-1 review): nothing of the box goes there.
             media.movedElsewhere();
+        } else if (movedOn(media.key(), m_mediaTarget)) {
+            // At another machine now (0.4.0: the wall names another at its tile), as the page closes its box then
+            // (watchPicks), and with it a question the box asked: nothing of the box goes there.
+            media.atAnotherMachine();
         } else {
             media.rename(machine->name);
             keepTheMediaBox();
         }
     }
+    // A menu opened for the machine a tile was at, or for several, where the wall names another machine at that tile
+    // now (an admin pointed it elsewhere: a server 0.4.0 names the machine it is at): it goes with what it asked, as
+    // the page closes it (watchPicks).
+    if (!m_open.isEmpty() && movedOn(m_open, m_openTarget)) {
+        close();
+    }
+    if (!m_several.isEmpty() && std::ranges::any_of(m_several, [this](const QString& key) {
+            return movedOn(key, m_severalTargets.value(key));
+        })) {
+        close();
+    }
+    // And where the wall shows its machine, or one of them, at another address than as it opened (movedAway).
+    if (!m_open.isEmpty() && movedAway(m_open, m_openWhere)) {
+        close();
+    }
+    if (!m_several.isEmpty() && std::ranges::any_of(m_several, [this](const QString& key) {
+            return movedAway(key, m_severalWhere.value(key));
+        })) {
+        close();
+    }
+    // A question asked of the machine a tile was at, where the wall names another there now: it goes, as a no does.
+    if (m_asked && elsewhere(m_asked->machine)) {
+        const Asked asked = *std::exchange(m_asked, std::nullopt);
+        m_view.showQuestion({});
+        if (asked.ask.action.kind == "text"_L1 && m_control != nullptr) {
+            m_control->cancelTextOf(this, true);
+        }
+        if (asked.fromMenu) {
+            holdStill(false);
+        }
+    }
+    if (m_askedOfSeveral && std::ranges::any_of(m_askedOfSeveral->targets,
+                                                [this](const core::Machine& machine) { return elsewhere(machine); })) {
+        m_askedOfSeveral.reset();
+        m_view.showQuestion({});
+        holdStill(false);
+    }
     // A machine that left the wall takes the box that was open for it with it; and where the box
-    // was for several, they are the several they were, or the box goes.
-    const bool oneLeft = m_formFor && machineOf(m_formFor->id) == nullptr;
-    const bool ofSeveralLeft = std::ranges::any_of(
-        m_formForSeveral, [this](const core::Machine& machine) { return machineOf(machine.id) == nullptr; });
+    // was for several, they are the several they were, or the box goes. So does a box opened for the
+    // machine a tile was at, where the wall names another there now.
+    const bool oneLeft = m_formFor && (machineOf(m_formFor->id) == nullptr || elsewhere(*m_formFor));
+    const bool ofSeveralLeft = std::ranges::any_of(m_formForSeveral, [this](const core::Machine& machine) {
+        return machineOf(machine.id) == nullptr || elsewhere(machine);
+    });
     if (oneLeft || ofSeveralLeft) {
         closeForm();
     }
+}
+
+bool MachineActions::keysOfTheView(const QString& key, const QString& which, const QList<int>& chord)
+{
+    const core::Machine* machine = machineOf(key);
+    if (machine == nullptr) {
+        return false;
+    }
+    // Held first, whichever way they then go (as an action, or over the large view's own line where its machine takes
+    // no keys as one): to the machine in the large view's picture, and to a computer on its screen that its keys can
+    // name, as the large view offers them (WallTile::keysUnnamed). Refused here, they are not asked about at all (the
+    // outside review of 0.2.1, 4.4: the way over the line was taken before either was looked at).
+    if (refusedAsNotShown(*machine)) {
+        return true;
+    }
+    // Named in the question for the computer on screen as it is now, which is what goes (perform).
+    const auto status = m_machines.status().constFind(key);
+    const core::Status* now = status == m_machines.status().constEnd() ? nullptr : &*status;
+    if (!core::aimed(core::Action::plain(u"keys"_s), *machine, now)) {
+        m_machines.lookAgainSoon(key);
+        m_view.notices()->tell(Notices::Kind::Failed,
+                               words("%1: %2").arg(machine->name, words(core::inputUnknownSaid)));
+        return true;
+    }
+    if (!supportsOn(key, u"keys"_s)) {
+        return false;
+    }
+    // Of a server 0.4.0's machine, and of a KVM of this PC's own wall that runs kvmd (whose driver holds its keys to
+    // the computer on screen, or to its switch's word that it has none, asked right before them: KvmdDevice::act; the
+    // outside review of 0.2.1): as an action, as the page's sentAsAnAction sends them for every machine that takes
+    // keys as one. Of any other, the large view's own, over its line.
+    const bool ownKvmd = machine->own && machine->kind == "kvmd"_L1;
+    if (machine->target.isEmpty() && !ownKvmd) {
+        return false;
+    }
+    const std::optional<core::Action> aim = core::aimed(core::Action::plain(u"keys"_s), *machine, now);
+    const std::optional<Ask> ask =
+        askOfTheView(namedFor(machine->name, now, aim ? aim->input : std::nullopt), which, chord);
+    // (Nor over the live line where the keys have no name here: they would go to whichever computer is on screen.)
+    if (!ask) {
+        m_view.notices()->tell(
+            Notices::Kind::Failed,
+            words("%1: these keys cannot be sent as an action. Nothing was sent.").arg(machine->name));
+        return true;
+    }
+    const core::Machine whom = *machine;
+    perform(whom, *ask, false, std::nullopt);
+    return true;
 }
 
 QString MachineActions::formIsFor() const
@@ -738,19 +979,29 @@ QString MachineActions::formIsFor() const
     return m_formFor ? m_formFor->name : severalKvms(m_formForSeveral.size());
 }
 
+QString MachineActions::formAsks() const
+{
+    if (!m_formFor) {
+        return formIsFor();
+    }
+    const core::Status* seen = m_formSeen ? &*m_formSeen : nullptr;
+    const std::optional<core::Action> aim = core::aimed(core::Action::plain(m_formKind), *m_formFor, seen);
+    return namedFor(m_formFor->name, seen, aim ? aim->input : std::nullopt);
+}
+
 void MachineActions::sendKeys(const QString& keys)
 {
     if ((m_formFor || !m_formForSeveral.isEmpty()) && m_formKind == "keys"_L1) {
-        fromTheForm(askToPress(formIsFor(), keys), core::kvmd::namesThePowerKey(keys)
-                                                       ? words(core::kvmd::powerKeyRefused)
-                                                       : words("Choose at least one key."));
+        fromTheForm(askToPress(formAsks(), keys), core::kvmd::namesThePowerKey(keys)
+                                                      ? words(core::kvmd::powerKeyRefused)
+                                                      : words("Choose at least one key."));
     }
 }
 
 void MachineActions::typeText(const QString& text, bool enter)
 {
     if ((m_formFor || !m_formForSeveral.isEmpty()) && m_formKind == "text"_L1) {
-        fromTheForm(askToType(formIsFor(), text, enter),
+        fromTheForm(askToType(formAsks(), text, enter),
                     text.isEmpty() ? words("Enter the text to type.")
                                    : words("Use at most 2,000 characters, including Enter afterwards, and complete "
                                            "Unicode characters. Nothing was sent."));
@@ -763,10 +1014,12 @@ void MachineActions::fromTheForm(const std::optional<Ask>& ask, const QString& a
         m_view.showForm({{u"kind"_s, m_formKind}, {u"machine"_s, formIsFor()}, {u"problem"_s, amiss}});
         return;
     }
+    // (Aimed as the box was opened, for the machine and the computer on its screen then.)
     if (m_formFor) {
         const core::Machine machine = *m_formFor;
+        const std::optional<core::Status> seen = m_formSeen;
         closeForm(true);
-        perform(machine, *ask, false, std::nullopt);
+        performAsSeen(machine, *ask, false, std::nullopt, seen ? &*seen : nullptr);
         return;
     }
     // One run at a time: said before anything is asked about, as where a row is chosen for several
@@ -776,8 +1029,9 @@ void MachineActions::fromTheForm(const std::optional<Ask>& ask, const QString& a
         return;
     }
     const QList<core::Machine> targets = m_formForSeveral;
+    const QHash<QString, core::Status> seen = m_formSeveralSeen;
     closeForm();
-    askOfSeveral(targets, *ask, std::nullopt);
+    askOfSeveral(targets, *ask, std::nullopt, &seen);
 }
 
 // --- several machines ----------------------------------------------------------------------------------
@@ -786,8 +1040,15 @@ void MachineActions::openPicked()
 {
     // Of those that are picked, none whose source lets nobody act. (One that reaches nothing is
     // kept: what is done to it is refused as to one that is not on the wall.)
+    // Nor one its wall names in a shape this program does not know, which nothing is sent to: said, and left out
+    // here, where the several are taken, so that every word of their menu, their questions and their boxes counts the
+    // machines that remain (the fresh review of the second fix round, L2).
     QStringList picked;
     for (const QString& key : m_wall.pickedMachines()) {
+        const core::Machine* machine = machineOf(key);
+        if (machine != nullptr && refusedAsUnknown(*machine)) {
+            continue;
+        }
         if (const Reached at = m_machines.reach(key); !at || mayActAt(at.source)) {
             picked.append(key);
         }
@@ -802,6 +1063,13 @@ void MachineActions::openPicked()
     }
     close();
     m_several = picked;
+    // (Of the machines their tiles are at now: fillForSeveral.)
+    for (const QString& key : picked) {
+        if (const core::Machine* machine = machineOf(key); machine != nullptr) {
+            m_severalTargets.insert(key, machine->target);
+            m_severalWhere.insert(key, whereOf(*machine));
+        }
+    }
     // Their saved actions are asked of the place they are of, where every one of them that is on
     // the wall is of one source; of more than one, none is offered.
     Reached first;
@@ -852,7 +1120,9 @@ QSet<QString> MachineActions::sourcesOf(const QList<core::Machine>& machines) co
 void MachineActions::fillForSeveral()
 {
     const QList<core::Machine> there = severalThere();
-    // Machines have left the wall since: what is left is no longer several.
+    // Machines have left the wall since: what is left is no longer several. (One whose tile is at
+    // another machine now than as the menu opened took the menu with it as the wall came:
+    // followTheWall.)
     if (there.size() < 2) {
         close();
         return;
@@ -895,6 +1165,13 @@ void MachineActions::chooseForSeveral(const QString& row)
             const QString kind = chosen->id == "sendKeys"_L1 ? u"keys"_s : u"text"_s;
             close();
             m_formForSeveral = targets;
+            // (Each as it is now, which is what its question will name and what goes to it: fromTheForm.)
+            for (const core::Machine& machine : targets) {
+                if (const auto status = m_machines.status().constFind(machine.id);
+                    status != m_machines.status().constEnd()) {
+                    m_formSeveralSeen.insert(machine.id, *status);
+                }
+            }
             m_formSeveralOf = sourcesOf(targets);
             m_formKind = kind;
             m_view.showForm({{u"kind"_s, kind}, {u"machine"_s, formIsFor()}, {u"problem"_s, QString()}});
@@ -907,21 +1184,34 @@ void MachineActions::chooseForSeveral(const QString& row)
 }
 
 void MachineActions::askOfSeveral(const QList<core::Machine>& targets, const Ask& ask,
-                                  const std::optional<QString>& savedOf)
+                                  const std::optional<QString>& savedOf, const QHash<QString, core::Status>* seen)
 {
+    // (None of them is one its wall names in a shape this program does not know: those were left out where the several
+    // were taken, openPicked, and one named so since took its menu or box with it as the wall came, followTheWall.)
     if (!anyMayAct() || targets.isEmpty()) {
         return;
     }
-    // Whatever it is: done to several at once, it is asked about first, and they are named.
-    m_askedOfSeveral = AskedOfSeveral{targets, ask, sourcesOf(targets), savedOf};
+    // Whatever it is: done to several at once, it is asked about first, and they are named. How each is as the question
+    // is shown, or as the box it comes from was opened, is what is sent to it (core::aimed), as the page takes its
+    // picks; keys and text name the port they go to, where they are held to one (namedFor).
+    m_askedOfSeveral = AskedOfSeveral{targets, ask, sourcesOf(targets), savedOf, {}};
     if (!m_several.isEmpty()) {
         holdStill(true);
     }
     QList<Target> listed;
     for (const core::Machine& machine : targets) {
         const auto status = m_machines.status().constFind(machine.id);
-        const WallTile card = cardFor(machine, status == m_machines.status().constEnd() ? nullptr : &*status, 0, false);
-        listed.append(Target{machine.name, machine.host, card.state, card.label});
+        const core::Status* now = status == m_machines.status().constEnd() ? nullptr : &*status;
+        const auto then =
+            seen != nullptr ? seen->constFind(machine.id) : QHash<QString, core::Status>::const_iterator();
+        const core::Status* aimedBy = seen == nullptr ? now : then == seen->constEnd() ? nullptr : &*then;
+        if (aimedBy != nullptr) {
+            m_askedOfSeveral->seen.insert(machine.id, *aimedBy);
+        }
+        const std::optional<core::Action> aim = core::aimed(ask.action, machine, aimedBy);
+        const WallTile card = cardFor(machine, now, 0, false);
+        listed.append(Target{namedFor(machine.name, aimedBy, aim ? aim->input : std::nullopt), machine.host, card.state,
+                             card.label});
     }
     m_view.showQuestion(shown(ask, listed));
 }
@@ -967,6 +1257,7 @@ void MachineActions::answerOfSeveral(bool yes, int paceSeconds, bool ticked)
         m_runAt.insert(machine.id, m_machines.reach(machine.id));
     }
     m_runSavedOf = asked.savedOf;
+    m_runSeen = asked.seen;
     m_bulk.start(targets, asked.ask, paceSeconds < 0 ? std::nullopt : std::optional<int>(std::min(paceSeconds, 3600)),
                  batch);
 }
@@ -1009,11 +1300,46 @@ BulkRun::Ways MachineActions::waysOfARun()
             told(base::Error{"not_supported", "This machine no longer allows that action. Nothing was sent."});
             return;
         }
-        at.place->act(at.machine, action,
+        // Held to the machine its question named across its wait for its turn: where the wall shows it elsewhere by
+        // then (another address, as an edit of this PC's own KVM puts it; another machine at its tile), it is not sent,
+        // of a wall that names no machine as of one that does. (Not offered again: core::notAsSeen.)
+        if (elsewhere(machine)) {
+            told(base::Error{core::notWhereItWas, words(core::notWhereItWasSaid).toStdString()});
+            return;
+        }
+        // Nor keys or a text where something pressed from here may still be down on that machine, heard in whichever
+        // window and however it was left since, as one machine's are held (MachineControl::textAfterRelease): what goes
+        // could land beside it, a Delete as Ctrl+Delete (the outside review of 0.2.1, 4.12).
+        if ((action.kind == "text"_L1 || action.kind == "keys"_L1 || action.kind == "custom"_L1) &&
+            m_control != nullptr && m_control->mayBeDownOn(machine.id, markOf(machine))) {
+            told(base::Error{"desktop:may_be_down", "Something that was pressed may still be down on this machine; "
+                                                    "nothing was sent. Take keyboard and mouse again, and press and "
+                                                    "let go of it."});
+            return;
+        }
+        // With what its question was shown for (the machine as the question named it, and how it was then), however
+        // long it waited its turn; keys and text that could name no computer on its screen then, or would name another
+        // now, go nowhere, as the page's run holds them (unnamed). (Not offered again: core::notAsSeen.)
+        const auto seen = m_runSeen.constFind(machine.id);
+        const std::optional<core::Action> aim =
+            core::aimed(action, machine, seen == m_runSeen.constEnd() ? nullptr : &*seen);
+        const core::Machine* now = machineOf(machine.id);
+        const auto status = m_machines.status().constFind(machine.id);
+        if (!aim || (now != nullptr &&
+                     core::aimedAmiss(*aim, *now, status == m_machines.status().constEnd() ? nullptr : &*status))) {
+            m_machines.lookAgainSoon(machine.id);
+            told(base::Error{core::inputUnknown, words(core::inputUnknownSaid).toStdString()});
+            return;
+        }
+        at.place->act(at.machine, *aim,
                       [guard = QPointer<MachineActions>(this), source = at.source, turn = turnOf(at.source),
-                       told = std::move(told)](const base::Result<core::Done>& answer) {
+                       key = machine.id, told = std::move(told)](const base::Result<core::Done>& answer) {
                           // (An answer that comes after its source's wall was left is nobody's.)
                           if (guard != nullptr && turn == guard->turnOf(source)) {
+                              // (Refused for the computer on its screen: how it is, asked again, as the page's run.)
+                              if (!answer && answer.error().code == "input_changed") {
+                                  guard->m_machines.lookAgainSoon(key);
+                              }
                               told(answer);
                           }
                       });
@@ -1051,6 +1377,7 @@ void MachineActions::runFinished()
         m_bulk.forget();
         m_runAt.clear();
         m_runSavedOf.reset();
+        m_runSeen.clear();
     }
 }
 
@@ -1066,6 +1393,7 @@ void MachineActions::closeRun()
         m_bulk.forget();
         m_runAt.clear();
         m_runSavedOf.reset();
+        m_runSeen.clear();
     }
 }
 
@@ -1083,19 +1411,156 @@ bool MachineActions::isFree(const core::Machine& machine)
 void MachineActions::perform(const core::Machine& machine, const Ask& ask, bool fromMenu,
                              const std::optional<QString>& savedOf)
 {
+    const auto status = m_machines.status().constFind(machine.id);
+    performAsSeen(machine, ask, fromMenu, savedOf, status == m_machines.status().constEnd() ? nullptr : &*status);
+}
+
+bool MachineActions::refusedAsNotShown(const core::Machine& machine)
+{
+    // For the machine in the large view's picture, and no other: where the wall names another at its tile by now than
+    // the one its view was opened for (LivePicture::shownFor), nothing is asked or sent, however short the while (the
+    // fresh reviews of the round's fixes, L1 of each; stricter than the page, which takes the tile as it is then). A
+    // key has a mark there only while it is shown large in this window, where its card on the wall cannot be reached.
+    // And held to where it was then (whereOf), which a wall that names no machine at its tiles changes alone: an edit
+    // of this PC's own KVM to another address, user or certificate, or another place a server says its KVM is at (the
+    // outside review of 0.2.1, 4.2: compared by `target` alone, empty for this PC's own, a large view left open in
+    // another window sent its keys and opened its menu for the KVM the card was edited to). Once its view saw either
+    // change, it holds to nothing until it is opened again (ShownAs::lost).
+    const std::optional<ShownAs> shown = m_shownFor ? m_shownFor(machine.id) : std::nullopt;
+    if (!shown || *shown == ShownAs{machine.target, whereOf(machine)}) {
+        return false;
+    }
+    m_view.notices()->tell(Notices::Kind::Failed,
+                           shown->target != machine.target
+                               ? words("%1: the machine at its tile is not named as it was when its large view was "
+                                       "opened. Nothing was sent: close its large view and open it again.")
+                                     .arg(machine.name)
+                               : words("%1: it is not the machine its large view was opened for (its address, or the "
+                                       "KVM it is, changed since). Nothing was sent: close its large view and open it "
+                                       "again.")
+                                     .arg(machine.name));
+    return true;
+}
+
+bool MachineActions::refusedAsPowerChanged(const core::Machine& machine, const core::Action& action,
+                                           const core::Status& now)
+{
+    if (action.kind != "bios_setup"_L1) {
+        return false;
+    }
+    // A start into BIOS setup is a restart where the machine runs and a switch-on where it is off: it goes only where
+    // its power is as the question said it was (Action::askedOn), as its place says it now, asked anew on the Yes
+    // (askPowerAnew), a power not known taken for neither: a question is only offered where the power is known, so
+    // none that is not known by the Yes is the one that was asked. One switched on since a question that said "Switch
+    // on into setup" is not restarted, and nothing is sent; asked again, the question says what is done now (the
+    // outside review of 0.2.1, 4.1; and asked anew of a server, from the server's own look, which may be up to 4
+    // seconds old, and not as the wall last heard it some seconds before: the review of the 0.2.1 round, L1). (Where
+    // nothing says what it was asked in, nothing goes: every question for it says.) A server's own driver decides by
+    // its own read of the power, a moment after this one, which this program cannot hold to; this PC's own server's
+    // driver is held to it again right before it sends anything (RedfishDevice).
+    const std::optional<bool> power = now.powerIsKnown ? now.power : std::nullopt;
+    if (power && action.askedOn == power) {
+        return false;
+    }
+    m_view.notices()->tell(Notices::Kind::Failed,
+                           !action.askedOn ? words("%1: \"%2\" was not asked with its power, and was not sent.")
+                                                 .arg(machine.name, words("Start into BIOS setup"))
+                           : !power ? (*action.askedOn
+                                           ? words("%1: its power is not known now, and it was on when you were asked "
+                                                   "to restart it into its BIOS setup. Nothing was sent: ask again.")
+                                           : words("%1: its power is not known now, and it was off when you were asked "
+                                                   "to switch it on into its BIOS setup. Nothing was sent: ask again."))
+                                          .arg(machine.name)
+                           : *power ? words("%1: it is on now, and it was off when you were asked to switch it on into "
+                                            "its BIOS setup. Nothing was sent: ask again.")
+                                          .arg(machine.name)
+                                    : words("%1: it is off now, and it was on when you were asked to restart it into "
+                                            "its BIOS setup. Nothing was sent: ask again.")
+                                          .arg(machine.name));
+    return true;
+}
+
+void MachineActions::askPowerAnew(const core::Machine& machine, const Ask& ask, bool fromMenu,
+                                  const std::optional<QString>& savedOf, const Reached& at)
+{
+    // (The menu holds still meanwhile, as it does while its question stands.) What a qKVM server answers is its own
+    // look of the machine, cached up to 4 seconds (the web's STATUS_TTL): a server switched on within those seconds
+    // before the Yes is still restarted. The window is that short and is not closed here: closing it needs the power
+    // the question saw to go to the server with the start (an `asked_on` that web 0.4.0's API does not have; the
+    // review of the 0.2.1 round, L1). On this PC's own wall the place's own look is what is asked.
+    at.place->askStatus([guard = QPointer<MachineActions>(this), turn = turnOf(at.source), machine, ask, fromMenu,
+                         savedOf, at](const base::Result<QHash<QString, core::Status>>& answer) {
+        // (Leaving its source's wall took the question's menu and all with it.)
+        if (guard == nullptr || turn != guard->turnOf(at.source)) {
+            return;
+        }
+        const Reached now = guard->m_machines.reach(machine.id);
+        const bool same = now.place == at.place && now.machine == at.machine && now.source == at.source;
+        if (!answer || !same) {
+            if (fromMenu) {
+                guard->holdStill(false);
+            }
+            guard->m_view.notices()->tell(
+                Notices::Kind::Failed,
+                !same ? words("%1: %2").arg(machine.name, words(core::notWhereItWasSaid))
+                      : words("%1: its power could not be read anew, and nothing was sent: ask again. (%2)")
+                            .arg(machine.name, QString::fromStdString(answer.error().message)));
+            return;
+        }
+        // (A row it does not give: its power not known.)
+        const core::Status row = answer.value().value(at.machine);
+        guard->send(machine, ask, fromMenu, savedOf, &row);
+    });
+}
+
+bool MachineActions::refusedAsUnknown(const core::Machine& machine)
+{
+    if (machine.target != QLatin1StringView(core::unknownMark)) {
+        return false;
+    }
+    m_view.notices()->tell(Notices::Kind::Failed, words("%1: %2").arg(machine.name, words(core::unknownMarkSaid)));
+    return true;
+}
+
+void MachineActions::performAsSeen(const core::Machine& machine, const Ask& ask, bool fromMenu,
+                                   const std::optional<QString>& savedOf, const core::Status* seen)
+{
     // Said before asking "are you sure" about something that will not be sent.
     const QString source = sourceOf(machine.id);
     if (!mayActAt(source) || !supportsOn(machine.id, abilityFor(ask.action)) || !isFree(machine)) {
         if (ask.action.kind == "text"_L1 && m_control != nullptr) {
-            m_control->cancelText(mayActAt(source));
+            m_control->cancelTextOf(this, mayActAt(source));
         }
         return;
     }
-    if (!ask.confirm) {
-        send(machine, ask, fromMenu, savedOf);
+    // Nor of a machine its wall names in a shape this program does not know, which nothing is sent to (ServerClient);
+    // nor from a large view to another machine than its picture's: said before any question, and before keyboard and
+    // mouse are given back for it.
+    if (refusedAsNotShown(machine) || refusedAsUnknown(machine)) {
+        if (ask.action.kind == "text"_L1 && m_control != nullptr) {
+            m_control->cancelTextOf(this, true);
+        }
+        return;
+    }
+    // What goes is taken now, as the question is shown (or, where none is asked, as the row is chosen), of the machine
+    // as the wall shows it: the machine its tile is at, and of keys and text the computer on screen (core::aimed; a
+    // server 0.4.0 sends nothing where that is so no longer); or, from a box, of the machine as the box was opened.
+    // Keys and text where which computer would take them cannot be said are not sent, nor asked about, as the page
+    // holds them (unnamed).
+    const std::optional<core::Action> aim = core::aimed(ask.action, machine, seen);
+    if (!aim) {
+        if (ask.action.kind == "text"_L1 && m_control != nullptr) {
+            m_control->cancelTextOf(this, true);
+        }
+        m_view.notices()->tell(Notices::Kind::Failed, words("%1: %2").arg(machine.name, words(core::inputUnknownSaid)));
         return;
     }
     Ask question = ask;
+    question.action = *aim;
+    if (!ask.confirm) {
+        send(machine, question, fromMenu, savedOf);
+        return;
+    }
     if (ask.action.kind == "text"_L1 && m_control != nullptr && m_control->textHoldsControl()) {
         question.warning = words("Control is briefly released to type this text, then requested again. Another "
                                  "session holding control will still block this action.");
@@ -1124,7 +1589,7 @@ void MachineActions::answer(bool yes, int paceSeconds, bool ticked)
         send(asked.machine, asked.ask, asked.fromMenu, asked.savedOf);
     } else {
         if (asked.ask.action.kind == "text"_L1 && m_control != nullptr) {
-            m_control->cancelText();
+            m_control->cancelTextOf(this, true);
         }
         if (asked.fromMenu) {
             holdStill(false);
@@ -1173,7 +1638,7 @@ bool MachineActions::goesTo(const Ask& ask, const std::optional<QString>& savedO
 }
 
 void MachineActions::send(const core::Machine& machine, const Ask& ask, bool fromMenu,
-                          const std::optional<QString>& savedOf)
+                          const std::optional<QString>& savedOf, const core::Status* readAnew)
 {
     // Something may have been sent from elsewhere while the question stood. (And whoever sends
     // found the machine on the wall a moment ago: its key reaches it. A saved action goes only to a
@@ -1182,7 +1647,7 @@ void MachineActions::send(const core::Machine& machine, const Ask& ask, bool fro
     if (!isFree(machine) || !at || !goesTo(ask, savedOf, at.source) || !mayActAt(at.source) ||
         (heldToItsStatus(ask.action) && !supportsOn(machine.id, abilityFor(ask.action)))) {
         if (ask.action.kind == "text"_L1 && m_control != nullptr) {
-            m_control->cancelText();
+            m_control->cancelTextOf(this, true);
         }
         if (fromMenu) {
             holdStill(false);
@@ -1192,9 +1657,22 @@ void MachineActions::send(const core::Machine& machine, const Ask& ask, bool fro
         }
         return;
     }
+    if (ask.action.kind == "bios_setup"_L1 && readAnew == nullptr) {
+        askPowerAnew(machine, ask, fromMenu, savedOf, at);
+        return;
+    }
+    if (readAnew != nullptr && refusedAsPowerChanged(machine, ask.action, *readAnew)) {
+        if (fromMenu) {
+            holdStill(false);
+        }
+        return;
+    }
     core::Action action = ask.action;
     bool holds = fromMenu;
-    if (action.kind == "bios_setup"_L1) {
+    // (Not for a machine the wall shows elsewhere by now, whose power was read anew for a question that asked of
+    // another: its large view would open for whatever is at its tile before `start` refuses it below. The outside
+    // re-check of 0.2.1, n4.3.)
+    if (action.kind == "bios_setup"_L1 && !elsewhere(machine)) {
         // As the page starts into the BIOS setup (app.js, bootIntoSetup): the menu goes, and the machine's large view
         // opens first, so that the setup screen shows from the start. Not opened again where it is open already:
         // that would end its live line and give its keyboard back.
@@ -1209,6 +1687,13 @@ void MachineActions::send(const core::Machine& machine, const Ask& ask, bool fro
     // From the machine's large view the server is told so, as the page tells it (`watching`): a PC with Intel AMT then
     // opens a session before it switches on, to show the start.
     action.watching = m_wall.enlarged() == machine.id;
+    // A switch of its KVM asked for from here is this window's own: keyboard and mouse held on the machine stay as it
+    // comes to show it (the outside review of 0.2.1, 4.6). Expected as it goes, since the KVM may say it before its
+    // answer comes; settled by that answer (completed, below; the outside re-check of 0.2.1, n4.1).
+    quint64 askedInput = 0;
+    if (action.kind == "port"_L1 && m_control != nullptr) {
+        askedInput = m_control->expectInput(machine.id, action.port);
+    }
     began(machine.id, ask.title, at.source);
     const int notice = underWay(words("%1: %2…").arg(machine.name, ask.title), at.source);
     const quint64 sent = ++m_lastSent;
@@ -1217,7 +1702,14 @@ void MachineActions::send(const core::Machine& machine, const Ask& ask, bool fro
         holdStill(true);
     }
     const auto completed = [guard = QPointer<MachineActions>(this), turn = turnOf(at.source), machine, ask, notice,
-                            sent, at](const base::Result<core::Done>& answer) {
+                            sent, at, control = m_control, askedInput](const base::Result<core::Done>& answer) {
+        // A switch of its KVM asked for from here: expected on as taken, and no more at once where it was refused or
+        // not answered as done, whatever became of this window's wall (the outside re-check of 0.2.1, n4.1). Of this
+        // asking alone: an answer that comes after another sign-in asked the same input again is none of that one's
+        // (the second re-check of the outside review of 0.2.1, r4.7).
+        if (ask.action.kind == "port"_L1 && control != nullptr) {
+            control->switchAnswered(machine.id, ask.action.port, askedInput, answer.ok());
+        }
         // (Leaving its source's wall took the notice away, and whatever else was this
         // one's.)
         if (guard == nullptr || turn != guard->turnOf(at.source)) {
@@ -1231,35 +1723,60 @@ void MachineActions::send(const core::Machine& machine, const Ask& ask, bool fro
         }
         guard->told(machine, ask, answer, at);
     };
+    // Keyboard and mouse given back for it (below) are asked for again once it went, and once it was refused with
+    // nothing sent, as the page's takeBack has them (they were not, and the view was left without them); not where it
+    // got no answer, whose keys may still be on their way, nor where whoever sits here may act there no longer, or was
+    // signed out (`finish`'s yes: take them back).
     auto start = [guard = QPointer<MachineActions>(this), turn = turnOf(at.source), at, action, key = machine.id,
-                  completed](std::function<void(bool)> finish) {
+                  asked = machine, completed](std::function<void(bool)> finish) {
         if (guard == nullptr || turn != guard->turnOf(at.source) || !guard->mayActAt(at.source)) {
             finish(false);
             return;
         }
-        if (heldToItsStatus(action) && !guard->supportsOn(key, abilityFor(action))) {
-            completed(base::Error{"not_supported", "This machine no longer allows that action. Nothing was sent."});
-            finish(false);
+        // Held to the machine it was asked for across the wait for keyboard and mouse to be given back: where the wall
+        // shows it elsewhere by then (another address, as an edit of this PC's own KVM puts it; another machine at its
+        // tile), nothing goes, of a wall that names no machine as of one that does.
+        if (guard->elsewhere(asked)) {
+            completed(base::Error{core::notWhereItWas, words(core::notWhereItWasSaid).toStdString()});
+            finish(true);
             return;
         }
+        if (heldToItsStatus(action) && !guard->supportsOn(key, abilityFor(action))) {
+            completed(base::Error{"not_supported", "This machine no longer allows that action. Nothing was sent."});
+            finish(true);
+            return;
+        }
+        // Looked at again after the question and the wait for keyboard and mouse to be given back, as the page does:
+        // keys taken for a KVM of one input that is said since to have several go nowhere.
+        if (const core::Machine* now = guard->machineOf(key); now != nullptr) {
+            const auto status = guard->m_machines.status().constFind(key);
+            if (core::aimedAmiss(action, *now, status == guard->m_machines.status().constEnd() ? nullptr : &*status)) {
+                completed(base::Error{core::inputUnknown, words(core::inputUnknownSaid).toStdString()});
+                finish(true);
+                return;
+            }
+        }
         at.place->act(at.machine, action,
-                      [completed, finish = std::move(finish)](const base::Result<core::Done>& answer) {
+                      [guard, turn, at, completed, finish = std::move(finish)](const base::Result<core::Done>& answer) {
                           completed(answer);
-                          finish(answer.ok());
+                          finish(answer.ok() ||
+                                 (guard != nullptr && turn == guard->turnOf(at.source) && guard->mayActAt(at.source) &&
+                                  answer.error().code != core::ServerClient::signedOut &&
+                                  !at.place->mayHaveBeenDone(at.machine, answer.error())));
                       });
     };
     // A typed text, keys and a saved action (which presses keys or types) wait for this window's
     // keyboard and mouse on that machine to be given back, and for that to be confirmed: an action
     // sent right after waits for the letting go, or a key combination lands beside a Ctrl that is
-    // still on its way up (rule 27 of the web's FOR-THE-DESKTOP-APP). They are asked for again
+    // still on its way up (the web app's guide for clients). They are asked for again
     // after it. (Where this window holds nothing there, it goes at once.)
     const QString& kind = ask.action.kind;
     if ((kind == "text"_L1 || kind == "keys"_L1 || kind == "custom"_L1) && m_control != nullptr) {
         m_control->textAfterRelease(
             machine.id, std::move(start),
-            [completed, typed = kind == "text"_L1, control = m_control, key = machine.id] {
+            [completed, typed = kind == "text"_L1, control = m_control, key = machine.id, mark = markOf(machine)] {
                 // (Where something may still be down on it, that is why: what was picked could have landed beside it.)
-                if (control != nullptr && control->mayBeDownOn(key)) {
+                if (control != nullptr && control->mayBeDownOn(key, mark)) {
                     completed(
                         base::Error{"desktop:may_be_down",
                                     typed ? "Something that was pressed may still be down on this machine; no text "
@@ -1271,7 +1788,8 @@ void MachineActions::send(const core::Machine& machine, const Ask& ask, bool fro
                 completed(base::Error{"desktop:control_unconfirmed",
                                       typed ? "Control release was not confirmed; no text was sent."
                                             : "Control release was not confirmed; nothing was sent."});
-            });
+            },
+            markOf(machine), this);
     } else {
         start([](bool) {});
     }
@@ -1311,10 +1829,31 @@ void MachineActions::told(const core::Machine& machine, const Ask& ask, const ba
                                              "sending it again.")
                                            .arg(machine.name, ask.title)
                                      : words("%1: %2").arg(machine.name, QString::fromStdString(error.message)));
-        if (error.code == "changed") {
-            // A saved action is not what it was when the menu listed it: that list is out of date.
-            close();
+        if (error.code == "changed" || error.code == "machine_changed" || error.code == "input_changed") {
+            // A saved action is not what it was when the menu listed it, or the machine at the tile or the computer on
+            // its screen is not what the menu showed (0.4.0; the wall, or how the machines are, is asked for again:
+            // ServerClient): that menu is out of date, as the page closes its boxes then. That one only: a menu or a
+            // question opened since for another machine (another source's saved actions) stays (the outside review of
+            // 0.2.1, 4.8).
+            const bool itsMenu = m_open == machine.id || m_several.contains(machine.id);
+            // (A saved action's, only where the list now shown still has it as it was sent: a menu opened since for
+            // another machine of that source has asked for the list anew, and is not out of date by what the answer to
+            // an earlier choice says; the outside review of 0.2.1, 4.8.)
+            const auto& listed = savedOfTheMenu();
+            const bool itsSaved =
+                error.code == "changed" && m_menuSavedOf && *m_menuSavedOf == sentTo.source &&
+                (ask.action.savedId.isEmpty() || std::ranges::any_of(listed, [&](const core::SavedAction& one) {
+                     return one.id == ask.action.savedId && one.changed == ask.action.savedChanged;
+                 }));
+            if (itsMenu || itsSaved) {
+                close();
+            }
             askForSaved(*sentTo.place, sentTo.source);
+        }
+        if (error.code == "input_changed") {
+            // How it is, asked again at once, as the page's lookAgainAfter (of this PC's own KVM too, whose driver said
+            // which computer is on screen as it refused).
+            m_machines.lookAgainSoon(machine.id);
         }
         return;
     }

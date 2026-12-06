@@ -1025,6 +1025,10 @@ private slots:
         const core::Status status = lookedAt(device);
         QCOMPARE(status.ports.size(), 2);
         QVERIFY(status.powerNoteCode.isEmpty());
+        // (The first look of a driver of a KVM with several inputs says nothing of its video, and a press is refused
+        // after it for that; the second look says it, and the reason below is the board's: the sixth re-check of the
+        // outside review of 0.2.1, u2.7.)
+        static_cast<void>(lookedAt(device));
         QVERIFY(got(device.mediaOffer()).restart);
         MediaMount mount = asked(u"Alpine.iso"_s);
         mount.restart = true;

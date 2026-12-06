@@ -17,7 +17,7 @@
 using namespace Qt::StringLiterals;
 
 // Start into BIOS setup on a server of this PC's own wall (the web's `bios_setup`, redfish.py `_boot_into_setup`,
-// `_setup_steps`, `_clear_setup_override`; FOR-THE-DESKTOP-APP part 2, the `bios_setup` row): the server's one-time
+// `_setup_steps`, `_clear_setup_override`; the web app's guide for clients, `bios_setup`): the server's one-time
 // boot override set to its setup ("Once", "BiosSetup"), where its controller offers that, then the server restarted
 // (where it is on) or switched on (where it is off). A server must never be left booting into its setup: an ordinary
 // boot later (an update at night, a crash) would stop in it, and the machine stay down. So from the moment the
@@ -37,6 +37,11 @@ namespace {
 
 const QString ours0 = u"once"_s;
 const QString ours1 = u"biossetup"_s;
+// Why a restart is not sent, as notToRestart says it and refuseTheRestart reads it (never told as it is): its computer,
+// read anew under a new session, no longer as the press decided it; and qKVM's own override shown kept for every boot
+// at a read of a change not answered as made (keptForEveryBoot).
+const char* const notAsDecidedCode = "desktop:not_as_decided";
+const char* const forEveryBootCode = "desktop:for_every_boot";
 
 QString notCleared()
 {
@@ -75,6 +80,15 @@ QString mayHaveQueuedSaid()
     return u"The controller's answer to the change did not come, so it may have queued it, and qKVM cannot follow "
            u"it to its end: it may still be made later. Look at the server's boot override in its BMC before you "
            u"rely on it."_s;
+}
+
+// ...and where a change that an earlier press sent was only queued, and its record, which the server's card says, still
+// stands marked, beside a result that says the server's boots are ordinary ones: that change may still be made (the
+// seventh re-check of the outside review of 0.2.1, x1.11).
+QString earlierQueuedSaid()
+{
+    return u"An earlier start into BIOS setup left a change that the controller only queued: it may still be made "
+           u"later, whatever this one saw. Look at the server's boot override in its BMC before you rely on it."_s;
 }
 
 // ...and where the mark that it queued it, or may have, could not be written down beside the settings (5.9).
@@ -163,11 +177,11 @@ struct SaidAtOnce {
     QString restarted() const
     {
         return byItsMonitor ? u"Its task's monitor answered at once with an error (%1), and qKVM cannot be sure that "
-                              u"answer was of this change; the server then showed the BIOS setup boot override set, "
-                              u"and was restarted into its setup."_s.arg(why())
+                              u"answer was of this change; the server then showed the BIOS setup boot override "
+                              u"set"_s.arg(why())
                             : u"Its task said at once that it did not set the BIOS setup boot override (%1), and qKVM "
                               u"cannot be sure that task was this change's; the server then showed the BIOS setup boot "
-                              u"override set, and was restarted into its setup."_s.arg(why());
+                              u"override set"_s.arg(why());
     }
 };
 
@@ -202,6 +216,8 @@ base::Error onlyRead(const base::Error& why)
 
 struct RedfishDevice::Setup {
     std::shared_ptr<Pressing> pressing;
+    // The power its question was asked in (Action::askedOn); nothing: none said.
+    std::optional<bool> askedOn;
     qint64 restartBy = 0; // the restart goes out before this, or not at all (Pace::setupWithinMs)
     qint64 endsAt = 0;    // the press's end: an override still shown then is cleared (Pace::setupPatienceMs)
     QString place;        // the computer
@@ -218,6 +234,16 @@ struct RedfishDevice::Setup {
     // The restart went out (or may have), and what is said beside what comes of it: a failure's words said before the
     // server showed the override set (round 3, L2).
     bool restarted = false;
+    // ...and the controller took it (its answer a 2xx: a switch-on accepted is said so); and said it was done (a 200 or
+    // a 204; not a 202, accepted to be done later, which may never be): only then is the server told as restarted,
+    // whatever reads showed of the override (one kept for every boot shows so whether or not the server restarted: the
+    // third re-check of the outside review of 0.2.1, t1.1, and the fourth).
+    bool restartTaken = false;
+    bool restartDone = false;
+    // ...and the controller answered it with an error of its own (not 2xx, and not a refusal that sent nothing): it
+    // may have been done or not, and what is read after it is no word of a start (the fifth re-check of the outside
+    // review of 0.2.1, of t1.1).
+    bool restartFailed = false;
     QString restartNote;
     QString lastPower; // the server's power as the last read said it
     // ...and as a read after the restart or the switch-on said it, the watch's or a clearing's; empty: none came back.
@@ -275,6 +301,31 @@ struct RedfishDevice::Setup {
     // keeps "Once" so): no other tool's, never taken by a boot, and cleared by the press (the owner's decision of
     // 2026-11-18, b).
     bool forEveryBoot = false;
+    // A read in the watch showed "Disabled" after the override was seen kept for every boot, and the change was made
+    // and not only queued: cleared by somebody, as no boot clears one kept for every boot, and nothing of this press's
+    // can come after it. Nothing is sent to clear it again: what stands then is somebody else's, and "Disabled" would
+    // write over it (the fifth re-check of the outside review of 0.2.1, v1.1).
+    bool clearedMeanwhile = false;
+    // The change's own answer said it made (a 204, or a 200 that shows it): not read back before the restart; and
+    // whether that answer was a 204, the standard's word that it was made in full as sent, after which alone the
+    // override kept for every boot is restarted on (the owner's decision of 2026-11-18, b; a 200 that showed "Once" and
+    // then "Continuous" restarted too: the fourth re-check of the outside review of 0.2.1, of r1.1).
+    bool answeredMade = false;
+    bool answeredNoContent = false;
+    // Why the restart, asked again after a 401, was not sent: its computer, read anew under the new session, no longer
+    // as the press decided it (notToRestart; the second re-check of the outside review of 0.2.1, r1.1).
+    std::optional<base::Error> notAsDecided;
+    // Another tool's override the last read before the restart showed in this press's place (notToRestart), in its
+    // words: the clearing leaves it where its own read says nothing of the override, and does not write it over with
+    // "Disabled" for want of a mark (the third re-check of the outside review of 0.2.1, t1.2).
+    QString anotherSeen;
+    // Why the clearing, asked again after a 401, was not sent: its computer, read anew under the new session, shows
+    // what it is not to be sent over (notToClear; the seventh re-check of the outside review of 0.2.1, x1.7).
+    std::optional<std::optional<QString>> clearingNotSent;
+    // The press's own words say that the server's next boots are ordinary ones (the override was cleared, or seen
+    // cleared): where an earlier press's change that the controller only queued may still be made, that is said beside
+    // them (setupOver; the seventh re-check of the outside review of 0.2.1, x1.11).
+    bool saidOrdinary = false;
     std::optional<qint64> seenOffAt;
     // The press ended as a start into BIOS setup should (done, not refused, timed out or cut off).
     bool endedWell = false;
@@ -293,12 +344,52 @@ struct RedfishDevice::Setup {
     // its task's end, or shown made and then taken by the restart. Nothing else lets a queued mark of this press's go,
     // the task's word least of all (outside review of D1, round 2, H1).
     bool seenThrough() const { return shownAfterTheEnd || (shownMade && taken); }
+    // What the server was told, in the words of a failure: of the request that left the PC, a restart or a switch-on
+    // (the sixth re-check of the outside review of 0.2.1, w1.5: a switch-on was said to be a restart).
+    QString toldTo() const
+    {
+        return running ? u"The server was told to restart"_s : u"The server was told to switch on"_s;
+    }
+    // What a read after the change shows of the override is kept in mind for the restart and the clearing, whichever
+    // read it is (the read-back's, a task's follow's, the watch's, the discovery's after a 401, the one right before
+    // the restart): the latest read that says what the override is decides. Another tool's is kept, and where
+    // the restart's read and the clearing's own then say nothing of the override, that one is left as it is, and the
+    // server is not restarted into it (the sixth re-check of the outside review of 0.2.1, t1.2). A later read that says
+    // it is this press's own, or off, ends that: the clearing then clears what is the press's (the seventh re-check,
+    // x1.1: an older read of another tool's override kept the press's own standing). A read that says nothing of it
+    // changes nothing.
+    void keepInMind(const QJsonObject& system)
+    {
+        if (const QString other = othersAfterTheChange(system); !other.isEmpty()) {
+            anotherSeen = other;
+        } else if (redfish::overrideOff(system).has_value()) {
+            anotherSeen.clear();
+        }
+    }
+    void keepInMind(const base::Result<QJsonObject>& read)
+    {
+        if (read) {
+            keepInMind(read.value());
+        }
+    }
 };
 
-void RedfishDevice::startIntoSetup(const std::shared_ptr<Pressing>& pressing)
+void RedfishDevice::keepInMind(const QString& place, const QJsonObject& system)
+{
+    for (const std::shared_ptr<Setup>& setup : std::as_const(m_setups)) {
+        // (Only a press whose change may have gone out: a read before it says nothing of what it set, and was looked at
+        // by setupRead.)
+        if (!setup->over && setup->maySet && setup->place == place) {
+            setup->keepInMind(system);
+        }
+    }
+}
+
+void RedfishDevice::startIntoSetup(const std::shared_ptr<Pressing>& pressing, std::optional<bool> askedOn)
 {
     auto setup = std::make_shared<Setup>();
     setup->pressing = pressing;
+    setup->askedOn = askedOn;
     setup->restartBy = now() + m_pace.setupWithinMs;
     setup->endsAt = now() + m_pace.setupPatienceMs;
     m_setups.append(setup);
@@ -369,6 +460,23 @@ void RedfishDevice::setupRead(const std::shared_ptr<Setup>& setup, bool meant)
                                                        : u"Nothing was done: the server is changing its state just "
                                                          u"now (%1). Try again in a moment."_s.arg(power))
                                           .toStdString()});
+                return;
+            }
+            // Held to the power its question was asked in (Action::askedOn), as read here, right before anything is
+            // sent, and again wherever the change is read anew (a 412): a server switched on since a question that
+            // said it would be switched on is not restarted, nor is one that went off since a question that said it
+            // restarts switched on. Nothing is sent: asked again, the question says what is done now (the outside
+            // review of 0.2.1, 4.1). (One that is off goes on by "On" alone, which restarts nothing that came on after
+            // this read.)
+            if (setup->askedOn && *setup->askedOn != (power != "Off"_L1)) {
+                setupOver(setup, base::Error{"power_changed",
+                                             (power == "Off"_L1 ? u"Nothing was done: the server is off now, and it "
+                                                                  u"was on when you were asked to restart it. Ask "
+                                                                  u"again."_s
+                                                                : u"Nothing was done: the server is on now, and it "
+                                                                  u"was off when you were asked to switch it on. Ask "
+                                                                  u"again."_s)
+                                                 .toStdString()});
                 return;
             }
             setup->running = power != "Off"_L1;
@@ -488,6 +596,29 @@ void RedfishDevice::setTheOverride(const std::shared_ptr<Setup>& setup, const QB
         setup->changeOut = true;
         return std::nullopt;
     };
+    // Refused with a 401 and asked again once signed in anew: its computer is read anew under the new session first,
+    // and looked at as setupRead looked at it before the change went; where another tool set an override meanwhile, or
+    // the board no longer says whether one is set, the change is not sent over it (the seventh re-check of the outside
+    // review of 0.2.1, x1.7).
+    change.stillAsDecided = [setup](const QJsonObject& computer) -> std::optional<base::Error> {
+        if (setup->over) {
+            return base::Error{notAsDecidedCode, {}};
+        }
+        if (const QString other = redfish::anotherOverride(computer); !other.isEmpty()) {
+            setup->notAsDecided =
+                base::Error{"action_failed", u"Nothing was done: the controller has a boot override set already (%1). "
+                                             u"Clear it first."_s.arg(other)
+                                                 .toStdString()};
+        } else if (!redfish::overrideOff(computer).has_value()) {
+            setup->notAsDecided =
+                base::Error{"action_failed", "Nothing was done: the controller does not say whether a boot override "
+                                             "is set (its BootSourceOverrideEnabled). Look at the server's boot "
+                                             "override in its BMC."};
+        } else {
+            return std::nullopt;
+        }
+        return base::Error{notAsDecidedCode, {}};
+    };
     sentFor(setup->pressing);
     setup->maySet = true;
     request(change, [this, setup, whatever, shown](const base::Result<Reply>& reply) {
@@ -495,6 +626,14 @@ void RedfishDevice::setTheOverride(const std::shared_ptr<Setup>& setup, const QB
             return;
         }
         setup->changeOut = false;
+        if (!reply && reply.error().code == notAsDecidedCode && setup->notAsDecided) {
+            // Asked again after a 401, and its computer, read anew, shows what it is not to be sent over: nothing of it
+            // went (the first try was refused before it was done, a 401).
+            setup->maySet = false;
+            unmarkTheQueue(setup);
+            setupOver(setup, *setup->notAsDecided);
+            return;
+        }
         if (!reply) {
             if (!mayHaveBeenDone(reply.error())) {
                 // (It never went out: nothing was set.)
@@ -549,9 +688,12 @@ void RedfishDevice::setTheOverride(const std::shared_ptr<Setup>& setup, const QB
         // more, only reads of this press that see the change through (seenThrough), a later start into BIOS setup that
         // ends as it should, or the server taken off the wall (outside review's confirm round of 0.1.2, D1). Read back
         // as ever; and where it is not seen through, told. (A header asked for is there, empty, where the answer has
-        // none.)
-        setup->queued = setup->queued || status == 202 || !reply.value().headers.value("location").isEmpty() ||
-                        aTask(QJsonDocument::fromJson(reply.value().body).object());
+        // none.) A Location beside another answer than a 202 is a task's monitor only where it names one in the task
+        // service: one that names no task (the computer's own, say) is no word of a queue (the fifth re-check of the
+        // outside review of 0.2.1, of r1.1: a 200 that showed the change made, with such a Location, went on the
+        // controller's word where the read right before the restart showed the override cleared).
+        setup->queued = setup->queued || status == 202 || aTask(QJsonDocument::fromJson(reply.value().body).object()) ||
+                        !redfish::taskPlace(reply.value().headersAsSent.value("location"), {}).isEmpty();
         if (setup->queued) {
             markTheQueue(setup);
         } else {
@@ -577,6 +719,8 @@ void RedfishDevice::setTheOverride(const std::shared_ptr<Setup>& setup, const QB
             (status == 200 && redfish::bootOverride(QJsonDocument::fromJson(reply.value().body).object()) ==
                                   std::pair<QString, QString>(ours0, ours1))) {
             setup->landed = true;
+            setup->answeredMade = true;
+            setup->answeredNoContent = status == 204;
             restartIntoSetup(setup);
             return;
         }
@@ -613,6 +757,7 @@ void RedfishDevice::followTheTask(const std::shared_ptr<Setup>& setup, const QSt
                     if (setup->over) {
                         return;
                     }
+                    setup->keepInMind(read);
                     if (read && redfish::setupForEveryBoot(read.value())) {
                         keptForEveryBoot(setup);
                         return;
@@ -689,8 +834,8 @@ void RedfishDevice::lookAtTheTask(const std::shared_ptr<Setup>& setup, const QSt
                            u"the controller's task did not set the BIOS setup boot override (%1)"_s.arg(
                                said.words.isEmpty() ? u"it gave no reason"_s : said.words),
                            u"The controller's task did not set the BIOS setup boot override (%1), but the server "
-                           u"showed it set from before the press, and was restarted into its setup."_s.arg(
-                               said.words.isEmpty() ? u"it gave no reason"_s : said.words));
+                           u"showed it set from before the press"_s.arg(said.words.isEmpty() ? u"it gave no reason"_s
+                                                                                             : said.words));
             return;
         case State::Refused:
             if (!setup->taskSeenUnderWay) {
@@ -708,7 +853,7 @@ void RedfishDevice::lookAtTheTask(const std::shared_ptr<Setup>& setup, const QSt
                            u"the controller answered for its task with an error (%1)"_s.arg(
                                said.words.isEmpty() ? u"it gave no reason"_s : said.words),
                            u"The controller answered for its task with an error (%1), but the server showed the BIOS "
-                           u"setup boot override set from before the press, and was restarted into its setup."_s.arg(
+                           u"setup boot override set from before the press"_s.arg(
                                said.words.isEmpty() ? u"it gave no reason"_s : said.words));
             return;
         case State::UnderWay:
@@ -739,6 +884,7 @@ void RedfishDevice::lookForTheOverride(const std::shared_ptr<Setup>& setup, qint
         if (setup->over) {
             return;
         }
+        setup->keepInMind(read);
         if (read && redfish::bootOverride(read.value()) == std::pair<QString, QString>(ours0, ours1)) {
             setup->seenSet();
             // (A failure its task said at its first look is said beside the restart: outside review of the fuzz work,
@@ -813,6 +959,7 @@ void RedfishDevice::failedAfterAll(const std::shared_ptr<Setup>& setup, const QS
                     if (setup->over) {
                         return;
                     }
+                    setup->keepInMind(read);
                     if (read && redfish::bootOverride(read.value()) == std::pair<QString, QString>(ours0, ours1)) {
                         setup->restartNote = note;
                         restartIntoSetup(setup);
@@ -836,20 +983,177 @@ void RedfishDevice::keptForEveryBoot(const std::shared_ptr<Setup>& setup)
     });
 }
 
-void RedfishDevice::restartIntoSetup(const std::shared_ptr<Setup>& setup)
+void RedfishDevice::tooLateToRestart(const std::shared_ptr<Setup>& setup)
 {
     // Too late for a restart: whoever pressed may have stopped waiting for it.
-    const auto tooLateFor = [this, setup] {
-        clearTheOverride(setup, [this, setup](const std::optional<QString>& left) {
-            setupOver(setup, leftAs(u"Nothing was restarted: the controller took more than %1 seconds before the "
-                                    u"restart"_s.arg(m_pace.setupWithinMs / 1000),
-                                    left));
-        });
-    };
+    clearTheOverride(setup, [this, setup](const std::optional<QString>& left) {
+        setupOver(setup, leftAs(u"Nothing was restarted: the controller took more than %1 seconds before the "
+                                u"restart"_s.arg(m_pace.setupWithinMs / 1000),
+                                left));
+    });
+}
+
+void RedfishDevice::restartIntoSetup(const std::shared_ptr<Setup>& setup)
+{
     if (now() >= setup->restartBy) {
-        tooLateFor();
+        tooLateToRestart(setup);
         return;
     }
+    // Held to the power it was decided in once more, read anew right before it goes: the override was set since, and
+    // a 202's follow may have taken up to the restart's whole window, in which the server may have gone off, come on,
+    // or be between states. A restart goes only to a server still on, a switch-on only to one still off; otherwise
+    // nothing is sent, and the override is cleared again, as every way out of a press is. A read that fails, or that
+    // comes after the restart's time, sends nothing either: a power not read is not taken for the power it was (the
+    // outside re-check of 0.2.1, n1.1: read once, before the change, and a restart could go to a server shut down
+    // since). Held to the override in that read as well, the one this press set and nobody's else (notToRestart; the
+    // second re-check of the outside review of 0.2.1, r1.1: a read of the power alone restarted a server whose override
+    // was cleared, or replaced by another tool's, by then).
+    const QString lead = setup->running ? u"Nothing was restarted"_s : u"Nothing was switched on"_s;
+    if (!m_checkedPlace.isEmpty() && m_checkedPlace != setup->place) {
+        // (Its computer judged at another place since: another node may stand where it stood. Neither read there for it
+        // nor restarted, as the restart itself is refused then: outside review 2, 3.1.)
+        clearTheOverride(setup, [this, setup, lead](const std::optional<QString>& left) {
+            setupOver(setup, leftAs(lead + u": the controller lists this card's server at another place now than where "
+                                           u"this was decided for it (it numbered its computers anew, or a node "
+                                           u"moved)"_s,
+                                    left));
+        });
+        return;
+    }
+    checkedRead(
+        setup->place, false, setup->restartBy,
+        [this, setup, lead](const base::Result<QJsonObject>& read, const Checked&) {
+            if (setup->over) {
+                return;
+            }
+            // (What this read shows of another tool's override is kept in mind before its time is looked at: a read
+            // that comes at the deadline, and shows one, is no less what the clearing is held to. The fifth re-check
+            // of the outside review of 0.2.1, t1.2.)
+            setup->keepInMind(read);
+            if (now() >= setup->restartBy) {
+                tooLateToRestart(setup); // (nothing sent)
+                return;
+            }
+            if (!read) {
+                clearTheOverride(setup, [this, setup, lead, why = read.error()](const std::optional<QString>& left) {
+                    setupOver(setup, leftAs(u"%1: the server's power could not be read right before the %2 "
+                                            u"(%3)"_s.arg(lead, setup->running ? u"restart"_s : u"switch-on"_s,
+                                                          QString::fromStdString(why.message)),
+                                            left));
+                });
+                return;
+            }
+            if (std::optional<base::Error> why = notToRestart(setup, read.value())) {
+                refuseTheRestart(setup, *why);
+                return;
+            }
+            sendTheRestart(setup);
+        });
+}
+
+std::optional<base::Error> RedfishDevice::notToRestart(const std::shared_ptr<Setup>& setup, const QJsonObject& computer)
+{
+    // Its power first, as the press decided it: a restart goes only to a server still on, a switch-on only to one
+    // still off (the outside re-check of 0.2.1, n1.1).
+    const QString what = setup->running ? u"restart"_s : u"switch-on"_s;
+    const QString power = kvmd::plain(computer.value("PowerState"_L1), 20);
+    setup->lastPower = power;
+    // (What that read shows of the override is kept in mind for the clearing, whatever else the read says: the power
+    // looked at first, and refused for, the fourth re-check of the outside review of 0.2.1, of t1.2.)
+    setup->keepInMind(computer);
+    if (setup->running ? (power != "On"_L1 && power != "Paused"_L1) : power != "Off"_L1) {
+        QString why;
+        if (power == "On"_L1 || power == "Paused"_L1 || power == "Off"_L1) {
+            why = setup->running ? u"the server is off now, and it was on when its BIOS setup boot override was set"_s
+                                 : u"the server is on now, and it was off when its BIOS setup boot override was set"_s;
+        } else if (power.isEmpty()) {
+            why = u"its controller did not say the server's power right before the %1"_s.arg(what);
+        } else {
+            why = u"the server is changing its state just now (%1)"_s.arg(power);
+        }
+        return base::Error{"power_changed", why.toStdString()};
+    }
+    // Then its override, as every read after the change is looked at: the restart is what lands the server in its
+    // setup, and only with this press's override still set. Shown made, it counts as such a read does (seenSet: the
+    // first read to show it, here, sees a queued change through once the restart takes it; r1.5). Kept for every boot,
+    // it is this press's own: where the change's answer said it made (a 204), the server is restarted and the override
+    // cleared at the press's end, as ever; otherwise it is as at any read back (keptForEveryBoot), nothing restarted
+    // (the owner's decision of 2026-11-18, b). Another tool's in its place: nothing is sent. Shown cleared, or not
+    // said, where this press knew it set (a read of its own showed it, or one before the press, or the change was
+    // answered made and not only queued): it went meanwhile, taken by a boot or cleared by another tool, and nothing is
+    // sent either (the second re-check of the outside review of 0.2.1, r1.1). A change only queued that no read showed
+    // made goes on the controller's word, as before that read was made (D1: such a board may show it only as the server
+    // restarts; its mark stays, and the queue is said).
+    if (redfish::bootOverride(computer) == std::pair<QString, QString>(ours0, ours1)) {
+        setup->seenSet();
+        // (The latest read decides: a board that moved its override from every boot to the next one only between two
+        // reads of one press, around a 401 retried, no longer keeps it for every boot. The fifth re-check of the
+        // outside review of 0.2.1, v1.2.)
+        setup->forEveryBoot = false;
+        return std::nullopt;
+    }
+    if (redfish::setupForEveryBoot(computer)) {
+        setup->landed = true;
+        setup->forEveryBoot = true;
+        if (setup->answeredNoContent) {
+            return std::nullopt;
+        }
+        return base::Error{forEveryBootCode, {}};
+    }
+    if (const QString other = redfish::anotherOverride(computer); !other.isEmpty()) {
+        return base::Error{
+            "action_failed",
+            u"the server showed another boot override right before the %1 (%2)"_s.arg(what, other).toStdString()};
+    }
+    // (The last override any read of the press showed was another tool's, and this read says nothing of the override:
+    // not restarted into what may stand, whatever else lets a restart go below. A read that shows this press's own set,
+    // or off, has ended it (keepInMind). The seventh re-check of the outside review of 0.2.1, x1.3: a change only
+    // queued, whose reads after its task all failed, was restarted on the controller's word over a network boot another
+    // tool had set, which the task's follow had shown.)
+    if (!setup->anotherSeen.isEmpty()) {
+        return base::Error{"action_failed",
+                           u"the server showed another boot override earlier (%1), and its controller did not say the "
+                           u"boot override right before the %2"_s.arg(setup->anotherSeen, what)
+                               .toStdString()};
+    }
+    // (Not known set: a change only queued goes on the controller's word, whatever this read shows; one answered with
+    // a 200 that showed nothing, and never read back, goes where this read says nothing of the override, and not where
+    // it shows it off: that one was not made, or went, and the restart would not land in the setup (the fourth re-check
+    // of the outside review of 0.2.1, of r1.1).)
+    if (!setup->shownMade && !setup->shownBefore &&
+        (setup->queued || (!setup->answeredMade && !redfish::overrideOff(computer).has_value()))) {
+        return std::nullopt;
+    }
+    if (redfish::overrideOff(computer).has_value()) {
+        return base::Error{
+            "action_failed",
+            u"the server did not show its BIOS setup boot override set right before the %1"_s.arg(what).toStdString()};
+    }
+    return base::Error{
+        "action_failed",
+        u"its controller did not say the server's boot override right before the %1"_s.arg(what).toStdString()};
+}
+
+void RedfishDevice::refuseTheRestart(const std::shared_ptr<Setup>& setup, const base::Error& why)
+{
+    if (why.code == forEveryBootCode) {
+        keptForEveryBoot(setup);
+        return;
+    }
+    // Nothing sent: the override is cleared again, as every way out of a press is (another tool's is left as it is,
+    // clearTheOverride), and why is said; a power that changed in its own code.
+    const QString lead = setup->running ? u"Nothing was restarted"_s : u"Nothing was switched on"_s;
+    clearTheOverride(setup, [this, setup, lead, reason = why](const std::optional<QString>& left) {
+        base::Error said = leftAs(lead + u": "_s + QString::fromStdString(reason.message), left);
+        if (said.code == "action_failed") {
+            said.code = reason.code;
+        }
+        setupOver(setup, said);
+    });
+}
+
+void RedfishDevice::sendTheRestart(const std::shared_ptr<Setup>& setup)
+{
     Ask command;
     command.method = "POST"_ba;
     command.path = setup->resetTarget;
@@ -864,12 +1168,29 @@ void RedfishDevice::restartIntoSetup(const std::shared_ptr<Setup>& setup)
     // (Held to the same time when it goes: one that waits for a sign-in, or for which server answers to be read again,
     // or is asked again after a 401, is not sent once that time is over. Outside review of the fuzz work, round 3, L4.)
     command.by = setup->restartBy;
-    request(command, [this, setup, tooLateFor](const base::Result<Reply>& reply) {
+    // (Refused with a 401 and asked again once signed in anew: its computer is read anew under the new session first,
+    // and held to its power and its override as the read right before the first try was; the outside re-check of
+    // 0.2.1, n1.1's rest, and the second re-check, r1.1.)
+    command.stillAsDecided = [this, setup](const QJsonObject& computer) -> std::optional<base::Error> {
+        if (setup->over) {
+            return base::Error{notAsDecidedCode, {}};
+        }
+        setup->notAsDecided = notToRestart(setup, computer);
+        if (setup->notAsDecided) {
+            return base::Error{notAsDecidedCode, {}};
+        }
+        return std::nullopt;
+    };
+    request(command, [this, setup](const base::Result<Reply>& reply) {
         if (setup->over) {
             return;
         }
         if (!reply && reply.error().code == tooLateCode) {
-            tooLateFor(); // (never sent)
+            tooLateToRestart(setup); // (never sent)
+            return;
+        }
+        if (!reply && reply.error().code == notAsDecidedCode && setup->notAsDecided) {
+            refuseTheRestart(setup, *setup->notAsDecided); // (never sent)
             return;
         }
         if (!reply && !mayHaveBeenDone(reply.error())) {
@@ -891,6 +1212,15 @@ void RedfishDevice::restartIntoSetup(const std::shared_ptr<Setup>& setup)
         // setup now. Watched until it has taken the override, and the override cleared at the press's end where it
         // has not.
         setup->restarted = true;
+        setup->restartTaken = reply && reply.value().status >= 200 && reply.value().status < 300;
+        setup->restartDone = reply && (reply.value().status == 200 || reply.value().status == 204);
+        // (An error of the controller's own is a failure that may have been a restart all the same, and is said as not
+        // known, below. A restart whose connection went without any reply (`reply` empty) is none: a controller that
+        // restarts its server often drops the line as the restart begins, and a server seen on with its override
+        // cleared is then what a restart that landed in the setup looks like. Nothing in what a controller says
+        // tells that from another tool's clearing, and a press that took it for a failure would say "not known" of
+        // every restart of such a board. The sixth re-check of the outside review of 0.2.1, t1.1.)
+        setup->restartFailed = reply && !setup->restartTaken;
         followUp();
         watchTheStart(setup);
     });
@@ -908,6 +1238,7 @@ void RedfishDevice::watchTheStart(const std::shared_ptr<Setup>& setup)
                 if (setup->over) {
                     return;
                 }
+                setup->keepInMind(read);
                 if (read) {
                     setup->lastPower = kvmd::plain(read.value().value("PowerState"_L1), 20);
                     setup->powerAfter = setup->lastPower;
@@ -917,9 +1248,44 @@ void RedfishDevice::watchTheStart(const std::shared_ptr<Setup>& setup)
                     // has not started into anything, whatever its controller did with the override, and is watched
                     // on, to be said still off at the end: power is checked, not believed. Outside review of 0.2.0,
                     // area 5, MEDIUM 5.7.)
-                    if (redfish::overrideOff(read.value()) == std::optional<bool>(true) &&
-                        setup->lastPower == "On"_L1) {
+                    // (Not where its controller keeps the override for every boot: no boot takes that one, and a
+                    // "Disabled" then is somebody's clearing, no word of a start; watched on to the press's end, which
+                    // says what it can. The fourth re-check of the outside review of 0.2.1, of t1.1.)
+                    if (redfish::bootOverride(read.value()) == std::pair<QString, QString>(ours0, ours1)) {
+                        // (Its one-time override, as the change set it: not kept for every boot, whatever an earlier
+                        // read showed; v1.2, as in notToRestart.)
+                        setup->forEveryBoot = false;
+                    }
+                    if (redfish::overrideOff(read.value()) == std::optional<bool>(true) && setup->forEveryBoot &&
+                        !setup->queued) {
+                        // (Kept for every boot, and read cleared: by somebody, no boot does. Nothing of this change can
+                        // come after it, and the end does not clear it again: v1.1.)
+                        setup->clearedMeanwhile = true;
                         setup->seenOffAt = now();
+                    }
+                    // (Not once it was read cleared by somebody after it was seen kept for every boot, whatever
+                    // another tool did with it since: its set again and cleared again, the server still on, is no
+                    // boot taking this press's override, and the press's end does not forget a record of an earlier
+                    // press, a queued one's mark among them. The sixth re-check of the outside review of 0.2.1, w1.1.)
+                    if (redfish::overrideOff(read.value()) == std::optional<bool>(true) &&
+                        setup->lastPower == "On"_L1 && !setup->forEveryBoot && !setup->clearedMeanwhile) {
+                        setup->seenOffAt = now();
+                        if (setup->restartFailed) {
+                            // (A restart the controller answered with an error of its own, and a server that is on with
+                            // its override cleared: no word that it started into its setup, a boot or another tool may
+                            // have cleared it. Not told as taken, nor as done: the fifth re-check of the outside review
+                            // of 0.2.1, of t1.1. The word is of what was asked: w1.5.)
+                            setupOver(setup,
+                                      base::Error{"timeout",
+                                                  (setup->toldTo() +
+                                                   u", and its controller answered with an error of its own; the BIOS "
+                                                   u"setup boot override was seen cleared afterwards, by a boot or by "
+                                                   u"another tool, so it is not known whether the server started into "
+                                                   u"its BIOS setup. "_s +
+                                                   lookAgain())
+                                                      .toStdString()});
+                            return;
+                        }
                         setup->taken = true;
                         setupOver(setup, Done{});
                         return;
@@ -936,6 +1302,20 @@ void RedfishDevice::watchTheStart(const std::shared_ptr<Setup>& setup)
                         // override, and is watched on, to be said still off at the end, that override left as it is
                         // then too. Outside review 2, 3.6: done, whatever its power.)
                         setup->seenOffAt = now();
+                        if (setup->restartFailed) {
+                            // (Not a Done for a restart that its controller answered with an error of its own:
+                            // of t1.1.)
+                            setupOver(setup,
+                                      base::Error{"timeout",
+                                                  (setup->toldTo() +
+                                                   u", and its controller answered with an error of its own; the boot "
+                                                   u"override is another tool's now (%1), and was left as it is, so it "
+                                                   u"is not known whether the server was %2. "_s.arg(
+                                                       other, setup->running ? u"restarted"_s : u"switched on"_s) +
+                                                   lookAgain())
+                                                      .toStdString()});
+                            return;
+                        }
                         setupOver(setup, Done{u"the boot override is another tool's now "
                                               u"(%1), and was left as it is"_s.arg(other)});
                         return;
@@ -950,21 +1330,32 @@ void RedfishDevice::setupEnds(const std::shared_ptr<Setup>& setup)
 {
     clearTheOverride(setup, [this, setup](const std::optional<QString>& left) {
         const int minutes = std::max(1, m_pace.setupPatienceMs / 60'000);
+        // (Where a read in the watch showed it cleared by somebody else, nothing was sent to clear it, and that is
+        // said: the fifth re-check of the outside review of 0.2.1, v1.1.)
+        const QString clearedWords = setup->clearedMeanwhile
+                                         ? u"was cleared by something else, and qKVM sent nothing over it"_s
+                                         : u"was cleared again"_s;
         const bool stillOff = !setup->running && setup->powerAfter == "Off"_L1;
         if (stillOff) {
             // Switched on and still off: said so, whatever became of the override, kept for every boot by its
             // controller or another tool's (outside review 2, 3.6: "switched on" was said of a server that stayed off).
+            // (Accepted only where the controller took it: t1.1.)
             QString lead =
-                u"The controller accepted switching on, but the server is still off after %1 minutes"_s.arg(minutes);
+                setup->restartTaken
+                    ? u"The controller accepted switching on, but the server is still off after %1 minutes"_s.arg(
+                          minutes)
+                    : u"Its controller did not say it took switching on, and the server is still off after %1 "
+                      u"minutes"_s.arg(minutes);
             if (setup->forEveryBoot) {
                 lead += u", and its controller kept the override for every boot ('Continuous') in place of the next "
                         u"one only"_s;
             }
             if (!left) {
-                setupOver(setup, base::Error{"action_failed",
-                                             (lead + u"; the BIOS setup boot override was cleared again, so its next "
-                                                     u"boot is an ordinary one. Look at the server."_s)
-                                                 .toStdString()});
+                setup->saidOrdinary = true;
+                setupOver(setup,
+                          base::Error{"action_failed", (lead + u"; the BIOS setup boot override "_s + clearedWords +
+                                                        u", so its next boot is an ordinary one. Look at the server."_s)
+                                                           .toStdString()});
             } else if (*left == notCleared()) {
                 setupOver(setup,
                           base::Error{"timeout", (lead + u"; "_s + *left + u". "_s + lookAgain()).toStdString()});
@@ -974,32 +1365,43 @@ void RedfishDevice::setupEnds(const std::shared_ptr<Setup>& setup)
             }
             return;
         }
-        if (setup->forEveryBoot) {
+        if (setup->forEveryBoot && setup->restartDone) {
             // (qKVM's own override kept for every boot, cleared now that the server had its time to start into its
-            // setup with it: the owner's decision of 2026-11-18, b.)
+            // setup with it: the owner's decision of 2026-11-18, b. Only where the controller said the restart was
+            // done: one it answered with an error of its own, or never answered, or only accepted for later, may not
+            // have been done, and is said as one not seen to start, below; t1.1, and the fourth re-check of it.)
             const QString lead =
                 u"The server was %1 with its BIOS setup boot override set, but its controller kept the "
                 u"override for every boot ('Continuous') in place of the next one only"_s.arg(
                     setup->running ? u"restarted"_s : u"switched on"_s);
             if (!left) {
-                setupOver(setup,
-                          Done{lead + u"; qKVM cleared it again, so the server's later boots are ordinary ones."_s});
+                setup->saidOrdinary = true;
+                setupOver(setup, Done{lead + (setup->clearedMeanwhile
+                                                  ? u"; something else cleared it before qKVM did, and qKVM sent "
+                                                    u"nothing over it, so the server's later boots are ordinary ones."_s
+                                                  : u"; qKVM cleared it again, so the server's later boots are "
+                                                    u"ordinary ones."_s)});
                 return;
             }
             setupOver(setup, base::Error{"timeout", (lead + u"; "_s + *left + u". "_s + lookAgain()).toStdString()});
             return;
         }
-        const QString lead =
+        QString lead =
             setup->running
                 ? u"The server was told to restart, and was not seen to start into its BIOS setup within %1 minutes"_s
                       .arg(minutes)
                 : u"The server was told to switch on, and was not seen to start into its BIOS setup within %1 "
                   u"minutes"_s.arg(minutes);
+        if (setup->forEveryBoot) {
+            lead += u", and its controller kept the override for every boot ('Continuous') in place of the next one "
+                    u"only"_s;
+        }
         if (!left) {
             // ("Not carried out" only where a look came back and showed it as it was, still off, above; otherwise it
             // may have been.)
-            setupOver(setup, base::Error{"timeout", (lead + u"; the BIOS setup boot override was cleared again, so "
-                                                            u"its next boot is an ordinary one. Look at the server."_s)
+            setup->saidOrdinary = true;
+            setupOver(setup, base::Error{"timeout", (lead + u"; the BIOS setup boot override "_s + clearedWords +
+                                                     u", so its next boot is an ordinary one. Look at the server."_s)
                                                         .toStdString()});
             return;
         }
@@ -1011,6 +1413,66 @@ void RedfishDevice::clearTheOverride(const std::shared_ptr<Setup>& setup,
                                      std::function<void(std::optional<QString> left)> then)
 {
     clearTheOverride(setup, QByteArray(), 0, std::move(then));
+}
+
+std::optional<std::optional<QString>> RedfishDevice::notToClear(const std::shared_ptr<Setup>& setup,
+                                                                const QJsonObject& read)
+{
+    // What this read shows is the latest word of the board: kept in mind before it is looked at.
+    setup->keepInMind(read);
+    if (const QString other = othersAfterTheChange(read); !other.isEmpty()) {
+        setup->seenOffAt = now(); // (the BIOS setup one is not set)
+        return std::optional<QString>(
+            u"the boot override is another tool's now (%1), and was left as it is"_s.arg(other));
+    }
+    // Another tool's was shown after the change, and this read says nothing of the override (no Boot, or none of its
+    // words): that one is taken to stand, and is left as it is (t1.2). The press's record stays until a look shows it
+    // off (seenOffAt not set). (Not where a later read showed this press's own override, or none: keepInMind.)
+    if (!setup->anotherSeen.isEmpty() && !redfish::overrideOff(read).has_value()) {
+        return std::optional<QString>(
+            u"its controller then did not say the boot override, and the other tool's (%1) was left as it is"_s.arg(
+                setup->anotherSeen));
+    }
+    // (Shown set: the change this press sent was made, and nothing of it can come after this where it
+    // was not only queued. A queued one's mark is not taken off by this read: only by the reads that
+    // came before the clearing, seenThrough. Kept for every boot, it is qKVM's own all the same, and
+    // cleared: the owner's decision of 2026-11-18, b.)
+    if (redfish::bootOverride(read) == std::pair<QString, QString>(ours0, ours1)) {
+        setup->landed = true;
+        setup->forEveryBoot = false; // (v1.2)
+    } else if (redfish::setupForEveryBoot(read)) {
+        setup->landed = true;
+        setup->forEveryBoot = true;
+    }
+    if (setup->restarted && !setup->clearedMeanwhile && setup->forEveryBoot && !setup->queued &&
+        redfish::overrideOff(read) == std::optional<bool>(true)) {
+        // This read is the first to see it cleared after it was seen kept for every boot, and by somebody, as
+        // no boot clears one so: as a read of the watch takes it (the sixth re-check of the outside review of
+        // 0.2.1, v1.1: the press's end sent "Disabled" over it all the same).
+        setup->clearedMeanwhile = true;
+        setup->seenOffAt = now();
+    }
+    if (setup->clearedMeanwhile) {
+        // A read of the watch (or this one) showed it cleared after this press's change was made, and by
+        // somebody else (v1.1): nothing is sent. What stands now, if it is an override of this kind, is not
+        // this press's, and is left as it is; where it shows "Disabled", there is nothing to clear.
+        if (redfish::setupForEveryBoot(read) ||
+            redfish::bootOverride(read) == std::pair<QString, QString>(ours0, ours1)) {
+            return std::optional<QString>(u"the boot override stands again after something cleared it, and is not "
+                                          u"this press's, so it was left as it is"_s);
+        }
+        if (redfish::overrideOff(read) != std::optional<bool>(true)) {
+            // (A read that says nothing of the override is no word that it is off: nothing is sent over what
+            // may be another tool's choice, and nothing is said of the next boot. The sixth re-check of the
+            // outside review of 0.2.1, w1.2.)
+            return std::optional<QString>(
+                u"the boot override was seen cleared by something else earlier, and qKVM sent nothing over it, but its "
+                u"controller did not say the boot override at the end, so it is not known whether the server's later "
+                u"boots are ordinary ones"_s);
+        }
+        return std::optional<QString>();
+    }
+    return std::nullopt;
 }
 
 void RedfishDevice::clearTheOverride(const std::shared_ptr<Setup>& setup, const QByteArray& refused, int refusals,
@@ -1028,20 +1490,9 @@ void RedfishDevice::clearTheOverride(const std::shared_ptr<Setup>& setup, const 
             if (setup->restarted) {
                 setup->powerAfter = kvmd::plain(read.value().value("PowerState"_L1), 20);
             }
-            if (const QString other = othersAfterTheChange(read.value()); !other.isEmpty()) {
-                setup->seenOffAt = now(); // (the BIOS setup one is not set)
-                then(u"the boot override is another tool's now (%1), and was left as it is"_s.arg(other));
+            if (const std::optional<std::optional<QString>> notSent = notToClear(setup, read.value())) {
+                then(*notSent);
                 return;
-            }
-            // (Shown set: the change this press sent was made, and nothing of it can come after this where it
-            // was not only queued. A queued one's mark is not taken off by this read: only by the reads that
-            // came before the clearing, seenThrough. Kept for every boot, it is qKVM's own all the same, and
-            // cleared: the owner's decision of 2026-11-18, b.)
-            if (redfish::bootOverride(read.value()) == std::pair<QString, QString>(ours0, ours1)) {
-                setup->landed = true;
-            } else if (redfish::setupForEveryBoot(read.value())) {
-                setup->landed = true;
-                setup->forEveryBoot = true;
             }
             // (Sent also where it shows none: a change the controller accepted for later, or whose answer was
             // lost, may be made after this read, and the clearing is to come after it.)
@@ -1065,7 +1516,25 @@ void RedfishDevice::clearTheOverride(const std::shared_ptr<Setup>& setup, const 
             if (!shown.isEmpty()) {
                 change.sent = {{"If-Match"_ba, shown}};
             }
+            // Refused with a 401 and asked again once signed in anew: its computer is read anew under the new session
+            // first, and looked at as the read before was; where another tool set an override meanwhile (a board that
+            // gives no mark, or one that was shown "*"), nothing is sent over it (the seventh re-check of the outside
+            // review of 0.2.1, x1.7).
+            change.stillAsDecided = [this, setup](const QJsonObject& computer) -> std::optional<base::Error> {
+                if (setup->over) {
+                    return base::Error{notAsDecidedCode, {}};
+                }
+                setup->clearingNotSent = notToClear(setup, computer);
+                if (setup->clearingNotSent) {
+                    return base::Error{notAsDecidedCode, {}};
+                }
+                return std::nullopt;
+            };
             request(change, [this, setup, whatever, shown, refusals, then](const base::Result<Reply>& reply) mutable {
+                if (!reply && reply.error().code == notAsDecidedCode && setup->clearingNotSent) {
+                    then(*std::exchange(setup->clearingNotSent, std::nullopt)); // (never sent)
+                    return;
+                }
                 if (!reply) {
                     then(notCleared());
                     return;
@@ -1136,11 +1605,29 @@ void RedfishDevice::setupOver(const std::shared_ptr<Setup>& setup, const base::R
     // Said beside whatever came of it: the words of a failure said before the server was restarted (outside review of
     // the fuzz work, round 3, L2); and a change the controller only queued, that no read saw through: its mark stays.
     QStringList beside;
+    // (Its end as the press ended: "restarted into its setup" only where the start was seen to take the override, and
+    // "restarted" where the controller said the restart done (another tool's override shown after it); nothing of a
+    // restart otherwise, which the press's own words say. The fourth re-check of the outside review of 0.2.1, of t1.1:
+    // it was said of a restart never seen as well.)
     if (setup->restarted && !setup->restartNote.isEmpty()) {
-        beside.append(setup->restartNote);
+        QString end = u"."_s;
+        if (result && setup->taken) {
+            end = u", and was restarted into its setup."_s;
+        } else if (result && setup->restartDone) {
+            end = u", and was restarted."_s;
+        }
+        beside.append(setup->restartNote + end);
     }
+    bool saidQueued = false;
     if (setup->queued && setup->maySet && !setup->seenThrough()) {
         beside.append(setup->answerLost ? mayHaveQueuedSaid() : queuedSaid(setup->taskEnded));
+        saidQueued = true;
+    }
+    if (setup->saidOrdinary && !saidQueued) {
+        if (const std::optional<SetupOverrides::Left> left = overrides().standing(m_where.address, m_machine);
+            left && left->queued) {
+            beside.append(earlierQueuedSaid());
+        }
     }
     // (And where that mark could not be written down, and stands so: outside review of 0.2.0, area 5, MEDIUM 5.9.)
     if (setup->markNotWritten && stillUnwritten(overrides(), m_where.address, m_machine)) {
@@ -1273,6 +1760,21 @@ bool RedfishDevice::handTheSetupsOver()
     SetupOverrides& kept = overrides();
     bool clearing = false;
     bool landed = true;
+    // (Every press under way saw its override cleared by somebody else: nothing is sent, v1.1. Every one saw this
+    // program's own kept for every boot, its change made and its restart sent: a read of the goodbyes that shows it
+    // cleared is somebody's clearing, and nothing is sent over it either, as for the watch. And any one whose last read
+    // that showed an override showed another tool's: where the goodbyes' read says nothing of it, nothing is sent
+    // over it. The seventh re-check of the outside review of 0.2.1, v1.1 and t1.2.)
+    bool clearedMeanwhile = true;
+    bool keptForEveryBoot = true;
+    bool anotherSeen = false;
+    for (const std::shared_ptr<Setup>& setup : std::as_const(m_setups)) {
+        if (setup->maySet) {
+            clearedMeanwhile = clearedMeanwhile && setup->clearedMeanwhile;
+            keptForEveryBoot = keptForEveryBoot && setup->restarted && setup->forEveryBoot && !setup->queued;
+            anotherSeen = anotherSeen || !setup->anotherSeen.isEmpty();
+        }
+    }
     qint64 lateUntil = 0;
     QString place;
     for (const std::shared_ptr<Setup>& setup : std::as_const(m_setups)) {
@@ -1295,6 +1797,16 @@ bool RedfishDevice::handTheSetupsOver()
                            "BIOS setup: the BIOS setup boot override may be set, so the next boot may land in the BIOS "
                            "setup. It is cleared as the connection goes, and the server's card says so until a look "
                            "shows it off. Look at the server's boot override, or start into BIOS setup again.";
+        if (clearedMeanwhile) {
+            // (Every press saw its override cleared by somebody else: nothing is sent as the connection goes, and what
+            // stands then is left as it is, whatever it is. The seventh re-check of the outside review of 0.2.1, x1.10:
+            // "it is cleared as the connection goes" was said all the same.)
+            said = "The connection to the controller was let go of while the server was starting into its BIOS "
+                   "setup: the BIOS setup boot override was seen cleared by something else, and qKVM sends nothing as "
+                   "the connection goes and leaves whatever stands then as it is, so the next boot may land in the "
+                   "BIOS setup if another tool set it. The server's card says its override may be set until a look "
+                   "shows it off. Look at the server's boot override, or start into BIOS setup again.";
+        }
         if (queued) {
             said += ' ' + (setup->answerLost ? mayHaveQueuedSaid() : queuedSaid(setup->taskEnded)).toStdString();
         } else if (setup->changeOut) {
@@ -1330,6 +1842,14 @@ bool RedfishDevice::handTheSetupsOver()
     clearingOf.machine = m_machine;
     clearingOf.withinMs = m_pace.setupClearWithinMs;
     clearingOf.againEveryMs = m_pace.confirmEveryMs;
+    clearingOf.clearedMeanwhile = clearedMeanwhile;
+    clearingOf.keptForEveryBoot = keptForEveryBoot;
+    clearingOf.anotherSeen = anotherSeen;
+    // (Where its controller lists its computers, as the driver found it: a computer it knows by its controller alone is
+    // cleared only where that list still has it alone, x1.4.)
+    if (m_places) {
+        clearingOf.systemsPlace = redfish::link(m_places->root.value("Systems"_L1).toObject().value("@odata.id"_L1));
+    }
     clearingOf.sessionPlace = m_downError ? QString() : m_session.place;
     clearingOf.signOutWithinMs = m_pace.signOutWithinMs;
     clearingOf.then = [overrides = m_pace.overrides, address = m_where.address, machine = m_machine,

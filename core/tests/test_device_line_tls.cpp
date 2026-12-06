@@ -20,9 +20,12 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <memory>
 #include <optional>
+#include <thread>
 #include <vector>
 
 #include <qkvm/core/device_line.h>
@@ -450,6 +453,112 @@ private slots:
         QVERIFY2(QTest::qWaitFor([threadsBefore] { return lines::running() <= threadsBefore; }, 10'000),
                  qPrintable(u"%1 lines' threads were left"_s.arg(lines::running() - threadsBefore)));
         qDeleteAll(taken);
+    }
+
+    void aCertificatesAskingKeepsItsThreadsLoopUntilThePostOfItIsOver_data()
+    {
+        QTest::addColumn<bool>("silent");
+        QTest::addColumn<int>("withinMs");
+        QTest::newRow("a server that takes the line and says nothing: its time ends the asking") << true << 300;
+        QTest::newRow("port 0: Windows refuses the connection") << false << 5000;
+    }
+
+    void aCertificatesAskingKeepsItsThreadsLoopUntilThePostOfItIsOver()
+    {
+        // A VNC server's certificate is asked for on a thread of the asking's own (vnc::askCertificate), which ends as
+        // the asking is over: at its time, or the moment the connection fails, which may come at once (port 0, which
+        // Windows refuses so). Qt's post (QCoreApplication::postEvent) puts that call in the thread's list and
+        // only then, outside its own lock, wakes the thread's loop: a thread that took the call, ended and let go of
+        // its loop meanwhile had Qt wake a loop that was gone, as a device line's end did (test_device_line's
+        // aLinesThreadKeepsItsLoopUntilThePostOfItsEndIsOver). The thread that asks is held here right after the call
+        // is in that list, as Windows may hold it inside Qt's post (lines::afterAPostThatMayEndIt), until the asking's
+        // thread is over and is ending, and a second more: that thread does not let go of its loop meanwhile. The
+        // asker is answered after all the same, and the thread ends once the post is over.
+        //
+        // And held as well under that lock right before the call is posted (lines::beforeAPostThatMayEndIt), once the
+        // thread has its loop, for longer than an asking posted already would take to be over and its thread to begin
+        // to end (its time, or at once where Windows refuses it), and 2 s more (it makes its socket first): the thread
+        // does not begin to end meanwhile, so the call was not posted before the lock was taken (askCertificate posting
+        // it itself and then postWhatMayEndIt(thread, {}), or the lock taken after the post: the hold after the post
+        // alone sees both as a post under the lock, outside review of 15f9c939, L1). test_device_line's
+        // aCallThatMayEndALinesThreadIsPostedUnderTheLockThatThreadTakesAsItEnds holds a poster inside the post.
+        QFETCH(bool, silent);
+        QFETCH(int, withinMs);
+        const int threadsBefore = lines::running();
+        QTcpServer quiet; // (never takes the line from Windows: this thread is held, and nothing is ever said on it)
+        QVERIFY(quiet.listen(QHostAddress::LocalHost));
+        const quint16 port = silent ? quiet.serverPort() : 0;
+        // (The thread is begun just before the call is posted, and makes its loop before it takes any call. The poster,
+        // held under the lock before the post, waits for that loop first (10 s at the most), and holds from then on: so
+        // the loop is there as the call is posted, as a line's thread's is, and Qt's post has one to wake. What is
+        // asked after the post is that it is not let go of while the poster is held.)
+        struct Seen {
+            std::atomic<bool> before{false};
+            std::atomic<bool> endingBeforeThePost{false};
+            std::atomic<bool> posted{false};
+            std::atomic<bool> loopAtThePost{false}; // the asking's thread had its loop as the poster was held
+            std::atomic<bool> ending{false};
+            std::atomic<bool> loopKept{false};
+        };
+        const auto seen = std::make_shared<Seen>();
+        const int overWithinMs = (silent ? withinMs : 0) + 2000;
+        lines::beforeAPostThatMayEndIt([seen, overWithinMs](const QThread* thread) {
+            seen->before = true;
+            const auto loopBy = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (thread->eventDispatcher() == nullptr && !thread->isFinished() &&
+                   std::chrono::steady_clock::now() < loopBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            // (By the clock. Nothing but the asking's own end ends its thread: askThere's tell.)
+            const auto heldBy = std::chrono::steady_clock::now() + std::chrono::milliseconds(overWithinMs);
+            while (!thread->isFinished() && std::chrono::steady_clock::now() < heldBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->endingBeforeThePost = thread->isFinished();
+            return true;
+        });
+        lines::afterAPostThatMayEndIt([seen](const QThread* thread) {
+            seen->posted = true;
+            seen->loopAtThePost = thread->eventDispatcher() != nullptr;
+            // (By the clock: a sleep of Windows' may run 15.6 ms.)
+            const auto endingBy = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (!thread->isFinished() && std::chrono::steady_clock::now() < endingBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->ending = thread->isFinished();
+            // (A thread that is not held lets go of its loop within microseconds of its beginning to end.)
+            const auto keptBy = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+            while (thread->eventDispatcher() != nullptr && std::chrono::steady_clock::now() < keptBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            seen->loopKept = thread->eventDispatcher() != nullptr;
+            return true;
+        });
+        const auto noMore = qScopeGuard([] {
+            lines::beforeAPostThatMayEndIt({});
+            lines::afterAPostThatMayEndIt({});
+        });
+        QObject context;
+        bool answered = false;
+        bool shown = true;
+        vnc::askCertificate(u"vncs://127.0.0.1:%1"_s.arg(port), withinMs, &context,
+                            [&answered, &shown](const qkvm::base::Result<vnc::Certificate>& said) {
+                                answered = true;
+                                shown = said.ok();
+                            });
+        QVERIFY2(seen->posted.load(), "no asking was posted to a thread of its own");
+        QVERIFY2(seen->ending.load(), "the asking's thread was not over and ending in 10 s");
+        QVERIFY2(seen->loopAtThePost.load() && seen->loopKept.load(),
+                 "the asking's thread ended, and let go of its loop, while the call that began it was still being "
+                 "posted to it: Qt's post wakes that loop after the call is in its list");
+        QVERIFY2(!seen->endingBeforeThePost.load(),
+                 "the asking's thread was over and ending while the asker held the lock the asking is posted under, "
+                 "before that post: the asking was posted before the lock was taken");
+        QVERIFY2(seen->before.load(), "the asking was not posted under the lock (lines::postWhatMayEndIt)");
+        QVERIFY(QTest::qWaitFor([&answered] { return answered; }, 10'000));
+        QVERIFY(!shown);
+        QVERIFY2(QTest::qWaitFor([threadsBefore] { return lines::running() <= threadsBefore; }, 10'000),
+                 qPrintable(u"%1 lines' threads were left"_s.arg(lines::running() - threadsBefore)));
     }
 
     void aLineWhoseCertificateIsJudgedAgainWhileWindowsFetchesEndsInItsTimeAndSaysNothingAfter()

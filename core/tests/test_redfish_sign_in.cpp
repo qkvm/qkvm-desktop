@@ -1,24 +1,34 @@
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QList>
+#include <QNetworkReply>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSignalSpy>
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QTest>
+#include <QThread>
 #include <QTimer>
 
+#include <qkvm/core/device_line.h>
 #include <qkvm/core/redfish_answers.h>
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/sign_in_pacing.h>
 
+#include "held_at.h"
 #include "redfish_by_hand.h"
 #include "redfish_device_tests.h"
 #include "stand_in.h"
@@ -26,8 +36,79 @@
 using namespace Qt::StringLiterals;
 namespace base = qkvm::base;
 using namespace qkvm::core::testing;
+using qkvm::core::DeviceLine;
 using qkvm::core::RedfishDevice;
 using qkvm::core::SignInPacing;
+
+namespace {
+
+// Where the password's question goes.
+constexpr QLatin1StringView sessionsPlace("/redfish/v1/SessionService/Sessions");
+
+// Puts the end of a line the controller closed before the password is said on it, however late that end is told: a
+// question at `path` is said a turn of the loop after it was made (OwnLineReply::start), and that turn is held here
+// until every line of the program's own that has carried anything is heard to have ended. What waits for those lines
+// from their own threads is given to them meanwhile, in its order, and nothing else. (The controller has closed them
+// by then, as one does that closes a line with its answer, or `closes` them now: their end is on its way for certain.
+// Where it was heard before the question was even made, none is held. A hang is given up, and said: `hung`.)
+class EndsHeardFirst final : public QObject {
+public:
+    explicit EndsHeardFirst(QString path, std::function<void()> closes = {})
+        : m_path(std::move(path)), m_closes(std::move(closes))
+    {
+        QCoreApplication::instance()->installEventFilter(this);
+    }
+    ~EndsHeardFirst() override { QCoreApplication::instance()->removeEventFilter(this); }
+    EndsHeardFirst(const EndsHeardFirst&) = delete;
+    EndsHeardFirst& operator=(const EndsHeardFirst&) = delete;
+    EndsHeardFirst(EndsHeardFirst&&) = delete;
+    EndsHeardFirst& operator=(EndsHeardFirst&&) = delete;
+
+    static constexpr int hungAfterMs = 20'000;
+    int held = 0; // the questions held so
+    bool hung = false;
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() != QEvent::MetaCall) {
+            return false;
+        }
+        if (auto* line = qobject_cast<DeviceLine*>(watched)) {
+            if (!m_lines.contains(line)) {
+                m_lines.append(line);
+            }
+            return false;
+        }
+        const auto* question = qobject_cast<const QNetworkReply*>(watched);
+        if (hung || question == nullptr || question->url().path() != m_path || m_held.contains(question)) {
+            return false;
+        }
+        m_held.append(question);
+        ++held;
+        if (m_closes) {
+            m_closes();
+        }
+        const QDeadlineTimer hang(hungAfterMs);
+        const QList<QPointer<DeviceLine>> lines = m_lines;
+        for (const QPointer<DeviceLine>& line : lines) {
+            while (!line.isNull() && line->isIn() && !hung) {
+                QCoreApplication::sendPostedEvents(line, QEvent::MetaCall);
+                QThread::msleep(1);
+                hung = hang.hasExpired();
+            }
+        }
+        return false;
+    }
+
+private:
+    QString m_path;
+    std::function<void()> m_closes;
+    QList<QPointer<DeviceLine>> m_lines;
+    QList<QPointer<const QObject>> m_held; // (each question once)
+};
+
+} // namespace
 
 // A server's management controller spoken to by the program itself over Redfish (redfish_device.h),
 // against a stand-in that answers as the web's does (redfish_by_hand.h): its sign-in, its sessions and its sign-out,
@@ -213,19 +294,37 @@ private slots:
         // next piece runs out. The driver goes at once; its goodbye is let go of in its own time.
         RedfishByHand bmc;
         bmc.dawdles = true;
-        const RedfishDevice::Pace pace = quick();
+        RedfishDevice::Pace pace = quick();
+        pace.signOutWithinMs = 5000;
+        pace.connectWithinMs = pace.signOutWithinMs; // (its line's limits together three times its time: below)
+        bmc.dawdlesEveryMs = pace.signOutWithinMs / 10;
         auto device = std::make_unique<RedfishDevice>(at(bmc), u"secret"_s, pace);
         QVERIFY(identified(*device));
         QElapsedTimer watch;
         watch.start();
         device.reset();
-        QVERIFY(watch.elapsed() < 200);
-        QTRY_COMPARE(bmc.signedOut, 1);
+        const qint64 goneAfter = watch.elapsed();
+        // (At once: the goodbye is out, and nothing of it was waited for, as the controller, which answers on this
+        // thread, has not had it yet. A driver that holds this thread with the goodbye left out, which the controller
+        // then hears nothing of either, is told by how long it took to go: 10 s, which no load reaches.)
+        QVERIFY2(goneAfter < 10'000, qPrintable(u"the driver took %1 ms to go: it hung"_s.arg(goneAfter)));
         QCOMPARE(pace.goodbyes->underWay(), 1);
-        QTRY_COMPARE_WITH_TIMEOUT(pace.goodbyes->underWay(), 0, pace.signOutWithinMs + 1500);
-        // Within its time in all, and not before it.
-        QVERIFY(watch.elapsed() >= pace.signOutWithinMs);
-        QVERIFY(watch.elapsed() < pace.signOutWithinMs + 1000);
+        QCOMPARE(bmc.signedOut, 0);
+        // (The controller hears it, and answers, within the goodbye's time: of five seconds here, as a PC that holds
+        // this thread that long before the controller reads it has the goodbye let go of unread.)
+        QTRY_COMPARE_WITH_TIMEOUT(bmc.signedOut, 1, 10'000);
+        QCOMPARE(pace.goodbyes->underWay(), 1);
+        // Let go of, though its answer never ends (a hang, where it is not: 30 s), and not before its time: from here
+        // on a load only makes it later. (A timer of Windows' may come some 10 ms early by the clock read here.) And in
+        // its own time, not its line's, three times as long: by how many bytes it was sent, one each tenth of its time,
+        // on this thread. However late this PC has both timers, its own is due by the tenth, and goes within a turn or
+        // two.
+        QVERIFY2(turnUntil([&] { return pace.goodbyes->underWay() == 0; }, 30'000),
+                 "the goodbye was not let go of in 30 s: it hung");
+        const qint64 took = watch.elapsed();
+        const int sent = bmc.stand->dripped;
+        QVERIFY2(took >= pace.signOutWithinMs - 50, qPrintable(u"let go of after %1 ms"_s.arg(took)));
+        QVERIFY2(sent <= 20, qPrintable(u"let go of after %1 bytes of its answer"_s.arg(sent)));
     }
 
     void noSessionNoGoodbye()
@@ -249,14 +348,17 @@ private slots:
 
     void aControllerThatWentAwayIsNotSaidGoodbyeTo()
     {
-        // (redfish.py:640) Where it was away the last time it was asked, nothing is sent after it. (It closes every
-        // line after its answer: one it kept would still be answered on once it takes no new ones.)
+        // (redfish.py:640) Where it was away the last time it was asked, nothing is sent after it. (Then it takes no
+        // new lines, and ends those it kept: one it kept would still be answered on. It closed every line after its
+        // answer, from the first on, as long as its password went on a line made anew for it over plain HTTP; it goes
+        // on the root's own line alone since 0.2.1.)
         RedfishByHand bmc;
-        bmc.stand->closesSilently = true;
         const RedfishDevice::Pace pace = quick();
         auto device = std::make_unique<RedfishDevice>(at(bmc), u"secret"_s, pace);
         QVERIFY(identified(*device));
         bmc.stand->takeNoMore();
+        bmc.stand->endLines();
+        QTest::qWait(100); // (for this program to hear those ends)
         QCOMPARE(codeOf(identified(*device)), std::string("unreachable"));
         device.reset();
         QTest::qWait(300);
@@ -703,26 +805,76 @@ private slots:
         QVERIFY(pace.pacing->waitLeftMs(mark) > 0);
     }
 
+    void aLineTheControllerClosedWithoutAWordIsNoSignInThatCameToNothing_data()
+    {
+        QTest::addColumn<bool>("endFirst");
+        QTest::addColumn<bool>("withItsRoot");
+        QTest::newRow("closed with its root, heard before the password was said on it") << true << true;
+        QTest::newRow("closed as the password was about to be said, and heard before it was") << true << false;
+        QTest::newRow("closed as the password was said, heard only after that") << false << false;
+    }
+
     void aLineTheControllerClosedWithoutAWordIsNoSignInThatCameToNothing()
     {
         // In the clear, a controller that closes the line right after its root, without saying it would (no
-        // "Connection: close"): the line looks kept. The password goes once, a session comes, and nothing is held back.
-        // (Qt finds the line closed before the sign-in goes: the close comes with the root's answer.) Over plain HTTP
-        // nothing tells that before the password goes, and it goes on the new line: the gap SPEC section 8 names. Over
-        // TLS it is stopped before a byte goes since the outside review of 0.2.0, 5.4 (where this test had a row over
-        // TLS too: thePasswordGoesOnlyOnTheConnectionItsRootWasReadOn).
+        // "Connection: close"): the line looks kept. The password goes on no other line: on the program's own line,
+        // where the root came, the line found ended, it is not sent (as over TLS since the outside review of 0.2.0,
+        // 5.4: thePasswordGoesOnlyOnTheConnectionItsRootWasReadOn), the root asked again on a new line, and that one
+        // ends too: the controller "closes the connection after every answer". Nothing went, so nothing is held back.
+        // Where the line's end is heard only after the password was said on that very line, it may have gone there, and
+        // on no other: told that the controller closed the connection, and held back as a sign-in that came to neither
+        // yes nor no. (Until 0.2.1 the password went once on a line made anew, a session came, and this was the gap
+        // SPEC section 8 named.)
+        // Which of the two comes first is the case's to say, never the PC's: the end first by EndsHeardFirst; the
+        // password first by a controller that closes its lines the moment it was said, before anything of it can be
+        // read there (the stand-in is on this thread). Both are told "no_sign_in": the words, and what is kept of it,
+        // tell them apart. (The case had taken the second for "dropped", which no sign-in is told, and under a gate's
+        // load the second came: gate box33.) No time limit of the driver's matters here: a call that hangs is ended by
+        // `identified`, and that is said ("never").
+        QFETCH(const bool, endFirst);
+        QFETCH(const bool, withItsRoot);
         RedfishByHand bmc;
         bmc.beServer(aSystem, aRoot);
-        bmc.stand->closesSilently = true;
+        bmc.stand->closesSilently = withItsRoot;
         RedfishDevice::Pace pace = quick();
+        pace.connectWithinMs = 60'000;
+        pace.quietMs = 60'000;
+        pace.transferMs = 60'000;
+        pace.rootUnsignedMs = 60'000;
+        pace.signInQuietMs = 60'000;
         RedfishDevice::Where where = keptAs(bmc, markOf(aSystem) + digestOf(aRoot));
         RedfishDevice device(where, u"secret"_s, pace);
+        std::optional<EndsHeardFirst> endsFirst;
+        std::optional<HeldAt> saidFirst;
+        const auto closes = [&bmc] { bmc.stand->endLines(); };
+        if (endFirst) {
+            endsFirst.emplace(sessionsPlace, withItsRoot ? std::function<void()>() : closes);
+        } else {
+            saidFirst.emplace(QEvent::DynamicPropertyChange, sessionsPlace, 0, closes, "wentOut"_ba);
+        }
         const auto what = identified(device);
-        QVERIFY2(what, what ? "" : what.error().message.c_str());
-        QCOMPARE(bmc.logins, 1);
-        QCOMPARE(bmc.sessions.size(), 1);
-        QVERIFY(!pace.pacing->standing(SignInPacing::what(u"login", bmc.address(), u"admin"_s, u"secret"_s)));
-        QVERIFY(bmc.stand->lines > 1);
+        if (endFirst) {
+            QVERIFY2(!endsFirst->hung, "the end of a line the controller had closed was not heard in 20 s: it hung");
+        } else {
+            QVERIFY2(saidFirst->held, "the password was not said on its line");
+        }
+        QCOMPARE(codeOf(what), std::string("no_sign_in"));
+        const QString words = QString::fromStdString(what.error().message);
+        QVERIFY2(words.contains(u"closes the connection after every answer"_s) == endFirst, qPrintable(words));
+        QVERIFY2(words.contains(u"The device closed the connection"_s) == !endFirst, qPrintable(words));
+        QCOMPARE(bmc.logins, 0);
+        QVERIFY(bmc.loginBodies.isEmpty());
+        QCOMPARE(bmc.sessions.size(), 0);
+        const SignInPacing::Mark mark = SignInPacing::what(u"login", bmc.address(), u"admin"_s, u"secret"_s);
+        QCOMPARE(pace.pacing->standing(mark).has_value(), !endFirst);
+        QCOMPARE(pace.pacing->silent(mark), endFirst ? 0 : 1);
+        QCOMPARE(pace.pacing->times(mark), 0);
+        QVERIFY(!pace.pacing->onlyOut(mark));
+        QCOMPARE(bmc.rootsUnsigned, endFirst ? 2 : 1);
+        QCOMPARE(bmc.stand->lines, endFirst ? 2 : 1);
+        if (endFirst && !withItsRoot) {
+            QCOMPARE(endsFirst->held, 2); // (the password's question made, both times, before its line's end came)
+        }
     }
 
     void thePasswordGoesOnlyOnTheConnectionItsRootWasReadOn_data()
@@ -898,7 +1050,8 @@ private slots:
         QTest::addColumn<int>("line");
         // A line never let in: said not there within the guess, and nothing sent. The sign-in's own line let in only
         // after the guess, the question before it answered: sent once, and waited for. The line closed without a word
-        // after that question: sent once, on a line of its own, and never "not there".
+        // after that question, in the clear: not sent at all, since it would go on a line made anew (until 0.2.1 sent
+        // once, on a line of its own, and never "not there").
         QTest::newRow("never let in") << 0;
         QTest::newRow("its sign-in's line let in late") << 1;
         QTest::newRow("closed without a word") << 2;
@@ -916,6 +1069,14 @@ private slots:
         RedfishDevice::Pace pace = quick();
         pace.connectWithinMs = 4000; // (a TLS handshake under the address sanitizer on a busy PC)
         pace.signInQuietMs = 8000;   // (the sign-in's own wait, longer than its line's)
+        if (line == 2) {
+            // (No time of the driver's is in this row's way: a call that hangs is ended by `identified`, as "never".)
+            pace.connectWithinMs = 60'000;
+            pace.quietMs = 60'000;
+            pace.transferMs = 60'000;
+            pace.rootUnsignedMs = 60'000;
+            pace.signInQuietMs = 60'000;
+        }
         if (line == 0) {
             QVERIFY(bmc.stand->letInOnlyAfter(60'000));
         } else if (line == 1) {
@@ -939,6 +1100,16 @@ private slots:
             QVERIFY(watch.elapsed() < pace.connectWithinMs + pace.quietMs);
             QCOMPARE(bmc.logins, 0);
             QVERIFY(!pace.pacing->standing(SignInPacing::what(u"login", bmc.address(), u"admin"_s, u"secret"_s)));
+            return;
+        }
+        if (line == 2) {
+            // (In the clear, the line closed without a word after the question before: the password goes on no other
+            // line, so it goes nowhere, or on that one as it ends:
+            // aLineTheControllerClosedWithoutAWordIsNoSignInThatCameToNothing. Until 0.2.1 it went once on a line made
+            // anew.)
+            QCOMPARE(codeOf(what), std::string("no_sign_in"));
+            QCOMPARE(bmc.logins, 0);
+            QVERIFY(bmc.loginBodies.isEmpty());
             return;
         }
         QVERIFY2(what, what ? "" : what.error().message.c_str());

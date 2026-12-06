@@ -14,8 +14,9 @@ namespace qkvm::core {
 
 namespace {
 
-// How much of what waits to be read is taken up at a time.
-constexpr qint64 readAtOnce = qint64{64} * 1024;
+// What Qt's own thread hands its reply at a time of an answer over HTTP, at the most: so much beyond what may wait to
+// be read says that it read beyond its bound (take).
+constexpr qint64 qtsBlockBytes = qint64{128} * 1024;
 // The most pictures a second a KVM has reason to send, many times over. Each of them is handed
 // to somebody on this thread, and a megabyte holds thousands that are a byte long.
 constexpr int mostPicturesASecond = 1000;
@@ -35,6 +36,11 @@ base::Error notAllowed()
 base::Error noStreamHere()
 {
     return {"no_stream_here", "This device does not send its picture as a stream of JPEGs"};
+}
+// Nothing of the KVM's doing (tookInTooMuch): words of the program's own, of what it did.
+base::Error tookInTwice()
+{
+    return {"dropped", "More of the stream came in than this program holds, twice, while it was held up asking"};
 }
 
 // Whether an answer calls itself a stream of pictures, whatever else it says of itself: by the
@@ -84,10 +90,13 @@ KvmdStream::KvmdStream(Made /*made*/, KvmdDevice* device) : m_device(device)
     m_quiet.setSingleShot(true);
     m_quiet.setInterval(m_device->m_pace.streamQuietMs);
     connect(&m_quiet, &QTimer::timeout, this, [this] { quiet(); });
+    m_quietBy = m_device->m_pace.streamQuietBy;
     m_pictureDue.setSingleShot(true);
     m_pictureDue.setInterval(m_device->m_pace.streamPictureMs);
     connect(&m_pictureDue, &QTimer::timeout, this, [this] { overdue(); });
+    m_pictureBy = m_device->m_pace.streamPictureBy;
     m_clock.start();
+    m_clockBy = m_device->m_pace.clockBy;
     if (!m_device->m_streams.isEmpty()) {
         // One stream to a KVM at a time: this one is none of its device's, asks nothing, and
         // says so a turn later, as everything is said.
@@ -155,6 +164,8 @@ void KvmdStream::ask(const base::Result<QByteArray>& token)
     KvmdDevice::Ask question;
     question.path = u"/streamer/stream"_s;
     question.endless = true;
+    // (What may wait to be read is the reply's bound from the moment it is made: DeviceAsker::Ask::largest.)
+    question.largest = mostUnreadBytes;
     const base::Result<QNetworkReply*> asked = m_device->sendOut(question, m_used);
     if (!asked) {
         end(asked.error());
@@ -162,7 +173,6 @@ void KvmdStream::ask(const base::Result<QByteArray>& token)
     }
     QNetworkReply* reply = asked.value();
     m_reply = reply;
-    reply->setReadBufferSize(mostUnreadBytes);
     // (What a question that was given up still says is not heard: it is no longer the stream's.)
     connect(reply, &QNetworkReply::metaDataChanged, this, [this, reply] {
         if (m_reply == reply) {
@@ -179,7 +189,7 @@ void KvmdStream::ask(const base::Result<QByteArray>& token)
             finished();
         }
     });
-    m_quiet.start();
+    quietAnew();
 }
 
 void KvmdStream::answered()
@@ -226,7 +236,7 @@ void KvmdStream::answered()
         // each byte that comes, so that words which come a letter at a time are not waited for
         // without end.
         m_refusedWith = status;
-        m_quiet.start();
+        quietAnew();
         read();
         return;
     }
@@ -250,7 +260,7 @@ void KvmdStream::answered()
     m_pictures.emplace(*boundary);
     m_open = true;
     // Silence is counted anew from the beginning of the answer.
-    m_quiet.start();
+    quietAnew();
     read();
 }
 
@@ -314,12 +324,20 @@ void KvmdStream::take()
     // touched after that.
     const QPointer<KvmdStream> stream(this);
     while (!m_reply.isNull() && m_reply->bytesAvailable() > 0) {
+        if (m_reply->bytesAvailable() > mostUnreadBytes + qtsBlockBytes) {
+            // More waits here than may. Qt's line takes no more than that once it is told so, which is the moment the
+            // question is made (DeviceAsker::sendOut); but what its own thread took before the word reached it, it
+            // never counts, and its bound is as much looser for the rest of the answer. So that is not read on
+            // (outside review of 0.2.1): asked anew (tookInTooMuch).
+            tookInTooMuch();
+            return;
+        }
         const QByteArray came = m_reply->read(readAtOnce);
         if (came.isEmpty()) {
             return;
         }
         // Something came: that is no silence, whatever it is.
-        m_quiet.start();
+        quietAnew();
         QByteArrayView rest(came);
         while (!rest.isEmpty()) {
             if (!m_pictures) {
@@ -329,9 +347,8 @@ void KvmdStream::take()
             rest = rest.sliced(pictures.feed(rest));
             if (const std::optional<QByteArray> picture = pictures.next()) {
                 // Whole: the time it had to become that is over.
-                m_pictureBegun = false;
-                m_pictureDue.stop();
-                if (const qint64 second = m_clock.elapsed() / 1000; second != m_second) {
+                pictureOff();
+                if (const qint64 second = now() / 1000; second != m_second) {
                     m_second = second;
                     m_cameInIt = 0;
                 }
@@ -345,7 +362,7 @@ void KvmdStream::take()
                 }
                 // Somebody has taken it, however long that took: the KVM's silence is counted
                 // from here.
-                m_quiet.start();
+                quietAnew();
                 continue;
             }
             const MultipartPictures::End why = pictures.end();
@@ -355,8 +372,7 @@ void KvmdStream::take()
                 // it, a KVM that says a picture of megabytes follows and sends a byte of it now
                 // and then would hold a line for ever, and never be silent.
                 if (!m_pictureBegun) {
-                    m_pictureBegun = true;
-                    m_pictureDue.start();
+                    pictureBegins();
                 }
                 continue;
             }
@@ -374,6 +390,25 @@ void KvmdStream::take()
             return;
         }
     }
+}
+
+void KvmdStream::tookInTooMuch()
+{
+    // Qt read before its bound reached it, which it does only while this thread is held in the moment inside get()
+    // (DeviceAsker::sendOut): that moment's, and nothing of the KVM's doing. So the stream is asked for anew, at once,
+    // on a question made anew, its bound told as the first's was, as the web asks its live picture again after a
+    // failure (live.py's Source._run). Once: where that moment holds this thread again, the stream is over, in words of
+    // the program's own (outside review of 0.2.1: given up as "far more data than this program accepts", a
+    // first stream so ended closed a live view with words that blamed an honest KVM). What was handed on of it stays
+    // handed on; what waits of it goes with its question. The session it was asked under is the one it is asked with.
+    if (std::exchange(m_askedAnew, true)) {
+        end(tookInTwice());
+        return;
+    }
+    pictureOff();
+    dropQuestion();
+    m_pictures.reset();
+    open();
 }
 
 void KvmdStream::finished()
@@ -411,6 +446,55 @@ void KvmdStream::finished()
     }
 }
 
+void KvmdStream::quietAnew()
+{
+    ++m_quietNumber;
+    if (!m_quietBy) {
+        m_quiet.start();
+        return;
+    }
+    // (A test's: it says when this quiet is over. One counted anew since makes what it calls do nothing.)
+    m_quietBy([stream = QPointer<KvmdStream>(this), number = m_quietNumber] {
+        if (stream != nullptr && stream->m_quietNumber == number) {
+            stream->quiet();
+        }
+    });
+}
+
+void KvmdStream::quietOff()
+{
+    ++m_quietNumber;
+    m_quiet.stop();
+}
+
+void KvmdStream::pictureBegins()
+{
+    m_pictureBegun = true;
+    ++m_pictureNumber;
+    if (!m_pictureBy) {
+        m_pictureDue.start();
+        return;
+    }
+    // (A test's: it says when this picture's time is over. One whole since, or begun since, makes it do nothing.)
+    m_pictureBy([stream = QPointer<KvmdStream>(this), number = m_pictureNumber] {
+        if (stream != nullptr && stream->m_pictureNumber == number) {
+            stream->overdue();
+        }
+    });
+}
+
+void KvmdStream::pictureOff()
+{
+    m_pictureBegun = false;
+    ++m_pictureNumber;
+    m_pictureDue.stop();
+}
+
+qint64 KvmdStream::now() const
+{
+    return m_clockBy ? m_clockBy() : m_clock.elapsed();
+}
+
 void KvmdStream::quiet()
 {
     if (m_over || m_reply.isNull()) {
@@ -418,7 +502,7 @@ void KvmdStream::quiet()
     }
     if (m_reading) {
         // A picture is in somebody's hands at this moment: that is not the KVM's silence.
-        m_quiet.start();
+        quietAnew();
         return;
     }
     if (m_refusedWith != 0) {
@@ -431,10 +515,14 @@ void KvmdStream::quiet()
     }
     if (m_open && m_reply->bytesAvailable() > 0) {
         // This PC was busy elsewhere, and what came waits to be read: that is not the KVM's
-        // silence either, and reading it counts the silence anew.
+        // silence either, and reading it counts the silence anew. Or more waits than may, and the
+        // stream is asked for anew (tookInTooMuch): its question is gone, and the new one counts a
+        // silence of its own. (Given up here all the same, the question that was gone was written
+        // to, and the program ended: outside review of 0.2.1.)
         const QPointer<KvmdStream> stream(this);
+        const quint64 before = m_quietNumber;
         read();
-        if (!stream || m_over || m_quiet.isActive()) {
+        if (!stream || m_over || m_quietNumber != before || m_reply.isNull()) {
             return;
         }
     }
@@ -452,8 +540,9 @@ void KvmdStream::overdue()
         // This PC was busy elsewhere, and what came waits to be read: the picture may be whole
         // in it.
         const QPointer<KvmdStream> stream(this);
+        const quint64 before = m_pictureNumber;
         read();
-        if (!stream || m_over || !m_pictureBegun || m_pictureDue.isActive()) {
+        if (!stream || m_over || !m_pictureBegun || m_pictureNumber != before) {
             return;
         }
     }
@@ -475,9 +564,8 @@ void KvmdStream::end(const base::Error& why)
 
 void KvmdStream::letGo()
 {
-    m_quiet.stop();
-    m_pictureDue.stop();
-    m_pictureBegun = false;
+    quietOff();
+    pictureOff();
     dropQuestion();
     m_pictures.reset();
     if (KvmdDevice* device = std::exchange(m_device, nullptr)) {

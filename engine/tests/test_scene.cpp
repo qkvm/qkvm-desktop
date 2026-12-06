@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <condition_variable>
 #include <cstdint>
@@ -469,10 +470,105 @@ private:
         return false;
     }
 
-    // What a scene draws of one stream into a canvas of that size: the pixels, or nothing.
+    // A hold of the engine's telling of its host, which the test itself lets go of: a decoding thread held where a busy
+    // PC could hold it, for as long as the test needs, so that no verdict rests on how long that is. Once armed, the
+    // next `count` tellings each wait in the host's callback, on the decoding thread that tells (with that stream's
+    // decoding in hand, and its place in the stills' line where it has one), until the test lets go; every other
+    // telling comes back at once. A telling held 30 s is let go of by the clock and marked so: only a test that hung
+    // comes to that. Made before the device and its scenes, and let go of before they end, however the test ends.
+    class Hold {
+    public:
+        // The host's callback: counted, and held where it is one of those armed for.
+        std::function<void()> telling()
+        {
+            return [this] { told(); };
+        }
+        void arm(int count)
+        {
+            const std::lock_guard guard(m_lock);
+            m_armed = count;
+        }
+        // Waits until `count` tellings are held at once; false where that did not come within 30 s (a hang).
+        bool waitUntilHeld(int count)
+        {
+            std::unique_lock guard(m_lock);
+            return m_changed.wait_for(guard, std::chrono::seconds(30), [&] { return m_holding >= count; });
+        }
+        void letGo()
+        {
+            {
+                const std::lock_guard guard(m_lock);
+                m_armed = 0;
+                m_holding = 0;
+                ++m_letGo;
+            }
+            m_changed.notify_all();
+        }
+        // How many tellings are held now (and not let go yet); how many came in all; and whether one was let go of by
+        // the clock.
+        int holding() const
+        {
+            const std::lock_guard guard(m_lock);
+            return m_holding;
+        }
+        int tellings() const
+        {
+            const std::lock_guard guard(m_lock);
+            return m_tellings;
+        }
+        bool hung() const
+        {
+            const std::lock_guard guard(m_lock);
+            return m_hung;
+        }
+
+    private:
+        void told()
+        {
+            std::unique_lock guard(m_lock);
+            ++m_tellings;
+            if (m_armed == 0) {
+                return;
+            }
+            --m_armed;
+            ++m_holding;
+            const std::uint64_t round = m_letGo;
+            m_changed.notify_all();
+            if (!m_changed.wait_for(guard, std::chrono::seconds(30), [&] { return m_letGo != round; })) {
+                m_hung = true;
+                --m_holding;
+            }
+        }
+
+        mutable std::mutex m_lock;
+        std::condition_variable m_changed;
+        int m_armed = 0;
+        int m_holding = 0;
+        std::uint64_t m_letGo = 0;
+        int m_tellings = 0;
+        bool m_hung = false;
+    };
+
+    // Draws until nothing newer waits to be drawn, and says whether the first draw drew. A draw gives copying pictures
+    // to the card 4 ms from its own start (scene_core.cpp, copyingMayTakeUs): where the PC held the drawing thread that
+    // long before the draw came to a stream drawn before, that stream's new picture waits for the next draw, and the
+    // draw says it drew all the same. What the last draw that drew drew is on the target: a draw with nothing new
+    // draws nothing. (A thousand at the most: a stream whose pictures came on and on would never be done.)
+    static bool drawAll(engine::Scene& scene, const engine::Target& target)
+    {
+        if (!scene.draw(target)) {
+            return false;
+        }
+        for (int more = 0; more < 1000 && scene.draw(target); ++more) {
+        }
+        return true;
+    }
+
+    // What a scene draws of one stream into a canvas of that size, once nothing newer waits (drawAll): the pixels, or
+    // nothing.
     static std::vector<std::uint8_t> drawnInto(engine::Scene& scene, engine::Canvas& canvas)
     {
-        if (!scene.draw(canvas.target())) {
+        if (!drawAll(scene, canvas.target())) {
             return {};
         }
         base::Result<std::vector<std::uint8_t>> pixels = canvas.pixels();
@@ -828,7 +924,8 @@ private slots:
         scene->place(whole);
         pushFile(stream, made("desktop-preview-480/001.jpg"));
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{1});
-        QVERIFY(told.load() >= 1);
+        // (Counted before the host is told: told as it comes, not at once.)
+        QTRY_VERIFY(told.load() >= 1);
 
         QVERIFY(scene->draw(canvas.value()->target()));
         scene->shown(base::steadyNowUs());
@@ -907,9 +1004,9 @@ private slots:
         VERIFY_NO_OBJECTIONS(*gpu);
     }
 
-    // Where the time from arriving to the screen goes: the decoded picture waited 150 ms for the
-    // draw, and the frame took 50 ms more to be shown; waiting for the decoder and decoding took
-    // what they took, which is far less here.
+    // Where the time from arriving to the screen goes (the case after this one): the decoded picture waited 150 ms
+    // for the draw, and the frame took 50 ms more to be shown; waiting for the decoder and decoding took what they
+    // took, within the time from arriving until the test saw the picture decoded, however long a busy PC made that.
     // A new picture of a stream shown large is told to the host as one to draw as soon as can be; a
     // wall tile's as one to draw at the host's own pace; and a host that has no way for the first
     // is told the second.
@@ -959,6 +1056,8 @@ private slots:
         const std::int64_t arrived = base::steadyNowUs();
         stream.push({bytes.subspan(cuts[0].from, cuts[0].size), arrived, true});
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{1});
+        // (Seen decoded after the decoding thread came to it and decoded it, however late a busy PC let either be.)
+        const std::int64_t seenDecoded = base::steadyNowUs();
         QTest::qWait(150);
         QVERIFY(scene->draw(canvas.value()->target()));
         scene->shown(base::steadyNowUs() + 50'000);
@@ -966,7 +1065,15 @@ private slots:
         const engine::Stats stats = stream.stats();
         QVERIFY2(stats.readyToDrawnMs >= 150, qPrintable(QString::number(stats.readyToDrawnMs)));
         QVERIFY2(stats.drawnToShownMs >= 50, qPrintable(QString::number(stats.drawnToShownMs)));
-        QVERIFY2(stats.waitedMs >= 0 && stats.waitedMs < 150, qPrintable(QString::number(stats.waitedMs)));
+        // Waiting for the decoder and decoding lie within the time from arriving until the picture was seen decoded,
+        // on the one clock of this PC, and none of the 150 ms it waited for the draw after that is theirs. (Before:
+        // waiting under 150 ms, which a decoding thread a busy PC held that long outlasted.)
+        const double untilSeenMs = static_cast<double>(seenDecoded - arrived) / 1000.0;
+        QVERIFY2(stats.waitedMs >= 0 && stats.waitedMs + stats.decodeMs <= untilSeenMs + 0.001,
+                 qPrintable(QStringLiteral("waited %1 ms and decoded %2 ms, of %3 ms until it was seen decoded")
+                                .arg(stats.waitedMs)
+                                .arg(stats.decodeMs)
+                                .arg(untilSeenMs)));
         // The four together are the whole from arriving to the screen.
         const double parts = stats.waitedMs + stats.decodeMs + stats.readyToDrawnMs + stats.drawnToShownMs;
         QVERIFY2(
@@ -1016,7 +1123,7 @@ private slots:
             if (shownAt[index] < 0) {
                 continue;
             }
-            QVERIFY(scene->draw(canvas.value()->target()));
+            QVERIFY(drawAll(*scene, canvas.value()->target()));
             scene->shown(onScreen + shownAt[index]);
         }
 
@@ -1039,12 +1146,12 @@ private slots:
         stream.push({bytes.subspan(cuts[5].from, cuts[5].size), 0, cuts[5].keyFrame});
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{6});
         QCOMPARE(stream.stats().arrivalGapCounts, arrivalSteps);
-        QVERIFY(scene->draw(canvas.value()->target()));
+        QVERIFY(drawAll(*scene, canvas.value()->target()));
         scene->shown(onScreen + 213'000); // 16 ms after the one before: up to 21
         // A step of exactly 21 ms is counted as up to 21, and one of exactly 12 as up to 12.
         stream.push({bytes.subspan(cuts[6].from, cuts[6].size), arrived + 361'667 + 21'000, cuts[6].keyFrame});
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{7});
-        QVERIFY(scene->draw(canvas.value()->target()));
+        QVERIFY(drawAll(*scene, canvas.value()->target()));
         scene->shown(onScreen + 225'000);
         const engine::Stats after = stream.stats();
         QCOMPARE(after.arrivalGapCounts, (std::array<std::uint64_t, 8>{1, 2, 0, 1, 0, 0, 0, 1}));
@@ -1058,7 +1165,7 @@ private slots:
         scene->place(whole);
         stream.push({bytes.subspan(cuts[7].from, cuts[7].size), arrived + 382'667 + 16'667, cuts[7].keyFrame});
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{8});
-        QVERIFY(scene->draw(canvas.value()->target()));
+        QVERIFY(drawAll(*scene, canvas.value()->target()));
         scene->shown(onScreen + 900'000);
         QCOMPARE(stream.stats().shownGapCounts, after.shownGapCounts);
         QCOMPARE(stream.stats().unevenCounts, uneven);
@@ -1798,7 +1905,7 @@ private slots:
             pushFile(stream, made(one.file));
             ++decoded;
             QTRY_COMPARE(stream.stats().decoded, decoded);
-            QVERIFY(scene->draw(canvas.value()->target()));
+            QVERIFY(drawAll(*scene, canvas.value()->target()));
             const base::Result<std::vector<std::uint8_t>> pixels = canvas.value()->pixels();
             QVERIFY(pixels.ok());
             COMPARE_COLOUR(colourAt(pixels.value(), size, 150, 140), one.panelIs, 6);
@@ -1828,7 +1935,7 @@ private slots:
             QVERIFY2(!png.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
             stream.push({png, base::steadyNowUs(), true});
             QTRY_COMPARE(stream.stats().decoded, time);
-            QVERIFY(scene->draw(canvas.value()->target()));
+            QVERIFY(drawAll(*scene, canvas.value()->target()));
             const base::Result<std::vector<std::uint8_t>> pixels = canvas.value()->pixels();
             QVERIFY(pixels.ok());
             COMPARE_COLOUR(colourAt(pixels.value(), size, 400, 200), ground, 3);
@@ -2011,7 +2118,7 @@ private slots:
         const engine::Placed larger[] = {{1, {0, 0, 480, 270}}};
         scene->place(larger);
         QTRY_COMPARE(card.stats().decoded, std::uint64_t{2});
-        QVERIFY(scene->draw(canvas.value()->target()));
+        QVERIFY(drawAll(*scene, canvas.value()->target()));
         QCOMPARE(card.stats().uploadedBytes - uploaded, std::uint64_t{480 * 270 + 2 * 240 * 135});
         uploaded = card.stats().uploadedBytes;
         const base::Result<std::vector<std::uint8_t>> pixels = canvas.value()->pixels();
@@ -2022,7 +2129,7 @@ private slots:
         const engine::Placed large[] = {{1, {0, 0, 1600, 900}}};
         scene->place(large);
         QTRY_COMPARE(card.stats().decoded, std::uint64_t{3});
-        QVERIFY(scene->draw(canvas.value()->target()));
+        QVERIFY(drawAll(*scene, canvas.value()->target()));
         QCOMPARE(card.stats().uploadedBytes - uploaded, std::uint64_t{1920 * 1080 + 2 * 960 * 540});
         // Smaller again: what is kept stays as it is until the next still, which is kept at the size drawn then.
         scene->place(asACard);
@@ -2109,12 +2216,16 @@ private slots:
         QVERIFY2(!key.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
         card.push({key, base::steadyNowUs(), true});
         QTRY_COMPARE(card.stats().decoded, std::uint64_t{1});
-        // Forty steps of a pixel, 10 ms apart: a drag of 400 ms. A step that comes late (a loaded PC) holds the place
-        // still for that long, and its still may be decoded again for it then: such steps are counted, as the time
-        // between two of them, and so many decoded again are allowed (on a quiet PC none; before, one for every step).
-        QElapsedTimer clock;
-        clock.start();
-        qint64 last = 0;
+        // Forty steps of a pixel, 10 ms apart: a drag of 400 ms. A place that holds still for 200 ms (StreamCore's
+        // heldStillUs) has its still decoded again, also in the middle of a drag where a step comes late (a loaded PC):
+        // such steps are counted, and so many decoded again are allowed (on a quiet PC none; before, one for every
+        // step). A step is late where the time from before the step ahead of it was placed until after it was placed
+        // is 200 ms or more: that time holds the engine's own between the two (StreamCore::placedAt notes each), on the
+        // clock it reads, and a still decoded again in the middle of the drag was decided in a time between two steps
+        // that long. (Before: 150 ms between two moments after each step was placed, which a PC that held this thread
+        // as it placed one could split into two shorter ones.)
+        constexpr std::int64_t heldStillUs = 200'000;
+        std::int64_t placingBefore = 0; // (as the step before was about to be placed)
         std::uint64_t late = 0;
         int width = 240;
         int height = 135;
@@ -2125,17 +2236,23 @@ private slots:
             width = 240 + step;
             height = 135 + step * 135 / 240;
             const engine::Placed dragged[] = {{1, {0, 0, width, height}}};
+            const std::int64_t placing = base::steadyNowUs();
             scene->place(dragged);
-            const qint64 now = clock.elapsed();
-            late += step > 1 && now - last >= 150 ? 1 : 0;
-            last = now;
+            late += step > 1 && base::steadyNowUs() - placingBefore >= heldStillUs ? 1 : 0;
+            placingBefore = placing;
             QVERIFY(scene->draw(canvas.value()->target()));
             QTest::qWait(10);
         }
+        // What was decoded again by now; where the place has held still by now since the last step was placed, one
+        // decoded again for the drag's end may be among it (read in that order: one counted here was decided before
+        // the clock is read).
         const std::uint64_t whileDragged = card.stats().decoded - 1;
-        QVERIFY2(
-            whileDragged <= late,
-            qPrintable(QStringLiteral("%1 decoded again while dragged, %2 steps late").arg(whileDragged).arg(late)));
+        const std::uint64_t heldStillAtTheEnd = base::steadyNowUs() - placingBefore >= heldStillUs ? 1 : 0;
+        QVERIFY2(whileDragged <= late + heldStillAtTheEnd,
+                 qPrintable(QStringLiteral("%1 decoded again while dragged, %2 steps late (and %3 for the end)")
+                                .arg(whileDragged)
+                                .arg(late)
+                                .arg(heldStillAtTheEnd)));
         // Held still: decoded again at the size it came to, its picture drawn at that size (after one decoded again
         // for a late step that was still under way as the drag ended, where there was one), and then no more. (Its size
         // as the engine works it out: StreamCore::keptSizeFor.)
@@ -2154,9 +2271,10 @@ private slots:
             return lastCopied == keptBytes;
         };
         QTRY_VERIFY(drawnAtTheSizeItCameTo());
+        // In all: one decoded again for each late step at the most, and one for the drag's end.
         const std::uint64_t settled = card.stats().decoded;
-        QVERIFY2(settled - 1 - whileDragged <= 2,
-                 qPrintable(QStringLiteral("%1 decoded after the drag").arg(settled - 1 - whileDragged)));
+        QVERIFY2(settled - 1 <= late + 1,
+                 qPrintable(QStringLiteral("%1 decoded again in all, %2 steps late").arg(settled - 1).arg(late)));
         QTest::qWait(500);
         QCOMPARE(card.stats().decoded, settled);
         QCOMPARE(card.stats().replaced, std::uint64_t{0});
@@ -2216,7 +2334,7 @@ private slots:
         // Shown large where it is drawn: as small as it was (half its window, at a scale).
         card.shownAsACard(false);
         QTRY_COMPARE(card.stats().decoded, std::uint64_t{2});
-        QVERIFY(scene->draw(canvas.value()->target()));
+        QVERIFY(drawAll(*scene, canvas.value()->target()));
         QCOMPARE(card.stats().uploadedBytes - asSmall, std::uint64_t{1920 * 1080 + 2 * 960 * 540});
         const base::Result<engine::Screenshot> shot = scene->screenshot(1);
         QVERIFY(shot.ok());
@@ -2243,7 +2361,7 @@ private slots:
         for (int picture = 1; picture <= 6; ++picture) {
             pushFile(live, made(picture % 2 == 1 ? "desktop-stills-png/grey-16.png" : "desktop-preview-480/001.jpg"));
             QTRY_COMPARE(live.stats().decoded, std::uint64_t(picture));
-            QVERIFY(scene->draw(canvas.value()->target()));
+            QVERIFY(drawAll(*scene, canvas.value()->target()));
             // Each copied to the card whole: its luma alone is 480 x 270.
             QVERIFY2(live.stats().uploadedBytes - uploaded >= std::uint64_t{480} * 270,
                      qPrintable(QString::number(live.stats().uploadedBytes - uploaded)));
@@ -2315,14 +2433,20 @@ private slots:
 
     // PERF-2: card stills that are key frames are decoded no more than Gpu::Options::stillsAtOnce at once; the others
     // wait their turn where they are handed in, and each is decoded in turn, none lost. (Sixteen handed in at once on
-    // eight threads were decoded up to seven at once, and each of those a decoder of some megabytes.)
+    // eight threads were decoded up to seven at once, and each of those a decoder of some megabytes.) The first two
+    // cards to be decoded hold their places until this test lets go: each is held in its host's telling of its still
+    // (Hold), so the other fourteen are in line however fast or slow the decoding and this thread are, and the places
+    // are both taken at once. (Before: two decoded at the same moment, and half the cards seen waiting, which a busy PC
+    // that held this thread between two cards' stills, or the decoding threads, made fewer.)
     void keyFrameStillsAreDecodedNoMoreThanAFewAtOnce()
     {
         constexpr int atOnce = 2;
         QCOMPARE(engine::Gpu::Options{}.stillsAtOnce, 2);
+        Hold hold;
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu(8, atOnce);
         QVERIFY(gpu != nullptr);
-        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
+        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({hold.telling(), {}, {}});
+        const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
         const std::vector<std::byte> key = keyFrameOf("desktop-1080p30.h264", 0);
         QVERIFY2(!key.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
         constexpr int cards = 16;
@@ -2333,36 +2457,59 @@ private slots:
             streams.back()->shownAsACard(true);
         }
         static_cast<void>(gpu->stillsSeen());
+        hold.arm(atOnce);
         for (engine::Stream* stream : streams) {
             stream->push({key, base::steadyNowUs(), true});
         }
+        QVERIFY2(hold.waitUntilHeld(atOnce), "hung: the first two cards' stills were not decoded in 30 s");
+        // Both places taken, and every other card in line: each still that came after the first two waited.
+        const engine::Gpu::Stills held = gpu->stillsSeen();
+        QCOMPARE(held.holdingNow, atOnce);
+        QCOMPARE(held.inLineNow, cards - atOnce);
+        QCOMPARE(held.waited, std::uint64_t{cards - atOnce});
+        int mostAtOnce = held.mostAtOnce;
+        double longestWaitMs = held.longestWaitMs;
+        hold.letGo();
         for (engine::Stream* stream : streams) {
             QTRY_COMPARE(stream->stats().decoded, std::uint64_t{1});
             QCOMPARE(stream->stats().droppedBehind, std::uint64_t{0});
             QCOMPARE(stream->stats().refused, std::uint64_t{0});
         }
-        const engine::Gpu::Stills seen = gpu->stillsSeen();
-        QVERIFY2(seen.mostAtOnce == atOnce, qPrintable(QStringLiteral("%1 at once").arg(seen.mostAtOnce)));
-        QVERIFY2(seen.waited >= cards / 2, qPrintable(QStringLiteral("%1 waited").arg(seen.waited)));
-        // (A key frame of 1080p takes milliseconds to decode in software: none waits long.)
-        QVERIFY2(seen.longestWaitMs > 0, qPrintable(QString::number(seen.longestWaitMs)));
+        // (The line asked until nothing holds a place or waits in it, the most at once and the longest wait taken over
+        // every asking, as each asking counts afresh.)
+        const bool done = QTest::qWaitFor(
+            [&] {
+                const engine::Gpu::Stills now = gpu->stillsSeen();
+                mostAtOnce = std::max(mostAtOnce, now.mostAtOnce);
+                longestWaitMs = std::max(longestWaitMs, now.longestWaitMs);
+                return now.holdingNow == 0 && now.inLineNow == 0;
+            },
+            30000);
+        QVERIFY2(done, "hung: in 30 s the line was not done");
+        QVERIFY2(mostAtOnce >= 1 && mostAtOnce <= atOnce, qPrintable(QStringLiteral("%1 at once").arg(mostAtOnce)));
+        QVERIFY2(longestWaitMs > 0, qPrintable(QString::number(longestWaitMs)));
     }
 
     // And a machine live, shown large, never waits behind that line, nor a stream of stills that is no card (a JetKVM
     // shown large as its key frames, whatever its kind: the review of f513c8e6, M2): their pictures are decoded as they
     // come, while the stills of sixteen cards, each a key frame of 4K (three of them in turn, so that none is the same
-    // as the card's last, which would be let go), keep the one place there is for them busy all along. The line is
-    // handed the cards' stills and nothing else, every one of them, sixteen a round: by its own count, whatever the
-    // load (handed in through the line, the others' pictures waited behind the cards' stills, and newer ones took their
-    // place). The machine live has none of its pictures thrown away; the stream that is no card is handed its next
-    // picture once the one before is decoded, and each is. (Counted before as none of its pictures thrown away, at one
-    // every 66 ms, which a loaded PC also does by itself where a key frame takes longer than two of those: the review
-    // of abb20deb, L4.)
+    // as the card's last, which would be let go), keep the one place there is for them busy all along: the first card
+    // to have it holds it until this test lets go, held in its host's telling of its still (Hold, the cards' scene of
+    // their own), and so the line does not move at all while every picture of the other two is decoded. The line is
+    // handed the cards' stills and nothing else, every one of them, sixteen a round, by its own count: the first
+    // round's other fifteen wait, and each later still of theirs takes the place of the one that waits. The machine
+    // live has none of its pictures thrown away: it is handed its next once at most seven wait (eight may). The stream
+    // that is no card is handed its next picture once the one before is decoded, and each is. Let go, the line goes on
+    // and is done. (Before: the machine live handed a picture every 66 ms of the clock, which a busy PC that decoded it
+    // more slowly than that had thrown away; and the line's counts as the decoding's pace made them.)
     void aLiveMachinesPicturesNeverWaitBehindTheStillsLine()
     {
+        Hold hold;
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu(4, 1);
         QVERIFY(gpu != nullptr);
+        const std::unique_ptr<engine::Scene> wall = gpu->makeScene({hold.telling(), {}, {}});
         const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
+        const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
         const std::array<std::vector<std::byte>, 3> keys = {keyFrameOf("pattern-2160p60.h264", 0),
                                                             keyFrameOf("pattern-2160p60.h264", 1),
                                                             keyFrameOf("pattern-2160p60.h264", 2)};
@@ -2378,7 +2525,7 @@ private slots:
         std::vector<engine::Stream*> stills;
         stills.reserve(cards);
         for (int card = 0; card < cards; ++card) {
-            stills.push_back(&scene->add(static_cast<engine::StreamId>(card + 100), engine::Codec::KeyFrameStill));
+            stills.push_back(&wall->add(static_cast<engine::StreamId>(card + 100), engine::Codec::KeyFrameStill));
             stills.back()->shownAsACard(true);
         }
         engine::Stream& live = scene->add(1, engine::Codec::H264);
@@ -2398,6 +2545,8 @@ private slots:
             line.waited += seen.waited;
             line.replacedWaiting += seen.replacedWaiting;
             line.handedIn += seen.handedIn;
+            line.holdingNow = seen.holdingNow;
+            line.inLineNow = seen.inLineNow;
         };
         std::size_t largeHanded = 0;
         const auto handLargeItsNext = [&] {
@@ -2410,38 +2559,68 @@ private slots:
                 ++largeHanded;
             }
         };
-        QElapsedTimer clock;
-        clock.start();
+        const auto waitingOfLive = [&live] {
+            const engine::Stats stats = live.stats();
+            return stats.pushed - stats.decoded - stats.droppedBehind - stats.refused;
+        };
+        hold.arm(1);
         for (std::size_t at = 0; at < pictures; ++at) {
             // Every card has a still waiting all along (each one handed in takes the place of the one that waits).
             for (std::size_t card = 0; card < stills.size(); ++card) {
                 stills[card]->push({keys.at((at + card) % keys.size()), base::steadyNowUs(), true});
             }
+            if (at == 0) {
+                QVERIFY2(hold.waitUntilHeld(1), "hung: no card's still was decoded in 30 s");
+            }
+            const bool room = QTest::qWaitFor(
+                [&] {
+                    handLargeItsNext();
+                    return waitingOfLive() <= 7;
+                },
+                30000);
+            QVERIFY2(room, qPrintable(QStringLiteral("hung: the machine live's pictures waited 30 s (%1 of %2 decoded)")
+                                          .arg(live.stats().decoded)
+                                          .arg(at)));
             live.push({bytes.subspan(cuts[at].from, cuts[at].size), base::steadyNowUs(), cuts[at].keyFrame});
-            // (Looked at every millisecond or so until the next round: the stream that is no card is handed its next
-            // picture within that of the one before being decoded.)
-            do {
-                handLargeItsNext();
-                QTest::qWait(1);
-            } while (clock.elapsed() < static_cast<qint64>(at + 1) * 66);
-        }
-        const qint64 until = clock.elapsed() + 20'000;
-        while ((largeHanded < pictures || large.stats().decoded < pictures) && clock.elapsed() < until) {
             handLargeItsNext();
-            QTest::qWait(1);
         }
-        handLargeItsNext();
-        QTRY_COMPARE(live.stats().decoded, std::uint64_t{pictures});
+        const bool decoded = QTest::qWaitFor(
+            [&] {
+                handLargeItsNext();
+                return live.stats().decoded == pictures && largeHanded == pictures && large.stats().decoded == pictures;
+            },
+            30000);
+        QVERIFY2(decoded, qPrintable(QStringLiteral("hung: in 30 s the machine live decoded %1, the stream that is no "
+                                                    "card %2, of %3")
+                                         .arg(live.stats().decoded)
+                                         .arg(large.stats().decoded)
+                                         .arg(pictures)));
+        look();
+        // All of that while the cards' one place was held, by the card that has it still: nothing of the line moved.
+        QCOMPARE(hold.holding(), 1);
+        QCOMPARE(line.holdingNow, 1);
+        QCOMPARE(line.inLineNow, cards - 1);
         QCOMPARE(live.stats().droppedBehind, std::uint64_t{0});
-        QCOMPARE(large.stats().decoded, std::uint64_t{pictures});
         QCOMPARE(large.stats().droppedBehind, std::uint64_t{0});
         // Every card's still handed in to the line, and nothing else: the machine live's pictures and those of the
         // stream that is no card went to the pool by themselves.
         QCOMPARE(line.handedIn, std::uint64_t{cards} * pictures);
-        // The line was busy meanwhile: one still at a time, the others waiting, and newer ones taking their place.
+        // One still decoded at a time (the one held); the first round's other fifteen waiting, and every one of their
+        // stills after that taking the place of the one that waited.
         QCOMPARE(line.mostAtOnce, 1);
-        QVERIFY(line.waited > 0);
-        QVERIFY(line.replacedWaiting > 0);
+        QCOMPARE(line.waited, std::uint64_t{cards - 1});
+        QCOMPARE(line.replacedWaiting, std::uint64_t{cards - 1} * (pictures - 1));
+        // Let go, the line goes on, one still at a time, and is done.
+        hold.letGo();
+        const auto decodedOnce = [](const engine::Stream* card) { return card->stats().decoded > 0; };
+        const bool done = QTest::qWaitFor(
+            [&] {
+                look();
+                return line.holdingNow == 0 && line.inLineNow == 0 && std::ranges::all_of(stills, decodedOnce);
+            },
+            30000);
+        QVERIFY2(done, "hung: in 30 s the line was not done");
+        QCOMPARE(line.mostAtOnce, 1);
     }
 
     // A still handed in while its own card's last one is being decoded wakes that card at once (it holds the place);
@@ -2471,88 +2650,123 @@ private slots:
             one.push({keys[(round + 2) % keys.size()], base::steadyNowUs(), true});
             QTest::qWait(25);
         }
-        // (What is still in line or being decoded, done.)
-        QTest::qWait(500);
-        QVERIFY(one.stats().decoded > 0 && other.stats().decoded > 0);
-        const engine::Gpu::Stills seen = gpu->stillsSeen();
-        QVERIFY2(seen.mostAtOnce == 1, qPrintable(QStringLiteral("%1 at once").arg(seen.mostAtOnce)));
+        // (What is still in line or being decoded, done: the line asked until nothing holds a place or waits in it and
+        // each card decoded, the most at once taken over every asking, as each asking counts afresh. Not half a second
+        // of the clock, which a slow PC's 4K key frames could outlast: the limit is for a hang.)
+        int mostAtOnce = 0;
+        const bool done = QTest::qWaitFor(
+            [&] {
+                const engine::Gpu::Stills now = gpu->stillsSeen();
+                mostAtOnce = std::max(mostAtOnce, now.mostAtOnce);
+                return now.holdingNow == 0 && now.inLineNow == 0 && one.stats().decoded > 0 &&
+                       other.stats().decoded > 0;
+            },
+            30000);
+        QVERIFY2(done, qPrintable(QStringLiteral("hung: in 30 s the cards decoded %1 and %2, and the line was not done")
+                                      .arg(one.stats().decoded)
+                                      .arg(other.stats().decoded)));
+        QVERIFY2(mostAtOnce == 1, qPrintable(QStringLiteral("%1 at once").arg(mostAtOnce)));
         QCOMPARE(one.stats().refused + other.stats().refused, std::uint64_t{0});
     }
 
     // A card drawn larger is woken by itself once its place has held still (b4d9ead5), and not by the stills' line:
     // it decodes its still again only in a place of the line, and waits its turn behind a card that holds the place
-    // meanwhile. One place; one card kept decoding 4K key frames all along, the other drawn larger in the middle of
-    // that: never two decoded at once, and the larger one decoded again all the same.
+    // meanwhile. One place; the other card, of a scene of its own, holds it: its decoding is held in its host's telling
+    // of a 4K key frame until this test lets go (Hold). The larger card comes to wait in line, and decodes nothing;
+    // let go, the place goes to it, and the busy card, handed another still meanwhile, waits its turn behind it and is
+    // decoded after it: never two at once, each waited once, and the line goes on after the larger card's turn. (That
+    // the busy card decoded one before is no proof of the turn: it does with the line or without. The proof is the
+    // line's own count, `waited`, and the order: when the larger card is told of its still decoded again, the busy
+    // card has decoded its first and not its second.) (Before: the busy card handed one still after another as fast as
+    // it decoded them, which a PC that held this thread left the place free in, and ten times its slowest decoding for
+    // the line to go on after the turn: a time. A line that stalls after the turn for a while and goes on is told from
+    // a busy PC only by a time, and is no longer caught; one that never goes on hangs, and says so.)
     void aCardDecodedAgainOnceItHoldsStillWaitsForItsTurnInTheLine()
     {
+        Hold hold;
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu(4, 1);
         QVERIFY(gpu != nullptr);
-        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
+        // When the larger card is told of its still decoded again (its host's own callback, on the decoding thread, as
+        // it holds the place): how many of the busy card's stills were decoded by then.
+        std::atomic<engine::Stream*> larger{nullptr};
+        std::atomic<engine::Stream*> busier{nullptr};
+        std::atomic<std::int64_t> busyAtItsTurn{-1};
+        const auto toldOfIt = [&] {
+            const engine::Stream* card = larger.load();
+            const engine::Stream* other = busier.load();
+            if (card != nullptr && other != nullptr && card->stats().decoded == 2) {
+                std::int64_t unknown = -1;
+                busyAtItsTurn.compare_exchange_strong(unknown, static_cast<std::int64_t>(other->stats().decoded));
+            }
+        };
+        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({toldOfIt, {}, {}});
+        const std::unique_ptr<engine::Scene> busyScene = gpu->makeScene({hold.telling(), {}, {}});
+        const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
         base::Result<std::unique_ptr<engine::Canvas>> canvas = gpu->makeCanvas({480, 270});
         QVERIFY(canvas.ok());
         const std::vector<std::byte> itsOwn = keyFrameOf("desktop-1080p30.h264", 0);
         std::vector<std::vector<std::byte>> keys;
-        for (std::size_t nth = 0; nth < 3; ++nth) {
+        for (std::size_t nth = 0; nth < 2; ++nth) {
             keys.push_back(keyFrameOf("pattern-2160p60.h264", nth));
             QVERIFY2(!keys.back().empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
         }
         QVERIFY2(!itsOwn.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
         engine::Stream& card = scene->add(1, engine::Codec::KeyFrameStill);
-        engine::Stream& busy = scene->add(2, engine::Codec::KeyFrameStill);
+        engine::Stream& busy = busyScene->add(2, engine::Codec::KeyFrameStill);
         card.shownAsACard(true);
         busy.shownAsACard(true);
-        const engine::Placed asACard[] = {{1, {0, 0, 240, 135}}, {2, {240, 135, 240, 135}}};
+        const engine::Placed asACard[] = {{1, {0, 0, 240, 135}}};
         scene->place(asACard);
+        const engine::Placed itsPlace[] = {{2, {240, 135, 240, 135}}};
+        busyScene->place(itsPlace);
         card.push({itsOwn, base::steadyNowUs(), true});
         QTRY_COMPARE(card.stats().decoded, std::uint64_t{1});
+        larger.store(&card);
+        busier.store(&busy);
+        // What the line says, kept across askings (each asking empties it).
+        engine::Gpu::Stills line{};
+        const auto look = [&] {
+            const engine::Gpu::Stills seen = gpu->stillsSeen();
+            line.mostAtOnce = std::max(line.mostAtOnce, seen.mostAtOnce);
+            line.waited += seen.waited;
+            line.holdingNow = seen.holdingNow;
+            line.inLineNow = seen.inLineNow;
+        };
         static_cast<void>(gpu->stillsSeen());
-        // Drawn larger: decoded again 200 ms later, while the other card decodes one 4K key frame after another.
-        const engine::Placed larger[] = {{1, {0, 0, 480, 270}}, {2, {240, 135, 240, 135}}};
-        scene->place(larger);
+        // The busy card has the place, and holds it.
+        hold.arm(1);
+        busy.push({keys[0], base::steadyNowUs(), true});
+        QVERIFY2(hold.waitUntilHeld(1), "hung: the busy card's key frame was not decoded in 30 s");
+        // Drawn larger: woken 200 ms later by itself, it waits in line for the place, and decodes nothing.
+        const engine::Placed drawnLarger[] = {{1, {0, 0, 480, 270}}};
+        scene->place(drawnLarger);
         QVERIFY(scene->draw(canvas.value()->target()));
-        // How many of the busy card's stills were decoded as the larger card's came to be decoded again, and how long
-        // the busy card's slowest decoding took meanwhile (from one decoded to the next): whatever a key frame takes to
-        // decode here (ARM64's debug build, beside three other programs, decoded two or fewer of these in a second),
-        // the busy card goes on after the larger card's turn within ten times that, the line never stalling longer.
-        // (That it decoded one before is no proof of the turn: it does with the line or without. The proof that the
-        // larger card waited its turn is the line's own count, `waited`, below.) Never two at once all the while.
-        std::optional<std::uint64_t> busyBefore;
-        std::uint64_t busySeen = busy.stats().decoded;
-        qint64 busyLastMs = 0;
-        qint64 busySlowestMs = 0;
-        QElapsedTimer clock;
-        clock.start();
-        for (std::size_t at = 0; clock.elapsed() < 700 || !busyBefore.has_value(); ++at) {
-            busy.push({keys[at % keys.size()], base::steadyNowUs(), true});
-            QTest::qWait(2);
-            if (const std::uint64_t now = busy.stats().decoded; now != busySeen) {
-                busySlowestMs = std::max(busySlowestMs, clock.elapsed() - busyLastMs);
-                busyLastMs = clock.elapsed();
-                busySeen = now;
-            }
-            if (!busyBefore.has_value() && card.stats().decoded == 2) {
-                busyBefore = busy.stats().decoded;
-            }
-            QVERIFY2(clock.elapsed() < 30'000, "the larger card was not decoded again in 30 s");
-        }
-        QVERIFY2(*busyBefore >= 1, qPrintable(QString::number(*busyBefore)));
-        const int busyBoundMs = static_cast<int>(std::max<qint64>(10 * busySlowestMs, 1'000));
-        QTRY_VERIFY2_WITH_TIMEOUT(
-            busy.stats().decoded > *busyBefore,
-            qPrintable(QStringLiteral("the busy card decoded nothing more within %1 ms, ten times "
-                                      "its slowest decoding before (%2 ms; %3 decoded)")
-                           .arg(busyBoundMs)
-                           .arg(busySlowestMs)
-                           .arg(*busyBefore)),
-            busyBoundMs);
-        QCOMPARE(card.stats().decoded, std::uint64_t{2});
-        QTest::qWait(300);
-        const engine::Gpu::Stills seen = gpu->stillsSeen();
-        QVERIFY2(seen.mostAtOnce == 1, qPrintable(QStringLiteral("%1 at once").arg(seen.mostAtOnce)));
-        // And the line was used: a still waited in it, the larger card's behind the busy card's. (With the line taken
-        // away nothing waits, and two are decoded at once only where they happen to meet: 3 runs of 5 on x64. This is
-        // red for a card that jumps the line every time.)
-        QVERIFY2(seen.waited >= 1, qPrintable(QString::number(seen.waited)));
+        const bool inLine = QTest::qWaitFor(
+            [&] {
+                look();
+                return line.inLineNow == 1;
+            },
+            30000);
+        QVERIFY2(inLine, "hung: the larger card did not come to the line in 30 s");
+        QCOMPARE(card.stats().decoded, std::uint64_t{1});
+        // The busy card is handed another still; let go, the place is the larger card's, and then the busy card's.
+        busy.push({keys[1], base::steadyNowUs(), true});
+        hold.letGo();
+        const bool both = QTest::qWaitFor(
+            [&] {
+                look();
+                return card.stats().decoded == 2 && busy.stats().decoded == 2 && line.holdingNow == 0 &&
+                       line.inLineNow == 0;
+            },
+            30000);
+        QVERIFY2(both, qPrintable(QStringLiteral("hung: in 30 s the larger card decoded %1, the busy card %2")
+                                      .arg(card.stats().decoded)
+                                      .arg(busy.stats().decoded)));
+        QCOMPARE(busyAtItsTurn.load(), std::int64_t{1});
+        QVERIFY2(line.mostAtOnce == 1, qPrintable(QStringLiteral("%1 at once").arg(line.mostAtOnce)));
+        // (The larger card behind the busy one, and the busy one's second behind the larger card: this is red for a
+        // card that jumps the line.)
+        QCOMPARE(line.waited, std::uint64_t{2});
         QCOMPARE(card.stats().refused + busy.stats().refused, std::uint64_t{0});
         VERIFY_NO_OBJECTIONS(*gpu);
     }
@@ -2654,14 +2868,20 @@ private slots:
     // shownAsACard) is out of the line in that step, and the still it waited with is decoded at once, whole: not when
     // the line's turn would have come to it, while the machine shown large is drawn from that card's small still and a
     // copy of its screen is that still (the review of abb20deb, M1). One place; twelve cards with a 4K key frame each
-    // ahead of it in line: it leaves the line at once, its still is decoded before half of those ahead of it are, kept
-    // whole and copied whole, and a copy of its screen is 1920 x 1080; and when the line is done, every card ahead was
-    // decoded in its turn, and no place is held and none waits.
+    // ahead of it in line, the first of them holding the place until this test lets go (held in its host's telling of
+    // its still: Hold), so that all the others and it wait however fast or slow the decoding and this thread are: it
+    // leaves the line at once, its still is decoded while the place is still held (none of those ahead of it but the
+    // one that holds the place decoded), kept whole and copied whole, and a copy of its screen is 1920 x 1080; and
+    // when the line is let go and done, every card ahead was decoded in its turn, and no place is held and none waits.
+    // (Before: half of those ahead in line as it came, and fewer than half decoded before it, which a busy PC that held
+    // this thread, or a fast one whose decoding went on while this thread looked, could make otherwise.)
     void aCardThatWaitsInTheLineWhenItIsShownLargeIsDecodedWholeAtOnce()
     {
+        Hold hold;
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu(4, 1);
         QVERIFY(gpu != nullptr);
-        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
+        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({hold.telling(), {}, {}});
+        const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
         base::Result<std::unique_ptr<engine::Canvas>> canvas = gpu->makeCanvas({480, 270});
         QVERIFY(canvas.ok());
         std::vector<std::vector<std::byte>> keys;
@@ -2682,27 +2902,32 @@ private slots:
         large.shownAsACard(true);
         const engine::Placed asACard[] = {{1, {0, 0, 240, 135}}};
         scene->place(asACard);
+        hold.arm(1);
         for (std::size_t card = 0; card < cards.size(); ++card) {
             cards[card]->push({keys[card % keys.size()], base::steadyNowUs(), true});
         }
         large.push({itsOwn, base::steadyNowUs(), true});
-        // (All but the one being decoded wait, it among them; on a loaded PC a few may have had their turn already.)
+        QVERIFY2(hold.waitUntilHeld(1), "hung: the first card's still was not decoded in 30 s");
+        // All but the one that holds the place wait, it among them.
         const int before = gpu->stillsSeen().inLineNow;
-        QVERIFY2(before >= ahead / 2, qPrintable(QStringLiteral("%1 in line").arg(before)));
-        // Shown large: no card any more, and out of the line in the same step (the line only grows shorter meanwhile).
+        QCOMPARE(before, ahead);
+        // Shown large: no card any more, and out of the line in the same step.
         large.shownAsACard(false);
         const int after = gpu->stillsSeen().inLineNow;
-        QVERIFY2(after < before, qPrintable(QStringLiteral("%1 in line before, %2 after").arg(before).arg(after)));
-        QTRY_COMPARE(large.stats().decoded, std::uint64_t{1});
+        QCOMPARE(after, before - 1);
+        QVERIFY2(QTest::qWaitFor([&large] { return large.stats().decoded == 1; }, 30000),
+                 "hung: the card shown large was not decoded in 30 s");
+        // (Decoded while the place is still held: of those ahead of it, only the one that holds it.)
+        QCOMPARE(hold.holding(), 1);
         const auto decodedAhead =
             std::ranges::count_if(cards, [](const engine::Stream* card) { return card->stats().decoded > 0; });
-        QVERIFY2(decodedAhead < ahead / 2,
-                 qPrintable(QStringLiteral("%1 of the %2 ahead of it decoded first").arg(decodedAhead).arg(ahead)));
+        QCOMPARE(decodedAhead, std::ptrdiff_t{1});
         QVERIFY(scene->draw(canvas.value()->target()));
         QCOMPARE(large.stats().uploadedBytes, std::uint64_t{1920 * 1080 + 2 * 960 * 540});
         const base::Result<engine::Screenshot> shot = scene->screenshot(1);
         QVERIFY(shot.ok());
         QCOMPARE(shot.value().size, (engine::SizePx{1920, 1080}));
+        hold.letGo();
         for (const engine::Stream* card : cards) {
             QTRY_COMPARE(card->stats().decoded, std::uint64_t{1});
         }
@@ -2737,17 +2962,20 @@ private slots:
             card.push({key, base::steadyNowUs(), true});
             caught += aStillIsBeingMadeSmaller(*gpu, card) ? 1 : 0;
             card.shownAsACard(false);
+            // (Dragged until it is drawn whole: one that waited for its place to hold still never is, while it is
+            // dragged. Not for 1.5 s of the clock, which a slow PC's 4K decoding and copy could outlast; the 30 s are
+            // for a hang, and for one that waits for its place to hold still.)
             QElapsedTimer clock;
             clock.start();
             bool drawnWhole = false;
-            for (int step = 1; clock.elapsed() < 1500 && !drawnWhole; ++step) {
+            for (int step = 1; clock.elapsed() < 30'000 && !drawnWhole; ++step) {
                 const engine::Placed dragged[] = {{id, {0, 0, 1600 + step, 900 + step}}};
                 scene->place(dragged);
                 static_cast<void>(scene->draw(canvas.value()->target()));
                 drawnWhole = card.stats().uploadedBytes >= whole;
                 QTest::qWait(10);
             }
-            QVERIFY2(drawnWhole, qPrintable(QStringLiteral("card %1: %2 bytes copied, %3 decoded")
+            QVERIFY2(drawnWhole, qPrintable(QStringLiteral("card %1, dragged 30 s: %2 bytes copied, %3 decoded")
                                                 .arg(id)
                                                 .arg(card.stats().uploadedBytes)
                                                 .arg(card.stats().decoded)));
@@ -2828,6 +3056,10 @@ private slots:
         QVERIFY(gpu != nullptr);
         const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
         engine::Stream& stream = scene->add(1, engine::Codec::KeyFrameStill);
+        const auto throughAll = [&stream] {
+            const engine::Stats stats = stream.stats();
+            return stats.pushed == stats.decoded + stats.droppedBehind + stats.stillsSame + stats.refused;
+        };
         const base::Result<std::vector<std::byte>> narrow = bench::readFile(made("desktop-preview-480/001.jpg"));
         const std::vector<std::byte> wide = keyFrameOf("desktop-1080p30.h264", 0);
         QVERIFY2(narrow.ok() && !wide.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
@@ -2839,7 +3071,9 @@ private slots:
             while (base::steadyNowUs() < until) {
             }
             stream.push({narrow.value(), base::steadyNowUs(), true});
-            QTest::qWait(150);
+            // (Until nothing waits and none is being decoded: each handed in decoded, let go behind a newer one or as
+            // the same, or refused. Not 150 ms of the clock, in which a slow PC may not have come to the second.)
+            QTRY_VERIFY_WITH_TIMEOUT(throughAll(), 30000);
             QCOMPARE(stream.stats().picture, (engine::SizePx{480, 270}));
         }
         QCOMPARE(stream.stats().stillsSame, std::uint64_t{0});
@@ -2911,9 +3145,14 @@ private slots:
 
     // M6 2d (design 4, review 6's 2): a pool of two, twenty cards' 1080p key frames waiting on its one
     // thread for previews, and a machine shown large hands in a picture: it is decoded at once, on the
-    // thread previews never have, while most of the cards still wait; and the cards all come in the end.
+    // thread previews never have, while the cards still wait; and the cards all come in the end. The
+    // previews' thread is held in the host's telling of the first card's picture until this test lets go
+    // (Hold), so the other cards wait however fast that thread decodes or late this one hands the large
+    // picture in: one card decoded when the large one is, the one held. (Before: fewer than ten, which a
+    // busy PC that held this thread while the previews' thread went on made all twenty.)
     void aShownLargeStreamIsDecodedBeforeBusyPreviews()
     {
+        Hold hold;
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu(2);
         QVERIFY(gpu != nullptr);
         std::vector<engine::Stream*> cards;
@@ -2926,34 +3165,47 @@ private slots:
                 std::ranges::count_if(cards, [](engine::Stream* card) { return card->stats().decoded > 0; }));
             before.compare_exchange_strong(unknown, now);
         };
-        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({{}, {}, countThem});
+        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({hold.telling(), {}, countThem});
+        const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
         const std::vector<std::byte> heavy = keyFrameOf("pattern-1080p30.h264", 0);
         QVERIFY2(!heavy.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
+        hold.arm(1);
         for (int card = 0; card < 20; ++card) {
             cards.push_back(&scene->add(static_cast<engine::StreamId>(100 + card), engine::Codec::KeyFrameStill));
             cards.back()->push({heavy, base::steadyNowUs(), true});
         }
+        QVERIFY2(hold.waitUntilHeld(1), "hung: no card's key frame was decoded in 30 s");
         engine::Stream& large = scene->add(1, engine::Codec::Still);
         large.shownAt({1280, 720}, engine::Importance::ShownLarge);
         pushFile(large, made("desktop-preview-480/001.jpg"));
-        QTRY_COMPARE(large.stats().decoded, std::uint64_t{1});
+        QVERIFY2(QTest::qWaitFor([&large] { return large.stats().decoded == 1; }, 30000),
+                 "hung: the machine shown large was not decoded in 30 s while the previews' thread was held");
         QTRY_VERIFY(before.load() >= 0);
-        qInfo() << "cards decoded when the large one was:" << before.load() << "of" << cards.size();
-        QVERIFY2(before.load() < 10, qPrintable(QString::number(before.load())));
+        QCOMPARE(before.load(), 1);
+        hold.letGo();
         for (engine::Stream* card : cards) {
-            QTRY_VERIFY_WITH_TIMEOUT(card->stats().decoded > 0, 10000);
+            QTRY_VERIFY_WITH_TIMEOUT(card->stats().decoded > 0, 30000);
         }
     }
 
     // M6 2d: the same still coming while the redraw after a lost device still waits takes nothing from it.
-    // A pool of two, whose one thread for previews has twenty other cards' 2160p key frames before the
-    // redraw: the still comes while that waits, takes its place, and is drawn. (A still let go as the
-    // same that cleared what waited would leave the card empty: 2c-10, caught here.)
+    // A pool of two, whose one thread for previews is held as the device comes back (below), until this
+    // test lets go: the redraw waits behind it, the still comes while that waits, takes its place, and
+    // is drawn. (A still let go as the same that cleared what waited would leave the card empty: 2c-10,
+    // caught here.) (Before: twenty other cards' 2160p key frames before the redraw, which a busy PC that
+    // held this thread long enough had decoded, the redraw with them; and the same still was let go,
+    // rightly.) The thread is held where it has nothing of a stream in hand, which the device coming back
+    // waits for: in the telling of another scene's host, asked for a draw again by a server's screen
+    // whose copy to the card failed, as the pool wakes the stream at its time (StreamCore::run asks
+    // before it takes the stream's decoding).
     void aRedrawThatWaitsIsNotClearedByTheSameStill()
     {
+        Hold hold;
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu(2);
         QVERIFY(gpu != nullptr);
         const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
+        const std::unique_ptr<engine::Scene> holds = gpu->makeScene({hold.telling(), {}, {}});
+        const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
         const engine::SizePx size{480, 270};
         base::Result<std::unique_ptr<engine::Canvas>> canvas = gpu->makeCanvas(size);
         QVERIFY(canvas.ok());
@@ -2964,29 +3216,28 @@ private slots:
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{1});
         QVERIFY(scene->draw(canvas.value()->target()));
         scene->shown(base::steadyNowUs());
-        const std::vector<std::byte> heavy = keyFrameOf("desktop-2160p60.h264", 0);
-        QVERIFY2(!heavy.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
-        std::vector<engine::Stream*> others;
-        others.reserve(20);
-        for (int other = 0; other < 20; ++other) {
-            others.push_back(&scene->add(static_cast<engine::StreamId>(100 + other), engine::Codec::KeyFrameStill));
-        }
-        // (Handed their key frames the other way round from the order they were added in. A device made anew takes
-        // each stream's decoding in turn, in that order, and waits for the one being decoded; where the preview
-        // thread works through them in the same order, the drawing thread follows it from one to the next and waits
-        // for every one of them, the redraw is put in a line that is empty by then and made at once, and the same
-        // still that comes after it is the picture that waits to be drawn, which push lets go, rightly: in about
-        // half of the runs in Release with the stream's steps logged, twice in gate 29's. The other way round, it
-        // waits for the one being decoded and the redraw has the rest before it, which 2160p makes some half a
-        // second, against the moments the device takes to be made anew.)
-        for (auto other = others.rbegin(); other != others.rend(); ++other) {
-            (*other)->push({heavy, base::steadyNowUs(), true});
-        }
+        // The previews' thread held: the server's screen is applied (and its host told, not held), its copy to the card
+        // fails, and 50 ms later the pool wakes it on that thread to ask for a draw again, which is held.
+        engine::Stream& server = holds->add(9, engine::Codec::Rgb);
+        const engine::Placed itsPlace[] = {{9, {0, 0, 64, 32}}};
+        holds->place(itsPlace);
+        pushBytes(server, base::screen::whole(64, 32, halves(64, 32, red, green)));
+        QTRY_COMPARE(server.stats().decoded, std::uint64_t{1});
+        QTRY_COMPARE(hold.tellings(), 1);
+        hold.arm(1);
+        gpu->failTextures(1);
+        static_cast<void>(holds->draw(canvas.value()->target()));
+        QCOMPARE(server.stats().refused, std::uint64_t{1});
+        QVERIFY2(hold.waitUntilHeld(1), "hung: the server's screen did not ask for a draw again in 30 s");
         gpu->loseDevice();
         QVERIFY(!scene->draw(canvas.value()->target()));
         pushFile(stream, made("desktop-preview-480/001.jpg"));
         QCOMPARE(stream.stats().stillsSame, std::uint64_t{0});
-        QTRY_VERIFY_WITH_TIMEOUT(stream.stats().decoded >= 2, 10000);
+        // (The redraw still waits: nothing is decoded while the thread is held.)
+        QCOMPARE(stream.stats().decoded, std::uint64_t{1});
+        QCOMPARE(hold.holding(), 1);
+        hold.letGo();
+        QTRY_VERIFY_WITH_TIMEOUT(stream.stats().decoded >= 2, 30000);
         bool drew = false;
         const auto drawn = [&] {
             drew = drew || scene->draw(canvas.value()->target());
@@ -2996,21 +3247,24 @@ private slots:
         const base::Result<std::vector<std::uint8_t>> pixels = canvas.value()->pixels();
         QVERIFY(pixels.ok());
         COMPARE_COLOUR(colourAt(pixels.value(), size, 150, 140), panel, 6);
-        for (engine::Stream* other : others) {
-            QTRY_VERIFY_WITH_TIMEOUT(other->stats().decoded >= 1, 10000);
-        }
     }
 
     // 2c's reading, L4: a card taken away while its key frame is being decoded waited, on the thread that
     // takes it away (the interface thread), for that decoding to end: measured for the pattern's 1080p
     // and 2160p key frames and an 8 MB packet (the 2160p one with filler behind it), 9.8, 30.7 and 44.6
     // ms at the longest of five each. Since 2d the pool ends it once its decoding is over, and taking it
-    // away waits for nothing: the longest of five each is said, and held under 10 ms.
+    // away waits for nothing: five cards of each, each taken away while its decoding is held in the host's
+    // telling of its picture, which only this test lets go (Hold), and taking it away comes back while it
+    // is held there. (Before: under 10 ms of the clock, which a busy PC could hold this thread for by
+    // itself.) A taking away that waited for the decoding would come back only once the hold was let go of
+    // by the clock (30 s), and says it hung.
     void takingACardAwayWhileItsKeyFrameDecodesWaitsSoLong()
     {
+        Hold hold;
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu();
         QVERIFY(gpu != nullptr);
-        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
+        const std::unique_ptr<engine::Scene> scene = gpu->makeScene({hold.telling(), {}, {}});
+        const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
         std::vector<std::byte> eight = keyFrameOf("pattern-2160p60.h264", 0);
         const std::size_t real = eight.size();
         for (const std::uint8_t byte :
@@ -3028,28 +3282,33 @@ private slots:
         engine::StreamId number = 1;
         for (const auto& kind : kinds) {
             QVERIFY2(!kind.key.empty() && real > 0, "tools\\make_testdata.ps1 makes the pictures this test needs");
-            double longest = 0;
             for (int attempt = 0; attempt < 5; ++attempt) {
                 engine::Stream& card = scene->add(number, engine::Codec::KeyFrameStill);
+                hold.arm(1);
                 card.push({kind.key, base::steadyNowUs(), true});
-                // (Long enough for a decoding thread to have begun it, short of its end.)
-                const std::int64_t until = base::steadyNowUs() + 2'000;
-                while (base::steadyNowUs() < until) {
-                }
-                const std::int64_t began = base::steadyNowUs();
+                QVERIFY2(hold.waitUntilHeld(1),
+                         qPrintable(QStringLiteral("hung: the %1 key frame was not decoded in 30 s").arg(kind.name)));
                 scene->remove(number++);
-                longest = std::max(longest, static_cast<double>(base::steadyNowUs() - began) / 1000.0);
+                // (Back while its decoding is still held: it waited for nothing of it.)
+                QVERIFY2(hold.holding() == 1 && !hold.hung(),
+                         qPrintable(QStringLiteral("hung: taking the %1 card away came back only once its decoding "
+                                                   "was let go of by the clock")
+                                        .arg(kind.name)));
+                hold.letGo();
             }
-            qInfo() << kind.name << "key frame (" << kind.key.size() / 1024 << "KB): taking its card away waited"
-                    << longest << "ms at the longest";
-            QVERIFY2(longest < 10, qPrintable(QStringLiteral("%1 ms").arg(longest)));
         }
     }
 
     // 2d's reading (L4): a stream taken away decodes nothing more of what waited for it, and is urgent no more:
-    // a machine shown large with eight 2160p key frames waiting is taken away as one decodes; the scene ends
-    // once that one is over, and the host is told nothing as to be drawn at once after it was taken away.
-    // (Before: what waited was decoded still, and told of as urgent, once in every round.)
+    // a machine shown large with eight 2160p key frames waiting is taken away while its decoding is held
+    // in its host's telling of the first of them (as to be drawn at once), which only this test lets go
+    // (Hold); the scene ends once that one is over, and the host is told nothing as to be drawn at once
+    // after it was taken away. And a server's screen shown large is taken away while a change of it is
+    // being applied, held there by the device's own slowApplying until this test lets go
+    // (Gpu::applyingHeld), with three more waiting: that one ends after it was taken away, and is told of
+    // as to be drawn at once no more; nothing more is. (Before: the count read as one 2160p key frame
+    // decoded, and a picture that came between that and the taking away, which a busy PC that held this
+    // thread made, counted as one after it.)
     void aStreamTakenAwayDecodesNothingMoreOfWhatWaited()
     {
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu();
@@ -3058,28 +3317,49 @@ private slots:
         QVERIFY2(!key.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
         // Five rounds: told as urgent (the host's own callback for that), nothing after it was taken away.
         for (int round = 0; round < 5; ++round) {
-            std::atomic<int> told{0};
-            auto scene = gpu->makeScene({{}, {}, [&told] { ++told; }});
+            Hold hold;
+            auto scene = gpu->makeScene({{}, {}, hold.telling()});
+            const auto letGoAtTheEnd = qScopeGuard([&hold] { hold.letGo(); });
             engine::Stream& large = scene->add(1, engine::Codec::H264);
             large.shownAt({3840, 2160}, engine::Importance::ShownLarge);
             large.push({key, base::steadyNowUs(), true});
-            QTRY_COMPARE(large.stats().decoded, std::uint64_t{1});
+            QTRY_COMPARE(hold.tellings(), 1);
+            hold.arm(1);
             for (int each = 0; each < 8; ++each) {
                 large.push({key, base::steadyNowUs(), true});
             }
-            const std::int64_t until = base::steadyNowUs() + 2'000;
-            while (base::steadyNowUs() < until) {
-            }
-            const int before = told.load();
-            QElapsedTimer ending;
-            ending.start();
+            QVERIFY2(hold.waitUntilHeld(1), "hung: the first of the eight was not decoded in 30 s");
+            const int before = hold.tellings();
+            // (And by the decoding itself, not only by what the host is told, which a stream taken away is told nothing
+            // of: none of the seven that waited is taken up after it. Outside review of 0.2.1, 5.6.)
+            const std::uint64_t takenBefore = gpu->packetsTaken();
             scene->remove(1);
+            hold.letGo();
             scene.reset();
-            qInfo() << "round" << round << ": told" << told.load() - before
-                    << "times after it was taken away; the scene"
-                    << "ended" << ending.elapsed() << "ms after";
-            QCOMPARE(told.load(), before);
+            QCOMPARE(hold.tellings(), before);
+            QCOMPARE(gpu->packetsTaken(), takenBefore);
+            QVERIFY(!hold.hung());
         }
+        Hold hold;
+        auto scene = gpu->makeScene({{}, {}, hold.telling()});
+        engine::Stream& server = scene->add(1, engine::Codec::Rgb);
+        server.shownAt({64, 32}, engine::Importance::ShownLarge);
+        std::vector<std::uint8_t> rgb = halves(64, 32, black, black);
+        pushBytes(server, base::screen::whole(64, 32, rgb));
+        QTRY_COMPARE(hold.tellings(), 1);
+        gpu->slowApplying(30'000);
+        const auto letGoAtTheEnd = qScopeGuard([&gpu] { gpu->slowApplying(0); });
+        for (int one = 0; one < 4; ++one) {
+            pushBytes(server, painted(rgb, 64, 32, {{one, 0, 1, 1}}, red));
+        }
+        QVERIFY2(QTest::qWaitFor([&gpu] { return gpu->applyingHeld() == 1; }, 30000),
+                 "hung: no change of the screen was being applied in 30 s");
+        const std::uint64_t takenBefore = gpu->packetsTaken();
+        scene->remove(1);
+        gpu->slowApplying(0);
+        scene.reset();
+        QCOMPARE(hold.tellings(), 1);
+        QCOMPARE(gpu->packetsTaken(), takenBefore);
     }
 
     // Measured for 2d's reading: right after a lost device, sixty-four cards' last stills are decoded again
@@ -3195,7 +3475,7 @@ private slots:
         pushFile(stream, made("desktop-preview-640-422/001.jpg"));
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{2});
         gpu->failTextures(1);
-        QVERIFY(scene->draw(canvas.value()->target()));
+        QVERIFY(drawAll(*scene, canvas.value()->target()));
         QCOMPARE(stream.stats().refused, std::uint64_t{1});
         base::Result<std::vector<std::uint8_t>> pixels = canvas.value()->pixels();
         QVERIFY(pixels.ok());
@@ -3234,8 +3514,9 @@ private slots:
         stream = &scene->add(1, engine::Codec::Still);
         stream->push({jpeg.value(), base::steadyNowUs(), true});
         QTRY_COMPARE(told.load(), 1);
-        QTest::qWait(100);
-        QCOMPARE(stream->stats().pushed, std::uint64_t{2});
+        // (Told before the host's callback hands it in: in as it comes, not after 100 ms of the clock. Let go as the
+        // same as it is handed in, counted under the lock its handing in is.)
+        QTRY_COMPARE(stream->stats().pushed, std::uint64_t{2});
         QCOMPARE(stream->stats().stillsSame, std::uint64_t{1});
         QCOMPARE(stream->stats().decoded, std::uint64_t{1});
     }
@@ -3537,9 +3818,12 @@ private slots:
     void aScreenBeingAppliedDoesNotHoldUpTheDrawing()
     {
         // (M7 3d, after its reading, M1.) A packet is being applied to a server's screen, which takes long for a busy
-        // one (here a second, by the device's own slowApplying): the drawing, with the device's lock held, does not
-        // wait for it (every other stream's drawing, and the card's decoding, would). It draws the screen as it was
-        // copied last, and what is applied by then is drawn at the next draw after it.
+        // one (here held there by the device's own slowApplying until this test lets go: Gpu::applyingHeld): the
+        // drawing, with the device's lock held, does not wait for it (every other stream's drawing, and the card's
+        // decoding, would). It draws the screen as it was copied last, and comes back while the packet is still held;
+        // what is applied by then is drawn at the next draw after it. (Before: 200 ms of the clock taken for the packet
+        // to be under way, and a draw under 400 ms, which a busy PC could outlast either way.) A draw that waited for
+        // the packet would come back only once the hold ended by its time (30 s), and says it hung.
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu(2);
         QVERIFY(gpu != nullptr);
         const std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
@@ -3556,18 +3840,19 @@ private slots:
         QTRY_COMPARE(server.stats().decoded, std::uint64_t{1});
         QTRY_COMPARE(kvm.stats().decoded, std::uint64_t{1});
         QVERIFY(!drawnInto(*scene, *canvas.value()).empty());
-        // A change applied and not drawn yet; then one that takes a second to apply.
+        // A change applied and not drawn yet; then one that is held as it is applied, holding the screen.
         pushBytes(server, painted(rgb, 64, 32, {{0, 0, 8, 8}}, green));
         QTRY_COMPARE(server.stats().decoded, std::uint64_t{2});
-        gpu->slowApplying(1000);
+        gpu->slowApplying(30'000);
+        const auto letGoAtTheEnd = qScopeGuard([&gpu] { gpu->slowApplying(0); });
         pushBytes(server, painted(rgb, 64, 32, {{8, 0, 8, 8}}, amber));
-        QTest::qWait(200); // (taken by the decoding, which holds the screen now)
+        QVERIFY2(QTest::qWaitFor([&gpu] { return gpu->applyingHeld() == 1; }, 30000),
+                 "hung: the change was not taken to be applied in 30 s");
         QCOMPARE(server.stats().decoded, std::uint64_t{2});
-        QElapsedTimer drawing;
-        drawing.start();
-        (void)scene->draw(canvas.value()->target()); // (nothing new to draw by then, maybe: what is up stays)
-        const qint64 took = drawing.elapsed();
-        QVERIFY2(took < 400, QByteArray::number(took).constData());
+        // (One draw: the screen it would copy is being applied, and a draw after it would try again.)
+        (void)scene->draw(canvas.value()->target());
+        QVERIFY2(gpu->applyingHeld() == 1,
+                 "hung: the draw came back only once the change being applied was let go of by the clock");
         const base::Result<std::vector<std::uint8_t>> during = canvas.value()->pixels();
         QVERIFY(during.ok());
         COMPARE_COLOUR(colourAt(during.value(), size, 2, 2), red, 0); // (as copied last)
@@ -3636,9 +3921,12 @@ private slots:
         QVERIFY(!scene->draw(canvas.value()->target()));
         gpu->failTextures(1);
         // (Drawn until the copy has failed once, and not once more: QTRY_VERIFY asks again after it saw a yes.)
+        // (What is asked of the host is counted from before each draw: the draw asked for comes a moment after the one
+        // that failed, and is not missed where the PC held this thread meanwhile.)
         bool failed = false;
         const auto failedOnce = [&] {
             if (!failed) {
+                asked = 0;
                 (void)scene->draw(canvas.value()->target());
                 failed = stream.stats().refused > 0;
             }
@@ -3646,7 +3934,6 @@ private slots:
         };
         QTRY_VERIFY(failedOnce());
         QCOMPARE(stream.stats().refused, std::uint64_t{1});
-        asked = 0;
         QTRY_VERIFY(asked.load() > 0);
         const std::vector<std::uint8_t> pixels = drawnInto(*scene, *canvas.value());
         QVERIFY(!pixels.empty());
@@ -3662,7 +3949,12 @@ private slots:
         // cannot take its copy for a while (its memory full). The host draws when it is asked to, and at no other
         // time; no second packet comes. The copy is tried again at draws the engine asks for itself: not at every
         // frame (50 ms after the first failure, twice as long after each one in a row, a second at the most), and
-        // the screen is drawn at the first try after the card can take it again. Then nothing more is asked.
+        // the screen is drawn at the first try after the card can take it again. Then nothing more is asked. Five
+        // tries, each no sooner after the one before than its time; and the try after the card can take it again no
+        // sooner than its own, and it copies. Counted by the tries and by when each began, which a busy PC only makes
+        // later. (Before: three to ten tries in two seconds of the clock, and the copy within two more, which a busy
+        // PC that held this thread could outlast. That a try comes within a second, and so the second at the most,
+        // rests on a time, and is no longer held.)
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu();
         QVERIFY(gpu != nullptr);
         std::atomic<int> asked{0};
@@ -3678,30 +3970,58 @@ private slots:
         pushBytes(stream, base::screen::whole(size.width, size.height, halves(size.width, size.height, red, green)));
         QTRY_COMPARE(stream.stats().decoded, std::uint64_t{1});
         QTRY_VERIFY(asked.load() > 0);
-        // The host: a draw for every asking, as it comes.
+        // The host: a draw for every asking, as it comes, until `done` (30 s: a hang); and when each draw began, on the
+        // clock the engine reads, and whether it tried the copy and failed. (Every draw tries it while it waits.)
         int answered = 0;
-        const auto hostFor = [&](qint64 ms, const std::function<bool()>& done) {
-            QElapsedTimer clock;
-            clock.start();
-            while (clock.elapsed() < ms && !done()) {
+        struct Draw {
+            std::int64_t beganUs = 0;
+            bool failed = false;
+        };
+        std::vector<Draw> draws;
+        const auto host = [&](const std::function<bool()>& done) {
+            const std::int64_t hungAt = base::steadyNowUs() + 30'000'000;
+            while (!done()) {
+                if (base::steadyNowUs() > hungAt) {
+                    return false;
+                }
                 for (; answered < asked.load(); ++answered) {
+                    const std::uint64_t refused = stream.stats().refused;
+                    const std::int64_t began = base::steadyNowUs();
                     (void)scene->draw(canvas.value()->target());
+                    draws.push_back({began, stream.stats().refused != refused});
                 }
                 QTest::qWait(5);
             }
+            return true;
         };
-        hostFor(2000, [] { return false; });
-        // In two seconds: tried at 0, 50, 150, 350, 750 and 1550 ms (at every frame it would be some 120 times).
-        const std::uint64_t tried = stream.stats().refused;
-        QVERIFY2(tried >= 3 && tried <= 10, QByteArray::number(tried).constData());
+        QVERIFY2(host([&] { return stream.stats().refused >= 5; }),
+                 qPrintable(QStringLiteral("hung: %1 tries in 30 s").arg(stream.stats().refused)));
+        // Tried once at each draw asked for, five times, 50, 100, 200 and 400 ms apart at the least (at every frame
+        // they would be some 5 ms apart).
+        QCOMPARE(draws.size(), std::size_t{5});
+        const auto waitedAtLeast = [&draws](std::size_t at, std::int64_t us) {
+            return draws[at].beganUs - draws[at - 1].beganUs >= us;
+        };
+        std::int64_t timeUs = 50'000;
+        for (std::size_t at = 1; at < draws.size(); ++at, timeUs *= 2) {
+            QVERIFY(draws[at - 1].failed && draws[at].failed);
+            QVERIFY2(waitedAtLeast(at, timeUs),
+                     qPrintable(QStringLiteral("try %1 came %2 ms after the one before, its time is %3 ms")
+                                    .arg(at + 1)
+                                    .arg(static_cast<double>(draws[at].beganUs - draws[at - 1].beganUs) / 1000.0)
+                                    .arg(timeUs / 1000)));
+        }
         QCOMPARE(stream.stats().uploadedBytes, std::uint64_t{0});
-        // The card can take it again: at the next try, within a second.
+        // The card can take it again: copied at the next try, which comes no sooner than 800 ms after the fifth, and
+        // not one more failed.
         gpu->failTextures(0);
-        QElapsedTimer since;
-        since.start();
-        hostFor(3000, [&] { return stream.stats().uploadedBytes != 0; });
+        QVERIFY2(host([&] { return stream.stats().uploadedBytes != 0; }), "hung: not copied in 30 s");
         QCOMPARE(stream.stats().uploadedBytes, std::uint64_t{3} * 64 * 32);
-        QVERIFY2(since.elapsed() < 2000, QByteArray::number(since.elapsed()).constData());
+        QCOMPARE(stream.stats().refused, std::uint64_t{5});
+        QCOMPARE(draws.size(), std::size_t{6});
+        QVERIFY2(waitedAtLeast(5, 800'000),
+                 qPrintable(QStringLiteral("the try came %1 ms after the one before, its time is 800 ms")
+                                .arg(static_cast<double>(draws[5].beganUs - draws[4].beganUs) / 1000.0)));
         const base::Result<std::vector<std::uint8_t>> pixels = canvas.value()->pixels();
         QVERIFY(pixels.ok());
         COMPARE_COLOUR(colourAt(pixels.value(), size, 8, 8), red, 0);
@@ -3709,7 +4029,9 @@ private slots:
         QCOMPARE(stream.stats().pushed, std::uint64_t{1});
         QCOMPARE(stream.stats().decoded, std::uint64_t{1});
         // Drawn: nothing more is asked.
-        hostFor(300, [] { return false; });
+        for (; answered < asked.load(); ++answered) {
+            (void)scene->draw(canvas.value()->target());
+        }
         const int then = asked.load();
         QTest::qWait(1200);
         QCOMPARE(asked.load(), then);

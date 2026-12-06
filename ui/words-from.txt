@@ -1,6 +1,13 @@
-ui/words.json is a copy, byte for byte, of the web app's app/qkvm/static/words.json as qKVM 0.3.2 has it: commit
-c7f962a9, where the file was last changed by commit 5c6a0ed3 (2026-11-15). SHA-256:
-516532b4a3117653316a3685961b87c29a044ed55d3d2ce5b71b27a78f13770e
+ui/words.json is a copy, byte for byte, of the web app's app/qkvm/static/words.json as qKVM 0.4.0 was released with it
+(web-040 95056b25, the public tag v0.4.0, 2026-11-27). The file did not change in 0.4.0's last round: it is the same as
+the web's branch had it when frozen at 8a42d8a1 on 2026-11-24 (the rehearsed 0.4.0, commit ea9e3c14). SHA-256:
+eea87dbba2aaf1610adf2683d922e8dba29a4e61b3906a13868aa44bafeb5a36
+
+Against 0.3.2's copy it adds the code `no_video` (shown as a problem) and 16 refusals: `machine_changed` and
+`input_changed` (an action, a live pass or a PC's view asked for a machine its tile is no longer at, or keys for a
+computer no longer on screen: nothing was sent), `no_video`, `elsewhere`, `method_not_allowed`, and those of backups,
+alert destinations and sign-in through an identity provider (`no_backup`, `no_chain`, `no_folder`, `no_key`,
+`not_a_backup`, `not_empty`, `not_offered`, `provider_account`, `provider_refused`, `unreadable`, `wrong_key`).
 
 It is the vocabulary the server and this program share (the web's W8): the states and their labels, a device's codes
 and the state each is shown under, the wall's refusals with their HTTP statuses, the kinds of device and the words of

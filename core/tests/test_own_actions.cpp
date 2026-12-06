@@ -100,7 +100,11 @@ struct Own : Kept {
         OwnKvm own;
         own.address = kvm.stand->address();
         own.name = name;
-        return wall.add(own, u"secret"_s).value();
+        const QString id = wall.add(own, u"secret"_s).value();
+        // (The add asked the store whether it holds a record under the new id: the fifth re-check of the outside
+        // review of 0.2.1, u2.6. That is no read of a run's, which the tests count from here.)
+        secrets.reads = 0;
+        return id;
     }
 };
 
@@ -1161,10 +1165,11 @@ private slots:
         const QString machine = own.add(kvm);
         const SavedAction lock = own.actions.add(pressing(u"Lock"_s, u"MetaLeft,KeyL"_s)).value();
         const SavedAction signIn = own.actions.add(typing(u"Sign in"_s, u"a text"_s, true)).value();
-        // What the KVM says no to is a no, in its own words.
+        // What the KVM says no to is a no, in this program's words: of keys or a text the KVM's own may say back what
+        // was to be typed (the outside review of 0.2.1, 2.9).
         kvm.instead.insert("/api/hid/events/send_shortcut"_ba, refusal(400, u"BadRequestError"_s, u"No such key"_s));
         const auto refused = doneBy(own.wall, machine, core::Action::run(lock));
-        QCOMPARE(refusalOf(refused), u"action_failed: No such key"_s);
+        QCOMPARE(refusalOf(refused), u"action_failed: The device refused (HTTP 400)"_s);
         QVERIFY(!own.wall.mayHaveBeenDone(machine, refused.error()));
         // An error in the middle of a text leaves open whether it was typed.
         kvm.instead.insert("/api/hid/print"_ba, Answered{502, "<html>gateway</html>"_ba, "text/html"_ba});

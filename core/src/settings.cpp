@@ -636,15 +636,34 @@ std::optional<Remembered> readFrom(const QString& file, Settings::Patience patie
             if (const QJsonValue twin = one.toObject()["held_for_twin"_L1];
                 twin.isString() && kvm->kind == "jetkvm"_L1 && kvm->address.startsWith("http://"_L1)) {
                 remembered.kvmsHeldForATwin.insert(kvm->id, twin.toString());
+                // (And the certificate it was held for: a SHA-256, sixty-four letters, or none.)
+                const QByteArray written = one.toObject()["held_for_twin_shown"_L1].toString().toLatin1();
+                if (const QByteArray sha256 = QByteArray::fromHex(written);
+                    written.size() == 64 && sha256.size() == 32 && sha256.toHex() == written.toLower()) {
+                    remembered.kvmsHeldForATwinShown.insert(kvm->id, sha256);
+                }
             }
         }
     }
+    const QList<OwnKvm>& listedKvms = remembered.kvms;
     for (auto held = remembered.kvmsHeldForATwin.begin(); held != remembered.kvmsHeldForATwin.end();) {
         const QString& twin = held.value();
-        const bool another = twin != held.key() && std::ranges::any_of(remembered.kvms, [&twin](const OwnKvm& kvm) {
-                                 return kvm.id == twin;
-                             });
-        held = another ? std::next(held) : remembered.kvmsHeldForATwin.erase(held);
+        const auto other =
+            held.key() == twin
+                ? listedKvms.cend()
+                : std::ranges::find_if(listedKvms, [&twin](const OwnKvm& kvm) { return kvm.id == twin; });
+        if (other == listedKvms.cend()) {
+            remembered.kvmsHeldForATwinShown.remove(held.key());
+            held = remembered.kvmsHeldForATwin.erase(held);
+            continue;
+        }
+        // (Held without a word of the certificate it was held for, as 0.2.0 wrote a hold: the one the KVM it is held
+        // for is known by now, which is what 0.2.0 went by.)
+        if (!remembered.kvmsHeldForATwinShown.contains(held.key()) && other->knownByCertificate &&
+            other->certificate.size() == 32) {
+            remembered.kvmsHeldForATwinShown.insert(held.key(), other->certificate);
+        }
+        ++held;
     }
     // (The first `mostSavedActions` entries, actions or not, as of the KVMs; and no id twice.)
     const QJsonArray actions = said["actions"_L1].toArray();
@@ -822,6 +841,9 @@ QJsonObject Settings::documentOf(const Remembered& what)
             !twin.isEmpty() && twin != kvm.id && writtenIds.contains(twin) && kvm.kind == "jetkvm"_L1 &&
             kvm.address.startsWith("http://"_L1)) {
             one.insert(u"held_for_twin"_s, twin);
+            if (const QByteArray shown = what.kvmsHeldForATwinShown.value(kvm.id); shown.size() == 32) {
+                one.insert(u"held_for_twin_shown"_s, QString::fromLatin1(shown.toHex()));
+            }
         }
         kvms.append(one);
     }

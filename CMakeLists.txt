@@ -50,7 +50,7 @@ endif()
 # it, and a crash in one can still be read.
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT ProgramDatabase)
 
-project(QkvmDesktop VERSION 0.2.0 LANGUAGES CXX)
+project(QkvmDesktop VERSION 0.2.1 LANGUAGES CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT MSVC_CXX_ARCHITECTURE_ID MATCHES "^(x64|ARM64)$")
     message(FATAL_ERROR "QKVM Desktop is built for Windows x64 and ARM64 with Microsoft's compiler, and for nothing "
@@ -228,21 +228,34 @@ function(qkvm_add_test name)
 endfunction()
 
 # The review follow-up guards, as a test of every build (L-3): they read the limits CTest applies in
-# this configuration, which no reading of the CMake files can tell.
+# this configuration, which no reading of the CMake files can tell. The line below is held letter for
+# letter by the guards, and its -BuildDir, from CTest's list, by them and by the gate's margin step to
+# this build's folder (tools/test_time_margins.ps1).
 find_program(QKVM_PWSH NAMES pwsh REQUIRED)
 add_test(NAME test_review_guards
     COMMAND "${QKVM_PWSH}" -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_review_guards.ps1"
         -BuildDir "${CMAKE_BINARY_DIR}" -Config "$<CONFIG>" -Ctest "${CMAKE_CTEST_COMMAND}")
 set_tests_properties(test_review_guards PROPERTIES TIMEOUT 60)
 qkvm_test_runs(test_review_guards NOTHING) # (PowerShell's)
+# And the guards as the gate runs them (tools/test_review_guards_as_gate.ps1): tools/check.ps1's own step, under the
+# strict mode its common.ps1 sets, which the line above does not run them under (gate box31, 2026-11-28, stopped at a
+# property strict mode refuses, which every build's own run had passed). Held letter for letter by the guards too.
+add_test(NAME test_review_guards_as_gate
+    COMMAND "${QKVM_PWSH}" -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_review_guards_as_gate.ps1")
+set_tests_properties(test_review_guards_as_gate PROPERTIES TIMEOUT 60)
+qkvm_test_runs(test_review_guards_as_gate NOTHING) # (PowerShell's)
 
-# The VM script's helpers, as a VM runs them: in Windows PowerShell 5.1 under strict mode, on none, one and several of
-# what each finds, and the titles its steps expect (tools/test_vm_scripts.ps1). Nothing of its guard or steps runs.
+# The VM scripts' helpers, as a VM runs them (tools/test_vm_scripts.ps1): the upgrade step's, in Windows PowerShell 5.1
+# under strict mode, on none, one and several of what each finds, and the titles its steps expect, nothing of its guard
+# or steps run; and the setup suite's safeguards, its functions and step 15's own statements run in child Windows
+# PowerShells against made-up folders, files and processes of their own (PING.EXE to 127.0.0.1), never a setup.
 find_program(QKVM_WINDOWS_POWERSHELL NAMES powershell REQUIRED)
 add_test(NAME test_vm_scripts
     COMMAND "${QKVM_WINDOWS_POWERSHELL}" -NoProfile -ExecutionPolicy Bypass -File
         "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_vm_scripts.ps1")
-set_tests_properties(test_vm_scripts PROPERTIES TIMEOUT 120)
+# (Some 40 s on the box. A child of it that hangs is ended past 180 s, with words: 420 is room for one that does, and
+# for the rest of it under load.)
+set_tests_properties(test_vm_scripts PROPERTIES TIMEOUT 420)
 qkvm_test_runs(test_vm_scripts NOTHING) # (Windows PowerShell's)
 
 # Approved C++ receiver, built from the pinned sources by tools/fetch_webrtc.ps1.

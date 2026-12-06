@@ -198,6 +198,10 @@ MenuRow setupOf(const QString& who, bool on)
 {
     Ask ask = asking(words("Start into BIOS setup"), core::Action::plain(u"bios_setup"_s),
                      words("starting into BIOS setup"), who);
+    // With the power it was asked in, which says what is done (a restart, or a switch-on): what is sent is held to it
+    // (MachineActions::send; this PC's own server's driver as well), and nothing goes where the power is otherwise by
+    // then (the outside review of 0.2.1, 4.1).
+    ask.action.askedOn = on;
     ask.confirm = true;
     ask.danger = on;
     ask.question = on ? words("%1 will restart now and start straight into its BIOS setup screen, once. Any unsaved "
@@ -385,6 +389,65 @@ std::optional<Ask> askToShow(const core::Machine& machine, const core::Status& s
 QString severalKvms(qsizetype count)
 {
     return words("%1 KVMs").arg(count);
+}
+
+QString namedFor(const QString& name, const core::Status* status, const std::optional<int>& input)
+{
+    if (!input) {
+        return name;
+    }
+    const QString number = QString::number(*input + 1);
+    const bool named =
+        status != nullptr && *input >= 0 && *input < status->ports.size() && !status->ports.at(*input).name.isEmpty();
+    return words("%1, %2").arg(name, named ? words("%1 (port %2)").arg(status->ports.at(*input).name, number)
+                                           : words("port %1").arg(number));
+}
+
+std::optional<Ask> askOfTheView(const QString& who, const QString& which, const QList<int>& chord)
+{
+    const bool closesAWindow = which == "altF4"_L1;
+    if (!closesAWindow && which != "ctrlAltDel"_L1) {
+        return std::nullopt;
+    }
+    QStringList keys;
+    if (chord.isEmpty()) {
+        keys = closesAWindow ? QStringList{u"AltLeft"_s, u"F4"_s}
+                             : QStringList{u"ControlLeft"_s, u"AltLeft"_s, u"Delete"_s};
+    }
+    // (The modifiers by their USB numbers, 0xE0 to 0xE7, and the two keys these are asked for.)
+    static const QHash<int, QString> named{
+        {0xe0, u"ControlLeft"_s},  {0xe1, u"ShiftLeft"_s},  {0xe2, u"AltLeft"_s},  {0xe3, u"MetaLeft"_s},
+        {0xe4, u"ControlRight"_s}, {0xe5, u"ShiftRight"_s}, {0xe6, u"AltRight"_s}, {0xe7, u"MetaRight"_s},
+        {0x4c, u"Delete"_s},       {0x3d, u"F4"_s},
+    };
+    for (const int usage : chord) {
+        const QString key = named.value(usage);
+        if (key.isEmpty() || keys.contains(key)) {
+            return std::nullopt;
+        }
+        keys.append(key);
+    }
+    const QString pressed = keys.join(u',');
+    // Named as what is pressed, which is what goes: a chord of the keyboard on the screen that carries more than the
+    // two or three keys (Shift held there, say) is asked about as that chord, and what it does is not said for it,
+    // which a program there may have taken for something else (the outside review of 0.2.1, 4.3: "Alt+F4 on ...? It
+    // closes the window" was asked, and Shift+Alt+F4 sent).
+    const QStringList itsOwn =
+        closesAWindow ? QStringList{u"AltLeft"_s, u"F4"_s} : QStringList{u"ControlLeft"_s, u"AltLeft"_s, u"Delete"_s};
+    const bool asNamed = keys.size() == itsOwn.size() &&
+                         std::ranges::all_of(itsOwn, [&keys](const QString& key) { return keys.contains(key); });
+    const QString label = keysLabel(pressed);
+    Ask ask;
+    ask.title = label;
+    ask.action = core::Action::press(pressed);
+    ask.done = words("%1 sent").arg(label);
+    ask.confirm = true;
+    ask.danger = closesAWindow;
+    ask.question = asNamed && closesAWindow
+                       ? words("%1 on %2? It closes the window that is in front there.").arg(label, who)
+                       : words("%1 on %2?").arg(label, who);
+    ask.warning = words("Control is briefly released to send these keys, then requested again.");
+    return ask;
 }
 
 std::optional<Ask> askToPress(const QString& who, const QString& keys)
@@ -598,10 +661,15 @@ Menu menuFor(const MenuOf& of)
     if (!status.ports.isEmpty()) {
         menu.sections.append(portsOf(machine, status));
     }
-    // What takes keys or a text has a keyboard, and the actions saved for it (takesKeys).
+    // What takes keys or a text has a keyboard, and the actions saved for it (takesKeys). Their questions name the port
+    // the keys go to, where they are held to one (a server 0.4.0's KVM of several inputs), as the menu is filled anew
+    // whenever the machine is said to show another: the input the question names is the one that goes (core::aimed).
     if (takesKeys(of)) {
-        menu.sections.append(keyboardOf(machine.name));
-        menu.sections.append(savedOf(of.saved, machine.name));
+        const core::Status* now = of.status ? &*of.status : nullptr;
+        const std::optional<core::Action> keys = core::aimed(core::Action::plain(u"keys"_s), machine, now);
+        const QString who = namedFor(machine.name, now, keys ? keys->input : std::nullopt);
+        menu.sections.append(keyboardOf(who));
+        menu.sections.append(savedOf(of.saved, who));
     }
     menu.sections.append(powerOf(of, status));
     // Only a machine that has a light to find it by.

@@ -370,7 +370,7 @@ private slots:
 
     void aServerOnThisPcsWallHasAServersCardAndMenu()
     {
-        // M7 1c (the plan: the card, the menu, "no new code expected", proven on this PC's wall): a controller's card
+        // M7 1c (the card and the menu, which needed no new code, proven on this PC's wall): a controller's card
         // shows how its server is (the server's panel), "Powered off" where its controller says it is off; its menu is
         // a server's, as the web's server tiles have it (rule 17's checks are its driver's): power on or shut down by
         // what it is, hold power, reset, restart the controller, the light; and no keys or text where it has no console

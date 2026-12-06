@@ -57,6 +57,11 @@ class ControlView : public QObject {
     Q_PROPERTY(bool takeoverPossible READ takeoverPossible NOTIFY changed)
     Q_PROPERTY(bool takeoverPending READ takeoverPending NOTIFY changed)
     Q_PROPERTY(QString takeoverOwner READ takeoverOwner NOTIFY changed)
+    // Where the keys go as they are taken, as a mark that means nothing but being the same or not: the line and the
+    // input they were taken on (Shown::aim). Empty where they are not taken. A question asked of whoever sits here
+    // (Ctrl+Alt+Del, Alt+F4) holds the mark it was asked under, and is no longer put where that is not what it is
+    // now.
+    Q_PROPERTY(QString aim READ aim NOTIFY changed)
     // Why they were not given, or were taken away, as a sentence; empty: nothing to say.
     Q_PROPERTY(QString problem READ problem NOTIFY changed)
     // What is to be known while they are taken, as a sentence; empty: nothing. (That a key which
@@ -91,6 +96,9 @@ public:
         bool takeoverPossible = false;
         bool takeoverPending = false;
         QString takeoverOwner;
+        // The line and the input that keyboard and mouse are held on (MachineControl::tell); nothing where they are
+        // not. The seventh re-check of the outside review of 0.2.1, x4.2.
+        QString aim;
 
         bool operator==(const Shown&) const = default;
     };
@@ -117,6 +125,7 @@ public:
     bool takeoverPossible() const { return m_shown.takeoverPossible; }
     bool takeoverPending() const { return m_shown.takeoverPending; }
     QString takeoverOwner() const { return m_shown.takeoverOwner; }
+    QString aim() const { return m_shown.aim; }
     QString leaveKeyName() const;
     // A machine's name as a sentence of the screen says it: set off, as the program's sentences set
     // a name off (core::exchange::nameSetOff), so that a name made to read as words cannot pass for

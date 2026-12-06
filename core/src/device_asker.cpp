@@ -5,19 +5,26 @@
 
 #include <QAbstractSocket>
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
+#include <QEvent>
 #include <QHttp1Configuration>
 #include <QIODevice>
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
+#include <QScopeGuard>
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QSslError>
 #include <QTimer>
 
+#include <qkvm/core/device_line.h>
 #include <qkvm/core/kept_with.h>
 #include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/wiped.h>
+
+#include "own_line_reply.h"
 
 using namespace Qt::StringLiterals;
 
@@ -76,6 +83,69 @@ private:
     QByteArray m_body;
 };
 
+// A body that is a secret, held by whatever holds it beside what this asker made of it: a callback that captured its
+// question, and what is kept with a reply (send). wipeInPlace passes by what another still holds, so each of those
+// tries as it lets go, and the last of them, where it is, does it: a callback that deletes its asker, or a reply that
+// is let go of before or after its answer, no longer leaves the last copy to go back to the heap as it was (the third
+// re-check of the outside review of 0.2.1, t1.4).
+class WipedBody final {
+public:
+    explicit WipedBody(QByteArray body) : m_body(std::move(body)) {}
+    WipedBody(const WipedBody&) = delete;
+    WipedBody& operator=(const WipedBody&) = delete;
+    WipedBody(WipedBody&&) = delete;
+    WipedBody& operator=(WipedBody&&) = delete;
+    ~WipedBody() { wipeInPlace(m_body); }
+
+private:
+    QByteArray m_body;
+};
+
+// Qt's start of a question that sends a body: the call it queues to the reply as it makes it (Qt 6.12:
+// _q_startOperation), the first the reply is sent. Run from here, so that what must come right before it and right
+// behind it comes in the same breath, with no turn of this thread's loop between, where this thread could be held:
+// its time looked at once more (past it, Qt's start is not run, and nothing of it goes: the outside review of 0.2.1,
+// 1.1), and its bound told (which Qt's thread hears only once that start connected it: told by a call queued behind
+// the start, this thread held between the two left Qt's thread to read on without one, 1.7). (1.7 is not shown by a
+// test: Qt 6.12's thread asks this one for the body, which this thread hands over only behind that call, so no answer
+// came before it. Told here, it hangs on no such order of Qt's.)
+class AtQtsStart final : public QObject {
+public:
+    AtQtsStart(QNetworkReply* reply, qint64 bound, QDeadlineTimer outBy)
+        : QObject(reply), m_bound(bound), m_outBy(outBy)
+    {
+        reply->installEventFilter(this);
+    }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (event->type() != QEvent::MetaCall) {
+            return false;
+        }
+        auto* const reply = static_cast<QNetworkReply*>(watched); // (the one it watches: its parent)
+        reply->removeEventFilter(this);
+        if (reply->isFinished()) {
+            // Ended before its start (abort): Qt 6.12 would start it all the same, and send it, as no one hears of it
+            // then. Not run.
+            return true;
+        }
+        if (!m_outBy.isForever() && m_outBy.hasExpired()) {
+            // (Nothing of it went: Qt has not started it, and never does.)
+            reply->setProperty("gaveUp", "tooLate"_ba);
+            reply->abort();
+            return true;
+        }
+        reply->event(event);
+        reply->setReadBufferSize(m_bound);
+        return true;
+    }
+
+private:
+    qint64 m_bound;
+    QDeadlineTimer m_outBy;
+};
+
 } // namespace
 
 // The words are the server's driver's: a card shows them as they are, whoever said them.
@@ -125,6 +195,18 @@ base::Error DeviceAsker::lineMadeAnew()
 {
     return {lineMadeAnewCode, "The device closed the connection this was to go on, so it was not sent"};
 }
+base::Error DeviceAsker::spokeFirst()
+{
+    return {spokeFirstCode, "The device sent something before it was asked, so this was not sent"};
+}
+base::Error DeviceAsker::cancelled()
+{
+    return {cancelledCode, "The question was stopped by whoever asked it"};
+}
+base::Error DeviceAsker::tooLate()
+{
+    return {tooLateCode, "A connection to the device for this came later than it may go out, so it was not sent"};
+}
 
 DeviceAsker::DeviceAsker(Where where, Times times, QByteArray cookie, QObject* parent)
     : DeviceAsker(std::move(where), times, Carried{Carried::In::Cookie, std::move(cookie)}, parent)
@@ -144,6 +226,9 @@ DeviceAsker::~DeviceAsker() = default;
 
 bool DeviceAsker::onlyTo(const QHostAddress& at)
 {
+    if (m_asked) {
+        return false; // (the outside review of 0.2.1, 1.4: a line kept to the address before would carry what follows)
+    }
     // Only where an address of the web can be written with it, and reads back as that very one (an IPv6 address with
     // a zone, fe80::1%12, cannot: QUrl drops or refuses the zone).
     if (at.isNull() || !at.scopeId().isEmpty()) {
@@ -167,9 +252,17 @@ void DeviceAsker::later(std::function<void()> what)
 
 base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QByteArray& token)
 {
-    // (Every question names how much of an answer it takes, or that its answer never ends: one that
-    // names none would be refused every answer as too much, for no reason anybody could see.)
-    Q_ASSERT(question.endless || question.largest > 0);
+    // (Every question names how much of an answer it takes, or of one that never ends how much may wait to be read:
+    // one that names none would be refused every answer as too much, for no reason anybody could see, or gathered
+    // without a bound.)
+    Q_ASSERT(question.largest > 0);
+    m_asked = true;
+    // (Whatever is asked but what goes only on its line ends what the root before it armed, whether it goes or is
+    // refused below: a root that is refused leaves no line behind it that a password may go on, the old one least of
+    // all. The sixth re-check of the outside review of 0.2.1, 1.3.)
+    if (!question.onItsLine) {
+        m_afterTheRoot = false;
+    }
     // What this program does not ask, or asks with a header it does not send, goes nowhere at all.
     if (!isAWayOfAsking(question.method)) {
         return notFitToBeSent();
@@ -184,7 +277,42 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
         // least of all.
         return damagedTls();
     }
+    if (question.endless && !question.outBy.isForever()) {
+        // (An answer without end by a time: nothing of this program asks one, and its line of the program's own would
+        // never be let go of at that time. The outside review of 0.2.1.)
+        return notFitToBeSent();
+    }
+    if (question.endless && question.onItsLine) {
+        // (An answer without end goes on a line of its own, made for it, and a question that goes only on its line goes
+        // on that one or nowhere: both said would open a socket past what the second is held to. Nothing of this
+        // program asks so: the outside re-check of 0.2.1, n1.2.)
+        return notFitToBeSent();
+    }
+    if (!question.outBy.isForever() && question.outBy.hasExpired()) {
+        // (Its time is over before it is handed to a line: nothing is made for it.)
+        return tooLate();
+    }
+    if (question.endless && question.beforeAPassword) {
+        // (An answer without end goes on a line of its own, made for it, and the line kept stays the one before: a
+        // password that goes only on its line behind it would go on a line that was never compared. Nothing of this
+        // program asks so: the sixth re-check of the outside review of 0.2.1, 1.3.)
+        return notFitToBeSent();
+    }
     const bool encrypted = m_where.address.scheme() == "https"_L1;
+    if (question.onItsLine && !m_oneConnection) {
+        // (Only an asker of one connection holds it to its line: over plain HTTP, on Qt's it could go on any; over
+        // HTTPS it could go on a connection open already, another than the one its root was answered on, where nothing
+        // is agreed on anew to tell it by. Nothing of this program asks so: the outside review of 0.2.1, 1.3, and the
+        // seventh re-check of it, 1.3.)
+        return notFitToBeSent();
+    }
+    // (What goes only on its line follows the question read before a password and no other: with another between the
+    // two, on a line made anew for it, the password would go on a connection that was never compared. The fifth
+    // re-check of the outside review of 0.2.1, 1.3. As the questions are asked, not as they are answered: one that is
+    // asked while the root's answer is still to come waits behind it, and goes on its line or nowhere, as ever.)
+    if (question.onItsLine && !m_afterTheRoot) {
+        return lineMadeAnew();
+    }
     if (encrypted && m_where.knownByCertificate && m_where.certificate.size() != 32) {
         // What is saved as its certificate is none. Nothing is trusted in its place.
         return certificateNotRead();
@@ -267,7 +395,33 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     // (Nor for one whose body is read as it goes: Qt says it went only once all of it has, and what fails before that
     // is told by the line's own word, never as "not there".)
     const bool saysWhenOut = question.streamed == nullptr && (!sendsABody || !question.body.isEmpty());
-    if (sendsABody && question.streamed != nullptr) {
+    // (A question that goes out by a time, over plain HTTP, goes so as well, whatever the asker: on Qt's line its time
+    // could only be kept by a timer on this thread, which Qt's own thread may write it past: the outside review of
+    // 0.2.1. An answer without end, the one question that goes on a line of its own, is asked as before.)
+    const bool onAnOwnLine = !encrypted && !question.endless && (m_oneConnection || !question.outBy.isForever());
+    if (onAnOwnLine) {
+        // An asker of one connection, over plain HTTP: every question on a line of this program's own, kept from one
+        // answer to the next question, and one that goes only on its line on it or nowhere (onTheKeptLine). Qt's line
+        // gave no word of the connection a question went on, and made a new one where the one before had ended, or
+        // as it pleased: a controller's password went on a connection nobody had asked its root on (outside review
+        // of 0.2.0, 5.4, over plain HTTP; seen in 3 runs of 10 on the build box, and forced where the controller ends
+        // the line after its root without a word of it).
+        if (sendsABody) {
+            request.setRawHeader("Content-Type"_ba,
+                                 question.body.isEmpty() ? "application/octet-stream"_ba : question.bodyIs);
+        }
+        const base::Result<QNetworkReply*> own = onTheKeptLine(question, url, request, quietMs);
+        if (!own) {
+            return own.error();
+        }
+        reply = own.value();
+        if (sendsABody) {
+            // What it sent, written over once nothing else holds it (SentBody), as on Qt's line: whoever asked, and
+            // what waits for the answer (send), hold it beside the reply's own copy until the reply goes.
+            auto* sent = new SentBody(question.body, this); // NOLINT(cppcoreguidelines-owning-memory): this asker's
+            connect(reply, &QObject::destroyed, sent, &QObject::deleteLater);
+        }
+    } else if (sendsABody && question.streamed != nullptr) {
         // Its length said first, and read as the line takes it: Qt gathers none of it first.
         request.setRawHeader("Content-Type"_ba,
                              question.bodyIs.isEmpty() ? "application/octet-stream"_ba : question.bodyIs);
@@ -286,15 +440,39 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
         connect(reply, &QObject::destroyed, sent, &QObject::deleteLater);
     } else if (question.method == "DELETE"_ba) {
         reply = m_network->deleteResource(request);
+    } else if (question.endless && !encrypted) {
+        // An answer without end over plain HTTP is read on a line of this program's own (own_line_reply.h says why).
+        const base::Result<QNetworkReply*> own = onALineOfItsOwn(url, request, quietMs);
+        if (!own) {
+            return own.error();
+        }
+        reply = own.value();
     } else {
         reply = m_network->get(request);
     }
-
-    reply->setProperty("saysWhenOut", saysWhenOut);
-    if (whole) {
-        // An answer is not gathered beyond what is taken while the interface is busy elsewhere.
-        reply->setReadBufferSize(question.largest + 1);
+    // An answer is not gathered beyond what is taken while the interface is busy elsewhere (of one without end, beyond
+    // what may wait to be read): told the reply before anything else is done with it. Qt starts a question that sends
+    // nothing (a GET, a DELETE) from inside get(), and its own thread reads the answer, with no bound, as fast as it
+    // comes, until the bound reaches it, which is by a word queued to that thread here; and what it took before that it
+    // never counts against the bound (Qt 6.12: QNetworkReplyHttpImpl, QHttpThreadDelegate). So nothing stands between
+    // the question and its bound, where this thread could be held while Qt reads on (outside review of 0.2.1).
+    // What Qt still takes before the word reaches it ends the answer once it is more than may be (readyRead below,
+    // and the stream's own look: kvmd_stream.cpp).
+    const qint64 bound = whole ? question.largest + 1 : question.largest;
+    reply->setReadBufferSize(bound);
+    if (sendsABody) {
+        // A question that sends a body Qt starts only a turn later, by a call it queues to the reply as it makes it
+        // (_q_startOperation), and the word of the bound is heard by Qt's thread only from then on (postRequest
+        // connects it): told before, it reaches nobody, and Qt's thread read all the answer without a bound (outside
+        // review of 0.2.1). So on Qt's line it is told in the same breath as that start, right behind it (AtQtsStart),
+        // its word going to Qt's thread right behind the one that starts the question there, before its line is up,
+        // and so before any answer; and once more, by a call queued to the same reply behind Qt's own.
+        if (!onAnOwnLine) {
+            new AtQtsStart(reply, bound, question.outBy); // NOLINT(cppcoreguidelines-owning-memory): the reply's
+        }
+        QMetaObject::invokeMethod(reply, [reply, bound] { reply->setReadBufferSize(bound); }, Qt::QueuedConnection);
     }
+    reply->setProperty("saysWhenOut", saysWhenOut);
     if (saysWhenOut) {
         const auto wentOut = [reply] { reply->setProperty("wentOut", true); };
         connect(reply, &QNetworkReply::requestSent, reply, wentOut);
@@ -308,14 +486,27 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     const bool doesSomething = question.doesSomething || question.method == "PATCH"_ba || question.method == "PUT"_ba ||
                                question.method == "DELETE"_ba;
     if (saysWhenOut && !doesSomething) {
-        QTimer::singleShot(m_times.connectWithinMs, reply, [reply] {
+        const auto notLetIn = [reply] {
             // (Nor once the two have agreed on how to speak over HTTPS, which says the line was let in: below.)
             if (reply->property("saysWhenOut").toBool() && !reply->property("wentOut").toBool() &&
                 !reply->isFinished()) {
                 reply->setProperty("gaveUp", "unreachable"_ba);
                 reply->abort();
             }
-        });
+        };
+        if (const auto* own = qobject_cast<OwnLineReply*>(reply); own != nullptr && onAnOwnLine) {
+            // (The same few seconds, counted anew, where it is asked anew on a line made for it: nothing of it has gone
+            // there. Of one that went on the line before, nothing held it to them, and one asked anew as they ran out
+            // would have been let go of with its new line not let in yet: the outside review of 0.2.1.)
+            auto* const held = new QTimer(reply); // NOLINT(cppcoreguidelines-owning-memory): the reply's
+            held->setSingleShot(true);
+            held->setInterval(m_times.connectWithinMs);
+            connect(held, &QTimer::timeout, reply, notLetIn);
+            connect(own, &OwnLineReply::askedAnew, held, qOverload<>(&QTimer::start));
+            held->start();
+        } else {
+            QTimer::singleShot(m_times.connectWithinMs, reply, notLetIn);
+        }
     }
     if (whole) {
         // Nor may it keep a question open for as long as it likes, a byte at a time. (A precise timer: a coarse one,
@@ -329,6 +520,43 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
                 reply->abort();
             }
         });
+    }
+    if (!question.outBy.isForever() && onAnOwnLine) {
+        // Over plain HTTP, on a line of this program's own: its time is looked at by that line's own thread where the
+        // question goes out (OwnLineReply::Asked::outBy, DeviceLine::askBytes), and past it none of it goes. Here, at
+        // its time, only one not said to its line yet (the line not let in by then) is let go of: nothing of it can
+        // have gone, as only the saying hands it to that thread.
+        connect(reply, &QNetworkReply::requestSent, reply, [reply] { reply->setProperty("saidToItsLine", true); });
+        QTimer::singleShot(question.outBy.remainingTimeAsDuration(), Qt::PreciseTimer, reply, [reply] {
+            if (!reply->isFinished() && !reply->property("saidToItsLine").toBool()) {
+                reply->setProperty("gaveUp", "tooLate"_ba);
+                reply->abort();
+            }
+        });
+    } else if (!question.outBy.isForever()) {
+        // It goes out by then, or not at all (Ask::outBy), over HTTPS. On a line kept it went the moment Qt started it:
+        // Qt's thread writes it at once there, and it is never let go of for its time; one with a body (keys) Qt starts
+        // a turn after it was made, and past its time by then it is not started (AtQtsStart). What stays: Qt's own
+        // thread, held between that start and its write, writes it all the same (the outside review of 0.2.1, 1.1:
+        // no look at its time is had there). On a line made for it (Qt's word
+        // that one is being made comes a moment after it began), at its time: nothing goes before the two agree on how
+        // to speak (the encrypted signal below, which stops it where that is later), so one not agreed on by then is
+        // let go of, and nothing of it went.
+        const auto atItsTime = [reply] {
+            if (reply->isFinished() || !reply->property("lineMadeForIt").toBool() ||
+                reply->property("agreedInTime").toBool() || reply->property("wentOut").toBool()) {
+                return;
+            }
+            reply->setProperty("gaveUp", "tooLate"_ba);
+            reply->abort();
+        };
+        connect(reply, &QNetworkReply::socketStartedConnecting, reply, [reply, atItsTime, outBy = question.outBy] {
+            reply->setProperty("lineMadeForIt", true);
+            if (outBy.hasExpired()) {
+                atItsTime(); // (told after its time)
+            }
+        });
+        QTimer::singleShot(question.outBy.remainingTimeAsDuration(), Qt::PreciseTimer, reply, atItsTime);
     }
 
     // Windows does not trust what the KVM showed. Where the KVM is known by a certificate that
@@ -359,7 +587,7 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     });
     // The two have agreed on how to speak, and nothing has been sent yet. (Said only of a line made for this question:
     // one it goes on that was open already agreed long before.)
-    connect(reply, &QNetworkReply::encrypted, this, [this, reply, onItsLine = question.onItsLine] {
+    connect(reply, &QNetworkReply::encrypted, this, [this, reply, onItsLine = question.onItsLine, by = question.outBy] {
         // The line was let in: from here on whether the question went out is no longer what Qt says of it, and
         // it is never told as not there. (Over plain HTTP Qt says nothing between being let in and the question
         // going out.)
@@ -384,6 +612,17 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
             // gone, and whoever answers here was not asked which it is. Nothing of it goes.
             reply->setProperty("gaveUp", "lineMadeAnew"_ba);
             reply->abort();
+            return;
+        }
+        if (!by.isForever()) {
+            // A line made for a question that goes out by a time (Ask::outBy): agreed on later, it is stopped here,
+            // before a byte of it goes; in time, it goes.
+            if (by.hasExpired()) {
+                reply->setProperty("gaveUp", "tooLate"_ba);
+                reply->abort();
+                return;
+            }
+            reply->setProperty("agreedInTime", true);
         }
     });
     connect(reply, &QNetworkReply::metaDataChanged, reply, [reply, whole, largest = question.largest] {
@@ -406,7 +645,261 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
             }
         });
     }
+    // On its way: the question read before a password arms what goes only on its line (a question that goes only on its
+    // line leaves it as it is, and any other disarmed it, above, and arms it only here).
+    if (!question.onItsLine) {
+        m_afterTheRoot = question.beforeAPassword;
+    }
     return reply;
+}
+
+std::optional<QByteArray> DeviceAsker::askingOf(const QByteArray& method, const QUrl& url,
+                                                const QNetworkRequest& request, const QByteArray& body, bool keeps)
+{
+    // The question as Qt sends it (its place, the name and port of its address as Qt says them, or as the request says
+    // them where it is held to one address, and the request's own headers), and its body of the length it says. Each
+    // part goes on the line as it is, so each is held to what cannot split it: the place visible ASCII, every value one
+    // line that prints. Otherwise nothing goes. Its line ends with it, or is kept (`keeps`: HTTP/1.1's own way).
+    const auto visible = [](char sign) { return sign > ' ' && sign < '\x7F'; };
+    QByteArray target = url.path(QUrl::FullyEncoded).toLatin1();
+    if (target.isEmpty()) {
+        target = "/"_ba;
+    }
+    if (url.hasQuery()) {
+        target += '?' + url.query(QUrl::FullyEncoded).toLatin1();
+    }
+    QByteArray host = request.rawHeader("Host"_ba);
+    if (host.isEmpty()) {
+        host = url.host(QUrl::FullyEncoded).toLatin1();
+        if (host.contains(':')) {
+            host = '[' + host + ']';
+        }
+        if (const int port = url.port(-1); port != -1 && port != 80) {
+            host += ':' + QByteArray::number(port);
+        }
+    }
+    if (!std::ranges::all_of(target, visible) || host.isEmpty() || !std::ranges::all_of(host, visible)) {
+        return std::nullopt;
+    }
+    QByteArray head = method + ' ' + target + " HTTP/1.1\r\nHost: " + host + "\r\n";
+    QList<std::pair<QByteArray, QByteArray>> headers;
+    qsizetype size = head.size();
+    for (const QByteArray& name : request.rawHeaderList()) {
+        if (name.compare("Host"_ba, Qt::CaseInsensitive) == 0) {
+            continue;
+        }
+        const QByteArray value = request.rawHeader(name);
+        if (name.isEmpty() || !std::ranges::all_of(name, visible) || name.contains(':') || !isOneLine(value)) {
+            return std::nullopt;
+        }
+        headers.append({name, value});
+        size += name.size() + 2 + value.size() + 2;
+    }
+    QByteArray tail;
+    if (method == "POST"_ba || method == "PATCH"_ba || method == "PUT"_ba) {
+        tail = "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
+    }
+    tail += keeps ? "\r\n"_ba : "Connection: close\r\n\r\n"_ba;
+    // One block, of its whole size from the first, each part appended to it as it is: no part that holds a session or a
+    // password is put together on the way, and the block is never moved as it grows, so no copy of them is left behind
+    // unwritten over; the reply writes that one over once nothing else holds it (OwnLineReply). (The outside review of
+    // 0.2.1, 1.6: the headers put together on the way, and the block moved as it grew, left copies of a session's pass
+    // and of a sign-in's password.)
+    QByteArray asking;
+    asking.reserve(size + tail.size() + body.size());
+    asking.append(head);
+    for (const auto& [name, value] : std::as_const(headers)) {
+        asking.append(name).append(": ").append(value).append("\r\n");
+    }
+    asking.append(tail);
+    asking.append(body);
+    return asking;
+}
+
+base::Result<QNetworkReply*> DeviceAsker::onALineOfItsOwn(const QUrl& url, const QNetworkRequest& request, int quietMs)
+{
+    // The question as Qt sends it, but that its line ends with it: the line is its alone.
+    std::optional<QByteArray> asking = askingOf("GET"_ba, url, request, {}, false);
+    if (!asking) {
+        return notFitToBeSent();
+    }
+    DeviceLine::Limits limits;
+    // To be let in, it has what a question has, and its quiet besides: the time to be let in is the question's own,
+    // which ends it first ("unreachable", sendOut). The question is the one thing said on it, and may wait to leave as
+    // long as an answer may be silent; what it reads a second is held to nothing short of what a link carries, the
+    // stream keeping its own limits on that (a thousand pictures a second, kvmd_stream.cpp). It takes off the line a
+    // piece of endlessPieceBytes at a time (device_asker.h says why).
+    limits.letInWithinMs = m_times.connectWithinMs + quietMs;
+    limits.lateAfterMs = std::max(quietMs, limits.lateAfterMs);
+    limits.mostBytesASecond = qint64{1024} * 1024 * 1024;
+    limits.mostMessagesASecond = 1'000'000;
+    limits.largestFrameBytes = endlessPieceBytes;
+    OwnLineReply::Asked asked{url, url, std::move(*asking), limits};
+    asked.endless = true;
+    // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): this asker's child, and its caller's to end, as Qt's replies are
+    return new OwnLineReply(std::move(asked), this);
+}
+
+base::Result<QNetworkReply*> DeviceAsker::onTheKeptLine(const Ask& question, const QUrl& url,
+                                                        const QNetworkRequest& request, int quietMs)
+{
+    // Fit to go at all, before anything is done with the line kept (which one that is not leaves as it is): its body in
+    // hand (no question of such an asker reads one as it goes), and nothing in it that could split it.
+    if (question.streamed != nullptr) {
+        return notFitToBeSent();
+    }
+    std::optional<QByteArray> asking = askingOf(question.method, url, request, question.body, true);
+    if (!asking) {
+        return notFitToBeSent();
+    }
+    // Nor one that no line takes: a question larger than a line may hold unsent ends that line (DeviceLine::sayAs), and
+    // asked on a second one it would end that as well, a body sent twice to its connections for nothing. Refused here,
+    // before the line kept is touched: it stays as it is (the outside re-check of 0.2.1, n1.5).
+    if (!DeviceLine::mayCarry(asking->size(), DeviceLine::Limits{})) {
+        wipeInPlace(*asking);
+        return notFitToBeSent();
+    }
+    // The line the answer before came on, where it still stands: every question of this asker goes on it, and one that
+    // goes only on its line (Ask::onItsLine) on it or nowhere.
+    // Another question of this asker is on the connection, or waits for it: this one waits behind those
+    // (nextOnTheLine), and one that goes only on its line for the line it was asked behind.
+    const bool behind = (m_onTheLine != nullptr && !m_onTheLine->isFinished()) || !m_waiting.isEmpty();
+    const quint64 number = m_keptNumber;
+    std::unique_ptr<DeviceLine> line = behind ? nullptr : takeKept();
+    // (The number of the line this is asked behind: the one the question before it is asked behind, or the line that
+    // one is on now; none where it is to be made.)
+    quint64 behindNumber = 0;
+    if (!m_waiting.isEmpty()) {
+        behindNumber = m_waiting.constLast().behind;
+    } else if (const auto* ahead = qobject_cast<const OwnLineReply*>(m_onTheLine.data()); ahead != nullptr) {
+        behindNumber = ahead->lineNumber();
+    }
+    if (!behind && question.onItsLine && line == nullptr) {
+        // The line its root was read on is gone, or there was none: nothing goes, on a new line least of all.
+        wipeInPlace(*asking);
+        return lineMadeAnew();
+    }
+    DeviceLine::Limits limits;
+    // To be let in, it has what a question has, and its quiet besides, as a line of its own has (onALineOfItsOwn); what
+    // it reads a second is held to nothing short of what a link carries: the answer's own bound and the asker's limits
+    // on its whole hold it (sendOut).
+    limits.letInWithinMs = m_times.connectWithinMs + quietMs;
+    limits.lateAfterMs = std::max(quietMs, limits.lateAfterMs);
+    limits.mostBytesASecond = qint64{1024} * 1024 * 1024;
+    limits.mostMessagesASecond = 1'000'000;
+    // Held to its quiet as Qt holds a question to its transfer timeout, and a GET that goes on any line asked once more
+    // on a new one where its line fell before a byte of the answer came, as Qt asks one (and nothing else) again.
+    // (Where the line handed on ended, or carried anything, before the question went, any question that goes on any
+    // line goes on a new one: nothing of it went.)
+    OwnLineReply::Asked asked{url, url, std::move(*asking), limits, question.method, true};
+    asked.quietMs = quietMs;
+    asked.againOnce = question.method == "GET"_ba && !question.onItsLine;
+    asked.onlyOnThisLine = question.onItsLine;
+    // (By its time, where it goes by one: looked at where its bytes go out.)
+    asked.outBy = question.outBy;
+    // NOLINTBEGIN(cppcoreguidelines-owning-memory): this asker's child, and its caller's to end, as Qt's replies are
+    auto* reply = behind ? new OwnLineReply(std::move(asked), OwnLineReply::Waiting{}, this)
+                         : new OwnLineReply(std::move(asked), OwnLineReply::Handed{std::move(line), number}, this);
+    // NOLINTEND(cppcoreguidelines-owning-memory)
+    // (The line is kept here, before whoever hears the answer: the next question, which may be asked from inside that,
+    // finds the line kept, and waits behind whatever was asked since. The next that waits goes a turn of the loop
+    // later, with the answer told (send): an end said from inside the line's own delivery must not have anything run
+    // there that may end, or delete, what that delivery is using.)
+    connect(reply, &QNetworkReply::finished, this, [this, reply] {
+        if (m_onTheLine != reply) {
+            return; // (let go of, or refused, while it waited: the line is another question's)
+        }
+        m_onTheLine = nullptr;
+        keep(reply->takeLine(), reply->lineNumber());
+        later([this] { nextOnTheLine(); });
+    });
+    // (A question let go of before its answer has its line go with it, and says nothing of it: the next that waits has
+    // its turn all the same.)
+    connect(reply, &QObject::destroyed, this, [this] {
+        if (m_onTheLine.isNull()) {
+            nextOnTheLine();
+        }
+    });
+    if (behind) {
+        m_waiting.append(
+            Waiting{QPointer<QNetworkReply>(reply), question.onItsLine, behindNumber, question.beforeAPassword});
+    } else {
+        m_onTheLine = reply;
+    }
+    return reply;
+}
+
+std::unique_ptr<DeviceLine> DeviceAsker::takeKept()
+{
+    std::unique_ptr<DeviceLine> line = std::exchange(m_keptLine, nullptr);
+    if (line == nullptr) {
+        return nullptr;
+    }
+    disconnect(line.get(), nullptr, this, nullptr);
+    if (!line->isIn()) {
+        line.release()->deleteLater(); // (this may be asked from inside what it says)
+        return nullptr;
+    }
+    return line;
+}
+
+void DeviceAsker::nextOnTheLine()
+{
+    // A question read before a password was let go of while it waited: it never went, so nothing was read on any line
+    // for the password that was asked behind it, which is refused, and so is any that goes only on its line right after
+    // that one (the seventh re-check of the outside review of 0.2.1, 1.3: the line kept from the question before the
+    // root was the number the password was asked behind, and it went on it).
+    bool rootGone = false;
+    while (!m_waiting.isEmpty() && (m_onTheLine == nullptr || m_onTheLine->isFinished())) {
+        const Waiting next = m_waiting.takeFirst();
+        auto* reply = qobject_cast<OwnLineReply*>(next.reply.data());
+        if (reply == nullptr || reply->isFinished()) {
+            // (let go of, or given up, while it waited)
+            if (next.root) {
+                rootGone = true;
+                m_afterTheRoot = false; // (nothing was read before a password: none goes on what is kept)
+            } else if (!next.onItsLine) {
+                rootGone = false;
+            }
+            continue;
+        }
+        const quint64 number = m_keptNumber;
+        std::unique_ptr<DeviceLine> line = takeKept();
+        if (next.onItsLine && (rootGone || line == nullptr || number != next.behind)) {
+            // (The line it goes only on ended, or is another than the one its answer before it came on, or the question
+            // before it never went: nothing of it goes, on a new line least of all; what goes on the line that stands,
+            // a question after it does.)
+            if (line != nullptr) {
+                keep(std::move(line), number);
+            }
+            reply->refuse();
+            continue;
+        }
+        if (!next.onItsLine) {
+            rootGone = false;
+        }
+        m_onTheLine = reply;
+        reply->start(std::move(line), number);
+    }
+}
+
+void DeviceAsker::keep(std::unique_ptr<DeviceLine> line, quint64 number)
+{
+    m_keptLine = std::move(line);
+    m_keptNumber = m_keptLine != nullptr ? number : 0;
+    if (m_keptLine == nullptr) {
+        return;
+    }
+    // While it waits for the next question: anything that comes on it unasked, or its end, and it carries none.
+    const auto drop = [this] {
+        if (m_keptLine != nullptr) {
+            disconnect(m_keptLine.get(), nullptr, this, nullptr);
+            m_keptLine->cut();
+            m_keptLine.release()->deleteLater();
+        }
+    };
+    connect(m_keptLine.get(), &DeviceLine::bytesCame, this, drop);
+    connect(m_keptLine.get(), &DeviceLine::ended, this, drop);
 }
 
 std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
@@ -440,6 +933,12 @@ std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
     if (gaveUp == "lineMadeAnew"_ba) {
         return lineMadeAnew();
     }
+    if (gaveUp == "tooLate"_ba) {
+        return tooLate();
+    }
+    if (gaveUp == "spokeFirst"_ba) {
+        return spokeFirst();
+    }
     if (gaveUp == "unreachable"_ba) {
         return unreachable();
     }
@@ -450,6 +949,11 @@ std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
         return std::nullopt;
     }
     switch (error) {
+    case QNetworkReply::OperationCanceledError:
+        // Every end this asker makes itself is marked above (a deadline, a bound, a certificate): this is the abort of
+        // whoever was handed the reply (Ask::handed), who knows why, and is told that it was it (the third re-check of
+        // the outside review of 0.2.1, t1.3), not that a connection failed.
+        return cancelled();
     case QNetworkReply::ConnectionRefusedError:
     case QNetworkReply::HostNotFoundError:
         // Before a line was there at all.
@@ -474,32 +978,39 @@ void DeviceAsker::send(const Ask& question, const QByteArray& token, std::functi
 {
     const base::Result<QNetworkReply*> asked = sendOut(question, token);
     if (!asked) {
-        later([done = std::move(done), error = asked.error()] { done(error); });
+        // (Refused before anything went: what the question carries is written over as what went is (SentBody), once
+        // whoever asked and whoever hears have let go of theirs. The second re-check of the outside review of 0.2.1,
+        // r1.4: only the copy this asker made was, and a password in the caller's own body went back to the heap as
+        // it was; the third, t1.4: nor where this asker ends before the turn comes: the body is let go of last, by
+        // what holds it, and written over there.)
+        later([body = std::make_shared<WipedBody>(question.body), done = std::move(done),
+               error = asked.error()]() mutable {
+            const std::function<void(base::Result<Reply>)> told = std::move(done);
+            told(error);
+        });
         return;
     }
     QNetworkReply* reply = asked.value();
-    if (question.handed) {
-        question.handed(reply);
-    }
     // (What it asks of the answer is the question's: kept with it. What it sent is written over by SentBody.) Both,
     // and whoever is to hear the answer, are the reply's, and end with it on its thread, never with what listens to the
     // reply below, which Qt may let go of on its own network thread (kept_with.h).
     struct Waiting {
-        Ask question;
+        Ask question; // (its body is `body`, below, and not here)
+        std::shared_ptr<WipedBody> body;
         std::function<void(base::Result<Reply>)> done;
     };
-    const Waiting* const waiting = &keptWith(*reply, Waiting{question, std::move(done)});
-    connect(reply, &QNetworkReply::finished, this, [this, reply, waiting] {
-        reply->deleteLater();
+    Waiting kept{question, std::make_shared<WipedBody>(question.body), std::move(done)};
+    kept.question.body.clear();
+    Waiting* const waiting = &keptWith(*reply, std::move(kept));
+    // The answer, or why there is none, made of the reply as it stands where it ends: it may be ended and deleted at
+    // once, by whoever is handed it (Ask::handed) as much as by anything else, with what it keeps.
+    const auto answerOf = [this, reply, waiting]() -> base::Result<Reply> {
         const Ask& question = waiting->question;
-        // (A copy: whoever hears it may end the reply, and what it keeps with it, there and then.)
-        const std::function<void(base::Result<Reply>)> done = waiting->done;
         if (reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt() != 0) {
             m_heard.start(); // (it answered, whatever it said and whatever became of the answer)
         }
         if (const std::optional<base::Error> why = whyNoAnswer(reply)) {
-            done(*why);
-            return;
+            return *why;
         }
         Reply said;
         said.status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
@@ -517,8 +1028,41 @@ void DeviceAsker::send(const Ask& question, const QByteArray& token, std::functi
         for (const QByteArray& option : reply->rawHeader("Connection"_ba).split(',')) {
             said.lineEnds = said.lineEnds || option.trimmed().compare("close"_ba, Qt::CaseInsensitive) == 0;
         }
-        done(std::move(said));
+        return said;
+    };
+    // Heard a turn of the loop after the reply's end, always, and by what the answer was made of by then (the second
+    // re-check of the outside review of 0.2.1, n1.4, r1.6 and r1.2 with 1.13): an end said from inside the line's own
+    // delivery of the answer (a line of this program's own says it from inside the piece that completed it) must not
+    // have whoever hears it run there. A nested wait for the next answer, asked on the line kept, found the line's
+    // delivery held until that one returned, and timed out for an answer that was there; and an asker or a line deleted
+    // there was freed under the delivery that was still using it. Nor is an end heard by what the reply keeps, which
+    // goes with the reply where it is deleted at once (Ask::handed deletes it after abort): the answer is held by the
+    // callback that tells it, and by this asker alone.
+    // The body goes with the callback, which lets go of what it captured before the body does (t1.4: a callback that
+    // captured its question, and ends its asker, left the last copy of a password unwiped).
+    // The reply itself is let go of as the answer is told, and not before: whoever asked reads what became of it off
+    // the reply it was handed (Ask::handed: whether an answer began on it, whatever became of the rest, says whether
+    // contact was lost), and it is there until `done` has returned, as it was where `done` was told from inside the
+    // end. (Let go of at its end, it was gone a turn of the loop before it was heard of: the third re-check of the
+    // outside review of 0.2.1, found by the Proxmox driver's answer too large.) Deleted after `done` has returned, and
+    // not queued for deletion before it: neither a nested loop in `done` nor an explicit dispatch of deferred deletes
+    // there takes it away (the fourth re-check, u1.1). Where `done` ends this asker, the reply goes with it.
+    connect(reply, &QNetworkReply::finished, this, [this, answerOf, waiting, reply] {
+        const QPointer<QNetworkReply> line(reply);
+        later([this, line, body = waiting->body, done = std::move(waiting->done), answer = answerOf()]() mutable {
+            const auto letGoOfTheReply = qScopeGuard([line] {
+                if (line != nullptr) {
+                    line->deleteLater();
+                }
+            });
+            nextOnTheLine(); // (begun as the one before is over, before whoever asked hears it)
+            const std::function<void(base::Result<Reply>)> told = std::move(done);
+            told(std::move(answer));
+        });
     });
+    if (question.handed) {
+        question.handed(reply);
+    }
 }
 
 void DeviceAsker::whenUp(const Ask& first, std::function<void(std::optional<base::Error>)> then)

@@ -104,8 +104,25 @@ std::optional<base::Error> LocalWall::movedSince(const QString& machine, const Q
                                       .toStdString()};
 }
 
-void LocalWall::askMedia(const QString& machine, std::function<void(base::Result<MediaList>)> done)
+void LocalWall::askMedia(const QString& machine, const QString& target,
+                         std::function<void(base::Result<MediaList>)> done)
 {
+    // Of the KVM the box was opened for (`target`: what its card named it by then, Machine::ownMark), and of no other:
+    // where an edit has made it another since (another address, user or certificate), however soon after the edit and
+    // before the windows have heard of it, nothing is listed, and the box closes and says why, as at a server 0.4.0's
+    // machine_changed. Its first list is what it binds itself to (MediaList::boundTo): never another KVM's (the outside
+    // review of 0.2.1, 4.2). Before anything else is said of it: also where its driver, made anew by the edit, has not
+    // said yet what it offers. (Asked without one: as before.)
+    const auto edited = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+    if (!target.isEmpty() && edited != kvms().end() && markOf(*edited) != target) {
+        later([done = std::move(done), called = edited->name.isEmpty() ? hostOf(*edited) : edited->name] {
+            done(base::Error{"machine_changed",
+                             u"%1 is not the KVM this box was opened for any more: its address, or what it is known "
+                             u"by, changed. Nothing was listed: open its media again."_s.arg(called)
+                                 .toStdString()});
+        });
+        return;
+    }
     const OfMedia of = mediaOf(machine, {}, nullptr);
     if (of.refused) {
         later([done = std::move(done), why = *of.refused] { done(why); });

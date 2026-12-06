@@ -16,6 +16,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTemporaryDir>
+#include <QThread>
 
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/local_wall.h>
@@ -86,6 +87,21 @@ VncDevice::Pace quick(SignInPacing& pacing)
     return pace;
 }
 
+// The web's times made short, with nothing that ends a session for its time short: a minute each to be let in, for
+// the handshake, for an answer, a message and its next piece, and without anybody looking. Where a case counts each end
+// as the server's, a loaded PC makes none of its own (a stalled reader's "timeout", a session given back unwatched).
+VncDevice::Pace patient(SignInPacing& pacing)
+{
+    VncDevice::Pace pace = quick(pacing);
+    pace.screen.openingMs = 60000;
+    pace.screen.handshakeMs = 60000;
+    pace.screen.heartbeatMs = 60000;
+    pace.screen.messageWithinMs = 60000;
+    pace.screen.pieceWithinMs = 60000;
+    pace.screen.idleMs = 60000;
+    return pace;
+}
+
 // What a callback answers, waited for at the most `withinMs`; `never` where nothing came. The answer is kept by the
 // callback and by the wait, never in the caller's frame: one that comes after the wait was given up on writes into
 // nothing of a later call's (outside review 2.9).
@@ -110,12 +126,19 @@ Status lookedAt(VncDevice& device)
     return device.status();
 }
 
-// Looks every 100 ms until `until` holds or 10 s are over, as the wall's rounds do (and the cards' pictures with
-// `pictures`); the status then.
-Status lookUntil(VncDevice& device, const std::function<bool(const Status&)>& until, bool pictures = false)
+// How many looks a case makes at the most where it waits for a server's ends, as a hang limit: 300, some 30 s where
+// nothing comes (a look is 0.1 s and little else then), so that a case that hangs fails in words that say so inside
+// the program's own limit (CTest's 120 s, of which the whole program takes 70 to 90), and is not ended by CTest with
+// nothing said. A loaded PC makes each look longer, and the program's paces with it: those cases need 10 to 80 looks.
+constexpr int hangLooks = 300;
+
+// Looks every 100 ms until `until` holds or `looks` looks are over (ten seconds and more: a slow PC makes each look
+// longer), as the wall's rounds do (and the cards' pictures with `pictures`); the status then.
+Status lookUntil(VncDevice& device, const std::function<bool(const Status&)>& until, bool pictures = false,
+                 int looks = 100)
 {
     Status now = device.status();
-    for (int round = 0; round < 100 && !until(now); ++round) {
+    for (int round = 0; round < looks && !until(now); ++round) {
         device.look();
         if (pictures) {
             device.askSnapshot(320, [](const base::Result<Snapshot>& /*made*/) {});
@@ -124,6 +147,17 @@ Status lookUntil(VncDevice& device, const std::function<bool(const Status&)>& un
         now = device.status();
     }
     return now;
+}
+
+// How long a VNC server's connections served, in whole seconds, as a status says it of a run of ends; -1 where it says
+// no such thing.
+int servedSecondsSaid(const QString& sentence)
+{
+    static const QRegularExpression said(
+        u"^The VNC server ends every connection after about (\\d+) s: qKVM connects to it less often meanwhile, and at "
+        u"once while somebody watches it enlarged$"_s);
+    const QRegularExpressionMatch match = said.match(sentence);
+    return match.hasMatch() ? match.captured(1).toInt() : -1;
 }
 
 base::Result<Snapshot> pictureOf(VncDevice& device)
@@ -464,13 +498,28 @@ private slots:
         static_cast<void>(lookUntil(
             device, [&server, connections](const Status& /*now*/) { return server->connections >= connections + 2; }));
         QVERIFY(server->connections >= connections + 2);
-        // ...at most every STILL_THERE_EVERY (0.6 s here), and not at every look.
-        const int asked = server->connections;
+        // ...at most every STILL_THERE_EVERY (0.6 s here), and not at every look: looked at 15 times more, and then, by
+        // the stand-in's clock, any two of its connections (the session, then the greetings) n apart came more than
+        // (n - 1) times 0.6 s apart. A greeting is asked only once the last has come, and 0.6 s after that one was
+        // asked (and the first 0.6 s after the session's end), and the last came after the server let the one before
+        // in: so a slow PC only spreads them. (They were counted in the 15 looks until 2026-11-28, at most 4, which
+        // a PC that makes the looks longer than 160 ms each turned into 5.)
         for (int round = 0; round < 15; ++round) {
             device.look();
             QTest::qWait(100);
         }
-        QVERIFY2(server->connections - asked <= 4, qPrintable(QString::number(server->connections - asked)));
+        const std::vector<qint64>& came = server->connectedAtMs;
+        QString apart;
+        for (std::size_t one = 1; one < came.size(); ++one) {
+            apart += QString::number(came.at(one) - came.at(one - 1)) + u" "_s;
+        }
+        for (std::size_t later = 2; later < came.size(); ++later) {
+            for (std::size_t one = 0; one + 1 < later; ++one) {
+                const auto between = static_cast<qint64>(later - one - 1);
+                QVERIFY2(came.at(later) - came.at(one) >= between * 600 - 50,
+                         qPrintable(u"Greeted closer than every 0.6 s, apart: "_s + apart));
+            }
+        }
         QCOMPARE(server->bytesHeard, heard);
         QCOMPARE(server->passwordTries, tries);
         QCOMPARE(device.status().errorCode, code);
@@ -540,18 +589,24 @@ private slots:
     {
         // Outside review c9a-2, L2, the web's STILL_THERE_IN_A_WAIT: during a wait between ends in a row, whether the
         // server is there at all is asked by its greeting every so often (two minutes; here 0.6 s), with nothing sent;
-        // gone, it is offline, and not said to end every connection until the rung is over.
+        // gone, it is offline, and not said to end every connection until the rung is over. (Each connection serves on
+        // any PC, ended at its eighth request: see aServerThatEndsEveryConnectionIsSaidToDoSoAndAViewerHasItAtOnce. It
+        // was 600 ms after its ServerInit by the stand-in's clock, settledMs 300 ms.)
         SignInPacing pacing;
         auto server = std::make_unique<VncByHand>();
-        server->endsAfterMs = 600;
-        VncDevice::Pace pace = quick(pacing);
+        server->endsAtRequest = 8;
+        VncDevice::Pace pace = patient(pacing);
         pace.cutLadderMs = {20000, 40000, 60000};
         pace.stillThereInAWaitMs = 600;
         VncDevice device(at(server->url()), u"secret"_s, pace);
         const Status waiting = lookUntil(
             device, [](const Status& one) { return one.state == u"error"_s && one.errorCode == u"bad_response"_s; },
-            true);
-        QCOMPARE(waiting.state, u"error"_s);
+            true, hangLooks);
+        QVERIFY2(
+            waiting.state == u"error"_s,
+            qPrintable(u"It hung: no wait between ends in a row in %1 looks (%2, %3, %4 connections)"_s.arg(hangLooks)
+                           .arg(waiting.state, waiting.errorMessage)
+                           .arg(server->connections)));
         QVERIFY2(waiting.errorMessage.startsWith(u"The VNC server ends every connection"_s),
                  qPrintable(waiting.errorMessage));
         // Asked by its greeting while it waits, and sent nothing for that.
@@ -687,21 +742,66 @@ private slots:
         QVERIFY(server.keys == inTurn);
     }
 
+    void aTextCutShortByItsLineIsNeverEnteredOnTheNextSession_data()
+    {
+        QTest::addColumn<int>("pauseMs");
+        // A minute between the text's piece and its Enter's: on any PC, the end is heard before the Enter's is due.
+        QTest::newRow("its Enter's piece a minute after") << 60000;
+        // 0.3 s: the end is heard before it where the PC hears it within that, and after it on a PC that does not.
+        QTest::newRow("its Enter's piece 0.3 s after") << 300;
+    }
+
     void aTextCutShortByItsLineIsNeverEnteredOnTheNextSession()
     {
         // Outside review 2.3, the line that falls: a text of sixteen characters is a piece of its own (32 key events),
-        // and its Enter the next. The server ends the connection once the text's piece has come: the typing ends there
-        // ("dropped", which may have been done), and its Enter is pressed on no session, the next one least of all.
+        // and its Enter the next. The server ends the connection once the text's piece has come: its Enter is pressed
+        // on no session, the next one least of all, and the typing does not say it was done.
+        // What the typing has answered is read as the screen tells the end, before anything else runs. With its Enter
+        // a minute behind, nothing: the typing is under way, its Enter waits; it is stopped once the next session has
+        // been looked at, as the wall's lock stops it. With its Enter 0.3 s behind: where it had not answered yet, it
+        // ends at its next piece, which finds its session gone: "dropped", which may have been done, and never
+        // "done"; where it had (the PC heard the end only after the Enter's piece was due), its Enter went on the
+        // connection that had ended, which took nothing more. Until 2026-11-28 the case asked that of every PC, with
+        // 0.3 s to hear the end in: a loaded PC can take longer. (As two typings, the text and then Enter as a typing
+        // of its own, which asks for the keyboard anew, a minute's row is red either way: had the Enter's typing the
+        // keyboard before the end was heard, it was done, and answered, at once; had it not, it has the next
+        // session's, which takes keys at once here, as it is let in. anEnterAfterATextIsPressedInTheTextsOwnTyping
+        // tells the two typings by their order.)
+        QFETCH(int, pauseMs);
         SignInPacing pacing;
         VncByHand server;
         server.hangsUpAfterKeys = 32;
-        VncDevice::Pace pace = quick(pacing);
-        pace.screen.piecePauseMs = 300; // (the fall is heard between the two pieces)
+        VncDevice::Pace pace = patient(pacing);
+        pace.screen.piecePauseMs = pauseMs;
+        pace.screen.inputAfterMs = 0;
+        pace.screen.inputWaitMs = 60000;
         VncDevice device(at(server.url()), u"secret"_s, pace);
         QCOMPARE(lookUntil(device, [](const Status& one) { return one.state == u"online"_s; }).state, u"online"_s);
-        const base::Result<Done> typed = actOn(device, Action::type(u"0123456789abcdef"_s, true));
-        QVERIFY(!typed.ok());
-        QVERIFY2(VncDevice::mayHaveBeenDone(typed.error()), typed.error().code.c_str());
+        const ActAnswer typed = actFor(device, Action::type(u"0123456789abcdef"_s, true));
+        std::optional<std::optional<base::Result<Done>>> atTheEnd;
+        const QMetaObject::Connection told = connect(&device.screen(), &ServerConsole::ended, this,
+                                                     [&](const QString& /*code*/, const QString& /*message*/) {
+                                                         if (!atTheEnd) {
+                                                             atTheEnd = *typed;
+                                                         }
+                                                     });
+        static_cast<void>(QTest::qWaitFor([&atTheEnd] { return atTheEnd.has_value(); }, 30000));
+        disconnect(told);
+        QVERIFY2(atTheEnd.has_value(), "It hung: the connection never ended");
+        const std::optional<base::Result<Done>> answered = atTheEnd.value_or(std::nullopt);
+        const QString said = !answered        ? u"nothing"_s
+                             : answered->ok() ? u"done"_s
+                                              : QString::fromStdString(answered->error().code);
+        const bool aMinute = pauseMs >= 60000;
+        if (aMinute) {
+            QVERIFY2(!answered, qPrintable(u"The typing had answered as its line's end was told: "_s + said));
+        } else if (!answered) {
+            const base::Result<Done> ended = answerOf(typed, 30000);
+            QVERIFY2(!ended.ok(), "A typing whose session had ended was said to be done");
+            QVERIFY2(VncDevice::mayHaveBeenDone(ended.error()), ended.error().code.c_str());
+        } else {
+            QVERIFY2(answered->ok() || VncDevice::mayHaveBeenDone(answered->error()), qPrintable(said));
+        }
         // The next session comes, and nothing of the text goes on it.
         lookUntil(device, [&server](const Status& /*one*/) { return server.handshakes >= 2; });
         QVERIFY2(server.handshakes >= 2, qPrintable(QString::number(server.handshakes)));
@@ -710,6 +810,12 @@ private slots:
             QVERIFY2(server.keys.at(at).first != 0xFF0D,
                      qPrintable(u"An Enter on connection %1"_s.arg(server.keysOn.at(at))));
             QCOMPARE(server.keysOn.at(at), 1);
+        }
+        if (aMinute) {
+            device.stopTyping();
+            const base::Result<Done> stopped = answerOf(typed, 30000);
+            QVERIFY(!stopped.ok());
+            QCOMPARE(stopped.error().code, std::string("stopped"));
         }
     }
 
@@ -1016,11 +1122,16 @@ private slots:
     void aServerThatSendsWhatIsNotTakenIsLeftAloneLongerEachTime()
     {
         // One that lets this program in and then sends what it does not take: left alone a rung each time, the count
-        // begun anew at every handshake (the web's REFUSALS_COUNT_TILL_SETTLED False).
+        // begun anew at every handshake (the web's REFUSALS_COUNT_TILL_SETTLED False). Its rung is a minute here, so
+        // that what is said during it is there for the next look on any PC (it was 0.3 s, which a PC that held the
+        // interface thread longer at every end had over before anybody looked).
         SignInPacing pacing;
         VncByHand garbling;
         garbling.garbles = true;
-        VncDevice garbled(at(garbling.url()), u"secret"_s, quick(pacing));
+        VncDevice::Pace garbledPace = patient(pacing);
+        garbledPace.badHoldMs = 60000;
+        garbledPace.badHoldMostMs = 60000;
+        VncDevice garbled(at(garbling.url()), u"secret"_s, garbledPace);
         const Status garbledSaid =
             lookUntil(garbled, [](const Status& one) { return one.errorCode == u"bad_response"_s; });
         QCOMPARE(garbledSaid.state, u"error"_s);
@@ -1028,22 +1139,99 @@ private slots:
                  qPrintable(garbledSaid.errorMessage));
         // One that refuses before it lets this program in: twice as long each time, to its ceiling (the web's
         // _left_alone, 15 s to four minutes; here 0.2 s to 0.4, so that the ceiling shows, outside review L5: without
-        // it, 0.2, 0.4, 0.8, 1.6, 3.2 and 6.4 s were some six connections in ten seconds).
+        // it, 0.2, 0.4, 0.8, 1.6, 3.2 and 6.4 s). Measured as waits, and no longer counted as connections in ten
+        // seconds, which a slow PC made fewer or, its ten seconds longer, more:
+        // - from each refusal to the next connection, at least its rung, so never one a look: by the stand-in's clock,
+        //   from when it offered what is refused, which is before this program can have read it (and so before the
+        //   screen's wait begins), to the next connection (a slow PC only widens it; until 2026-11-28 the refusal was
+        //   stamped as the screen told it, after its wait had begun, and a PC that held the thread between the two
+        //   for more than 50 ms narrowed it);
+        // - from the third refusal on, its wait over once more than the ceiling has passed: the interface thread held
+        //   still for 0.6 s from the moment the screen tells it (only the time changes; a slow PC only holds it
+        //   longer), then nothing stands;
+        // - and the next connection is asked for at once then: the first keep() (what every look does) that the last
+        //   connection's line no longer holds back (closed from here, it is "Giving the server's console back" until
+        //   it has gone, which a slow PC may lengthen) says "Connecting to the VNC server", and the server is connected
+        //   to. Nothing else connects to it meanwhile.
+        // Each refusal is said in the screen's words as it tells it (its status, "error" as the server's above, is not
+        // looked for here: it stands no longer than these short rungs).
         VncByHand server;
         server.offers = std::vector<std::uint8_t>{19, 16};
-        VncDevice::Pace capped = quick(pacing);
+        VncDevice::Pace capped = patient(pacing);
         capped.badHoldMs = 200;
         capped.badHoldMostMs = 400;
         VncDevice device(at(server.url()), u"secret"_s, capped);
-        const Status said = lookUntil(device, [](const Status& one) { return one.errorCode == u"bad_response"_s; });
-        QCOMPARE(said.state, u"error"_s);
-        QVERIFY2(said.errorMessage.startsWith(u"The VNC server does not let qKVM in: "_s),
-                 qPrintable(said.errorMessage));
-        // 0.2 s, then 0.4 and 0.4 (its ceiling here): some twenty connections in ten seconds, never one a look.
-        const int before = server.connections;
-        lookUntil(device, [](const Status& /*one*/) { return false; }); // (looked at for ten seconds)
-        const int after = server.connections - before;
-        QVERIFY2(after >= 12 && after <= 26, qPrintable(QString::number(after)));
+        std::size_t refusals = 0;
+        QStringList refusedSo;
+        std::vector<bool> stoodPastTheCeiling;
+        bool ceilingOver = false; // (the last refusal's wait is over, and its next connection asked for at once)
+        const QMetaObject::Connection told =
+            connect(&device.screen(), &ServerConsole::ended, this, [&](const QString& code, const QString& message) {
+                refusedSo.append(code + u": "_s + message);
+                if (++refusals >= 3) {
+                    QElapsedTimer held;
+                    held.start();
+                    while (held.elapsed() < 600) {
+                        QThread::msleep(20);
+                    }
+                    stoodPastTheCeiling.push_back(device.screen().standing().has_value());
+                    ceilingOver = true;
+                }
+            });
+        QStringList askedAfterTheCeiling;
+        QString hung;
+        for (int round = 0; round < hangLooks && refusals < 5 && hung.isEmpty(); ++round) {
+            if (!ceilingOver) {
+                device.look();
+                QTest::qWait(100);
+                continue;
+            }
+            const int connections = server.connections;
+            const base::Result<void> kept = device.screen().keep();
+            const QString keptSaid = kept ? u"(kept)"_s : QString::fromStdString(kept.error().message);
+            if (keptSaid == u"Giving the server's console back"_s) {
+                QTest::qWait(100);
+                continue;
+            }
+            ceilingOver = false;
+            askedAfterTheCeiling.append(keptSaid);
+            if (keptSaid == u"Connecting to the VNC server"_s &&
+                !QTest::qWaitFor([&server, connections] { return server.connections > connections; }, 30000)) {
+                hung = u"It hung: no connection came after %1"_s.arg(keptSaid);
+            }
+        }
+        disconnect(told);
+        QVERIFY2(hung.isEmpty(), qPrintable(hung));
+        QVERIFY2(refusals >= 5, qPrintable(u"It hung: %1 refusals in %2 looks"_s.arg(refusals).arg(hangLooks)));
+        for (const QString& one : std::as_const(refusedSo)) {
+            QVERIFY2(one.startsWith(u"bad_response: The VNC server does not let qKVM in: "_s), qPrintable(one));
+        }
+        // 0.2 s, then 0.4 each time (its ceiling here), less a little for the clocks: each refusal is its connection's,
+        // one at a time.
+        QCOMPARE(server.connections, static_cast<int>(refusals));
+        QString waits;
+        for (std::size_t one = 0; one + 1 < refusals; ++one) {
+            waits += QString::number(server.connectedAtMs.at(one + 1) - server.offeredAtMs.at(one)) + u" "_s;
+        }
+        for (std::size_t one = 0; one + 1 < refusals; ++one) {
+            QVERIFY2(server.offeredAtMs.at(one) >= 0, qPrintable(u"The waits: "_s + waits));
+            QVERIFY2(server.connectedAtMs.at(one + 1) - server.offeredAtMs.at(one) >= (one == 0 ? 200 : 400) - 50,
+                     qPrintable(u"The waits: "_s + waits));
+        }
+        QCOMPARE(stoodPastTheCeiling.size(), std::size_t{3});
+        for (const bool stood : stoodPastTheCeiling) {
+            QVERIFY2(!stood, "A wait stood longer than its ceiling");
+        }
+        QCOMPARE(askedAfterTheCeiling, QStringList(2, u"Connecting to the VNC server"_s));
+    }
+
+    void aServerThatEndsEveryConnectionIsSaidToDoSoAndAViewerHasItAtOnce_data()
+    {
+        QTest::addColumn<int>("stallMs");
+        QTest::newRow("as it comes") << 0;
+        // The PC stops for longer than a connection lasted where the stand-in ended it by its own clock (1.5 s after
+        // its ServerInit), just after the second was let in.
+        QTest::newRow("the PC stopped after a handshake") << 1600;
     }
 
     void aServerThatEndsEveryConnectionIsSaidToDoSoAndAViewerHasItAtOnce()
@@ -1051,61 +1239,236 @@ private slots:
         // Outside review M3, the web's _cut_said and in_a_run: from its second end in a row on, a wait says "error"
         // with its sentence, and from its third on, so does the connection between two waits; never "offline", which
         // an alert would report as gone and back at every end. And whoever has it live during a wait has it at once.
-        // (Outside review c9a-2, L6: the stand-in ends 1.5 s after its ServerInit, which this program hears some time
-        // after that and is let in a little after it sent it, so its sentence says about 1 or 2 s; and a connection has
-        // 1.2 s past its handshake to have served, settledMs 0.3 s, on a loaded PC. Fourteen seconds hold the third end
-        // and the connection after it with room.)
+        // Each connection serves: it ends as its 13th request for an update comes, which this program asks once it has
+        // the 12th's answer and its looking pace (50 ms here) is over, so after more than half a second of its own
+        // time, answered, past settledMs (0.3 s), whatever the PC's speed. A slow PC only makes the case slower: what
+        // is said is read as each end and each handshake is told, and the case looks until the fourth end, however
+        // long that takes. (The stand-in ended each 1.5 s after its ServerInit by its own clock until 2026-11-28, when
+        // the ARM PC's first run at 89c73bed, four programs at a time, let a connection in too late for it to have
+        // served by then: its end was a failure, said "offline" as the web says it of one. The second row plants that:
+        // the old case went red so.)
+        // Each wait is a minute, so that it stands for as long as anything looks at it, from the moment the screen
+        // tells its end: the case looks at it twice and then lets it go, as a live lets it go (retryNow), for the next
+        // connection; the fourth it leaves to the live. (They were 0.3 s until 2026-11-28, and a PC that held the
+        // interface thread longer than that between the end and its telling had the wait over, and "connecting" said,
+        // before the case could read either.) Waits that run out by themselves are the next two cases'.
+        QFETCH(int, stallMs);
         SignInPacing pacing;
         VncByHand server;
-        server.endsAfterMs = 1500;
-        VncDevice::Pace pace = quick(pacing);
-        pace.cutLadderMs = {1500, 3000, 6000};
+        server.endsAtRequest = 13;
+        server.stallsForMs = stallMs;
+        server.stallsAt = {2};
+        VncDevice::Pace pace = patient(pacing);
+        pace.cutLadderMs = {60000, 60000, 60000};
         VncDevice device(at(server.url()), u"secret"_s, pace);
-        QElapsedTimer clock;
-        clock.start();
-        QStringList offlineLate;
-        bool saidInAWait = false;
-        bool saidWhileIn = false;
-        const QRegularExpression said(u"^The VNC server ends every connection after about [12] s: "_s);
-        while (clock.elapsed() < 14000) {
+        // At each end, as the screen tells it, before anything else runs: whether a wait stands, what is said, and how
+        // long the connection was let in at the most (from its ServerInit until now, by the stand-in's clock). At each
+        // handshake: what is said.
+        struct Ended {
+            bool waits = false;
+            Status said;
+            qint64 letInAtMostMs = -1;
+        };
+        std::vector<Ended> ends;
+        std::vector<Status> letIn;
+        const QMetaObject::Connection endsTold = connect(
+            &device.screen(), &ServerConsole::ended, this, [&](const QString& /*code*/, const QString& /*message*/) {
+                ends.push_back({device.screen().standing().has_value(), device.status(),
+                                server.letInAtMs.empty() ? -1 : server.sinceMs() - server.letInAtMs.back()});
+            });
+        const QMetaObject::Connection letInTold =
+            connect(&device.screen(), &RfbScreen::handshakeOver, this, [&] { letIn.push_back(device.status()); });
+        // Looked at as the wall looks, its pictures asked for, until its fourth end: never "offline" meanwhile, and
+        // what it says when it says "error" is the run's sentence.
+        QStringList offline;
+        QStringList otherwise;
+        std::size_t lookedAtAfter = 0; // (the end whose wait the case has looked at, and how often)
+        int looksInTheWait = 0;
+        for (int round = 0; round < hangLooks && ends.size() < 4; ++round) {
             device.look();
             device.askSnapshot(320, [](const base::Result<Snapshot>& /*made*/) {});
             QTest::qWait(100);
             const Status now = device.status();
-            if (clock.elapsed() > 3000 && now.state == u"offline"_s) {
-                offlineLate.append(now.errorMessage);
+            if (now.state == u"offline"_s) {
+                offline.append(now.errorMessage);
+            } else if (now.state == u"error"_s && servedSecondsSaid(now.errorMessage) < 0) {
+                otherwise.append(now.errorMessage);
             }
-            if (now.state == u"error"_s) {
-                QVERIFY2(said.match(now.errorMessage).hasMatch(), qPrintable(now.errorMessage));
-                (device.screen().letIn() ? saidWhileIn : saidInAWait) = true;
+            if (ends.size() < 4 && device.screen().standing()) {
+                if (lookedAtAfter != ends.size()) {
+                    lookedAtAfter = ends.size();
+                    looksInTheWait = 0;
+                }
+                if (++looksInTheWait >= 2) {
+                    device.screen().retryNow();
+                }
             }
         }
-        QVERIFY2(offlineLate.isEmpty(), qPrintable(offlineLate.join(u" | "_s)));
-        QVERIFY(saidInAWait);
-        QVERIFY(saidWhileIn);
-        // During a wait, a live has it at once, whatever the rung.
-        QTRY_VERIFY_WITH_TIMEOUT(!device.screen().letIn() && device.status().state == u"error"_s, 10000);
+        disconnect(endsTold);
+        disconnect(letInTold);
+        QVERIFY2(ends.size() >= 4, qPrintable(u"It hung: %1 ends in %2 looks"_s.arg(ends.size()).arg(hangLooks)));
+        QVERIFY2(offline.isEmpty(), qPrintable(offline.join(u" | "_s)));
+        QVERIFY2(otherwise.isEmpty(), qPrintable(otherwise.join(u" | "_s)));
+        // The first end is connected to again at once: nothing stands, and nothing is said of it.
+        QVERIFY(!ends.at(0).waits);
+        QCOMPARE(ends.at(0).said.state, u"connecting"_s);
+        // From the second on, a wait stands and says so, with about how long the connection served: at least the half
+        // second its pace held it to, which rounds to 1, and no more than it was let in by the stand-in's clock
+        // (rounded as it is said, the two clocks a millisecond apart at either end).
+        for (std::size_t one = 1; one < 4; ++one) {
+            const Ended& end = ends.at(one);
+            QVERIFY(end.waits);
+            QCOMPARE(end.said.state, u"error"_s);
+            QCOMPARE(end.said.errorCode, u"bad_response"_s);
+            const int seconds = servedSecondsSaid(end.said.errorMessage);
+            QVERIFY2(seconds >= 1 && seconds <= (end.letInAtMostMs + 2 + 500) / 1000,
+                     qPrintable(end.said.errorMessage + u" (let in "_s + QString::number(end.letInAtMostMs) +
+                                u" ms at the most)"_s));
+        }
+        // Each connection as it is let in: "online" until the third end, and from then on the run's sentence, the
+        // last end's.
+        QVERIFY(letIn.size() >= 4);
+        for (std::size_t one = 0; one < 3; ++one) {
+            QCOMPARE(letIn.at(one).state, u"online"_s);
+        }
+        QCOMPARE(letIn.at(3).state, u"error"_s);
+        QCOMPARE(letIn.at(3).errorMessage, ends.at(2).said.errorMessage);
+        // During a wait (the fourth end's, a minute here), a live has it at once: nothing stands from the moment it is
+        // opened, and the next connection is made.
+        QVERIFY(device.screen().standing().has_value());
         const int connections = server.connections;
         const std::unique_ptr<OwnLive> own = device.makeLive();
         const std::unique_ptr<Live> live = own->open(Live::Need{});
-        QTRY_VERIFY_WITH_TIMEOUT(server.connections > connections, 1000);
+        QVERIFY(!device.screen().standing().has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(server.connections > connections, 30000);
+    }
+
+    void aWaitBetweenEndsInARowIsSaidSoUntilItsVeryEnd()
+    {
+        // A wait between ends in a row is its screen's own: said "error" with the run's sentence for as long as the
+        // screen holds it (standing()), then "connecting", and never "offline" between, which an alert would report as
+        // gone. Until 2026-11-28 the driver kept a deadline of its own beside the screen's, on a clock of its own
+        // started some microseconds before the screen's: it ran out first, and 39 of 40 such waits said "offline" for
+        // about 30 microseconds at their end, looked at without a pause. So here: from the moment the screen tells each
+        // end until a little after its wait is over, the status is looked at without a pause, with nothing else running
+        // meanwhile (only the time changes), each look followed by whether the wait still stands. The time says only
+        // when to stop looking. Each connection serves: ended at its ninth request, past settledMs (0.3 s) by this
+        // program's own pace. And after five such waits, an end that did not serve (at the connection's first
+        // request, unanswered) is no wait of the run, whatever came before it: "offline" for its hold, as the web's
+        // _failed says it.
+        SignInPacing pacing;
+        VncByHand server;
+        server.endsAtRequest = 9;
+        VncDevice::Pace pace = patient(pacing);
+        pace.cutLadderMs = {150, 150, 150};
+        VncDevice device(at(server.url()), u"secret"_s, pace);
+        int waits = 0;
+        QStringList amiss;
+        std::optional<Status> failed;
+        const QMetaObject::Connection told = connect(
+            &device.screen(), &ServerConsole::ended, this, [&](const QString& /*code*/, const QString& /*message*/) {
+                if (waits >= 5) {
+                    if (!failed) {
+                        failed = device.status();
+                    }
+                    return;
+                }
+                if (!device.screen().standing()) {
+                    return; // (the first end, connected to again at once)
+                }
+                if (++waits == 5) {
+                    server.endsAtRequest = 1; // (the next connection, which this wait holds back)
+                }
+                QElapsedTimer looking;
+                looking.start();
+                qint64 overAt = -1;
+                const qsizetype amissBefore = amiss.size();
+                while ((overAt < 0 || looking.elapsed() < overAt + 3) && looking.elapsed() < 30000) {
+                    const Status now = device.status();
+                    // (Standing after the look: it stood as the look was made.)
+                    const bool stands = device.screen().standing().has_value();
+                    const bool saysTheRun = now.state == u"error"_s && servedSecondsSaid(now.errorMessage) >= 0;
+                    if (stands ? !saysTheRun : !saysTheRun && now.state != u"connecting"_s) {
+                        amiss.append(u"%1: %2 (%3) at %4 us, %5"_s.arg(waits)
+                                         .arg(now.state, now.errorMessage)
+                                         .arg(looking.nsecsElapsed() / 1000)
+                                         .arg(stands ? u"as the wait stood"_s : u"after the wait"_s));
+                        break;
+                    }
+                    if (!stands && overAt < 0) {
+                        overAt = looking.elapsed();
+                    }
+                }
+                if (overAt < 0 && amiss.size() == amissBefore) {
+                    amiss.append(u"%1: it hung: the wait never ended in 30 s"_s.arg(waits));
+                }
+            });
+        for (int round = 0; round < hangLooks && !failed && amiss.isEmpty(); ++round) {
+            device.look();
+            device.askSnapshot(320, [](const base::Result<Snapshot>& /*made*/) {});
+            QTest::qWait(100);
+        }
+        disconnect(told);
+        QVERIFY2(amiss.isEmpty(), qPrintable(amiss.join(u" | "_s)));
+        QVERIFY2(failed.has_value(), qPrintable(u"It hung: %1 waits in %2 looks"_s.arg(waits).arg(hangLooks)));
+        const Status said = failed.value_or(Status{});
+        QCOMPARE(said.state, u"offline"_s);
+        QCOMPARE(said.errorCode, u"dropped"_s);
+        QCOMPARE(said.errorMessage, u"The VNC server: the connection to the server ended"_s);
     }
 
     void aServerThatEndsEveryConnectionIsConnectedToLessAndLessOften()
     {
-        // Watched (its pictures asked for), each connection answers and lasts past `settledMs` (300 ms): it served. The
-        // first end is connected to again at once; then after 0.5, 1 and 2 s, each wait the ladder's and no shorter
-        // one of a session that failed. Each connection lasts a second (outside review 2.10: 400 ms against 300 left
-        // a loaded runner a tenth of a second, which turned sessions that served into early failures): the waits
-        // between them are measured, and waited for, not counted in a window of time.
+        // Watched (its pictures asked for), each connection answers and serves: it ends as its eighth request for an
+        // update comes, after seven of this program's looking paces (50 ms), past `settledMs` (300 ms) on any PC
+        // (outside review 2.10: a time of the stand-in's own clock, 400 ms against 300, left a loaded runner a tenth of
+        // a second, which turned sessions that served into early failures; a second leaves less on a PC that hears the
+        // handshake late enough, as 1.5 s did on the ARM PC in the case before). The first end is connected to again
+        // at once: no wait stands as it is told, and the next look, with nothing else asked of it, connects to it (and
+        // nothing connects to it before a look). Then after 0.5, 1 and 2 s, each wait the ladder's and no shorter one
+        // of a session that failed: measured from each end to the next connection by the stand-in's clock, from its
+        // end of the connection, which is before this program can hear it (and so before the screen's wait begins: a
+        // slow PC only widens them), and waited for, never counted in a window of time. (Until 2026-11-28 whether a
+        // wait stood was also read as the screen told each later end: a PC that held the interface thread longer than
+        // the rung between the end and its telling had it over by then. What stands as the first end is told is
+        // nothing on any PC, as its wait is none.)
         SignInPacing pacing;
         VncByHand server;
-        server.endsAfterMs = 1000;
-        VncDevice device(at(server.url()), u"secret"_s, quick(pacing));
-        lookUntil(device, [&server](const Status& /*one*/) { return server.connections >= 5; }, true);
-        lookUntil(device, [&server](const Status& /*one*/) { return server.connections >= 5; }, true);
-        QVERIFY2(server.connections >= 5, qPrintable(QString::number(server.connections)));
-        QTRY_VERIFY_WITH_TIMEOUT(server.endedAtMs.size() >= 4, 5000);
+        server.endsAtRequest = 8;
+        VncDevice device(at(server.url()), u"secret"_s, patient(pacing));
+        std::vector<bool> waited; // at each end, as the screen tells it: whether a wait stands
+        int connectionsAtTheFirstEnd = -1;
+        const QMetaObject::Connection told = connect(&device.screen(), &ServerConsole::ended, this,
+                                                     [&](const QString& /*code*/, const QString& /*message*/) {
+                                                         waited.push_back(device.screen().standing().has_value());
+                                                         if (waited.size() == 1) {
+                                                             connectionsAtTheFirstEnd = server.connections;
+                                                         }
+                                                     });
+        // Looked at as the wall looks, its pictures asked for, until the fifth connection; once the first end is told,
+        // one look and nothing else, until the next connection.
+        int connectionsAtTheLook = -1;
+        bool connectedByTheLook = false;
+        for (int round = 0; round < hangLooks && server.connections < 5; ++round) {
+            if (connectionsAtTheLook < 0 && !waited.empty()) {
+                connectionsAtTheLook = server.connections;
+                device.look();
+                connectedByTheLook = QTest::qWaitFor(
+                    [&server, connectionsAtTheLook] { return server.connections > connectionsAtTheLook; }, 30000);
+            }
+            device.look();
+            device.askSnapshot(320, [](const base::Result<Snapshot>& /*made*/) {});
+            QTest::qWait(100);
+        }
+        disconnect(told);
+        QVERIFY2(connectionsAtTheLook >= 0, "It hung: the first end was never told");
+        QCOMPARE(connectionsAtTheLook, connectionsAtTheFirstEnd);
+        QVERIFY2(connectedByTheLook, "It hung: the one look after the first end made no connection in 30 s");
+        QVERIFY2(server.connections >= 5,
+                 qPrintable(u"It hung: %1 connections in %2 looks"_s.arg(server.connections).arg(hangLooks)));
+        QTRY_VERIFY_WITH_TIMEOUT(server.endedAtMs.size() >= 4, 30000);
+        QVERIFY(waited.size() >= 4);
+        QVERIFY2(!waited.at(0), "A wait stood after the first end");
         // From each end to the next connection: at once, then the ladder's rungs (less a little for the clocks).
         const std::vector<qint64> rungs{0, 500, 1000, 2000};
         QString waits;
@@ -1113,16 +1476,13 @@ private slots:
             waits += QString::number(server.connectedAtMs.at(one + 1) - server.endedAtMs.at(one)) + u" "_s;
         }
         for (std::size_t one = 0; one < rungs.size(); ++one) {
-            const qint64 waited = server.connectedAtMs.at(one + 1) - server.endedAtMs.at(one);
-            QVERIFY2(waited >= rungs.at(one) - 50, qPrintable(u"The waits: "_s + waits));
-            if (one == 0) {
-                QVERIFY2(waited < 400, qPrintable(u"The waits: "_s + waits)); // (at once: less than the first rung)
-            }
+            const qint64 between = server.connectedAtMs.at(one + 1) - server.endedAtMs.at(one);
+            QVERIFY2(between >= rungs.at(one) - 50, qPrintable(u"The waits: "_s + waits));
         }
         // Each with its password: the fifth a moment after it was counted as a connection, as its line's socket's
         // thread speaks RFB to it a few turns of the two threads' loops later (outside review 2.2), which nothing above
         // waits for.
-        QTRY_VERIFY_WITH_TIMEOUT(server.passwordTries >= 5, 3000);
+        QTRY_VERIFY_WITH_TIMEOUT(server.passwordTries >= 5, 30000);
     }
 };
 

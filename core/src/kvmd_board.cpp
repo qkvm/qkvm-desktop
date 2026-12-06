@@ -11,7 +11,7 @@
 
 using namespace Qt::StringLiterals;
 
-// A kvmd KVM's power board (rule 23 of the web's FOR-THE-DESKTOP-APP, as a real Comet's showed it; kvm.py `act`,
+// A kvmd KVM's power board (as a real Comet's showed it, in the web app's guide for clients; kvm.py `act`,
 // `_board_not_now`, `_board_may_be_pressing`, `_let_go`): the presses of KvmdDevice, apart from its other questions.
 namespace qkvm::core {
 

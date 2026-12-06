@@ -64,7 +64,7 @@ private slots:
                 return Answered{200, aQkvm};
             }
             return refuses ? refusal(429, "rate_limited", "Too many attempts. Try again in 2 s.", "2")
-                           : Answered{200, signedInAs, "application/json", {"Set-Cookie: qkvm_session=s1"}};
+                           : Answered{200, signedInAs, "application/json", {"Set-Cookie: qkvm_session=s1; Path=/"}};
         });
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
@@ -151,7 +151,7 @@ private slots:
         QElapsedTimer since;
         since.start();
         const auto pass = [&](const QString& machine) {
-            return answerTo<QByteArray>([&](const auto& done) { client.askLive(machine, done); });
+            return answerTo<QByteArray>([&](const auto& done) { client.askLive(machine, {}, done); });
         };
         base::Result<QByteArray> given = pass(u"nas"_s);
         QVERIFY(!given.ok());
@@ -243,7 +243,7 @@ private slots:
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const base::Result<core::Snapshot> picture =
-            answerTo<core::Snapshot>([&](const auto& done) { client.askSnapshot(u"nas"_s, 3840, 1, done); });
+            answerTo<core::Snapshot>([&](const auto& done) { client.askSnapshot(u"nas"_s, 3840, 1, {}, done); });
         QVERIFY2(picture.ok(), picture.ok() ? "" : picture.error().message.c_str());
         QCOMPARE(picture.value().picture.size(), large.size());
         QCOMPARE(core::largestPictureBytes, qsizetype{32} * 1024 * 1024);

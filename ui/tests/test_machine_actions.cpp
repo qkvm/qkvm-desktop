@@ -1,16 +1,22 @@
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <memory>
+#include <optional>
 
+#include <QCryptographicHash>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
+#include <QUrlQuery>
 
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/server_client.h>
@@ -48,10 +54,11 @@ public:
     void wheel(int, int) override {}
     void releaseAll() override {}
     void close() override {}
-    void answer(bool on)
+    // (And where it says a word of its own with it, `code` and `message`.)
+    void answer(bool on, const QString& code = {}, const QString& message = {})
     {
         held = on;
-        emit controlChanged(on, {}, {});
+        emit controlChanged(on, code, message);
     }
     bool held = false;
     QList<bool> requests;
@@ -77,18 +84,32 @@ struct Pretended {
                                  {u"changed"_s, 1}}};
     QJsonArray wake{QJsonObject{{u"mac"_s, u"00:11:22:aa:bb:cc"_s}, {u"name"_s, u"Backup box"_s}}};
     bool serverIsOn = true;
+    // Whether its status says the server's power at all (null where it does not: not known).
+    bool serverPowerSaid = true;
     bool kvmIsThere = true;
     // Where the server says its KVM is (an admin may edit that there).
     QString kvmHost = u"192.168.1.22"_s;
     std::optional<QStringList> capabilities;
     std::optional<QStringList> serverCapabilities;
     // More KVMs on the wall, after the server: "n1", "n2", … called "Node 1", "Node 2", …, each
-    // with one computer and no power board.
+    // with one computer and no power board; and where the server says one of them is, where a test edits that.
     int more = 0;
+    QHash<QString, QString> nodeHosts;
+    // What their status says they can do, all of them alike (without it: nothing is said, as before).
+    std::optional<QStringList> nodeCapabilities;
     int savedAsked = 0;
     int wakeAsked = 0;
     int statusAsked = 0;
+    // Whether how the machines are is asked in vain: the line drops.
+    bool statusDrops = false;
+    // Where set: the answer to how the machines are is held back until this goes false (a read that is slow).
+    std::shared_ptr<std::atomic<bool>> statusHeld;
     int mediaAsked = 0;
+    // The images its media list names (without one, none), and what a change of them (a mount, an unmount, a deletion)
+    // is answered with; without one, that it was done. How often one was asked.
+    QJsonArray mediaImages;
+    std::function<Answered()> onMediaChange;
+    int mediaChanged = 0;
     // How often a pass into a console was asked for, and what is answered to that; without one, a
     // pass into the server's console.
     int consoleAsked = 0;
@@ -101,8 +122,45 @@ struct Pretended {
     bool amtViewSaid = true;
     QStringList viewsAsked;
     std::function<Answered()> onView;
+    // What is answered to the computers a KVM can wake; without one, `wake`.
+    std::function<Answered()> onWake;
+    // Every view it was asked to be put in, as it was asked.
+    QList<QJsonObject> viewBodies;
+    // A server 0.4.0: each machine of its wall is named with the machine its tile is at (`target`), here a mark made of
+    // its id, or the one a test gives it; and a KVM's status says that it has several inputs. As released, each row of
+    // its status says the machine it was found at, and a read asked for another machine than its tile is at now (the
+    // computers to wake, a console, a list of images, `?target=`) is refused, 409 machine_changed, nothing asked.
+    bool targets = false;
+    // The computers to wake, the consoles and the lists of images asked, each by its address as it came.
+    QList<QByteArray> reads;
+    QHash<QString, QString> marks;
+    QString markOf(const QString& id) const
+    {
+        return marks.value(id,
+                           QString::fromLatin1(QCryptographicHash::hash(id.toUtf8(), QCryptographicHash::Md5).toHex()));
+    }
+    // Which of the KVM's three computers is on screen; -1: its switch does not say (`ports` null, and on a server 0.4.0
+    // `several_inputs`).
+    int kvmShows = 0;
+    // Of the KVMs after the server, those whose status says that they have several inputs and not which is on screen.
+    QSet<QString> severalUnknown;
 
     QJsonObject wall() const
+    {
+        QJsonObject wall = wallAsBefore();
+        if (targets) {
+            QJsonArray devices = wall[u"devices"_s].toArray();
+            for (auto device = devices.begin(); device != devices.end(); ++device) {
+                QJsonObject one = device->toObject();
+                one[u"target"_s] = markOf(one[u"id"_s].toString());
+                *device = one;
+            }
+            wall[u"devices"_s] = devices;
+        }
+        return wall;
+    }
+
+    QJsonObject wallAsBefore() const
     {
         QJsonArray devices;
         if (kvmIsThere) {
@@ -120,11 +178,12 @@ struct Pretended {
                                    {u"open_url"_s, u"https://192.168.1.60/"_s},
                                    {u"picture"_s, false}});
         for (int node = 1; node <= more; ++node) {
+            const QString host = nodeHosts.value(u"n%1"_s.arg(node), u"192.168.1.%1"_s.arg(30 + node));
             devices.append(QJsonObject{{u"id"_s, u"n%1"_s.arg(node)},
                                        {u"name"_s, u"Node %1"_s.arg(node)},
-                                       {u"host"_s, u"192.168.1.%1"_s.arg(30 + node)},
+                                       {u"host"_s, host},
                                        {u"kind"_s, u"kvmd"_s},
-                                       {u"open_url"_s, u"http://192.168.1.%1/"_s.arg(30 + node)},
+                                       {u"open_url"_s, u"http://%1/"_s.arg(host)},
                                        {u"picture"_s, true}});
         }
         if (amtIsThere) {
@@ -148,17 +207,25 @@ struct Pretended {
             all[u"kvm"_s] = QJsonObject{
                 {u"state"_s, u"online"_s},
                 {u"atx"_s, QJsonObject{{u"enabled"_s, true}, {u"power"_s, true}}},
-                {u"ports"_s, QJsonObject{{u"active"_s, 0},
-                                         {u"list"_s, QJsonArray{QJsonObject{{u"name"_s, QString()}},
-                                                                QJsonObject{{u"name"_s, u"Build box"_s}},
-                                                                QJsonObject{{u"name"_s, QString()}}}}}},
+                {u"ports"_s,
+                 kvmShows < 0 ? QJsonValue()
+                              : QJsonValue(QJsonObject{{u"active"_s, kvmShows},
+                                                       {u"list"_s, QJsonArray{QJsonObject{{u"name"_s, QString()}},
+                                                                              QJsonObject{{u"name"_s, u"Build box"_s}},
+                                                                              QJsonObject{{u"name"_s, QString()}}}}})},
             };
+            if (targets) {
+                QJsonObject kvm = all[u"kvm"_s].toObject();
+                kvm[u"several_inputs"_s] = true;
+                all[u"kvm"_s] = kvm;
+            }
         }
         all[u"srv"_s] = QJsonObject{
             {u"state"_s, serverIsOn ? u"online"_s : u"no_signal"_s},
             {u"picture"_s, false},
             {u"console"_s, true},
-            {u"atx"_s, QJsonObject{{u"enabled"_s, true}, {u"power"_s, serverIsOn}}},
+            {u"atx"_s,
+             QJsonObject{{u"enabled"_s, true}, {u"power"_s, serverPowerSaid ? QJsonValue(serverIsOn) : QJsonValue()}}},
             {u"server"_s, QJsonObject{{u"health"_s, u"OK"_s}, {u"locator"_s, false}}},
         };
         if (serverCapabilities) {
@@ -172,7 +239,15 @@ struct Pretended {
             all[u"kvm"_s] = kvm;
         }
         for (int node = 1; node <= more; ++node) {
-            all[u"n%1"_s.arg(node)] = QJsonObject{{u"state"_s, u"online"_s}};
+            const QString id = u"n%1"_s.arg(node);
+            QJsonObject one{{u"state"_s, u"online"_s}};
+            if (severalUnknown.contains(id)) {
+                one = QJsonObject{{u"state"_s, u"online"_s}, {u"ports"_s, QJsonValue()}, {u"several_inputs"_s, true}};
+            }
+            if (nodeCapabilities) {
+                one[u"can"_s] = QJsonArray::fromStringList(*nodeCapabilities);
+            }
+            all[id] = one;
         }
         if (amtIsThere) {
             all[u"amt"_s] = QJsonObject{
@@ -183,7 +258,29 @@ struct Pretended {
                                           {u"amt"_s, amtViewSaid ? QJsonObject{{u"view"_s, amtView}} : QJsonObject{}}}},
             };
         }
+        if (targets) {
+            for (auto row = all.begin(); row != all.end(); ++row) {
+                QJsonObject one = row.value().toObject();
+                one[u"target"_s] = markOf(row.key());
+                row.value() = one;
+            }
+        }
         return all;
+    }
+
+    // A read of a machine asked for another than its tile is at now, as a server 0.4.0 refuses it; nothing otherwise.
+    std::optional<Answered> refusedRead(const Asked& asked) const
+    {
+        const qsizetype question = asked.path.indexOf('?');
+        const QUrlQuery query(QString::fromLatin1(asked.path.mid(question + 1)));
+        const QString id = QString::fromLatin1(asked.path.split('/').value(4).split('?').value(0));
+        if (!targets || question < 0 || !query.hasQueryItem(u"target"_s) ||
+            query.queryItemValue(u"target"_s) == markOf(id)) {
+            return std::nullopt;
+        }
+        return Answered{409, R"({"code": "machine_changed", "message": "NAS is not the machine you saw any more: its )"
+                             R"(tile was pointed at another machine, or qKVM knows more of the machine since. Nothing )"
+                             R"(was sent: look at it again."})"};
     }
 
     static Answered json(const QJsonObject& body) { return {200, QJsonDocument(body).toJson(QJsonDocument::Compact)}; }
@@ -191,39 +288,68 @@ struct Pretended {
     Answered answer(const Asked& asked)
     {
         // What a QKVM says of itself: asked before anything else goes to it after a call that
-        // got no answer.
+        // got no answer. (0.4.0 where it names its machines: what names its machine is sent after a word asked after
+        // it, and one of before would refuse it; the seventh re-check of the outside review of 0.2.1, t3.1.)
         if (asked.path == "/healthz") {
-            return {200, R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})"};
+            return {200, targets ? R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"_ba
+                                 : R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})"_ba};
         }
         if (asked.path == "/api/v1/wall") {
             return json(wall());
         }
         if (asked.path == "/api/v1/status") {
             ++statusAsked;
-            return json(status());
+            if (statusDrops) {
+                Answered none;
+                none.hangUp = true;
+                return none;
+            }
+            Answered answered = json(status());
+            answered.held = statusHeld;
+            return answered;
         }
         if (asked.path == "/api/v1/actions") {
             ++savedAsked;
             return json({{u"actions"_s, saved}});
         }
-        if (asked.path.endsWith("/wol")) {
+        // (Where it is, whatever stands behind the question mark.)
+        const QByteArray route = asked.path.contains('?') ? asked.path.left(asked.path.indexOf('?')) : asked.path;
+        if (route.endsWith("/wol") || route.endsWith("/console") ||
+            (asked.method == "GET" && route.endsWith("/media"))) {
+            reads.append(asked.path);
+            if (const std::optional<Answered> refused = refusedRead(asked)) {
+                return *refused;
+            }
+        }
+        if (route.endsWith("/wol")) {
             ++wakeAsked;
-            return json({{u"targets"_s, wake}});
+            return onWake ? onWake() : json({{u"targets"_s, wake}});
         }
         if (asked.method == "PUT" && asked.path == "/api/v1/devices/amt/view") {
             const QString view = QJsonDocument::fromJson(asked.body).object().value(u"view"_s).toString();
             viewsAsked.append(view);
+            viewBodies.append(QJsonDocument::fromJson(asked.body).object());
             if (onView) {
                 return onView();
             }
             amtView = view;
             return json({{u"ok"_s, true}, {u"amt_view"_s, view}});
         }
-        if (asked.method == "GET" && asked.path.endsWith("/media")) {
+        if (asked.method == "GET" && route.endsWith("/media")) {
             ++mediaAsked;
+            if (!mediaImages.isEmpty()) {
+                return json({{u"images"_s, mediaImages},
+                             {u"offers"_s, QJsonObject{{u"drives"_s, QJsonArray{u"cd"_s}}, {u"where"_s, u"device"_s}}},
+                             {u"mounted"_s, QJsonValue()}});
+            }
             return {200, R"({"images": [], "offers": {"drives": ["cd"], "where": "device"}, "mounted": null})"};
         }
-        if (asked.method == "POST" && asked.path.endsWith("/console")) {
+        // (A mount is a POST to the machine's media; an unmount and a deletion to media/unmount and media/delete.)
+        if (asked.method == "POST" && (route.endsWith("/media") || route.contains("/media/"))) {
+            ++mediaChanged;
+            return onMediaChange ? onMediaChange() : json({{u"ok"_s, true}, {u"note"_s, QJsonValue()}});
+        }
+        if (asked.method == "POST" && route.endsWith("/console")) {
             ++consoleAsked;
             return onConsole ? onConsole() : json({{u"url"_s, u"https://192.168.1.60/console?pass=one-use"_s}});
         }
@@ -240,6 +366,46 @@ struct Pretended {
 // What stands on a desk for these tests: the stand-in server, a client and a feed that speak to it,
 // the views, and what does things to machines. Somebody who may act is at the wall, and the wall
 // has its machines and how they are.
+// A server's client that counts the answers to mounts that it handed on, each once the one that asked was handed it: a
+// case that holds an answer at the server waits for that, and not for a time (the third re-check of the outside review
+// of 0.2.1, t4.3: it passed when the answer came after the case had looked, with or without what it claims).
+class CountingClient : public core::ServerClient {
+public:
+    void mountMedia(const QString& machine, const core::MediaMount& mount,
+                    std::function<void(base::Result<core::MediaDone>)> done) override
+    {
+        const QPointer<CountingClient> guard(this);
+        core::ServerClient::mountMedia(machine, mount,
+                                       [guard, done = std::move(done)](const base::Result<core::MediaDone>& said) {
+                                           done(said);
+                                           if (guard != nullptr) {
+                                               ++guard->mountsAnswered;
+                                           }
+                                       });
+    }
+
+    // Answers to what was asked to be done, counted the same way (the fourth re-check of the outside review of 0.2.1,
+    // u4.4: a case that holds one of them waits for it to have been handed on, and not for a time).
+    void act(const QString& machine, const core::Action& what,
+             std::function<void(base::Result<core::Done>)> done) override
+    {
+        const QPointer<CountingClient> guard(this);
+        core::ServerClient::act(machine, what, [guard, done = std::move(done)](const base::Result<core::Done>& said) {
+            done(said);
+            if (guard != nullptr) {
+                ++guard->actsAnswered;
+                // (In the order they came, each as what it was: the fifth re-check of the outside review of 0.2.1,
+                // t4.4: a count says neither which request was answered nor with what.)
+                guard->actsSaid.append(said.ok() ? u"ok"_s : QString::fromStdString(said.error().code));
+            }
+        });
+    }
+
+    int mountsAnswered = 0;
+    int actsAnswered = 0;
+    QStringList actsSaid;
+};
+
 struct Desk {
     explicit Desk(Pretended& pretended, const QString& role = u"operator"_s, int statusEveryMs = 60'000)
         : server([&pretended](const Asked& asked) { return pretended.answer(asked); }), feed(client, statusEveryMs),
@@ -320,8 +486,18 @@ struct Desk {
         return false;
     }
 
+    // What the views and the actions tell of lands here, and so it is declared first: it ends last. Ending `actions`
+    // calls off a text that waits, whose refusal tells a notice, which is appended to `told` (the sixth re-check of the
+    // outside review of 0.2.1: it stood after `actions` and was gone by then, as the address sanitizer found). Of the
+    // program the same order holds: a window's actions end before its views do (ServerSession::remove, in
+    // WallWindows::forget, before the window is erased), so that what they tell reaches a notice list that stands.
+    // Every notice that was told, as "kind: text", in the order they came.
+    QStringList told;
+    // Every address a browser would have been sent to, and whether one "opens" at all.
+    QList<QUrl> opened;
+    bool opens = true;
     StandIn server;
-    core::ServerClient client;
+    CountingClient client;
     core::WallFeed feed;
     // The machines of the wall, as what does things to them asks for them: the server's.
     ui::OnePlace place;
@@ -330,11 +506,6 @@ struct Desk {
     // What is under way on which machine: this window's actions write it, and any other's would.
     ui::UnderWay underWay;
     ui::MachineActions actions;
-    // Every notice that was told, as "kind: text", in the order they came.
-    QStringList told;
-    // Every address a browser would have been sent to, and whether one "opens" at all.
-    QList<QUrl> opened;
-    bool opens = true;
     // How many machines the wall has once it has them all.
     qsizetype machines;
 };
@@ -383,7 +554,8 @@ core::OwnKvm known(const MadeUpKvm& kvm, const QString& name)
 // A desk at this PC's own wall, with no server anywhere: the wall of the KVMs that were added in the
 // program, a feed that asks it, the views, and what does things to machines, which asks it too.
 struct OwnDesk {
-    OwnDesk()
+    // `statusEveryMs`: how often its feed asks how the KVMs are (a test of what has it asked sooner asks seldom).
+    explicit OwnDesk(int statusEveryMs = 50) : feed{own, statusEveryMs}
     {
         QObject::connect(view.notices(), &QAbstractItemModel::rowsInserted, &view,
                          [this](const QModelIndex&, int first, int) {
@@ -450,18 +622,19 @@ struct OwnDesk {
         return said;
     }
 
+    // Every notice that was told, as "kind: text", in the order they came. First, so that it ends after `actions`,
+    // whose ending may tell one (as in Desk: the sixth re-check of the outside review of 0.2.1).
+    QStringList told;
     QTemporaryDir folder;
     core::Settings settings{folder.filePath(u"settings.json"_s)};
     MemorySecrets secrets;
     core::LocalWall own{settings, secrets, quick()};
-    core::WallFeed feed{own, 50};
+    core::WallFeed feed;
     ui::OnePlace place{own, feed};
     ui::WallView wall;
     ui::ActionsView view;
     ui::UnderWay underWay;
     ui::MachineActions actions{view, wall, place, underWay};
-    // Every notice that was told, as "kind: text", in the order they came.
-    QStringList told;
 };
 
 // The rows of the open menu that lead elsewhere: those at its top, each by its id.
@@ -503,7 +676,8 @@ public:
     {
         later([this, done = std::move(done)] { done(status); });
     }
-    void askSnapshot(const QString&, int, double, std::function<void(base::Result<core::Snapshot>)> done) override
+    void askSnapshot(const QString&, int, double, const QString&,
+                     std::function<void(base::Result<core::Snapshot>)> done) override
     {
         later([done = std::move(done)] { done(base::Error{"no_stream", "No picture"}); });
     }
@@ -526,11 +700,12 @@ public:
     {
         later([done = std::move(done)] { done(QList<core::SavedAction>{}); });
     }
-    void askWakeTargets(const QString&, std::function<void(base::Result<QList<core::WakeTarget>>)> done) override
+    void askWakeTargets(const QString&, const QString&,
+                        std::function<void(base::Result<QList<core::WakeTarget>>)> done) override
     {
         later([done = std::move(done)] { done(QList<core::WakeTarget>{}); });
     }
-    void askConsole(const QString&, std::function<void(base::Result<QUrl>)> done) override
+    void askConsole(const QString&, const QString&, std::function<void(base::Result<QUrl>)> done) override
     {
         later([done = std::move(done)] { done(base::Error{"no_console", "No console"}); });
     }
@@ -538,7 +713,7 @@ public:
     {
         later([done = std::move(done), machines] { done(machines); });
     }
-    void openLive(const QString&, core::Live::Need,
+    void openLive(const QString&, const QString&, core::Live::Need,
                   std::function<void(base::Result<std::unique_ptr<core::Live>>)> done) override
     {
         later([done = std::move(done)] { done(base::Error{"no_live", "No live picture"}); });
@@ -637,6 +812,10 @@ struct CutDesk {
         return said;
     }
 
+    // What the views and the actions tell of lands here, and so it is declared first: it ends last, after `actions`,
+    // whose ending may tell a notice (as in Desk: the sixth re-check of the outside review of 0.2.1).
+    QStringList told;
+    QList<QUrl> opened;
     StandIn server;
     core::ServerClient client;
     core::WallFeed feed;
@@ -646,8 +825,6 @@ struct CutDesk {
     ui::ActionsView view;
     ui::UnderWay underWay;
     ui::MachineActions actions;
-    QStringList told;
-    QList<QUrl> opened;
     qsizetype machines;
 };
 
@@ -676,7 +853,11 @@ public:
         return ui::Reached{places.value(source, there.place), there.machine, source};
     }
     void lookAgainSoon(const QString& key) override { m_place.lookAgainSoon(key); }
+    // What is under way is kept by this, and not by the machine's key itself, as a wall of several sources has it (the
+    // fifth re-check of the outside review of 0.2.1, v4.6).
+    QString actionKey(const QString& key) const override { return actionPrefix + key; }
 
+    QString actionPrefix;
     QHash<QString, QString> sources;
     QHash<QString, core::WallSource*> places;
     QString fallback = u"one"_s;
@@ -759,10 +940,14 @@ struct TwoDesk {
         return false;
     }
 
+    // What the views and the actions tell of lands here, and so it is declared first: it ends last, after `actions`,
+    // whose ending may tell a notice (as in Desk: the sixth re-check of the outside review of 0.2.1).
+    QStringList told;
+    QList<QUrl> opened;
     StandIn oneServer;
     StandIn twoServer;
     core::ServerClient oneClient;
-    core::ServerClient twoClient;
+    CountingClient twoClient;
     core::WallFeed feed;
     ui::OnePlace place;
     Routed routed;
@@ -770,8 +955,6 @@ struct TwoDesk {
     ui::ActionsView view;
     ui::UnderWay underWay;
     ui::MachineActions actions;
-    QStringList told;
-    QList<QUrl> opened;
     qsizetype machines;
 };
 
@@ -832,7 +1015,670 @@ private slots:
         }
     }
 
-    void confirmedTextWaitsForOwnReleaseAndRequestsControlOnlyAfterSuccess()
+    // As the page's takeBack: keyboard and mouse given back for keys or a text are asked for again once it went, and
+    // once it was refused with nothing sent (the server's no, or the program's own before it went); not where it got no
+    // answer, whose keys may still be on their way.
+    void controlIsAskedForAgainAfterARefusalAndNotAfterNoAnswer_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("answer");
+        QTest::addColumn<bool>("takenBack");
+        QTest::newRow("done") << 200 << QByteArray(R"({"ok": true, "note": null})") << true;
+        QTest::newRow("refused") << 409
+                                 << QByteArray(R"({"code": "input_changed", "message": "NAS shows another computer )"
+                                               R"(than the one you saw. Nothing was sent: look at it again."})")
+                                 << true;
+        QTest::newRow("refused as unsupported")
+            << 400 << QByteArray(R"({"code": "unsupported", "message": "NAS takes no keys."})") << true;
+        QTest::newRow("no answer") << 504
+                                   << QByteArray(R"({"code": "timeout", "message": "NAS did not answer in time."})")
+                                   << false;
+        QTest::newRow("may have been done")
+            << 500 << QByteArray(R"({"code": "internal", "message": "Something went wrong."})") << false;
+    }
+
+    void controlIsAskedForAgainAfterARefusalAndNotAfterNoAnswer()
+    {
+        QFETCH(const int, status);
+        QFETCH(const QByteArray, answer);
+        QFETCH(const bool, takenBack);
+        Pretended server;
+        server.onAction = [&](const QJsonObject&) { return Answered{status, answer}; };
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"typeText"_s);
+        desk.view.typeText(u"fixture"_s, false);
+        desk.view.answer(true);
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false);
+        QTRY_COMPARE(server.acted.size(), 1);
+        QTRY_COMPARE(desk.told.size(), 2);
+        QTest::qWait(200);
+        QCOMPARE(live.requests, takenBack ? (QList<bool>{true, false, true}) : (QList<bool>{true, false}));
+    }
+
+    // ...and once this program itself sent nothing after the giving back, as the page's takeBack after its own refusal
+    // (unnamed): the machine said since to have several inputs, shown at another address since, or no longer taking it;
+    // or the machine answered the giving back with a word of its own, a code or a sentence, for which this program
+    // sends nothing, and after which the page asks for them again (the outside review of 0.2.1).
+    void controlIsAskedForAgainAfterWhatTheProgramDidNotSend_data()
+    {
+        QTest::addColumn<QString>("machine");
+        QTest::addColumn<QString>("since");
+        QTest::newRow("said to have several inputs") << u"n1"_s << u"several"_s;
+        QTest::newRow("at another address") << u"n1"_s << u"address"_s;
+        QTest::newRow("no longer taking text") << u"kvm"_s << u"capabilities"_s;
+        QTest::newRow("the giving back answered with a sentence") << u"kvm"_s << u"sentence"_s;
+        QTest::newRow("the giving back answered with a code") << u"kvm"_s << u"code"_s;
+    }
+
+    void controlIsAskedForAgainAfterWhatTheProgramDidNotSend()
+    {
+        QFETCH(const QString, machine);
+        QFETCH(const QString, since);
+        Pretended server;
+        server.targets = true;
+        server.more = 1;
+        server.capabilities = QStringList{u"text"_s, u"control"_s};
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, machine);
+        control.take();
+        live.answer(true);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(machine);
+        desk.view.choose(u"typeText"_s);
+        desk.view.typeText(u"fixture"_s, false);
+        desk.view.answer(true);
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false}));
+        if (since == u"several"_s) {
+            server.severalUnknown.insert(machine);
+            desk.feed.lookNow();
+            QTRY_VERIFY(desk.feed.status().value(machine).severalInputs);
+        } else if (since == u"address"_s) {
+            server.nodeHosts.insert(machine, u"192.168.1.99"_s);
+            desk.feed.askAnew();
+            QTRY_COMPARE(desk.feed.machines().value(2).host, u"192.168.1.99"_s);
+        } else if (since == u"capabilities"_s) {
+            server.capabilities = QStringList{};
+            desk.feed.askAnew();
+            QTRY_VERIFY(!desk.actions.supportsOn(machine, u"text"_s));
+        }
+        if (since == u"sentence"_s) {
+            live.answer(false, {}, u"Keyboard and mouse were given back after a time without input."_s);
+        } else if (since == u"code"_s) {
+            live.answer(false, u"idle"_s);
+        } else {
+            live.answer(false);
+        }
+        QTRY_COMPARE(desk.told.size(), 2);
+        QVERIFY(desk.told.constLast().startsWith(u"error: "_s));
+        if (since == u"sentence"_s || since == u"code"_s) {
+            QCOMPARE(desk.told.constLast(), u"error: NAS: Control release was not confirmed; no text was sent."_s);
+        }
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false, true}));
+        QVERIFY(server.acted.isEmpty());
+    }
+
+    // The fourth re-check of the outside review of 0.2.1, t4.2 (what stayed): keyboard and mouse asked for again after
+    // keys that were not sent are not, where another window began something at that machine in the turn between (its
+    // action is under way for every window: the wall's word of it), and the bar says so; what that one sends is not to
+    // meet them. They are asked for again once nothing is under way there and the person takes them.
+    void controlIsNotAskedForAgainWhereAnotherWindowBeganSomethingAtTheMachineMeanwhile()
+    {
+        Pretended server;
+        const auto answerHeld = std::make_shared<std::atomic<bool>>(true);
+        server.onAction = [answerHeld](const QJsonObject&) {
+            Answered answer{200, QByteArray("{\"ok\": true, \"note\": null}")};
+            answer.held = answerHeld;
+            return answer;
+        };
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"typeText"_s);
+        desk.view.typeText(u"fixture"_s, false);
+        desk.view.answer(true);
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false}));
+        // The giving back is refused with a sentence: nothing is sent, and keyboard and mouse are to be asked for again
+        // a turn of the loop later.
+        live.answer(false, {}, u"Keyboard and mouse were given back after a time without input."_s);
+        QVERIFY(desk.underWay.isEmpty());
+        // Another window sends something to that machine in that turn.
+        ui::WallView otherWall;
+        ui::ActionsView otherView;
+        ui::MachineActions other(otherView, otherWall, desk.place, desk.underWay);
+        core::Account account;
+        account.id = u"u1"_s;
+        account.name = u"anna"_s;
+        account.role = u"operator"_s;
+        other.enter(account);
+        otherView.showPort(u"kvm"_s, 2);
+        QVERIFY(desk.underWay.contains(u"kvm"_s));
+        QCoreApplication::processEvents();
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        QVERIFY2(view.problem().contains(u"Something else was begun on this machine"_s), qPrintable(view.problem()));
+        answerHeld->store(false);
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        // Taken by whoever sits here once it is over.
+        control.take();
+        QCOMPARE(live.requests, (QList<bool>{true, false, true}));
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, v4.6: on a wall that keeps what is under way by a key of its
+    // own for each machine (WallMachines::actionKey), a machine's retake is held back by what is under way at that
+    // machine, looked up by that key, and by nothing that is under way at another machine.
+    void controlIsAskedForAgainOnlyWhereSomethingIsUnderWayAtThatMachineByTheWallsKey_data()
+    {
+        QTest::addColumn<bool>("atThatMachine");
+        QTest::newRow("at that machine") << true;
+        QTest::newRow("at another machine") << false;
+    }
+
+    void controlIsAskedForAgainOnlyWhereSomethingIsUnderWayAtThatMachineByTheWallsKey()
+    {
+        QFETCH(const bool, atThatMachine);
+        Pretended first;
+        Pretended second;
+        const auto answerHeld = std::make_shared<std::atomic<bool>>(true);
+        first.onAction = [answerHeld](const QJsonObject&) {
+            Answered answer{200, QByteArray("{\"ok\": true, \"note\": null}")};
+            answer.held = answerHeld;
+            return answer;
+        };
+        TwoDesk desk(first, second);
+        desk.routed.actionPrefix = u"wall:"_s;
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"typeText"_s);
+        desk.view.typeText(u"fixture"_s, false);
+        desk.view.answer(true);
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false, {}, u"Keyboard and mouse were given back after a time without input."_s);
+        QVERIFY(desk.underWay.isEmpty());
+        // Another window sends something to the machine in that turn, or the wall says something is under way at
+        // another one.
+        ui::WallView otherWall;
+        ui::ActionsView otherView;
+        ui::MachineActions other(otherView, otherWall, desk.routed, desk.underWay);
+        other.enter(u"one"_s, true);
+        if (atThatMachine) {
+            otherView.showPort(u"kvm"_s, 2);
+            QVERIFY(desk.underWay.contains(u"wall:kvm"_s));
+            QVERIFY(!desk.underWay.contains(u"kvm"_s));
+        } else {
+            desk.underWay.insert(u"wall:srv"_s, u"Switching off"_s);
+        }
+        QCoreApplication::processEvents();
+        if (atThatMachine) {
+            QCOMPARE(live.requests, (QList<bool>{true, false}));
+            QVERIFY2(view.problem().contains(u"Something else was begun on this machine"_s),
+                     qPrintable(view.problem()));
+        } else {
+            QCOMPARE(live.requests, (QList<bool>{true, false, true}));
+        }
+        answerHeld->store(false);
+        QTRY_VERIFY(!desk.underWay.contains(u"wall:kvm"_s));
+        desk.underWay.clear();
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, v4.3: a window's actions bound to another controller than the
+    // one before leave the one before without a look at what is under way: it is no longer this window's, and may
+    // outlive it. Before, it kept a look that reached into these actions.
+    void aControllerThatTheActionsLeftForAnotherIsNotHeldBackByWhatIsUnderWay()
+    {
+        Pretended server;
+        ui::ControlView firstView;
+        ui::KeysByHand firstKeys;
+        ui::MachineControl first(firstView, firstKeys);
+        ui::ControlView secondView;
+        ui::KeysByHand secondKeys;
+        ui::MachineControl second(secondView, secondKeys);
+        HeldLive live;
+        Desk desk(server);
+        desk.actions.useControl(first);
+        desk.actions.useControl(second);
+        first.setAllowed(true);
+        first.setInFront(true);
+        first.have(&live, u"kvm"_s);
+        first.take();
+        live.answer(true);
+        QVERIFY(first.isOn());
+        desk.underWay.insert(u"kvm"_s, u"Typing"_s);
+        first.textAfterRelease(u"kvm"_s, [](const auto&) {}, [] {});
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false, {}, u"Keyboard and mouse were given back after a time without input."_s);
+        QCoreApplication::processEvents();
+        QCOMPARE(live.requests, (QList<bool>{true, false, true}));
+        desk.underWay.clear();
+    }
+
+    // The sixth re-check of the outside review of 0.2.1, w4.4: where a window's actions go on to another controller
+    // while a taking again of keyboard and mouse waits at the one they leave, what waited goes with the look at what is
+    // under way that held it back: it is not made then, where nothing holds it to what is under way any more.
+    void aControllerThatTheActionsLeftForAnotherTakesNothingAgainThatWaitedForThem()
+    {
+        Pretended server;
+        ui::ControlView firstView;
+        ui::KeysByHand firstKeys;
+        ui::MachineControl first(firstView, firstKeys);
+        ui::ControlView secondView;
+        ui::KeysByHand secondKeys;
+        ui::MachineControl second(secondView, secondKeys);
+        HeldLive live;
+        Desk desk(server);
+        desk.actions.useControl(first);
+        first.setAllowed(true);
+        first.setInFront(true);
+        first.have(&live, u"kvm"_s);
+        first.take();
+        live.answer(true);
+        QVERIFY(first.isOn());
+        desk.underWay.insert(u"kvm"_s, u"Typing"_s);
+        first.textAfterRelease(u"kvm"_s, [](const auto&) {}, [] {});
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false, {}, u"Keyboard and mouse were given back after a time without input."_s);
+        // The taking again is posted, and not made yet: the actions go on to another controller.
+        desk.actions.useControl(second);
+        QCoreApplication::processEvents();
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        QVERIFY(!first.isAsking());
+        desk.underWay.clear();
+    }
+
+    // The sixth re-check of the outside review of 0.2.1, w4.5: another runner took the look at what is under way at a
+    // controller after these actions did, and these go on to another controller: the look that other runner gave stays,
+    // and what waits to be had again at the controller is still held to what that one has under way.
+    void aRunnerThatMovesOnLeavesTheLookAnotherRunnerGaveTheControllerItLeft()
+    {
+        Pretended server;
+        ui::ControlView firstView;
+        ui::KeysByHand firstKeys;
+        ui::MachineControl first(firstView, firstKeys);
+        ui::ControlView secondView;
+        ui::KeysByHand secondKeys;
+        ui::MachineControl second(secondView, secondKeys);
+        HeldLive live;
+        Desk desk(server);
+        ui::UnderWay otherUnderWay;
+        ui::WallView otherWall;
+        ui::ActionsView otherView;
+        ui::MachineActions other(otherView, otherWall, desk.place, otherUnderWay);
+        desk.actions.useControl(first);
+        other.useControl(first);
+        desk.actions.useControl(second);
+        first.setAllowed(true);
+        first.setInFront(true);
+        first.have(&live, u"kvm"_s);
+        first.take();
+        live.answer(true);
+        QVERIFY(first.isOn());
+        otherUnderWay.insert(u"kvm"_s, u"Typing"_s);
+        first.textAfterRelease(u"kvm"_s, [](const auto&) {}, [] {});
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false, {}, u"Keyboard and mouse were given back after a time without input."_s);
+        QCoreApplication::processEvents();
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        QVERIFY2(firstView.problem().contains(u"Something else was begun on this machine"_s),
+                 qPrintable(firstView.problem()));
+        otherUnderWay.clear();
+    }
+
+    // ...and the same where these actions end, not go on: the look that another runner gave stays.
+    void aRunnerThatEndsLeavesTheLookAnotherRunnerGaveTheControllerItHad()
+    {
+        Pretended serverOfTheFirst;
+        Pretended serverOfTheOther;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        HeldLive live;
+        auto ending = std::make_unique<Desk>(serverOfTheFirst);
+        Desk other(serverOfTheOther);
+        ending->actions.useControl(control);
+        other.actions.useControl(control);
+        ending.reset();
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        other.underWay.insert(u"kvm"_s, u"Typing"_s);
+        control.textAfterRelease(u"kvm"_s, [](const auto&) {}, [] {});
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false, {}, u"Keyboard and mouse were given back after a time without input."_s);
+        QCoreApplication::processEvents();
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        QVERIFY2(view.problem().contains(u"Something else was begun on this machine"_s), qPrintable(view.problem()));
+        other.underWay.clear();
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, x4.6: a runner that ends, or that leaves what it acted on,
+    // calls off the text it asked for at the controller, and not the one that another runner asked for there: that one
+    // still waits for the machine's word, and starts with it.
+    void aRunnerThatEndsOrLeavesLeavesTheTextAnotherRunnerHasPending_data()
+    {
+        QTest::addColumn<bool>("ends");
+        QTest::newRow("it ends") << true;
+        QTest::newRow("it leaves its sources") << false;
+    }
+
+    void aRunnerThatEndsOrLeavesLeavesTheTextAnotherRunnerHasPending()
+    {
+        QFETCH(const bool, ends);
+        bool refused = false;
+        bool started = false;
+        Pretended serverOfTheFirst;
+        Pretended serverOfTheOther;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        HeldLive live;
+        auto ending = std::make_unique<Desk>(serverOfTheFirst);
+        Desk other(serverOfTheOther);
+        ending->actions.useControl(control);
+        other.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        control.textAfterRelease(
+            u"kvm"_s,
+            [&started](const auto& done) {
+                started = true;
+                done(false);
+            },
+            [&refused] { refused = true; }, {}, &other.actions);
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        if (ends) {
+            ending.reset();
+        } else {
+            ending->actions.leave();
+        }
+        QVERIFY2(!refused, "the text that another runner asked for was called off by this one");
+        live.answer(false);
+        QVERIFY(started);
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, x4.7: a runner that goes on to another controller while its
+    // Type text box is open gives back what the box held at the controller it leaves: the box's close goes to the
+    // controller that is bound then, and would never reach that one.
+    void aRunnerThatMovesOnGivesBackWhatItsTypeTextBoxHeldAtTheControllerItLeaves()
+    {
+        Pretended server;
+        ui::ControlView firstView;
+        ui::KeysByHand firstKeys;
+        ui::MachineControl first(firstView, firstKeys);
+        ui::ControlView secondView;
+        ui::KeysByHand secondKeys;
+        ui::MachineControl second(secondView, secondKeys);
+        HeldLive live;
+        Desk desk(server);
+        desk.actions.useControl(first);
+        first.setAllowed(true);
+        first.setInFront(true);
+        first.have(&live, u"kvm"_s);
+        first.take();
+        live.answer(true);
+        QVERIFY(first.isOn());
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"typeText"_s);
+        QVERIFY2(first.textHoldsControl(), "the Type text box did not hold keyboard and mouse");
+        desk.actions.useControl(second);
+        QVERIFY2(!first.textHoldsControl(),
+                 "keyboard and mouse that the box held stayed held at the controller it left");
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, v4.2: a window that ends while a text waits for keyboard and
+    // mouse to be given back calls it off, and what that says may end the controller: nothing of it is touched after
+    // that (no program's refusal does, nor does the one these actions give; the notice they tell here does).
+    void aWindowThatEndsWhileATextWaitsLeavesTheControllerItsRefusalEndedUntouched()
+    {
+        Pretended server;
+        auto desk = std::make_unique<Desk>(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        auto control = std::make_unique<ui::MachineControl>(view, keys);
+        desk->actions.useControl(*control);
+        control->setAllowed(true);
+        control->setInFront(true);
+        control->have(&live, u"kvm"_s);
+        control->take();
+        live.answer(true);
+        QTRY_VERIFY(desk->isReady());
+        desk->view.open(u"kvm"_s);
+        desk->view.choose(u"typeText"_s);
+        desk->view.typeText(u"fixture"_s, false);
+        desk->view.answer(true);
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false}));
+        const QPointer<ui::MachineControl> watched(control.get());
+        QObject::connect(desk->view.notices(), &QAbstractItemModel::rowsInserted, &desk->view,
+                         [&control] { control.reset(); });
+        desk.reset();
+        QVERIFY(watched.isNull());
+    }
+
+    // The outside review of 0.2.1, 4.6: a switch of the KVM asked for from here is this window's own: keyboard and
+    // mouse held on the machine stay as it comes to show the input asked for; one not asked for here gives them back.
+    void aSwitchAskedFromHereKeepsKeyboardAndMouseOnTheInputItCameToShow()
+    {
+        Pretended server;
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.setShownInput(0);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QTRY_VERIFY(desk.isReady());
+        desk.view.showPort(u"kvm"_s, 1);
+        QTRY_COMPARE(server.acted.size(), 1);
+        QCOMPARE(server.acted.first().value(u"action"_s).toString(), u"port"_s);
+        control.setShownInput(1);
+        QVERIFY(control.isOn());
+        QCOMPARE(live.requests, QList<bool>{true});
+        control.setShownInput(2);
+        QVERIFY(!control.isOn());
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+    }
+
+    // The outside re-check of 0.2.1, n4.1: a switch asked for from here that was refused, or not answered as done, is
+    // expected no more once its answer came: a switch to that input made elsewhere afterwards gives keyboard and mouse
+    // back as any switch made elsewhere does. (Before: expected for half a minute whatever its answer, and kept them.)
+    void aRefusedSwitchIsExpectedNoMore_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("answer");
+        QTest::newRow("refused") << 409 << QByteArray(R"({"code": "busy", "message": "The KVM is busy."})");
+        QTest::newRow("not answered as done")
+            << 500 << QByteArray(R"({"code": "internal", "message": "Something went wrong."})");
+    }
+
+    void aRefusedSwitchIsExpectedNoMore()
+    {
+        QFETCH(const int, status);
+        QFETCH(const QByteArray, answer);
+        Pretended server;
+        server.onAction = [&](const QJsonObject&) { return Answered{status, answer}; };
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.setShownInput(0);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QTRY_VERIFY(desk.isReady());
+        desk.view.showPort(u"kvm"_s, 1);
+        QTRY_COMPARE(server.acted.size(), 1);
+        QTRY_VERIFY2(std::ranges::any_of(desk.told, [](const QString& said) { return said.startsWith(u"error: "_s); }),
+                     qPrintable(desk.told.join(u" | "_s)));
+        QVERIFY(control.isOn());
+        // (Switched to it elsewhere, after the refusal.)
+        control.setShownInput(1);
+        QVERIFY(!control.isOn());
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        QVERIFY2(view.problem().contains(u"shows another computer now"_s), qPrintable(view.problem()));
+    }
+
+    // The second re-check of the outside review of 0.2.1, r4.7: the answer of a switch asked for from here, which comes
+    // after the same input was asked for again (as another sign-in does after a leave and a return), is none of the
+    // later asking's: it does not clear what that one expects. (The third re-check of the outside review of 0.2.1,
+    // t4.4: the refusal is held at the server until the later asking was made, and let go of then, so that it comes
+    // after it on any PC, however long that took; a clock of 700 ms let it come before on a slow one, and the case
+    // passed without what it claims.)
+    void theLateRefusalOfAnEarlierSwitchDoesNotClearTheExpectationOfALaterAskingOfTheSameInput()
+    {
+        Pretended server;
+        const auto refusalHeld = std::make_shared<std::atomic<bool>>(true);
+        server.onAction = [refusalHeld](const QJsonObject&) {
+            Answered refused{409, QByteArray(R"({"code": "busy", "message": "The KVM is busy."})")};
+            refused.held = refusalHeld;
+            return refused;
+        };
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.setShownInput(0);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QTRY_VERIFY(desk.isReady());
+        desk.view.showPort(u"kvm"_s, 1);
+        QTRY_COMPARE(server.acted.size(), 1);
+        // The same input asked for again, from another sign-in (here: by hand), before the first's answer came: it is
+        // not let come until then.
+        QVERIFY(control.expectInput(u"kvm"_s, 1) != 0);
+        refusalHeld->store(false);
+        QTRY_VERIFY2(std::ranges::any_of(desk.told, [](const QString& said) { return said.startsWith(u"error: "_s); }),
+                     qPrintable(desk.told.join(u" | "_s)));
+        QVERIFY(control.isOn());
+        // (Switched to it, as the later asking has it: kept.)
+        control.setShownInput(1);
+        QVERIFY(control.isOn());
+        QCOMPARE(live.requests, QList<bool>{true});
+    }
+
+    // The fourth re-check of the outside review of 0.2.1, t4.4 (what stayed): the same as above, where the later asking
+    // is a second request, made as another sign-in makes it: the wall was left and come to again (so that the first
+    // one's hold of the machine was given back), and the same input is asked for again, and answered, before the
+    // first's refusal came. The refusal is none of the later asking's, and what it expects stays.
+    void theLateRefusalOfAnEarlierSwitchDoesNotClearTheExpectationOfALaterRequestForTheSameInput()
+    {
+        Pretended server;
+        const auto refusalHeld = std::make_shared<std::atomic<bool>>(true);
+        const auto asked = std::make_shared<int>(0);
+        server.onAction = [refusalHeld, asked](const QJsonObject&) {
+            if (++*asked > 1) {
+                return Answered{200, QByteArray("{\"ok\": true, \"note\": null}")};
+            }
+            Answered refused{409, QByteArray(R"({"code": "busy", "message": "The KVM is busy."})")};
+            refused.held = refusalHeld;
+            return refused;
+        };
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.setShownInput(0);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QTRY_VERIFY(desk.isReady());
+        desk.view.showPort(u"kvm"_s, 1);
+        QTRY_COMPARE(server.acted.size(), 1);
+        // Another sign-in: the wall is left (what was under way is nobody's, its hold of the machine is given back),
+        // and come to again.
+        core::Account account;
+        account.id = u"u1"_s;
+        account.name = u"anna"_s;
+        account.role = u"viewer"_s;
+        desk.actions.enter(account);
+        account.role = u"operator"_s;
+        desk.actions.enter(account);
+        QVERIFY(desk.underWay.isEmpty());
+        // The same input is asked for again, for real, and answered, while the first's refusal is still held.
+        desk.view.showPort(u"kvm"_s, 1);
+        QTRY_COMPARE(server.acted.size(), 2);
+        // The later request is the one that was answered, as done: the first is still held, and not timed out.
+        QTRY_COMPARE_WITH_TIMEOUT(desk.client.actsSaid, QStringList{u"ok"_s}, 20'000);
+        refusalHeld->store(false);
+        // ...and the first's refusal came after it, as what it was.
+        QTRY_COMPARE_WITH_TIMEOUT(desk.client.actsSaid, (QStringList{u"ok"_s, u"busy"_s}), 20'000);
+        QVERIFY(control.isOn());
+        // (Switched to it, as the later asking has it: kept.)
+        control.setShownInput(1);
+        QVERIFY(control.isOn());
+        QCOMPARE(live.requests, QList<bool>{true});
+    }
+
+    void confirmedTextWaitsForOwnReleaseAndRequestsControlAgainAfterIt()
     {
         Pretended server;
         Desk desk(server);
@@ -871,7 +1717,7 @@ private slots:
 
     void keysAndSavedActionsWaitForTheirOwnReleaseAsATextDoes()
     {
-        // Rule 27 of the web's FOR-THE-DESKTOP-APP: an action sent right after keyboard and mouse were
+        // As the web app's guide for clients has it: an action sent right after keyboard and mouse were
         // let go of (a typed text, a key combination) waits for that letting go, or a key combination
         // lands beside a Ctrl of this window's that is still on its way up. As a typed text does:
         // given back first, sent once that was confirmed, and asked for again after it.
@@ -908,6 +1754,39 @@ private slots:
         QVERIFY(server.acted.first().value(u"action"_s).toString() != u"text"_s);
     }
 
+    // The review of the 0.2.1 re-check's fixes, M1: a saved action sent while keyboard and mouse were held on a KVM
+    // with several inputs, which came to show another input while it went (a switch made elsewhere): sent, and
+    // keyboard and mouse are not asked for again on that other computer; the large view says why.
+    void aSavedActionSentAcrossASwitchMadeElsewhereDoesNotTakeKeyboardAndMouseAgain()
+    {
+        Pretended server;
+        Desk desk(server);
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.setShownInput(0);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.offers(u"saved:a1"_s));
+        desk.view.choose(u"saved:a1"_s);
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false);
+        control.setShownInput(1);
+        QTRY_COMPARE(server.acted.size(), 1);
+        QTest::qWait(200);
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        QVERIFY(!control.isOn());
+        QVERIFY2(view.problem().contains(u"shows another computer now"_s), qPrintable(view.problem()));
+    }
+
     void keysWhoseReleaseIsNotConfirmedAreNotSent()
     {
         Pretended server;
@@ -928,10 +1807,14 @@ private slots:
         desk.view.open(u"kvm"_s);
         desk.view.choose(u"keys:ShiftLeft"_s);
         QTRY_VERIFY(desk.told.contains(u"error: NAS: Control release was not confirmed; nothing was sent."_s));
-        // A word that comes late sends nothing either.
+        // A word that comes late sends nothing either. Nor are keyboard and mouse asked for again, before it or after:
+        // its word was owed, and the page's takeBack asks nothing then (its askControl, while the line owes() a word).
+        QTest::qWait(100);
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
         live.answer(false);
         QTest::qWait(200);
         QVERIFY(server.acted.isEmpty());
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
     }
 
     void nothingThatPressesKeysGoesWhileSomethingMayStillBeDown_data()
@@ -1594,6 +2477,43 @@ private slots:
         QTRY_COMPARE(pretended.savedAsked, 2);
     }
 
+    // The outside review of 0.2.1, 4.8: the refusal of a saved action that was changed since, said late, closes the
+    // menu its list came from. Not the menu of another machine opened since, which asked for the list anew and lists it
+    // as it is now.
+    void aLateRefusalOfASavedActionLeavesAMenuOpenedSinceForAnotherMachineWithTheListAsItIsNow()
+    {
+        Pretended pretended;
+        pretended.more = 1;
+        pretended.onAction = [](const QJsonObject&) {
+            Answered refused{409, QByteArray("{\"code\": \"changed\", \"message\": \"\\\"Lock it\\\" was changed since "
+                                             "you opened this list. Look at it again before running it.\"}")};
+            refused.afterMs = 700;
+            return refused;
+        };
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.offers(u"saved:a1"_s));
+        desk.view.choose(u"saved:a1"_s);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        // Edited meanwhile; another machine's menu is opened, and lists it as it is now.
+        pretended.saved = QJsonArray{QJsonObject{{u"id"_s, u"a1"_s},
+                                                 {u"name"_s, u"Lock it"_s},
+                                                 {u"kind"_s, u"keys"_s},
+                                                 {u"keys"_s, u"MetaLeft,KeyL"_s},
+                                                 {u"enter"_s, false},
+                                                 {u"danger"_s, false},
+                                                 {u"changed"_s, 2}}};
+        desk.view.open(u"n1"_s);
+        QTRY_COMPARE(pretended.savedAsked, 2);
+        QTRY_VERIFY(desk.offers(u"saved:a1"_s));
+        // The late refusal comes: told, and the list asked for once more, but the menu that is open stays.
+        QTRY_VERIFY(desk.told.constLast().contains(u"was changed since"_s));
+        QTRY_COMPARE(pretended.savedAsked, 3);
+        QVERIFY(!desk.view.menu().isEmpty());
+        QVERIFY(desk.offers(u"saved:a1"_s));
+    }
+
     void keysOfOnesOwnChoosingGoThroughTheirBoxAndAQuestion()
     {
         Pretended pretended;
@@ -1786,6 +2706,1349 @@ private slots:
         }
         QTest::qWait(150);
         QVERIFY(pretended.viewsAsked.isEmpty());
+    }
+
+    // 0.4.0, as the web app's guide for clients asks it: every action names the machine its question was shown for (the
+    // wall's `target`), and keys and text the computer on screen (`input`) or that the KVM has one (`one_input`); so
+    // does a PC's view.
+    void aServer040IsSentWhatEachQuestionWasShownFor()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.more = 1;
+        pretended.amtIsThere = true;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        const QString kvm = pretended.markOf(u"kvm"_s);
+        // Keys for the computer on screen.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0], (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                  {u"action"_s, u"keys"_s},
+                                                  {u"keys"_s, u"ShiftLeft"_s},
+                                                  {u"target"_s, kvm},
+                                                  {u"input"_s, 0}}));
+        QTRY_VERIFY(!desk.view.busy());
+        // A power button: the machine alone, whatever is on its screen.
+        desk.view.choose(u"power:atx_power_long"_s);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 2);
+        QCOMPARE(pretended.acted[1],
+                 (QJsonObject{{u"machine"_s, u"kvm"_s}, {u"action"_s, u"atx_power_long"_s}, {u"target"_s, kvm}}));
+        QTRY_VERIFY(!desk.view.busy());
+        // Keys for a KVM of one input: that it has one.
+        desk.view.open(u"n1"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_COMPARE(pretended.acted.size(), 3);
+        QCOMPARE(pretended.acted[2], (QJsonObject{{u"machine"_s, u"n1"_s},
+                                                  {u"action"_s, u"keys"_s},
+                                                  {u"keys"_s, u"ShiftLeft"_s},
+                                                  {u"target"_s, pretended.markOf(u"n1"_s)},
+                                                  {u"one_input"_s, true}}));
+        QTRY_VERIFY(!desk.view.busy());
+        // A PC's view: with the PC its tile is at.
+        desk.view.open(u"amt"_s);
+        desk.view.choose(u"view:health"_s);
+        QTRY_COMPARE(pretended.viewBodies.size(), 1);
+        QCOMPARE(pretended.viewBodies[0],
+                 (QJsonObject{{u"view"_s, u"health"_s}, {u"target"_s, pretended.markOf(u"amt"_s)}}));
+    }
+
+    // A server before 0.4.0 (its wall names no `target`) is sent what 0.2.0 sent it: none of the three, keys also where
+    // its KVM's switch does not say which computer is on screen.
+    void aServerBefore040IsSentWhatItWasSentBefore()
+    {
+        Pretended pretended;
+        pretended.more = 1;
+        pretended.amtIsThere = true;
+        // (Its KVM has virtual media, and computers to wake: read below.)
+        pretended.capabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s, u"wol"_s};
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QTRY_VERIFY(!desk.view.busy());
+        desk.view.open(u"n1"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_COMPARE(pretended.acted.size(), 2);
+        QTRY_VERIFY(!desk.view.busy());
+        pretended.kvmShows = -1;
+        desk.feed.lookNow();
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).shownPort, -1);
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_COMPARE(pretended.acted.size(), 3);
+        QTRY_VERIFY(!desk.view.busy());
+        for (const QJsonObject& sent : std::as_const(pretended.acted)) {
+            QCOMPARE(sent,
+                     (QJsonObject{
+                         {u"machine"_s, sent[u"machine"_s]}, {u"action"_s, u"keys"_s}, {u"keys"_s, u"ShiftLeft"_s}}));
+        }
+        desk.view.open(u"amt"_s);
+        desk.view.choose(u"view:health"_s);
+        QTRY_COMPARE(pretended.viewBodies.size(), 1);
+        QCOMPARE(pretended.viewBodies[0], (QJsonObject{{u"view"_s, u"health"_s}}));
+        // And what a menu reads of its machine is asked as 0.2.0 asked it: the computers to wake, a way into a
+        // console, a list of images.
+        pretended.reads.clear();
+        desk.actions.useMedia([&desk](const QString&) { return &desk.client; });
+        core::Account admin;
+        admin.id = u"u2"_s;
+        admin.name = u"ben"_s;
+        admin.role = u"admin"_s;
+        desk.actions.enter(admin);
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.offers(u"wake:00:11:22:aa:bb:cc"_s));
+        desk.view.choose(u"media"_s);
+        QTRY_COMPARE(pretended.mediaAsked, 1);
+        desk.view.openConsole(u"srv"_s);
+        QTRY_COMPARE(pretended.consoleAsked, 1);
+        QCOMPARE(pretended.reads, (QList<QByteArray>{"/api/v1/devices/kvm/wol", "/api/v1/devices/kvm/media",
+                                                     "/api/v1/devices/srv/console"}));
+    }
+
+    // 0.4.0 as released (server.py: wol_targets, open_console, media_list with `target`; app.js, actionsDialog,
+    // openSignedIn, mediaDialog): what is read of a machine for a menu names the machine the menu was opened for
+    // (`?target=`): the computers its KVM can wake, a way into its console, and every list its Media box asks. Where
+    // its tile is at another machine by then, the server reads nothing of it (409 machine_changed): no computer to wake
+    // is offered, no console is opened and the corner says why in the server's words, the box closes; and the wall
+    // fetched again closes what was opened for the machine before.
+    void aServer040IsAskedWhatAMenuReadsForTheMachineItWasOpenedFor()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.capabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s, u"wol"_s};
+        Desk desk(pretended, u"admin"_s);
+        desk.actions.useMedia([&desk](const QString&) { return &desk.client; });
+        // (As the source of a server's wall has it: ServerSource.)
+        QObject::connect(&desk.client, &core::ServerClient::wallToAskAgain, &desk.feed, &core::WallFeed::askAnew);
+        QTRY_VERIFY(desk.isReady());
+        const QByteArray kvm = pretended.markOf(u"kvm"_s).toLatin1();
+        const QByteArray srv = pretended.markOf(u"srv"_s).toLatin1();
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.offers(u"wake:00:11:22:aa:bb:cc"_s));
+        desk.view.choose(u"media"_s);
+        ui::MediaView& box = *desk.view.media();
+        QVERIFY(box.opened());
+        QTRY_COMPARE(pretended.mediaAsked, 1);
+        desk.view.openConsole(u"srv"_s);
+        QTRY_COMPARE(desk.opened.size(), 1);
+        QCOMPARE(pretended.reads,
+                 (QList<QByteArray>{"/api/v1/devices/kvm/wol?target=" + kvm, "/api/v1/devices/kvm/media?target=" + kvm,
+                                    "/api/v1/devices/srv/console?target=" + srv}));
+        // The KVM's tile pointed at another machine, which the wall names once it is fetched again: the box goes, says
+        // so, and nothing more is read for it.
+        pretended.marks.insert(u"kvm"_s, u"0123456789abcdef0123456789abcdef"_s);
+        desk.feed.askAnew();
+        QTRY_VERIFY(!box.opened());
+        QVERIFY2(
+            desk.told.contains(u"error: NAS: its media box was closed: its tile is at another machine now. Open it "
+                               "again from its menu."_s),
+            qPrintable(desk.told.join(u" | "_s)));
+        const qsizetype reads = pretended.reads.size();
+        QTest::qWait(300);
+        QCOMPARE(pretended.reads.size(), reads);
+        // The server's tile pointed elsewhere before the wall says so: no way into the console of the one put there,
+        // the corner says why, and the wall is asked for again.
+        int walls = desk.server.count("/api/v1/wall");
+        pretended.marks.insert(u"srv"_s, u"fedcba9876543210fedcba9876543211"_s);
+        desk.told.clear();
+        desk.view.openConsole(u"srv"_s);
+        QTRY_VERIFY(desk.server.count("/api/v1/wall") > walls);
+        QTRY_COMPARE(desk.told.size(), 2);
+        QCOMPARE(desk.told.at(1),
+                 u"error: Rack server: NAS is not the machine you saw any more: its tile was pointed at "
+                 "another machine, or qKVM knows more of the machine since. Nothing was sent: look at "
+                 "it again."_s);
+        QCOMPARE(desk.opened.size(), 1);
+        QCOMPARE(pretended.consoleAsked, 1);
+        QTRY_COMPARE(desk.feed.machines().value(1).target, pretended.markOf(u"srv"_s));
+        // The KVM's likewise: its menu offers no computer to wake of the one put there, and goes when the wall comes.
+        walls = desk.server.count("/api/v1/wall");
+        pretended.marks.insert(u"kvm"_s, u"fedcba9876543210fedcba9876543210"_s);
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.server.count("/api/v1/wall") > walls);
+        QTRY_VERIFY(desk.view.menu().isEmpty());
+        QCOMPARE(pretended.wakeAsked, 1);
+        QCOMPARE(pretended.reads.constLast(),
+                 QByteArray("/api/v1/devices/kvm/wol?target=0123456789abcdef0123456789abcdef"));
+    }
+
+    // The web's rule for a native driver ("a native driver that queues an action across a wait must hold it to the
+    // machine it was confirmed for"), held here of every wall, also of one that names no machine at its tiles (this
+    // PC's own, whose KVM an edit puts at another address; a server before 0.4.0, as here): a menu, its question and a
+    // box opened for a machine the wall shows at another address since go; and what was confirmed and waits (for
+    // keyboard and mouse to be given back, for its turn in a run) is not sent where the wall shows its machine
+    // elsewhere by then, and is not offered again.
+    void whatWasAskedOfAMachineTheWallShowsElsewhereSinceDoesNotGo()
+    {
+        Pretended pretended;
+        pretended.more = 1;
+        Desk desk(pretended);
+        HeldLive live;
+        ui::ControlView controlView;
+        ui::KeysByHand keys;
+        ui::MachineControl control(controlView, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QTRY_VERIFY(desk.isReady());
+        // A menu and its question: kept across a wall that shows the KVM where it was (another machine of the wall
+        // put elsewhere), and gone once it shows the KVM at another address.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"power:atx_power_long"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        pretended.nodeHosts.insert(u"n1"_s, u"192.168.1.40"_s);
+        desk.feed.askAnew();
+        QTRY_COMPARE(desk.feed.machines().value(2).host, u"192.168.1.40"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        QVERIFY(!desk.view.menu().isEmpty());
+        pretended.kvmHost = u"192.168.1.23"_s;
+        desk.feed.askAnew();
+        QTRY_VERIFY(desk.view.question().isEmpty());
+        QVERIFY(desk.view.menu().isEmpty());
+        QVERIFY(!desk.view.busy());
+        // A text confirmed, waiting for keyboard and mouse to be given back, while it is put elsewhere again.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"typeText"_s);
+        desk.view.typeText(u"fixture"_s, false);
+        desk.view.answer(true);
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false}));
+        pretended.kvmHost = u"192.168.1.24"_s;
+        desk.feed.askAnew();
+        QTRY_COMPARE(desk.feed.machines().value(0).host, u"192.168.1.24"_s);
+        live.answer(false);
+        const QString said = u"error: NAS: "_s + QString::fromLatin1(core::notWhereItWasSaid);
+        QTRY_VERIFY2(desk.told.contains(said), qPrintable(desk.told.join(u" | "_s)));
+        QVERIFY(pretended.acted.isEmpty());
+        QVERIFY(desk.underWay.isEmpty());
+        // A run, paced: its second machine put elsewhere while it waits its turn.
+        desk.pick({u"kvm"_s, u"n1"_s});
+        desk.view.openPicked();
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        desk.view.answerWith(true, 2, false);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        pretended.nodeHosts.insert(u"n1"_s, u"192.168.1.41"_s);
+        desk.feed.askAnew();
+        QTRY_COMPARE(desk.feed.machines().value(2).host, u"192.168.1.41"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(desk.runIsOver(), 10'000);
+        QCOMPARE(desk.runRows(), (QStringList{u"NAS: ok: Shift sent"_s,
+                                              u"Node 1: bad: "_s + QString::fromLatin1(core::notWhereItWasSaid)}));
+        QCOMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0][u"machine"_s].toString(), u"kvm"_s);
+        QCOMPARE(desk.run(u"again"_s), QString());
+    }
+
+    // The same of this PC's own wall, whose machines no server names: a question asked of its KVM goes when an edit
+    // puts that KVM at another address (here another KVM's), and neither is sent anything.
+    // Keys of a KVM of this PC's own wall with several inputs, as the page's for its KVMs: named for the one on screen
+    // in their question (and in the large view's, as an action), held to it by the KVM's own switch right before they
+    // go (KvmdDevice::act), and none while which is on screen is not known.
+    void keysOfAKvmOfThisPcsOwnWithSeveralInputsGoOnlyToTheOneOnScreen()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true, true};
+        kvm.stand->keepsLines = true; // (as a real kvmd's web server keeps them: KvmdDevice::act)
+        OwnDesk desk;
+        const QString id = desk.add(kvm, u"NAS"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        QTRY_COMPARE(desk.feed.status().value(id).shownPort, 0);
+        QVERIFY(desk.feed.status().value(id).severalInputs);
+        const auto shortcuts = [&kvm] { return kvm.asked("/api/hid/events/send_shortcut"); };
+        desk.view.open(id);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QVERIFY2(desk.view.question().value(u"text"_s).toString().contains(u"NAS, port 1"_s),
+                 qPrintable(desk.view.question().value(u"text"_s).toString()));
+        desk.view.answer(true);
+        QTRY_COMPARE(shortcuts(), 1);
+        // Switched at its own buttons while the question stood: nothing goes, said in its driver's words, the menu
+        // goes, and the wall looks again.
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        desk.view.open(id);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        kvm.shown = 1;
+        desk.view.answer(true);
+        QTRY_VERIFY2(
+            desk.told.contains(u"error: NAS: It shows another computer than the one you saw (input 1): input 2 "
+                               "is on screen now. Nothing was sent: look at it again."_s),
+            qPrintable(desk.told.join(u'\n')));
+        QCOMPARE(shortcuts(), 1);
+        QVERIFY(desk.view.menu().isEmpty());
+        QTRY_COMPARE(desk.feed.status().value(id).shownPort, 1);
+        // The large view's Ctrl+Alt+Del go as an action named for the one on screen now, as the page's sentAsAnAction.
+        QVERIFY(desk.view.askViewKeys(id, u"ctrlAltDel"_s, {}));
+        QVERIFY2(desk.view.question().value(u"text"_s).toString().contains(u"NAS, port 2"_s),
+                 qPrintable(desk.view.question().value(u"text"_s).toString()));
+        desk.view.answer(true);
+        QTRY_COMPARE(shortcuts(), 2);
+        // Its switch does not answer: which is on screen not known, and no keys go, nor is a box opened for them.
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        kvm.instead.insert("/api/switch"_ba, Answered{502, "502 Bad Gateway"_ba});
+        desk.feed.lookNow();
+        QTRY_VERIFY(desk.feed.status().value(id).ports.isEmpty());
+        QVERIFY(desk.feed.status().value(id).severalInputs);
+        desk.told.clear();
+        desk.view.open(id);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        desk.view.openText(id);
+        QVERIFY(desk.view.askViewKeys(id, u"altF4"_s, {}));
+        QCOMPARE(desk.told, QStringList(3, u"error: NAS: "_s + QString::fromLatin1(core::inputUnknownSaid)));
+        QVERIFY(desk.view.form().isEmpty());
+        QVERIFY(desk.view.question().isEmpty());
+        QTest::qWait(200);
+        QCOMPARE(shortcuts(), 2);
+        // (A KVM of one input: keysOfAKvmOfThisPcsOwnWithOneInputGoOnlyAfterItsSwitchsWordAskedRightBeforeThem.)
+    }
+
+    // A KVM of one input: its large view's keys go as an action too, as the page's sentAsAnAction sends them for every
+    // machine that takes keys as one, never over the live line: its driver sends them only on its switch's word, asked
+    // right before them, that it has none (the outside review of 0.2.1). On a wall that looks only every minute, so
+    // that nothing else asks its switch meanwhile (the outside review of 0.2.1, 4.9: a look of the wall's was taken for
+    // that read): none goes while that word is held, and none at all where it says it has several by then.
+    void keysOfAKvmOfThisPcsOwnWithOneInputGoOnlyAfterItsSwitchsWordAskedRightBeforeThem()
+    {
+        MadeUpKvm single;
+        single.stand->keepsLines = true;
+        MadeUpKvm switched;
+        switched.stand->keepsLines = true;
+        OwnDesk desk(60'000);
+        const QString one = desk.add(single, u"Lab"_s);
+        const QString two = desk.add(switched, u"Shop"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        QVERIFY(!desk.feed.status().value(one).severalInputs);
+        QVERIFY(!desk.feed.status().value(two).severalInputs);
+        const auto shortcuts = [](const MadeUpKvm& kvm) { return kvm.asked("/api/hid/events/send_shortcut"); };
+        // Its switch's word held: nothing goes until it has come. Held by the case itself (Answered::held), until it
+        // lets go of it: not by a clock that a loaded PC may outrun (the outside re-check of 0.2.1, n4.7c). (For less
+        // than the line's quiet time, 1.5 s here: OwnDesk's pace.)
+        const auto wordHeld = std::make_shared<std::atomic<bool>>(true);
+        Answered held = core::testing::refusal(503, u"UnavailableError"_s);
+        held.held = wordHeld;
+        single.instead.insert("/api/switch"_ba, held);
+        const int read = single.asked("/api/switch");
+        QVERIFY(desk.view.askViewKeys(one, u"ctrlAltDel"_s, {}));
+        const QString asked = desk.view.question().value(u"text"_s).toString();
+        QVERIFY2(asked.contains(u"Lab"_s) && !asked.contains(u"port"_s), qPrintable(asked));
+        desk.view.answer(true);
+        QTRY_COMPARE(single.asked("/api/switch"), read + 1);
+        QCOMPARE(shortcuts(single), 0);
+        QTest::qWait(200);
+        QCOMPARE(shortcuts(single), 0);
+        wordHeld->store(false);
+        QTRY_VERIFY2(shortcuts(single) == 1, qPrintable(desk.told.join(u" | "_s)));
+        QCOMPARE(single.did, QList<QByteArray>{"keys ControlLeft,AltLeft,Delete"_ba});
+        // A switch put in since the wall looked: the keys' own read finds it, and nothing goes.
+        switched.ports = {true, true};
+        QVERIFY(desk.view.askViewKeys(two, u"ctrlAltDel"_s, {}));
+        desk.view.answer(true);
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        QTest::qWait(300);
+        QCOMPARE(shortcuts(switched), 0);
+        QVERIFY(switched.did.isEmpty());
+        QVERIFY2(!desk.told.isEmpty() && desk.told.constLast().startsWith(u"error: Shop: "_s),
+                 qPrintable(desk.told.join(u'\n')));
+    }
+
+    // Keys of one KVM, and of a run over several, refused for another computer on screen: how they are is asked again
+    // at once, as the page's lookAgainAfter, not at the wall's next look (here a minute away).
+    void keysRefusedForAnotherComputerOnScreenHaveTheWallLookAgainAtOnce()
+    {
+        MadeUpKvm first;
+        first.ports = {true, true};
+        first.stand->keepsLines = true;
+        MadeUpKvm second;
+        second.ports = {true, true};
+        second.stand->keepsLines = true;
+        OwnDesk desk(60'000);
+        const QString one = desk.add(first, u"NAS"_s);
+        const QString two = desk.add(second, u"Lab"_s);
+        desk.sitDown();
+        const auto bothOnTheFirst = [&] {
+            return desk.isReady() && desk.feed.status().value(one).shownPort == 0 &&
+                   desk.feed.status().value(two).shownPort == 0;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT((desk.feed.lookNow(), bothOnTheFirst()), 20'000);
+        desk.view.open(one);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        first.shown = 1;
+        desk.view.answer(true);
+        QTRY_COMPARE(desk.told.filter(u"It shows another computer"_s).size(), qsizetype{1});
+        QTRY_COMPARE_WITH_TIMEOUT(desk.feed.status().value(one).shownPort, 1, 3000);
+        // A run, each of whose machines is refused so (none done, which would have the wall looked at again too): they
+        // are looked at again at once as well. (Once the looks the refusal above had asked for are over: four, within
+        // ten seconds, WallFeed::lookAgainSoon.)
+        QTest::qWait(11'000);
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        desk.pick({one, two});
+        desk.view.openPicked();
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        first.shown = 0;
+        second.shown = 1;
+        desk.view.answer(true);
+        QTRY_VERIFY(desk.runIsOver());
+        QTRY_COMPARE_WITH_TIMEOUT(desk.feed.status().value(two).shownPort, 1, 3000);
+        QCOMPARE(desk.feed.status().value(one).shownPort, 0);
+        QCOMPARE(first.asked("/api/hid/events/send_shortcut"), 0);
+        QCOMPARE(second.asked("/api/hid/events/send_shortcut"), 0);
+    }
+
+    // What was asked of a KVM of this PC's own wall goes nowhere once an edit has made it another, at the moment it
+    // would go, also before the windows have heard of the edit (the outside review of 0.2.1: held where it is sent,
+    // LocalWall).
+    void whatWasAskedOfAKvmOfThisPcsOwnGoesNowhereOnceItIsEditedBeforeTheWallSaysSo()
+    {
+        const MadeUpKvm first;
+        const MadeUpKvm other;
+        OwnDesk desk;
+        const QString id = desk.add(first, u"NAS"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(id);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        core::OwnKvm moved = desk.own.kvms().constFirst();
+        moved.address = other.stand->address();
+        QVERIFY(desk.own.change(id, moved, u"secret"_s).ok());
+        // (The windows' wall has not heard of it: nothing asked it anew.)
+        desk.view.answer(true);
+        QTRY_VERIFY2(desk.told.contains(u"error: NAS: "_s + QString::fromLatin1(core::notWhereItWasSaid)),
+                     qPrintable(desk.told.join(u'\n')));
+        QTest::qWait(300);
+        QCOMPARE(first.asked("/api/hid/events/send_shortcut"), 0);
+        QCOMPARE(other.asked("/api/hid/events/send_shortcut"), 0);
+    }
+
+    // An edit at the same address that makes it another KVM to the wall (another user it signs in as) takes what was
+    // opened for it with it, as an edit of its address does (the outside review of 0.2.1: as the web's target_of has
+    // it).
+    void aMenuOfAKvmOfThisPcsOwnGoesWhenWhatItIsKnownByIsEditedAtTheSameAddress()
+    {
+        const MadeUpKvm kvm;
+        OwnDesk desk;
+        const QString id = desk.add(kvm, u"NAS"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(id);
+        QVERIFY(!desk.view.menu().isEmpty());
+        // (Renamed: the same KVM, and its menu stays.)
+        core::OwnKvm renamed = desk.own.kvms().constFirst();
+        renamed.name = u"NAS 2"_s;
+        QVERIFY(desk.own.change(id, renamed, std::nullopt).ok());
+        desk.feed.askAnew();
+        QTRY_COMPARE(desk.feed.machines().value(0).name, u"NAS 2"_s);
+        QVERIFY(!desk.view.menu().isEmpty());
+        core::OwnKvm otherUser = desk.own.kvms().constFirst();
+        otherUser.user = u"operator"_s;
+        QVERIFY(desk.own.change(id, otherUser, u"secret"_s).ok());
+        desk.feed.askAnew();
+        QTRY_VERIFY(desk.view.menu().isEmpty());
+    }
+
+    // The outside review of 0.2.1, 4.2: a large view of a KVM of this PC's own wall, whose machines name no `target`,
+    // is held to where its KVM was as it came to be shown (whereOf, with what its wall knows it by): edited since to
+    // another KVM, at the same address, its menu, keys and buttons are refused, as for a server's tile pointed
+    // elsewhere.
+    void aLargeViewOfAKvmOfThisPcsOwnOpensAndSendsNothingOnceItIsEditedToAnother()
+    {
+        const MadeUpKvm kvm;
+        OwnDesk desk;
+        const QString id = desk.add(kvm, u"NAS"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        const core::Machine opened = desk.feed.machines().constFirst();
+        QVERIFY(opened.target.isEmpty());
+        QVERIFY(!opened.ownMark.isEmpty());
+        const ui::ShownAs shown{opened.target, ui::MachineActions::whereOf(opened)};
+        desk.actions.useShownFor(
+            [&](const QString& key) { return key == id ? std::optional<ui::ShownAs>(shown) : std::nullopt; });
+        desk.view.open(id);
+        QVERIFY(!desk.view.menu().isEmpty());
+        desk.view.close();
+        core::OwnKvm otherUser = desk.own.kvms().constFirst();
+        otherUser.user = u"operator"_s;
+        QVERIFY(desk.own.change(id, otherUser, u"secret"_s).ok());
+        desk.feed.askAnew();
+        QTRY_VERIFY(desk.feed.machines().constFirst().ownMark != opened.ownMark);
+        desk.told.clear();
+        desk.view.open(id);
+        QVERIFY(desk.view.menu().isEmpty());
+        QVERIFY(desk.view.askViewKeys(id, u"ctrlAltDel"_s, {}));
+        QVERIFY(desk.view.question().isEmpty());
+        const QString said =
+            u"error: NAS: it is not the machine its large view was opened for (its address, or the KVM "
+            u"it is, changed since). Nothing was sent: close its large view and open it again."_s;
+        QCOMPARE(desk.told, (QStringList{said, said}));
+        QTest::qWait(300);
+        QCOMPARE(kvm.asked("/api/hid/events/send_shortcut"), 0);
+    }
+
+    // The outside review of 0.2.1, 4.2: a media box of a KVM of this PC's own wall lists only the KVM its card named as
+    // it opened (Machine::ownMark): edited to another before the windows heard of it, nothing is listed of that one,
+    // and the box closes and says why.
+    void theMediaBoxOfAKvmOfThisPcsOwnListsOnlyTheKvmItsCardNamed()
+    {
+        MadeUpKvm kvm;
+        kvm.hasDrive = true;
+        kvm.msd.images = {{u"debian.iso"_s, QJsonObject{{u"size"_s, 700'000'000}, {u"complete"_s, true}}}};
+        OwnDesk desk;
+        const QString id = desk.add(kvm, u"NAS"_s);
+        desk.actions.useMedia([&desk](const QString&) { return &desk.own; });
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        QTRY_VERIFY(desk.feed.status().value(id).offersMedia);
+        const auto offersMedia = [&desk] {
+            const QVariantList sections = desk.view.menu().value(u"sections"_s).toList();
+            return std::ranges::any_of(sections, [](const QVariant& section) {
+                const QVariantList rows = section.toMap().value(u"rows"_s).toList();
+                return std::ranges::any_of(
+                    rows, [](const QVariant& row) { return row.toMap().value(u"id"_s).toString() == u"media"_s; });
+            });
+        };
+        desk.view.open(id);
+        QVERIFY(offersMedia());
+        // As it is: listed.
+        desk.view.choose(u"media"_s);
+        ui::MediaView& box = *desk.view.media();
+        QVERIFY(box.opened());
+        QTRY_VERIFY(!box.images().isEmpty());
+        box.close();
+        // Edited to sign in as another user (another KVM to its wall), and the windows' wall not told yet.
+        desk.view.open(id);
+        QVERIFY(offersMedia());
+        core::OwnKvm otherUser = desk.own.kvms().constFirst();
+        otherUser.user = u"operator"_s;
+        QVERIFY(desk.own.change(id, otherUser, u"secret"_s).ok());
+        desk.told.clear();
+        desk.view.choose(u"media"_s);
+        QTRY_VERIFY(!box.opened());
+        QVERIFY(box.images().isEmpty());
+        QVERIFY2(desk.told.size() == 1 &&
+                     desk.told.constFirst().contains(u"NAS is not the KVM this box was opened for any more"_s),
+                 qPrintable(desk.told.join(u'\n')));
+    }
+
+    void aQuestionOfAKvmOfThisPcsOwnWallGoesWhenItsAddressIsEdited()
+    {
+        const MadeUpKvm first;
+        const MadeUpKvm other;
+        OwnDesk desk;
+        const QString id = desk.add(first, u"NAS"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(id);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        core::OwnKvm moved = desk.own.kvms().constFirst();
+        moved.address = other.stand->address();
+        QVERIFY(desk.own.change(id, moved, u"secret"_s).ok());
+        // (As the program's source of this wall asks it anew when it changes: PcSource.)
+        desk.feed.askAnew();
+        QTRY_VERIFY(desk.view.question().isEmpty());
+        QVERIFY(desk.view.menu().isEmpty());
+        desk.view.answer(true);
+        QTest::qWait(300);
+        QCOMPARE(first.asked("/api/hid/events/send_shortcut"), 0);
+        QCOMPARE(other.asked("/api/hid/events/send_shortcut"), 0);
+    }
+
+    // Keys and text where which computer would take them cannot be said (several inputs, and its switch does not say
+    // which is on screen) are not sent, nor asked about first, as the page holds them (unnamed); what sends no keys
+    // goes.
+    void keysAreNotSentWhereWhichComputerIsOnScreenIsNotKnown()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.kvmShows = -1;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        QVERIFY(desk.feed.status().value(u"kvm"_s).severalInputs);
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QCOMPARE(desk.told, (QStringList{u"error: NAS: "_s + QString::fromLatin1(core::inputUnknownSaid),
+                                         u"error: NAS: "_s + QString::fromLatin1(core::inputUnknownSaid)}));
+        QVERIFY(desk.view.question().isEmpty());
+        QVERIFY(!desk.view.busy());
+        desk.view.choose(u"power:atx_power_long"_s);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0], (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                  {u"action"_s, u"atx_power_long"_s},
+                                                  {u"target"_s, pretended.markOf(u"kvm"_s)}}));
+    }
+
+    // What a question was shown for is what goes, however the machine has changed while it stood: the computer that was
+    // on screen (the server refuses it where another is on screen by then: 409 input_changed).
+    void keysGoForTheComputerThatWasOnScreenWhenTheyWereAsked()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        pretended.kvmShows = 2;
+        desk.feed.lookNow();
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).shownPort, 2);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0][u"input"_s], QJsonValue(0));
+        QCOMPARE(pretended.acted[0][u"target"_s], QJsonValue(pretended.markOf(u"kvm"_s)));
+    }
+
+    // Keys asked for a KVM taken for one of a single input go nowhere once its status says, before they go, that it has
+    // several (the page's learnedSeveral): which computer would take them is not the one the question was shown for.
+    void keysAskedForAKvmOfOneInputAreNotSentOnceItShowsSeveral()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.more = 1;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"n1"_s);
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        pretended.severalUnknown.insert(u"n1"_s);
+        desk.feed.lookNow();
+        QTRY_VERIFY(desk.feed.status().value(u"n1"_s).severalInputs);
+        desk.view.answer(true);
+        QTRY_COMPARE(desk.told.size(), 2);
+        QCOMPARE(desk.told.constLast(), u"error: Node 1: "_s + QString::fromLatin1(core::inputUnknownSaid));
+        QTest::qWait(200);
+        QVERIFY(pretended.acted.isEmpty());
+    }
+
+    // The server sent nothing since the machine at its tile, or the computer on its screen, is not the one the question
+    // was shown for: told in its words, the menu it was chosen from goes (its saved actions are asked again, as after a
+    // saved action that was changed), and nothing is sent again by itself.
+    void aRefusalForAnotherMachineOrComputerIsToldAndItsMenuGoes_data()
+    {
+        QTest::addColumn<QByteArray>("code");
+        QTest::newRow("another machine at its tile") << QByteArray("machine_changed");
+        QTest::newRow("another computer on its screen") << QByteArray("input_changed");
+    }
+
+    void aRefusalForAnotherMachineOrComputerIsToldAndItsMenuGoes()
+    {
+        QFETCH(const QByteArray, code);
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.onAction = [code](const QJsonObject&) {
+            return Answered{409, "{\"code\": \"" + code +
+                                     "\", \"message\": \"NAS is not as you saw it. Nothing was sent: look at it "
+                                     "again.\"}"};
+        };
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        QTRY_COMPARE(pretended.savedAsked, 1);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_COMPARE(desk.told.size(), 2);
+        QCOMPARE(desk.told.constLast(), u"error: NAS: NAS is not as you saw it. Nothing was sent: look at it again."_s);
+        QVERIFY(desk.view.menu().isEmpty());
+        QTRY_COMPARE(pretended.savedAsked, 2);
+        QTest::qWait(300);
+        QCOMPARE(pretended.acted.size(), 1);
+    }
+
+    // A run over several: each machine with what its question was shown for (its own computer on screen as it was
+    // then); one whose computer on screen is not known is not sent to; and what was not sent for another machine or
+    // computer is not offered again, as the page's runBulk.
+    void aRunSendsEachWhatItsQuestionWasShownForAndOffersNoneAgainThatIsAnotherNow()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.more = 2;
+        pretended.severalUnknown.insert(u"n2"_s);
+        // As the server decides, as it takes each: by the machine and the computer on screen the run named (`target`,
+        // `input`), against what is at the tile and on the screen then; and what it did is recorded on the machine
+        // that did it (the outside review of 0.2.1, 4.9: the fixture refused Node 1 by its name, and took the KVM's
+        // keys whatever it showed). Node 1's tile is pointed elsewhere on the server just before it takes the run's.
+        QStringList done;
+        bool srvHasAKeyboard = false;
+        const QString n1Was = pretended.markOf(u"n1"_s);
+        pretended.onAction = [&pretended, &done, &srvHasAKeyboard](const QJsonObject& action) -> Answered {
+            static const QHash<QString, QByteArray> names{
+                {u"kvm"_s, "NAS"}, {u"srv"_s, "Rack server"}, {u"n1"_s, "Node 1"}, {u"n2"_s, "Node 2"}};
+            const QString machine = action[u"machine"_s].toString();
+            if (machine == u"n1"_s) {
+                pretended.marks.insert(u"n1"_s, u"fedcba9876543210fedcba9876543212"_s);
+            }
+            if (action[u"target"_s].toString() != pretended.markOf(machine)) {
+                return {409, "{\"code\": \"machine_changed\", \"message\": \"" + names.value(machine) +
+                                 " is not the machine you saw any more. Nothing was sent: look at it again.\"}"};
+            }
+            if (action.contains(u"input"_s) && action[u"input"_s].toInt() != pretended.kvmShows) {
+                return {409,
+                        "{\"code\": \"input_changed\", \"message\": \"" + names.value(machine) +
+                            " shows another computer than the one you saw. Nothing was sent: look at it again.\"}"};
+            }
+            if (machine == u"srv"_s && !srvHasAKeyboard) {
+                return {400, QByteArray("{\"code\": \"unsupported\", \"message\": \"Rack server has no keyboard to "
+                                        "press keys on.\"}")};
+            }
+            done.append(machine);
+            return {200, QByteArray("{\"ok\": true, \"note\": null}")};
+        };
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.pick({u"kvm"_s, u"srv"_s, u"n1"_s, u"n2"_s});
+        desk.view.openPicked();
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        // (While the question stands, the KVM shows another computer: it is sent for the one it showed.)
+        pretended.kvmShows = 1;
+        desk.feed.lookNow();
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).shownPort, 1);
+        desk.view.answerWith(true, 0, false);
+        QTRY_VERIFY(desk.runIsOver());
+        // (The KVM's keys named the computer the question showed, which is not the one on its screen when the server
+        // takes them: refused there, and done nowhere.)
+        QCOMPARE(
+            desk.runRows(),
+            (QStringList{u"NAS: bad: NAS shows another computer than the one you saw. Nothing was sent: look at it "
+                         u"again."_s,
+                         u"Rack server: bad: Rack server has no keyboard to press keys on."_s,
+                         u"Node 1: bad: Node 1 is not the machine you saw any more. Nothing was sent: look at it "
+                         u"again."_s,
+                         u"Node 2: bad: "_s + QString::fromLatin1(core::inputUnknownSaid)}));
+        QVERIFY(done.isEmpty());
+        QCOMPARE(pretended.acted.size(), 3);
+        QCOMPARE(pretended.acted[0][u"input"_s], QJsonValue(0));
+        QCOMPARE(pretended.acted[0][u"target"_s], QJsonValue(pretended.markOf(u"kvm"_s)));
+        QCOMPARE(pretended.acted[1][u"one_input"_s], QJsonValue(true));
+        QCOMPARE(pretended.acted[1][u"target"_s], QJsonValue(pretended.markOf(u"srv"_s)));
+        QCOMPARE(pretended.acted[2][u"target"_s], QJsonValue(n1Was));
+        QVERIFY(n1Was != pretended.markOf(u"n1"_s));
+        QCOMPARE(desk.run(u"again"_s), u"Retry failed"_s);
+        // Sent once more: the refusal alone, done where it was sent.
+        srvHasAKeyboard = true;
+        desk.view.retryRun();
+        QTRY_VERIFY(desk.runIsOver());
+        QCOMPARE(pretended.acted.size(), 4);
+        QCOMPARE(pretended.acted[3][u"machine"_s].toString(), u"srv"_s);
+        QCOMPARE(done, QStringList{u"srv"_s});
+        QCOMPARE(desk.run(u"again"_s), QString());
+    }
+
+    // M1 of the fresh review of the 0.4.0 manners, as the page's watchPicks: a menu, its question and a box keep the
+    // machine they were opened for. Where the wall comes again naming another machine at their tile (an admin pointed
+    // it elsewhere and kept its name; a `bye gone` has the wall asked for at once), they go, and nothing is sent to the
+    // machine that is there now. So for one machine and for several, and for a question a box asked. A menu opened
+    // after that is of the machine there then.
+    void whatWasOpenedForTheMachineATileWasAtGoesOnceTheTileIsAtAnother()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.more = 1;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        const auto targetOf = [&](const QString& id) {
+            const QList<core::Machine>& machines = desk.feed.machines();
+            const auto found = std::ranges::find(machines, id, &core::Machine::id);
+            return found == machines.end() ? QString() : found->target;
+        };
+        int edits = 0;
+        // (Once the wall names the machine there now, and a row of how that one is has come: the row of the one before
+        // goes with the wall that names another, as 0.4.0's rows say the machine they were found at.)
+        const auto pointedElsewhere = [&](const QString& id) {
+            pretended.marks.insert(id, QString(32, u"123456789abcdef"_s.at(edits++ % 15)));
+            desk.feed.askAnew();
+            return QTest::qWaitFor([&] {
+                return targetOf(id) == pretended.markOf(id) &&
+                       desk.feed.status().value(id).target == pretended.markOf(id);
+            });
+        };
+
+        // A menu, of one machine and of several, stays where the wall comes again naming another machine at another
+        // tile only: it is of the machines it was opened for, and those are where they were.
+        desk.view.open(u"kvm"_s);
+        QVERIFY(pointedElsewhere(u"n1"_s));
+        QVERIFY(!desk.view.menu().isEmpty());
+        desk.view.close();
+        desk.pick({u"kvm"_s, u"srv"_s});
+        desk.view.openPicked();
+        QVERIFY(!desk.view.menu().isEmpty());
+        QVERIFY(pointedElsewhere(u"n1"_s));
+        QVERIFY(!desk.view.menu().isEmpty());
+        desk.view.close();
+
+        // The menu of one machine.
+        desk.view.open(u"kvm"_s);
+        QVERIFY(!desk.view.menu().isEmpty());
+        QVERIFY(pointedElsewhere(u"kvm"_s));
+        QVERIFY(desk.view.menu().isEmpty());
+        desk.view.choose(u"power:atx_power_long"_s);
+        QVERIFY(desk.view.question().isEmpty());
+        // Its question, which goes with it.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"power:atx_power_long"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        QVERIFY(desk.view.busy());
+        QVERIFY(pointedElsewhere(u"kvm"_s));
+        QVERIFY(desk.view.question().isEmpty());
+        QVERIFY(desk.view.menu().isEmpty());
+        QVERIFY(!desk.view.busy());
+        desk.view.answer(true);
+        // A box, and the question it asked.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"sendKeys"_s);
+        QVERIFY(!desk.view.form().isEmpty());
+        QVERIFY(pointedElsewhere(u"kvm"_s));
+        QVERIFY(desk.view.form().isEmpty());
+        desk.view.sendKeys(u"F5"_s);
+        QVERIFY(desk.view.question().isEmpty());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"sendKeys"_s);
+        desk.view.sendKeys(u"F5"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        QVERIFY(pointedElsewhere(u"kvm"_s));
+        QVERIFY(desk.view.question().isEmpty());
+        desk.view.answer(true);
+        // Several: their menu, its question, and a box for them.
+        desk.pick({u"kvm"_s, u"n1"_s});
+        desk.view.openPicked();
+        QVERIFY(!desk.view.menu().isEmpty());
+        QVERIFY(pointedElsewhere(u"n1"_s));
+        QVERIFY(desk.view.menu().isEmpty());
+        desk.view.openPicked();
+        desk.view.choose(u"power:atx_power_long"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        QVERIFY(pointedElsewhere(u"n1"_s));
+        QVERIFY(desk.view.question().isEmpty());
+        QVERIFY(desk.view.menu().isEmpty());
+        desk.view.answerWith(true, 0, true);
+        desk.view.openPicked();
+        desk.view.choose(u"sendKeys"_s);
+        QVERIFY(!desk.view.form().isEmpty());
+        QVERIFY(pointedElsewhere(u"kvm"_s));
+        QVERIFY(desk.view.form().isEmpty());
+        desk.view.openPicked();
+        desk.view.choose(u"sendKeys"_s);
+        desk.view.sendKeys(u"F5"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        QVERIFY(pointedElsewhere(u"kvm"_s));
+        QVERIFY(desk.view.question().isEmpty());
+        desk.view.answerWith(true, 0, true);
+        QTest::qWait(200);
+        QVERIFY(pretended.acted.isEmpty());
+
+        // A menu opened now is of the machine there now.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"power:atx_power_long"_s);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0][u"target"_s].toString(), pretended.markOf(u"kvm"_s));
+    }
+
+    // M2 and L2 of that review: the boxes for keys and for a text take the machine and the computer on its screen as
+    // they open, as the page's editors take their picks, for one machine and for several; a question names the port the
+    // keys go to. Another computer shown meanwhile does not have them sent to it (the server refuses them then: 409
+    // input_changed). A menu's question names the computer on screen as the menu shows it, which is what goes.
+    void theBoxesSendForTheComputerOnScreenAsTheyOpenedAndTheQuestionsNameIt()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.more = 1;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        const auto shows = [&](int port) {
+            pretended.kvmShows = port;
+            desk.feed.lookNow();
+            return QTest::qWaitFor([&] { return desk.feed.status().value(u"kvm"_s).shownPort == port; });
+        };
+        const QString kvm = pretended.markOf(u"kvm"_s);
+        // Keys of one's own choosing.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"sendKeys"_s);
+        QVERIFY(shows(2));
+        desk.view.sendKeys(u"ControlLeft,KeyC"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Send Ctrl+C on NAS, port 1?"_s);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0], (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                  {u"action"_s, u"keys"_s},
+                                                  {u"keys"_s, u"ControlLeft,KeyC"_s},
+                                                  {u"target"_s, kvm},
+                                                  {u"input"_s, 0}}));
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        // A text, its box opened while the third computer is on screen.
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"typeText"_s);
+        QVERIFY(shows(1));
+        desk.view.typeText(u"dir"_s, true);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Type this on NAS, port 3?"_s);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 2);
+        QCOMPARE(pretended.acted[1][u"input"_s], QJsonValue(2));
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        // A menu's question: the computer on screen as the menu shows it, filled anew as that changes.
+        desk.view.open(u"kvm"_s);
+        QVERIFY(shows(0));
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Ctrl+Alt+Del on NAS, port 1?"_s);
+        desk.view.answer(false);
+        QVERIFY(shows(1));
+        desk.view.choose(u"keys:ControlLeft,AltLeft,Delete"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Ctrl+Alt+Del on NAS, Build box (port 2)?"_s);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 3);
+        QCOMPARE(pretended.acted[2][u"input"_s], QJsonValue(1));
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        // A box for several: each as it was when it opened, the KVM named with its port.
+        desk.pick({u"kvm"_s, u"n1"_s});
+        desk.view.openPicked();
+        desk.view.choose(u"sendKeys"_s);
+        QVERIFY(shows(2));
+        desk.view.sendKeys(u"F5"_s);
+        const QVariantList listed = desk.view.question().value(u"targets"_s).toList();
+        QCOMPARE(listed.size(), 2);
+        QCOMPARE(listed[0].toMap().value(u"name"_s).toString(), u"NAS, Build box (port 2)"_s);
+        QCOMPARE(listed[1].toMap().value(u"name"_s).toString(), u"Node 1"_s);
+        desk.view.answerWith(true, 0, false);
+        QTRY_VERIFY(desk.runIsOver());
+        QCOMPARE(pretended.acted.size(), 5);
+        QCOMPARE(pretended.acted[3][u"input"_s], QJsonValue(1));
+        QCOMPARE(pretended.acted[4][u"one_input"_s], QJsonValue(true));
+    }
+
+    // M2 of that review: a box is not opened where what is put into it could name no computer on screen (several
+    // inputs, and which is shown not known), as the page sends none (unnamed): that is said instead. And a box opened
+    // for a KVM taken to have one input goes, with nothing asked or sent, once it says it has several (learnedSeveral),
+    // for one machine and for several.
+    void aBoxThatCouldNameNoComputerIsNotOpenedAndOneThatWouldNameNoneGoes()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.more = 1;
+        pretended.kvmShows = -1;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"sendKeys"_s);
+        QVERIFY(desk.view.form().isEmpty());
+        desk.view.openText(u"kvm"_s);
+        QVERIFY(desk.view.form().isEmpty());
+        QCOMPARE(desk.told, (QStringList{u"error: NAS: "_s + QString::fromLatin1(core::inputUnknownSaid),
+                                         u"error: NAS: "_s + QString::fromLatin1(core::inputUnknownSaid)}));
+        const auto several = [&](bool says) {
+            if (says) {
+                pretended.severalUnknown.insert(u"n1"_s);
+            } else {
+                pretended.severalUnknown.clear();
+            }
+            desk.feed.lookNow();
+            return QTest::qWaitFor([&] { return desk.feed.status().value(u"n1"_s).severalInputs == says; });
+        };
+        desk.view.open(u"n1"_s);
+        desk.view.choose(u"typeText"_s);
+        QVERIFY(!desk.view.form().isEmpty());
+        QVERIFY(several(true));
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        desk.view.typeText(u"dir"_s, true);
+        QVERIFY(desk.view.question().isEmpty());
+        QVERIFY(several(false));
+        desk.pick({u"srv"_s, u"n1"_s});
+        desk.view.openPicked();
+        desk.view.choose(u"sendKeys"_s);
+        QVERIFY(!desk.view.form().isEmpty());
+        QVERIFY(several(true));
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        desk.view.sendKeys(u"F5"_s);
+        QVERIFY(desk.view.question().isEmpty());
+        QTest::qWait(150);
+        QVERIFY(pretended.acted.isEmpty());
+    }
+
+    // M3 of that review, as web 0.4.0's sentAsAnAction: the large view's Ctrl+Alt+Del and Alt+F4 of a qKVM server
+    // 0.4.0's machine are asked in the program's question, named for the computer on screen, and sent as an action that
+    // names it (`input`), or that the KVM has one, never over the live line; from the keyboard on the screen as the
+    // chord was pressed. While this window holds its keyboard and mouse they are given back first, as for keys, and
+    // asked for again after. Keys with no name here, or which computer is on screen not known: not sent, and said. A
+    // machine that takes no keys as an action: the large view's own, as before.
+    void theLargeViewsCtrlAltDelAndAltF4GoAsActionsNamedForTheComputerOnScreen()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.serverCapabilities = QStringList{u"power_state"_s};
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        const auto shows = [&](int port) {
+            pretended.kvmShows = port;
+            desk.feed.lookNow();
+            return QTest::qWaitFor([&] { return desk.feed.status().value(u"kvm"_s).shownPort == port; });
+        };
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        QCOMPARE(desk.view.question().value(u"title"_s).toString(), u"Ctrl+Alt+Del"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Ctrl+Alt+Del on NAS, port 1?"_s);
+        QCOMPARE(desk.view.question().value(u"warning"_s).toString(),
+                 u"Control is briefly released to send these keys, then requested again."_s);
+        QVERIFY(!desk.view.question().value(u"danger"_s).toBool());
+        QVERIFY(shows(2));
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0], (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                  {u"action"_s, u"keys"_s},
+                                                  {u"keys"_s, u"ControlLeft,AltLeft,Delete"_s},
+                                                  {u"target"_s, pretended.markOf(u"kvm"_s)},
+                                                  {u"input"_s, 0}}));
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"altF4"_s, {0xe2, 0x3d}));
+        QCOMPARE(desk.view.question().value(u"title"_s).toString(), u"Alt+F4"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(),
+                 u"Alt+F4 on NAS, port 3? It closes the window that is in front there."_s);
+        desk.view.answer(false);
+        // Asked as what is pressed, which is what goes: Shift beside it is not asked as Alt+F4, nor said to close a
+        // window (the outside review of 0.2.1, 4.3).
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"altF4"_s, {0xe1, 0xe2, 0x3d}));
+        QCOMPARE(desk.view.question().value(u"title"_s).toString(), u"Shift+Alt+F4"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Shift+Alt+F4 on NAS, port 3?"_s);
+        QVERIFY(desk.view.question().value(u"danger"_s).toBool());
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 2);
+        QCOMPARE(pretended.acted[1][u"keys"_s].toString(), u"ShiftLeft,AltLeft,F4"_s);
+        QCOMPARE(pretended.acted[1][u"input"_s], QJsonValue(2));
+        QTRY_VERIFY(desk.underWay.isEmpty());
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {0x04}));
+        QVERIFY(desk.view.question().isEmpty());
+        QCOMPARE(desk.told.constLast(), u"error: NAS: these keys cannot be sent as an action. Nothing was sent."_s);
+        QVERIFY(!desk.view.askViewKeys(u"srv"_s, u"ctrlAltDel"_s, {}));
+        QVERIFY(desk.view.question().isEmpty());
+
+        // With this window's keyboard and mouse on it.
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        desk.view.answer(true);
+        QTest::qWait(100);
+        QCOMPARE(pretended.acted.size(), 2);
+        QCOMPARE(live.requests, (QList<bool>{true, false}));
+        live.answer(false);
+        QTRY_COMPARE(pretended.acted.size(), 3);
+        QCOMPARE(pretended.acted[2][u"input"_s], QJsonValue(2));
+        QTRY_COMPARE(live.requests, (QList<bool>{true, false, true}));
+        QVERIFY(live.keys.isEmpty());
+
+        QVERIFY(shows(-1));
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        QVERIFY(desk.view.question().isEmpty());
+        QCOMPARE(desk.told.constLast(), u"error: NAS: "_s + QString::fromLatin1(core::inputUnknownSaid));
+        QTest::qWait(150);
+        QCOMPARE(pretended.acted.size(), 3);
+    }
+
+    // Against a server before 0.4.0 the large view's Ctrl+Alt+Del and Alt+F4 are its own, over its line, as 0.2.0 sends
+    // them: nothing is asked or sent here.
+    void theLargeViewsKeysOfAServerBefore040AreTheViewsOwn()
+    {
+        Pretended pretended;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        QVERIFY(!desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        QVERIFY(!desk.view.askViewKeys(u"kvm"_s, u"altF4"_s, {0xe2, 0x3d}));
+        QVERIFY(desk.view.question().isEmpty());
+        QTest::qWait(150);
+        QVERIFY(pretended.acted.isEmpty());
+        QVERIFY(desk.told.isEmpty());
+    }
+
+    // L1 of the fresh review of the round's fixes: the large view's Ctrl+Alt+Del and Alt+F4 go for the machine in its
+    // picture. Where the wall names another at its tile by now than the one its view was opened for (as its live
+    // picture took it: useShownFor), nothing is asked or sent, and that is said; where it names that one, they are
+    // asked.
+    void theLargeViewsKeysGoOnlyForTheMachineInItsPicture()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        QString shown = u"0123456789abcdef0123456789abcdef"_s;
+        const QString where = ui::MachineActions::whereOf(desk.feed.machines().value(0));
+        desk.actions.useShownFor([&shown, &where](const QString& key) {
+            return key == u"kvm"_s ? std::optional<ui::ShownAs>(ui::ShownAs{shown, where}) : std::nullopt;
+        });
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        QVERIFY(desk.view.question().isEmpty());
+        QCOMPARE(desk.told,
+                 (QStringList{u"error: NAS: the machine at its tile is not named as it was when its large "
+                              u"view was opened. Nothing was sent: close its large view and open it again."_s}));
+        shown = pretended.markOf(u"kvm"_s);
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"altF4"_s, {}));
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(),
+                 u"Alt+F4 on NAS, port 1? It closes the window that is in front there."_s);
+        desk.view.answer(false);
+        QTest::qWait(150);
+        QVERIFY(pretended.acted.isEmpty());
+    }
+
+    // The outside review of 0.2.1, 4.4: the large view's Ctrl+Alt+Del and Alt+F4 of a machine that takes no keys as an
+    // action go over its own line, after the program's own question. Before that way is chosen, they are held to the
+    // machine in its picture and to a computer on its screen its keys can name: refused there, nothing is asked.
+    void theLargeViewsKeysAreHeldToItsMachineAndAKnownInputWhicheverWayTheyGo()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.capabilities = QStringList{u"power"_s, u"ports"_s};
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        // As it is: over its line (false: the large view asks).
+        QVERIFY(!desk.view.askViewKeys(u"kvm"_s, u"altF4"_s, {}));
+        bool same = false;
+        desk.actions.useShownFor([&](const QString& key) {
+            const auto machine = std::ranges::find(desk.feed.machines(), key, &core::Machine::id);
+            return std::optional<ui::ShownAs>(ui::ShownAs{
+                same ? machine->target : u"0123456789abcdef0123456789abcdef"_s, ui::MachineActions::whereOf(*machine)});
+        });
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"altF4"_s, {}));
+        QCOMPARE(desk.told.constLast(),
+                 u"error: NAS: the machine at its tile is not named as it was when its large "
+                 u"view was opened. Nothing was sent: close its large view and open it again."_s);
+        QVERIFY(desk.view.question().isEmpty());
+        same = true;
+        QVERIFY(!desk.view.askViewKeys(u"kvm"_s, u"altF4"_s, {}));
+        pretended.kvmShows = -1;
+        desk.feed.lookNow();
+        QVERIFY(QTest::qWaitFor([&] { return desk.feed.status().value(u"kvm"_s).shownPort == -1; }));
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        QCOMPARE(desk.told.constLast(), u"error: NAS: "_s + QString::fromLatin1(core::inputUnknownSaid));
+        QVERIFY(desk.view.question().isEmpty());
+        QTest::qWait(150);
+        QVERIFY(pretended.acted.isEmpty());
+    }
+
+    // The outside review of 0.2.1, 4.5: the server handed a way into the console of the machine asked for, and the wall
+    // came to show another machine at its tile before that answer was handled (the same signed-in wall: its turn the
+    // same). The pass is of the one asked for: no browser is sent with it, and that is said.
+    void aConsoleAnsweredAfterItsTileWasPointedElsewhereOpensNothing()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        // (The outside re-check of 0.2.1, n4.7e: its answer is held by the case until the wall shows the machine now at
+        // its tile, never by a clock that a loaded PC may outrun: it came, once, while the old one was still there.)
+        const auto answerHeld = std::make_shared<std::atomic<bool>>(true);
+        pretended.onConsole = [answerHeld] {
+            Answered answer = Pretended::json({{u"url"_s, u"https://192.168.1.60/console?pass=one-use"_s}});
+            answer.held = answerHeld;
+            return answer;
+        };
+        Desk desk(pretended, u"admin"_s);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.openConsole(u"srv"_s);
+        QTRY_COMPARE(pretended.consoleAsked, 1);
+        pretended.marks.insert(u"srv"_s, u"fedcba9876543210fedcba9876543211"_s);
+        desk.feed.askAnew();
+        QTRY_COMPARE(desk.feed.machines().value(1).target, pretended.markOf(u"srv"_s));
+        answerHeld->store(false);
+        const QString said = u"error: Rack server: it is not the machine its console was asked for any more (another "
+                             u"machine at its tile, or another address). Nothing was opened."_s;
+        QTRY_VERIFY2(desk.told.contains(said), qPrintable(desk.told.join(u" | "_s)));
+        QTest::qWait(200);
+        QVERIFY(desk.opened.isEmpty());
+        // Asked again for the one there now: opened.
+        pretended.onConsole = nullptr;
+        desk.view.openConsole(u"srv"_s);
+        QTRY_COMPARE(desk.opened.size(), 1);
+    }
+
+    // The outside review of 0.2.1, 4.8: a late refusal of what was sent to one machine for another machine or computer
+    // closes that machine's menu, and not one opened since for another.
+    void aLateRefusalForOneMachineLeavesAMenuOpenedSinceForAnother()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.onAction = [](const QJsonObject&) {
+            Answered refused{409, "{\"code\": \"input_changed\", \"message\": \"NAS is not as you saw it. Nothing was "
+                                  "sent: look at it again.\"}"};
+            refused.afterMs = 600;
+            return refused;
+        };
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        desk.view.open(u"srv"_s);
+        QCOMPARE(desk.view.menu().value(u"title"_s).toString(), u"Rack server"_s);
+        QTRY_VERIFY(desk.told.contains(u"error: NAS: NAS is not as you saw it. Nothing was sent: look at it again."_s));
+        QCOMPARE(desk.view.menu().value(u"title"_s).toString(), u"Rack server"_s);
+    }
+
+    // L1 of the fresh review of the second fix round: so does everything else the large view opens, asks or sends for
+    // its machine: its Actions menu, its Type text box, the buttons of its card (a port's number), its console. Where
+    // the wall names another machine at the tile than its picture's, nothing is opened, asked or sent, and that is said
+    // each time; where it names that one, they open as ever.
+    void whatTheLargeViewOpensOrSendsIsForTheMachineInItsPicture()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        bool sameMachine = false;
+        desk.actions.useShownFor([&](const QString& key) {
+            const auto machine = std::ranges::find(desk.feed.machines(), key, &core::Machine::id);
+            return std::optional<ui::ShownAs>(
+                ui::ShownAs{sameMachine ? pretended.markOf(key) : u"0123456789abcdef0123456789abcdef"_s,
+                            ui::MachineActions::whereOf(*machine)});
+        });
+        desk.view.open(u"kvm"_s);
+        QVERIFY(desk.view.menu().isEmpty());
+        desk.view.openText(u"kvm"_s);
+        QVERIFY(desk.view.form().isEmpty());
+        desk.view.showPort(u"kvm"_s, 1);
+        QVERIFY(desk.view.question().isEmpty());
+        desk.view.openConsole(u"srv"_s);
+        const QString said = u": the machine at its tile is not named as it was when its large view was opened. "
+                             u"Nothing was sent: close its large view and open it again."_s;
+        QCOMPARE(desk.told, (QStringList{u"error: NAS"_s + said, u"error: NAS"_s + said, u"error: NAS"_s + said,
+                                         u"error: Rack server"_s + said}));
+        QTest::qWait(150);
+        QVERIFY(pretended.acted.isEmpty());
+        QCOMPARE(pretended.consoleAsked, 0);
+        QVERIFY(desk.opened.isEmpty());
+        sameMachine = true;
+        desk.view.open(u"kvm"_s);
+        QVERIFY(!desk.view.menu().isEmpty());
+        desk.view.openText(u"kvm"_s);
+        QVERIFY(!desk.view.form().isEmpty());
+        desk.view.closeForm();
+    }
+
+    // L3 of the fresh review of the second fix round: the computers a KVM can wake fill only the menu they were asked
+    // for. A's menu asks for them; its tile is pointed at B, and the menu goes; B's menu is opened and asks; A's list,
+    // answered late, is not put in B's menu.
+    void aWakeListFillsOnlyTheMenuItWasAskedFor()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        int asked = 0;
+        pretended.onWake = [&asked] {
+            const bool first = ++asked == 1;
+            Answered answer = Pretended::json(
+                {{u"targets"_s,
+                  QJsonArray{QJsonObject{{u"mac"_s, first ? u"00:11:22:aa:bb:01"_s : u"00:11:22:aa:bb:02"_s},
+                                         {u"name"_s, first ? u"Old desk"_s : u"New desk"_s}}}}});
+            // (The first is held on its line, kept open, until the test lets it go: no clock decides which comes
+            // first; the fresh review of the third fix round, L1.)
+            answer.streams = first;
+            return answer;
+        };
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.server.isStreaming());
+        QCOMPARE(asked, 1);
+        pretended.marks.insert(u"kvm"_s, QString(32, QChar(u'7')));
+        desk.feed.askAnew();
+        QTRY_VERIFY(desk.view.menu().isEmpty());
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.offers(u"wake:00:11:22:aa:bb:02"_s));
+        QCOMPARE(asked, 2);
+        // A's list comes now, and is heard: the client keeps no call out once every answer is in and was handed on.
+        desk.server.endStream();
+        QTRY_COMPARE(desk.client.limitsAlive(), 0);
+        QVERIFY(desk.offers(u"wake:00:11:22:aa:bb:02"_s));
+        QVERIFY(!desk.offers(u"wake:00:11:22:aa:bb:01"_s));
+    }
+
+    // L2 and L6 of that review: a machine its wall names in a shape this program does not know is sent nothing
+    // (ServerClient); that is said before any question, any box, or any giving back of keyboard and mouse, and it is
+    // left out of a question about several. And what is opened for it goes at every wall that comes: two such names are
+    // never taken for one machine.
+    void aMachineNamedInAShapeNotKnownIsRefusedBeforeAnythingIsAsked()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.more = 1;
+        pretended.marks.insert(u"kvm"_s, u"a mark of a later server"_s);
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        const QString said = u"error: NAS: "_s + QString::fromLatin1(core::unknownMarkSaid);
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"power:atx_power_long"_s);
+        QVERIFY(desk.view.question().isEmpty());
+        QVERIFY(!desk.view.busy());
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        desk.view.choose(u"sendKeys"_s);
+        QVERIFY(desk.view.form().isEmpty());
+        desk.view.openText(u"kvm"_s);
+        QVERIFY(desk.view.form().isEmpty());
+        QCOMPARE(desk.told, (QStringList{said, said, said, said}));
+        // Several: left out where they are taken, and said; their menu and its question count the two that remain, and
+        // so does what it says yes with (the fresh review of the second fix round, L2).
+        desk.pick({u"kvm"_s, u"srv"_s, u"n1"_s});
+        desk.view.openPicked();
+        QCOMPARE(desk.told.size(), 5);
+        QCOMPARE(desk.told.constLast(), said);
+        QCOMPARE(desk.view.menu().value(u"title"_s).toString(), u"2 KVMs selected"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Wake screen on 2 KVMs?"_s);
+        QCOMPARE(desk.view.question().value(u"yes"_s).toString(), u"Run on 2 KVMs"_s);
+        const QVariantList listed = desk.view.question().value(u"targets"_s).toList();
+        QCOMPARE(listed.size(), 2);
+        QCOMPARE(listed[0].toMap().value(u"name"_s).toString(), u"Rack server"_s);
+        QCOMPARE(listed[1].toMap().value(u"name"_s).toString(), u"Node 1"_s);
+        QCOMPARE(desk.told.size(), 5);
+        desk.view.answerWith(false, -1, false);
+        // A box for them alike: its question counts the two.
+        desk.view.openPicked();
+        QCOMPARE(desk.told.size(), 6);
+        desk.view.choose(u"sendKeys"_s);
+        desk.view.sendKeys(u"F5"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Send F5 on 2 KVMs?"_s);
+        desk.view.answerWith(false, -1, false);
+        // The large view's keys, with this window's keyboard and mouse on it: nothing asked, nothing given back.
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QVERIFY(desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        QVERIFY(desk.view.question().isEmpty());
+        QCOMPARE(desk.told.size(), 7);
+        QCOMPARE(desk.told.constLast(), said);
+        QTest::qWait(100);
+        QCOMPARE(live.requests, (QList<bool>{true}));
+        // Its menu goes at the next wall, though it names that machine so again. (The menu of the several picked with
+        // it, which leaves it out, stays.)
+        const QSignalSpy walls(&desk.feed, &core::WallFeed::wallChanged);
+        desk.view.open(u"kvm"_s);
+        QVERIFY(!desk.view.menu().isEmpty());
+        desk.feed.askAnew();
+        QTRY_COMPARE(walls.count(), 1);
+        QVERIFY(desk.view.menu().isEmpty());
+        desk.view.openPicked();
+        QCOMPARE(desk.view.menu().value(u"title"_s).toString(), u"2 KVMs selected"_s);
+        desk.feed.askAnew();
+        QTRY_COMPARE(walls.count(), 2);
+        QCOMPARE(desk.view.menu().value(u"title"_s).toString(), u"2 KVMs selected"_s);
+        QTest::qWait(150);
+        QVERIFY(pretended.acted.isEmpty());
     }
 
     void aKvmsOwnConsoleIsOpenedAtItsDoor()
@@ -2064,6 +4327,148 @@ private slots:
         QTRY_VERIFY(!box.opened());
     }
 
+    // The outside re-check of 0.2.1, n4.4: a mount is out and the box is closed; whoever sits here signs out before its
+    // answer comes. What comes back is told to nobody, in the corner or anywhere, and what it held of the machine is
+    // let go of with the sign-out.
+    void aMountOutFromAClosedBoxAnsweringAfterTheSignOutIsToldToNobody()
+    {
+        Pretended pretended;
+        pretended.capabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s};
+        pretended.mediaImages = QJsonArray{QJsonObject{{u"id"_s, u"debian-13.iso"_s},
+                                                       {u"name"_s, u"debian-13.iso"_s},
+                                                       {u"size"_s, 700'000'000},
+                                                       {u"partial"_s, false},
+                                                       {u"sha256"_s, QJsonValue()}}};
+        const auto answerHeld = std::make_shared<std::atomic<bool>>(true);
+        pretended.onMediaChange = [answerHeld] {
+            Answered bad{502, "<html>Bad Gateway</html>"};
+            bad.held = answerHeld;
+            return bad;
+        };
+        Desk desk(pretended, u"admin"_s, 50);
+        desk.actions.useMedia([&](const QString&) { return &desk.client; });
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"media"_s);
+        ui::MediaView& box = *desk.view.media();
+        QVERIFY(box.opened());
+        QTRY_VERIFY(box.canMount() || !box.images().isEmpty());
+        box.pick(u"debian-13.iso"_s);
+        box.mount();
+        box.answer(true);
+        QTRY_COMPARE(pretended.mediaChanged, 1);
+        QVERIFY(box.hasSomethingOut());
+        box.close();
+        desk.actions.leave();
+        QVERIFY(!box.hasSomethingOut());
+        QVERIFY(desk.underWay.isEmpty());
+        // The answer comes now, after the sign-out, and is waited for until it was handed to what asked (t4.3).
+        answerHeld->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(desk.client.mountsAnswered, 1, 20'000);
+        for (const QString& one : std::as_const(desk.told)) {
+            QVERIFY2(!one.contains(u"debian-13.iso"_s) && !one.contains(u"No answer"_s), qPrintable(one));
+        }
+    }
+
+    void leavingOneSourceKeepsWhatAnotherSourcesBoxSentOut_data()
+    {
+        QTest::addColumn<bool>("sendersLeavesToo"); // else only the box's source is left, and the notice stays
+        QTest::addColumn<QString>("reopenedFor");   // the machine the box is opened for at the first source
+        QTest::newRow("the box's source alone") << false << u"kvm"_s;
+        QTest::newRow("the box's source, and then the one that sent the mount") << true << u"kvm"_s;
+        QTest::newRow("the box's source alone, the box opened for another machine") << false << u"n1"_s;
+        QTest::newRow("both, the box opened for another machine") << true << u"n1"_s;
+    }
+
+    // The second re-check of the outside review of 0.2.1, r4.6: a mount is out at one source from a box that was closed
+    // since, and the box is opened at another source; leaving that other source takes neither the notice nor the hold
+    // of the mount that is out at the first (before: it did, and the mount went on unseen). The first's own leaving
+    // takes them. The third re-check, t4.3: the mount's answer is held at the server and let come after each leaving,
+    // and waited for until it was handed on; where the box's source alone was left it is told once, and where the
+    // sender was left too, to nobody. The fourth re-check, u4.4: it is told under the name of the machine it was
+    // asked for ("NAS"), also where the box was opened since for another machine ("Node 1"), and the test says so
+    // (before: any notice that named the image passed).
+    void leavingOneSourceKeepsWhatAnotherSourcesBoxSentOut()
+    {
+        QFETCH(bool, sendersLeavesToo);
+        QFETCH(QString, reopenedFor);
+        Pretended first;
+        Pretended second;
+        first.more = 1;
+        first.nodeCapabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s};
+        for (Pretended* one : {&first, &second}) {
+            one->capabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s};
+            one->mediaImages = QJsonArray{QJsonObject{{u"id"_s, u"debian-13.iso"_s},
+                                                      {u"name"_s, u"debian-13.iso"_s},
+                                                      {u"size"_s, 700'000'000},
+                                                      {u"partial"_s, false},
+                                                      {u"sha256"_s, QJsonValue()}}};
+        }
+        const auto answerHeld = std::make_shared<std::atomic<bool>>(true);
+        second.onMediaChange = [answerHeld] {
+            Answered bad{502, "<html>Bad Gateway</html>"};
+            bad.held = answerHeld;
+            return bad;
+        };
+        TwoDesk desk(first, second);
+        // (The KVM is at the second source.)
+        desk.routed.sources.insert(u"kvm"_s, u"two"_s);
+        desk.actions.useMedia(
+            [&desk](const QString& source) { return source == u"two"_s ? &desk.twoClient : &desk.oneClient; });
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"kvm"_s);
+        QTRY_VERIFY(desk.offers(u"media"_s));
+        desk.view.choose(u"media"_s);
+        ui::MediaView& box = *desk.view.media();
+        QVERIFY(box.opened());
+        QTRY_VERIFY(!box.images().isEmpty());
+        box.pick(u"debian-13.iso"_s);
+        box.mount();
+        box.answer(true);
+        QTRY_COMPARE(second.mediaChanged, 1);
+        QVERIFY(box.hasSomethingOut());
+        QCOMPARE(box.outOf(), u"two"_s);
+        box.close();
+        // The same machine's tile is at the first source now (the wall is merged anew), and its box is opened there.
+        desk.routed.sources.insert(u"kvm"_s, u"one"_s);
+        desk.view.open(reopenedFor);
+        QTRY_VERIFY(desk.offers(u"media"_s));
+        desk.view.choose(u"media"_s);
+        QVERIFY(box.opened());
+        QCOMPARE(box.source(), u"one"_s);
+        // Leaving the first: its box goes, and what the second's sent stays out, with its hold.
+        desk.actions.enter(u"one"_s, false);
+        QVERIFY(!box.opened());
+        QVERIFY(box.hasSomethingOut());
+        QCOMPARE(box.outOf(), u"two"_s);
+        QVERIFY(!desk.underWay.isEmpty());
+        if (sendersLeavesToo) {
+            // Leaving the second: what it sent is nobody's, and its hold is given back.
+            desk.actions.enter(u"two"_s, false);
+            QVERIFY(!box.hasSomethingOut());
+            QVERIFY(desk.underWay.isEmpty());
+        }
+        // The answer comes, and what asked is handed it.
+        answerHeld->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(desk.twoClient.mountsAnswered, 1, 20'000);
+        const auto aboutIt = [](const QString& one) { return one.contains(u"debian-13.iso"_s); };
+        const auto noticesOfIt = [&desk, aboutIt] {
+            return static_cast<int>(std::ranges::count_if(desk.told, aboutIt));
+        };
+        if (sendersLeavesToo) {
+            QCOMPARE(noticesOfIt(), 0);
+            QVERIFY(desk.underWay.isEmpty());
+        } else {
+            // (Told once, under the name it was asked for, and its hold given back with it.)
+            QTRY_COMPARE_WITH_TIMEOUT(noticesOfIt(), 1, 10'000);
+            const auto notice = std::ranges::find_if(desk.told, aboutIt);
+            QVERIFY(notice != desk.told.end());
+            QVERIFY2(notice->startsWith(u"error: NAS: "_s) && !notice->contains(u"Node 1"_s), qPrintable(*notice));
+            QVERIFY(desk.underWay.isEmpty());
+            QVERIFY(!box.hasSomethingOut());
+        }
+    }
+
     void theMediaBoxGoesWhereItsMachineIsSaidToBeElsewhereNow()
     {
         // The wave-1 review, finding 7, through a server: the box was opened for the machine where the wall said it
@@ -2128,9 +4533,10 @@ private slots:
         QTest::qWait(150);
         QVERIFY(pretended.acted.isEmpty());
         QCOMPARE(desk.wall.enlarged(), QString());
-        // Yes: its large view opens, the menu goes, and the server is told it is watched.
+        // Yes: once its power was read anew (the review of the 0.2.1 round, L1), its large view opens, the menu goes,
+        // and the server is told it is watched.
         desk.view.answer(true);
-        QCOMPARE(desk.wall.enlarged(), u"srv"_s);
+        QTRY_COMPARE(desk.wall.enlarged(), u"srv"_s);
         QVERIFY(desk.view.menu().isEmpty());
         QTRY_COMPARE(pretended.acted.size(), 1);
         QCOMPARE(pretended.acted[0],
@@ -2164,6 +4570,220 @@ private slots:
                                             "override may be set: the tile was changed meanwhile."_s);
         QTest::qWait(300);
         QCOMPARE(pretended.acted.size(), 3);
+    }
+
+    // The outside review of 0.2.1, 4.1: "Switch on into setup" never restarts a machine that came on while its question
+    // stood (another operator, a schedule), nor does "Restart into setup" switch on one that went off. What is sent is
+    // held to the power the question was asked in: where the wall says another by the Yes, or none (not known: never
+    // taken for off), nothing is sent, no large view opens, and the corner says why. Asked again, the question is of
+    // the power now. Where the power is as it was asked, it goes as ever (the server is sent nothing of it: it takes no
+    // such word).
+    void aStartIntoSetupGoesOnlyWhereThePowerIsAsItWasAsked()
+    {
+        Pretended pretended;
+        pretended.serverCapabilities =
+            QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"locator"_s, u"bios_setup"_s};
+        pretended.serverIsOn = false;
+        Desk desk(pretended, u"operator"_s, 50);
+        QTRY_VERIFY(desk.isReady());
+        ui::WallTile srv;
+        srv.key = u"srv"_s;
+        srv.name = u"Rack server"_s;
+        desk.wall.machines()->setTiles({srv});
+        const auto power = [&desk] {
+            const core::Status said = desk.feed.status().value(u"srv"_s);
+            return said.powerIsKnown ? said.power : std::nullopt;
+        };
+        const auto ask = [&desk](const QString& yes) {
+            desk.view.open(u"srv"_s);
+            QVERIFY(desk.offers(u"power:bios_setup"_s));
+            desk.view.choose(u"power:bios_setup"_s);
+            QCOMPARE(desk.view.question().value(u"yes"_s).toString(), yes);
+        };
+        // Off as it is asked; on by the Yes.
+        ask(u"Switch on into setup"_s);
+        pretended.serverIsOn = true;
+        QTRY_COMPARE(power(), std::optional<bool>(true));
+        QVERIFY(!desk.view.question().isEmpty());
+        desk.view.answer(true);
+        QTRY_COMPARE(desk.told.value(desk.told.size() - 1),
+                     u"error: Rack server: it is on now, and it was off when you were asked to switch it on into its "
+                     "BIOS setup. Nothing was sent: ask again."_s);
+        QCOMPARE(desk.wall.enlarged(), QString());
+        QVERIFY(!desk.view.busy());
+        // On as it is asked again (a restart now); off by the Yes.
+        ask(u"Restart into setup"_s);
+        pretended.serverIsOn = false;
+        QTRY_COMPARE(power(), std::optional<bool>(false));
+        desk.view.answer(true);
+        QTRY_COMPARE(desk.told.constLast(),
+                     u"error: Rack server: it is off now, and it was on when you were asked to restart it into its "
+                     "BIOS setup. Nothing was sent: ask again."_s);
+        // Off as it is asked; its power not known by the Yes.
+        ask(u"Switch on into setup"_s);
+        pretended.serverPowerSaid = false;
+        QTRY_COMPARE(power(), std::optional<bool>());
+        desk.view.answer(true);
+        QTRY_COMPARE(desk.told.constLast(),
+                     u"error: Rack server: its power is not known now, and it was off when you were asked to switch "
+                     "it on into its BIOS setup. Nothing was sent: ask again."_s);
+        QTest::qWait(300);
+        QVERIFY(pretended.acted.isEmpty());
+        QCOMPARE(desk.wall.enlarged(), QString());
+        // On as it is asked (a restart); its power not known by the Yes: not taken for on either (the outside review of
+        // 0.2.1, 4.1: a question is only offered where the power is known, so none that is not known matches it).
+        pretended.serverIsOn = true;
+        pretended.serverPowerSaid = true;
+        QTRY_COMPARE(power(), std::optional<bool>(true));
+        ask(u"Restart into setup"_s);
+        pretended.serverPowerSaid = false;
+        QTRY_COMPARE(power(), std::optional<bool>());
+        desk.view.answer(true);
+        QTRY_COMPARE(desk.told.constLast(),
+                     u"error: Rack server: its power is not known now, and it was on when you were asked to restart "
+                     "it into its BIOS setup. Nothing was sent: ask again."_s);
+        QTest::qWait(300);
+        QVERIFY(pretended.acted.isEmpty());
+        QCOMPARE(desk.wall.enlarged(), QString());
+        QVERIFY(!desk.view.busy());
+        // As it was asked: it goes.
+        pretended.serverIsOn = false;
+        pretended.serverPowerSaid = true;
+        QTRY_COMPARE(power(), std::optional<bool>(false));
+        ask(u"Switch on into setup"_s);
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0],
+                 (QJsonObject{{u"machine"_s, u"srv"_s}, {u"action"_s, u"bios_setup"_s}, {u"watching"_s, true}}));
+        QCOMPARE(desk.wall.enlarged(), u"srv"_s);
+    }
+
+    // The outside re-check of 0.2.1, n4.3: a start into setup whose server's power is read anew on the Yes, while the
+    // tile is pointed at another machine and the wall says so. The reply of that reading opens nothing: no large view
+    // of whatever is at the tile, nothing sent, and the corner says it is not where it was.
+    void aStartIntoSetupWhoseTileIsPointedElsewhereWhileItsPowerIsReadAnewOpensNoLargeView()
+    {
+        Pretended pretended;
+        pretended.targets = true;
+        pretended.serverCapabilities =
+            QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"locator"_s, u"bios_setup"_s};
+        pretended.serverIsOn = false;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        ui::WallTile srv;
+        srv.key = u"srv"_s;
+        srv.name = u"Rack server"_s;
+        desk.wall.machines()->setTiles({srv});
+        desk.view.open(u"srv"_s);
+        QVERIFY(desk.offers(u"power:bios_setup"_s));
+        desk.view.choose(u"power:bios_setup"_s);
+        QCOMPARE(desk.view.question().value(u"yes"_s).toString(), u"Switch on into setup"_s);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        pretended.statusHeld = held;
+        const int asked = pretended.statusAsked;
+        desk.view.answer(true);
+        QTRY_COMPARE(pretended.statusAsked, asked + 1);
+        // Its tile is pointed at another machine, which the wall names once it is fetched again; the reading is still
+        // on its way.
+        pretended.marks.insert(u"srv"_s, u"fedcba9876543210fedcba9876543211"_s);
+        desk.feed.askAnew();
+        QTRY_COMPARE(desk.feed.machines().value(1).target, pretended.markOf(u"srv"_s));
+        held->store(false);
+        const QString said = u"error: Rack server: "_s + QString::fromLatin1(core::notWhereItWasSaid);
+        QTRY_VERIFY2(desk.told.contains(said), qPrintable(desk.told.join(u" | "_s)));
+        QCOMPARE(desk.wall.enlarged(), QString());
+        QTest::qWait(300);
+        QVERIFY(pretended.acted.isEmpty());
+        QCOMPARE(desk.wall.enlarged(), QString());
+        QVERIFY(!desk.view.busy());
+    }
+
+    // The review of the 0.2.1 round, L1: on a server's wall, what the wall last heard of the power may be seconds old
+    // by the Yes, and the server decides by its own read. So on the Yes the machine's status is asked anew of the
+    // server, and the start goes only where the power it says now is as the question was asked in: switched on in that
+    // while, nothing is sent, as on this PC's own wall; that asking unanswered, nothing is sent either, and that is
+    // said.
+    void aStartIntoSetupOnAServersWallAsksItsPowerAnewOnTheYes()
+    {
+        Pretended pretended;
+        pretended.serverCapabilities =
+            QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"locator"_s, u"bios_setup"_s};
+        pretended.serverIsOn = false;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        ui::WallTile srv;
+        srv.key = u"srv"_s;
+        srv.name = u"Rack server"_s;
+        desk.wall.machines()->setTiles({srv});
+        const auto ask = [&desk] {
+            desk.view.open(u"srv"_s);
+            QVERIFY(desk.offers(u"power:bios_setup"_s));
+            desk.view.choose(u"power:bios_setup"_s);
+            QCOMPARE(desk.view.question().value(u"yes"_s).toString(), u"Switch on into setup"_s);
+        };
+        // Switched on while the question stood; the wall's own next look is a minute away.
+        ask();
+        pretended.serverIsOn = true;
+        const int asked = pretended.statusAsked;
+        desk.view.answer(true);
+        QTRY_COMPARE(desk.told.value(desk.told.size() - 1),
+                     u"error: Rack server: it is on now, and it was off when you were asked to switch it on into its "
+                     "BIOS setup. Nothing was sent: ask again."_s);
+        QCOMPARE(pretended.statusAsked, asked + 1);
+        QCOMPARE(desk.wall.enlarged(), QString());
+        QVERIFY(!desk.view.busy());
+        // Off again as the wall last heard; its status asked anew in vain by the Yes.
+        pretended.serverIsOn = false;
+        ask();
+        pretended.statusDrops = true;
+        desk.view.answer(true);
+        QTRY_VERIFY(desk.told.constLast().startsWith(
+            u"error: Rack server: its power could not be read anew, and nothing was sent: ask again."_s));
+        QTest::qWait(300);
+        QVERIFY(pretended.acted.isEmpty());
+        QCOMPARE(desk.wall.enlarged(), QString());
+        QVERIFY(!desk.view.busy());
+    }
+
+    // The outside review of 0.2.1, 4.12: that something may still be down on a machine is kept for it once its view was
+    // left; keys from its menu and in a run are not sent to it until keyboard and mouse were taken anew there.
+    void keysWaitWhereSomethingMayStillBeDownOnAMachineLeftSince()
+    {
+        Pretended pretended;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        HeldLive live;
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl control(view, keys);
+        desk.actions.useControl(control);
+        control.setAllowed(true);
+        control.setInFront(true);
+        control.have(&live, u"kvm"_s);
+        emit live.leftDown();
+        control.have(nullptr, {});
+        QVERIFY(control.mayBeDownOn(u"kvm"_s));
+        const QString said = u"Something that was pressed may still be down on this machine; nothing was sent. Take "
+                             u"keyboard and mouse again, and press and let go of it."_s;
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_COMPARE(desk.told.constLast(), u"error: NAS: "_s + said);
+        QTRY_VERIFY(!desk.view.busy());
+        desk.view.close();
+        desk.pick({u"kvm"_s, u"srv"_s});
+        desk.view.openPicked();
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        desk.view.answerWith(true, -1, false);
+        QTRY_VERIFY(desk.runIsOver());
+        QCOMPARE(desk.runRows(), (QStringList{u"NAS: bad: "_s + said, u"Rack server: ok: Shift sent"_s}));
+        QCOMPARE(pretended.acted.size(), 1);
+        QCOMPARE(pretended.acted[0][u"machine"_s].toString(), u"srv"_s);
+        // Taken anew there: they go again.
+        control.have(&live, u"kvm"_s);
+        control.take();
+        live.answer(true);
+        QVERIFY(control.isOn());
+        QVERIFY(!control.mayBeDownOn(u"kvm"_s));
     }
 
     void aRestartClosesTheMenu()
@@ -3030,9 +5650,10 @@ private slots:
         desk.view.choose(u"keys:ShiftLeft"_s);
         desk.view.answerWith(true, -1, false);
         QTRY_VERIFY(desk.runIsOver());
-        // Done, a refusal in the KVM's words, and no answer as what it is.
+        // Done, a refusal in the program's own words (never the KVM's, which may say back what was typed: the outside
+        // review of 0.2.1, 2.9), and no answer as what it is.
         QCOMPARE(desk.runRows(),
-                 (QStringList{u"Build server: ok: Shift sent"_s, u"NAS: bad: No keyboard is connected"_s,
+                 (QStringList{u"Build server: ok: Shift sent"_s, u"NAS: bad: The device refused (HTTP 400)"_s,
                               u"Backup box: unknown: No answer. It may have been done."_s}));
         QCOMPARE(desk.run(u"summary"_s), u"1 succeeded, 1 failed, 1 without an answer."_s);
         QCOMPARE(desk.run(u"again"_s), u"Retry failed"_s);
@@ -3381,11 +6002,12 @@ private slots:
         ui::OnePlace place(source, feed);
         ReachesNothing cut(place);
         cut.reachesNothing = false;
+        // (Declared before the actions: it ends after them, whose ending may tell a notice.)
+        QStringList told;
         ui::WallView wall;
         ui::ActionsView view;
         ui::UnderWay underWay;
         ui::MachineActions actions(view, wall, cut, underWay);
-        QStringList told;
         QObject::connect(view.notices(), &QAbstractItemModel::rowsInserted, &view,
                          [&told, &view](const QModelIndex&, int first, int) {
                              const QModelIndex notice = view.notices()->index(first, 0);

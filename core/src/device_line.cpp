@@ -15,6 +15,7 @@
 #include <QNetworkProxy>
 #include <QRandomGenerator>
 #include <QScopeGuard>
+#include <QScopedValueRollback>
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QSslError>
@@ -45,11 +46,23 @@ constexpr int roomWithWindowsBytes = 4096;
 // The most that is read of an answer to the asking, and the most messages a second a KVM has
 // reason to send.
 constexpr qsizetype longestHead = 8192;
+// What Qt's TLS (Windows' own, in Qt 6.12) reads at a time of what came hidden, and the most a TLS record is on the
+// line: its head of five bytes, the 16 KiB it carries at the most, and what TLS 1.2 lets a record have besides (2048
+// bytes at the most, RFC 5246 6.2.3; TLS 1.3 lets it have 256).
+constexpr qint64 qtsTlsReads = 16384;
+constexpr qint64 largestRecord = 5 + 16384 + 2048;
 // What may wait to be read: a whole message's frame, and never less than the longest answer that
 // lets a line in, which is read through the same buffer (a smaller one never held all of it).
+// Over TLS the bound holds for what came hidden as well (Wire::take). A bound above what Qt's TLS reads at a time by
+// less than a whole record can fill with the head of a record that never fits there whole: Qt reads 16 KiB of it,
+// waits for the rest, which is more than is left there, and takes nothing more from Windows, as that socket was full;
+// it decrypts nothing, so nothing comes to take, which would tell it to take again. So such a bound is made that of
+// the largest record (outside review of 8053a53c, L3, which found no line with one now; test_device_line's
+// aLineOverTlsWhoseBoundIsALittleOver16KiBReadsOn).
 qint64 readBufferFor(const DeviceLine::Limits& limits)
 {
-    return std::max<qint64>(limits.largestFrameBytes + 14, longestHead + 4);
+    const qint64 bound = std::max<qint64>(limits.largestFrameBytes + DeviceLine::mostFrameHeadBytes, longestHead + 4);
+    return bound > qtsTlsReads && bound < largestRecord ? largestRecord : bound;
 }
 // What says "this is a WebSocket" in the answer, by the rule of WebSocket itself.
 constexpr const char* webSocketMark = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -136,6 +149,13 @@ bool fitToSend(const DeviceLine::Where& where, bool live)
     return askingFits && cookieFits;
 }
 
+// What a line's clock says, as what waits is timed by it (Limits::lateAfterMs): moved on by a test alone
+// (lines::clocksAhead).
+qint64 timedBy(const QElapsedTimer& clock)
+{
+    return clock.elapsed() + lines::clocksAhead();
+}
+
 } // namespace
 
 // --- the socket's thread ------------------------------------------------------------------------------------------
@@ -172,6 +192,9 @@ struct DeviceLine::Shared {
         bool wiped = false;
         qint64 atMs = 0; // when it was said, by `clock`
         bool timed = true;
+        bool asks = false; // a question (askBytes): handed to the socket where nothing came before it, and else not
+        // Given the socket by then, or never (sayBytes' `by`): looked at by that thread the moment before.
+        QDeadlineTimer by{QDeadlineTimer::Forever};
     };
     QList<Said> out;
     // A clock both read (started at open(); only read after that).
@@ -181,13 +204,25 @@ struct DeviceLine::Shared {
     // of what was said, and that.
     qint64 taken = 0;
     qint64 inSocket = 0;
+    // Of all that was ever said, how much that thread has given its socket, counted the moment before the socket has it
+    // (DeviceLine::givenPast).
+    qint64 given = 0;
     bool writeAsked = false; // that thread is told to take what was said, and has not yet
     // The line was reset from here: nothing more of what was said goes, and that thread lets go of the socket at once,
     // also of what Windows holds for it (or the moment Windows lets that thread go, if it holds it).
     bool resetAsked = false;
     // That thread found something it was handed waiting longer than Limits::lateAfterMs, and reset the socket for it
-    // there and then: the line is late, whatever its own thread was doing meanwhile (and is told so).
+    // there and then: the line is late, whatever its own thread was doing meanwhile (and is told so). `pastItsTime`:
+    // for a message past its time (Said::by), which, and what was behind it, never went (DeviceLine::pastItsTime).
     bool lateFound = false;
+    bool pastItsTime = false;
+    // A question (askBytes) was said and that thread has not handed it to its socket: what it takes off the socket
+    // meanwhile came before the question. It found that so, or that something waited there as it was to hand it over,
+    // and reset the socket for it there and then: not a byte of the question went (and the line is told).
+    bool askingWaits = false;
+    bool unaskedFound = false;
+    // The line fell with something left in its socket, for which there was no room here.
+    bool fellUnread = false;
     // What came: taken off the socket by that thread, not by the line yet; what the line took of it and has not read
     // yet; the most the two hold together (more waits in the socket, and with Windows); whether the line is told that
     // something came and has not taken it yet; and whether that thread left something in the socket for want of room
@@ -247,6 +282,8 @@ private:
 
     // One taking of what was said: false where nothing waited (or nothing may go any more).
     bool writeOnce();
+    // What was said and not given to the socket yet: taken and waiting here, or still with the line.
+    bool waitsToGo();
     // What was taken is given to the socket, one message at a time and only while the socket holds nothing, each
     // looked at first; and the socket's own count told to the line.
     void handOn();
@@ -265,10 +302,21 @@ private:
     // waits would be late.
     bool late();
     void watch();
+    // Whether what the socket holds was to be given by a time (Shared::Said::by) that has passed: Qt would hand it on
+    // by itself, the moment Windows has room (the outside review of 0.2.1, 1.2: a message Windows took a part of at
+    // once had the rest go after its time). The socket is given a message only once it holds nothing: what it holds is
+    // of the last one given alone, until it was seen holding nothing (said from wherever Qt says that Windows took
+    // some: what TLS says of its own after that, as it closes, is of no message).
+    bool heldPastItsTime();
     // The oldest of what waits here that is held to the limit (Shared::Said::timed); none where none is.
     const Shared::Said* oldestTimed() const;
-    // Late: the socket is reset at once, nothing more goes, and the line is told.
-    void foundLate();
+    // Late, or something came before a question that waits here (askBytes): the socket is reset at once, nothing more
+    // goes, and the line is told (`pastItsTime`: for a message past its time, Said::by, which never went).
+    void foundLate(bool pastItsTime = false) { foundOver(&Shared::lateFound, &DeviceLine::wireLate, pastItsTime); }
+    void foundUnasked() { foundOver(&Shared::unaskedFound, &DeviceLine::wireUnasked, false); }
+    void foundOver(bool Shared::* found, void (DeviceLine::*told)(), bool pastItsTime);
+    // Whether anything came that was not taken off the socket yet: in it, or with Windows (in the clear).
+    bool cameUntaken() const;
     // Before each message this thread's loop takes from Windows (a socket's, a timer's: BeforeQt), and before each call
     // posted to the socket (Qt's own, as its flush of what the socket holds: eventFilter), where anything waits: Qt
     // hands what a socket holds to Windows from inside such a one, the moment Windows has room, and what has waited too
@@ -298,9 +346,12 @@ private:
     QList<Shared::Said> m_pending;
     bool m_handing = false;         // handOn under way: what the socket says from inside it is looked at, no more
     bool m_disconnectAsked = false; // a raw line closed from here: its connection ended once all was given over
+    int m_endDeferred = 0;          // how often the end came with something still to go, and was said again behind it
     // All this thread ever handed its socket; and of what may not have left yet, up to where and when it was said.
     qint64 m_handed = 0;
     QList<Written> m_waiting;
+    // The time the last message given the socket was to be given by (Shared::Said::by; heldPastItsTime).
+    QDeadlineTimer m_lastGivenBy{QDeadlineTimer::Forever};
     std::unique_ptr<QTimer> m_lateWatch;  // made on this thread, in begin()
     std::unique_ptr<BeforeQt> m_beforeQt; // this thread's loop's own, from begin() to end()
 };
@@ -435,6 +486,10 @@ void DeviceLine::Wire::begin()
     // (late), and the socket is given the next of what waits here, if it holds nothing now.
     const auto written = [this] {
         look();
+        if (heldPastItsTime()) {
+            foundLate(); // (what is left of it never goes; some of it went: no word that none did, pastItsTime)
+            return;
+        }
         if (m_handing) {
             watch(); // (from inside handOn, which goes on itself)
         } else {
@@ -471,6 +526,7 @@ void DeviceLine::Wire::write()
             return;
         }
     }
+    lines::reposts(); // (a test's, where one put this thread aside here: lines::aboutToRepost)
     QMetaObject::invokeMethod(this, [this] { write(); }, Qt::QueuedConnection);
 }
 
@@ -483,7 +539,8 @@ bool DeviceLine::Wire::writeOnce()
         // (No socket: this is ending, or never began: Wire::end. What waited went with the line, or nothing waits: the
         // line hands the next over itself.)
         wasReset = m_shared->resetAsked;
-        if (m_socket == nullptr || m_shared->resetAsked || m_shared->lateFound || m_shared->out.isEmpty()) {
+        if (m_socket == nullptr || m_shared->resetAsked || m_shared->lateFound || m_shared->unaskedFound ||
+            m_shared->out.isEmpty()) {
             m_shared->writeAsked = false;
         } else {
             m_pending.append(std::move(m_shared->out));
@@ -507,6 +564,8 @@ void DeviceLine::Wire::handOn()
     m_handing = true;
     qint64 handed = 0;
     bool foundLateHere = false;
+    bool foundUnaskedHere = false;
+    bool pastItsTime = false;
     while (!m_pending.isEmpty()) {
         if (resetAsked()) {
             reset(); // (here and now, not at the call posted behind that: outside review of tls, L2)
@@ -518,6 +577,13 @@ void DeviceLine::Wire::handOn()
         if (const QAbstractSocket::SocketState state = m_socket->state();
             m_fell || (state != QAbstractSocket::ConnectedState && state != QAbstractSocket::ClosingState)) {
             letGoPending();
+            break;
+        }
+        // Nothing is given the socket past its time (Said::by), nor anything behind it: looked at here, on the thread
+        // that writes, the moment before (the outside review of 0.2.1: looked at by a timer on the line's own thread,
+        // which may be late, a message could go after its time).
+        if (m_pending.constFirst().by.hasExpired()) {
+            pastItsTime = true;
             break;
         }
         // Nothing is given over behind what has waited too long, nor that: what waits here, what the socket holds, and
@@ -534,7 +600,42 @@ void DeviceLine::Wire::handOn()
         if (m_socket->bytesToWrite() + m_socket->encryptedBytesToWrite() > 0) {
             break;
         }
+        if (m_pending.first().asks && cameUntaken()) {
+            // A question goes where nothing came before it: not where something waits in the socket, or with Windows
+            // (what came off the socket since the question was said is found as it comes: take).
+            foundUnaskedHere = true;
+            break;
+        }
+        lines::givesNow(); // (a test's, where one put this thread aside here: lines::aboutToGive)
+        // ...looked at once more, the moment before it is counted and given: what came meanwhile (this thread put aside
+        // here, by Windows or a busy PC) is found so too (the outside review of 0.2.1, 1.5: looked at only before, the
+        // question went behind what came between).
+        if (m_pending.first().asks && cameUntaken()) {
+            foundUnaskedHere = true;
+            break;
+        }
         Shared::Said one = m_pending.takeFirst();
+        bool resetMeanwhile = false;
+        {
+            // (Counted before the socket has it: givenPast never says less than went. And looked at under that lock
+            // whether the line was reset from its own thread since the look above: then this message goes nowhere, so
+            // that a line cut there that has given nothing by its own word gives nothing after it.)
+            const QMutexLocker locked(&m_shared->mutex);
+            resetMeanwhile = m_shared->resetAsked;
+            if (!resetMeanwhile) {
+                m_shared->given += one.bytes.size();
+                if (one.asks) {
+                    m_shared->askingWaits = false;
+                }
+            }
+        }
+        if (resetMeanwhile) {
+            if (one.wiped) {
+                wipeInPlace(one.bytes);
+            }
+            reset();
+            break;
+        }
         if (one.wiped) {
             // (A pointer and a length: Qt copies them into its own buffer, and keeps nothing of this, which is written
             // over at once.)
@@ -545,6 +646,7 @@ void DeviceLine::Wire::handOn()
         }
         handed += one.bytes.size();
         m_handed += one.bytes.size();
+        m_lastGivenBy = one.by;
         if (!one.timed) {
             // (The asking: not looked at as it leaves. Nothing timed is given the socket behind it before it left.)
         } else if (!m_waiting.isEmpty() && m_waiting.last().atMs == one.atMs) {
@@ -557,8 +659,10 @@ void DeviceLine::Wire::handOn()
         m_socket->flush();
     }
     m_handing = false;
-    if (foundLateHere) {
-        foundLate();
+    if (pastItsTime || foundLateHere) {
+        foundLate(pastItsTime);
+    } else if (foundUnaskedHere) {
+        foundUnasked();
     }
     // What was taken and what the socket still holds of it are told in one breath: told one after the other, the line
     // would for that moment count what the socket holds as having left (hasLeft, a key let go of that has not). (What a
@@ -573,8 +677,15 @@ void DeviceLine::Wire::handOn()
             }
         }
     }
-    // A raw line closed from here ends its connection behind all that was said, once all of it was given over.
-    if (m_disconnectAsked && m_pending.isEmpty() && !resetAsked() &&
+    // A raw line closed from here ends its connection behind all that was said, once all of it was given over: also
+    // what was said that this thread has not taken yet (the outside review of 0.2.1, 1.15: said while this thread's
+    // write was between two of its takings, it was left behind the end; the write that takes it comes after this).
+    bool allTaken = false;
+    {
+        const QMutexLocker locked(&m_shared->mutex);
+        allTaken = m_shared->out.isEmpty();
+    }
+    if (m_disconnectAsked && m_pending.isEmpty() && allTaken && !resetAsked() &&
         m_socket->state() == QAbstractSocket::ConnectedState) {
         m_disconnectAsked = false;
         m_socket->disconnectFromHost();
@@ -598,7 +709,7 @@ bool DeviceLine::Wire::late()
     if (m_socket == nullptr) {
         return false;
     }
-    const qint64 now = m_shared->clock.elapsed();
+    const qint64 now = timedBy(m_shared->clock);
     const auto tooLong = [this, now](qint64 atMs) { return now - atMs > m_setup.lateAfterMs; };
     // All it was handed, less what its socket still holds (in the clear and hidden), has left: as the line counts it,
     // less is taken to have left than has over TLS, never more. What has left is looked at as it leaves (this is said
@@ -614,6 +725,18 @@ bool DeviceLine::Wire::late()
     const Shared::Said* const oldest = oldestTimed();
     return leftLate || (!m_waiting.isEmpty() && tooLong(m_waiting.first().atMs)) ||
            (oldest != nullptr && tooLong(oldest->atMs));
+}
+
+bool DeviceLine::Wire::heldPastItsTime()
+{
+    if (m_socket == nullptr || m_lastGivenBy.isForever()) {
+        return false;
+    }
+    if (m_socket->bytesToWrite() + m_socket->encryptedBytesToWrite() == 0) {
+        m_lastGivenBy = QDeadlineTimer(QDeadlineTimer::Forever); // (it left whole)
+        return false;
+    }
+    return m_lastGivenBy.hasExpired();
 }
 
 const DeviceLine::Shared::Said* DeviceLine::Wire::oldestTimed() const
@@ -642,19 +765,35 @@ void DeviceLine::Wire::watch()
         return;
     }
     m_lateWatch->start(
-        static_cast<int>(std::max<qint64>(1, *oldest + m_setup.lateAfterMs + 1 - m_shared->clock.elapsed())));
+        static_cast<int>(std::max<qint64>(1, *oldest + m_setup.lateAfterMs + 1 - timedBy(m_shared->clock))));
 }
 
-void DeviceLine::Wire::foundLate()
+bool DeviceLine::Wire::cameUntaken() const
+{
+    if (m_socket->bytesAvailable() > 0) {
+        return true;
+    }
+    // (Where Windows cannot say, taken for something that came: a question goes only where nothing came before it.)
+    const qintptr socket = m_socket->socketDescriptor();
+    u_long waits = 0;
+    return socket == -1 || ::ioctlsocket(static_cast<SOCKET>(socket), FIONREAD, &waits) != 0 || waits > 0;
+}
+
+void DeviceLine::Wire::foundOver(bool Shared::* found, void (DeviceLine::*told)(), bool pastItsTime)
 {
     bool resetThere = false;
     {
         const QMutexLocker locked(&m_shared->mutex);
         if (m_shared->resetAsked) {
             resetThere = true;
-        } else if (std::exchange(m_shared->lateFound, true)) {
+        } else if (m_shared->lateFound || m_shared->unaskedFound) {
             return;
         } else {
+            m_shared.get()->*found = true;
+            m_shared->askingWaits = false;
+            // (Known before the socket is reset: the line may hear of the reset's end of the socket before it is told
+            // that it was late, and asks what kind of late it was: fallen.)
+            m_shared->pastItsTime = pastItsTime;
             // (Let go of here: none of it is handed on.)
             for (Shared::Said& one : m_shared->out) {
                 if (one.wiped) {
@@ -677,7 +816,7 @@ void DeviceLine::Wire::foundLate()
         m_lateWatch->stop();
     }
     reset();
-    tell([](DeviceLine& line) { line.wireLate(); });
+    tell([told](DeviceLine& line) { (line.*told)(); });
 }
 
 void DeviceLine::Wire::lookBeforeQt(const void* message)
@@ -693,10 +832,16 @@ void DeviceLine::Wire::lookBeforeQt(const void* message)
         reset();
         return;
     }
+    // (Before Qt hands on the rest of a message past its time, which it would do from inside this one.)
+    if (heldPastItsTime()) {
+        foundLate();
+        return;
+    }
     if ((!m_waiting.isEmpty() || !m_pending.isEmpty()) && late()) {
         foundLate();
         return;
     }
+    lines::waitsHidden(message, false, m_socket->encryptedBytesAvailable()); // (a test's: lines::whatWaitsHidden)
     lines::lookedBeforeQt(message); // (a test's, where one put this thread aside here: lines::afterALook)
 }
 
@@ -712,6 +857,7 @@ void DeviceLine::Wire::reset()
 {
     letGoPending();
     m_waiting.clear();
+    m_lastGivenBy = QDeadlineTimer(QDeadlineTimer::Forever);
     if (m_lateWatch != nullptr) {
         m_lateWatch->stop();
     }
@@ -784,17 +930,20 @@ void DeviceLine::Wire::take()
             room = m_shared->room - (m_shared->in.size() + m_shared->lineHolds);
         }
         lines::foundRoom(room); // (a test's, where one put this thread aside here: lines::afterTheRoom)
+        lines::waitsHidden(nullptr, true, m_socket->encryptedBytesAvailable()); // (a test's: lines::whatWaitsHidden)
         // (Only this thread adds to what is shared, and the line only takes from it: the room is no less by now.)
         const qint64 there = m_socket->bytesAvailable();
         const QByteArray taken = room > 0 && there > 0 ? m_socket->read(std::min(room, there)) : QByteArray();
         const bool more = m_socket->bytesAvailable() > 0;
         bool again = false;
+        bool unasked = false;
         {
             const QMutexLocker locked(&m_shared->mutex);
             if (m_shared->resetAsked) {
                 return;
             }
-            if (!taken.isEmpty()) {
+            unasked = m_shared->askingWaits && !taken.isEmpty();
+            if (!taken.isEmpty() && !unasked) {
                 m_shared->in += taken;
                 if (!std::exchange(m_shared->cameTold, true)) {
                     tellLocked([](DeviceLine& line) { line.wireCame(); });
@@ -805,6 +954,10 @@ void DeviceLine::Wire::take()
             // (Room came back while this read: taken again, each time at least a byte, until the socket holds nothing
             // or the room is full.)
             again = more && roomNow;
+        }
+        if (unasked) {
+            foundUnasked(); // (it came before the question that waits here, and is nobody's)
+            return;
         }
         if (again) {
             continue;
@@ -819,9 +972,13 @@ void DeviceLine::Wire::take()
         // here or none: it takes from Windows again, as far as the bound, and what it makes of that comes here as
         // anything does, and waits for room where there is none (starved). Where that socket is full, the telling
         // changes nothing, and need not: Qt's own call to read on, which the read that emptied what it had decrypted
-        // asked for, either empties it, or decrypts something, which comes here next and is looked at again. (Not so
-        // at a bound above 16 KiB by fewer bytes than a record has besides what it carries, which no line has. While
-        // the socket was on the line's thread, the line told Qt so as it was let go.) Shown by test_device_line's
+        // asked for, either empties it, or decrypts something, which comes here next and is looked at again. (While
+        // the socket was on the line's thread, the line told Qt so as it was let go.) Not so at a bound above 16 KiB
+        // by less than a whole record, which readBufferFor never gives; nor where all that Qt's TLS decrypts at the
+        // bound is a message of TLS's own after the handshake (a session ticket or a key update of TLS 1.3) with a
+        // piece of the next record left behind it: nothing comes here then, and the line stands still as it did
+        // before this telling (rare: it takes such a message in the middle of a stream, cut by Qt's reads at the
+        // bound; outside review of 8053a53c, L4). Shown by test_device_line's
         // aLineOverTlsReadsOnWhereQtKeptAPieceOfARecordAtItsBound.
         if (!more && m_socket->encryptedBytesAvailable() > 0) {
             m_socket->setReadBufferSize(m_setup.readBuffer + 1);
@@ -861,14 +1018,39 @@ void DeviceLine::Wire::sayHanded()
 void DeviceLine::Wire::fell()
 {
     take(); // (what came before the end, as far as there is room for it)
+    if (m_socket != nullptr && m_socket->bytesAvailable() > 0) {
+        const QMutexLocker locked(&m_shared->mutex);
+        m_shared->fellUnread = true;
+    }
     look();
     if (!std::exchange(m_fell, true)) {
         tell([](DeviceLine& line) { line.fell(); });
     }
 }
 
+bool DeviceLine::Wire::waitsToGo()
+{
+    if (!m_pending.isEmpty()) {
+        return true;
+    }
+    const QMutexLocker locked(&m_shared->mutex);
+    return !m_shared->out.isEmpty();
+}
+
 void DeviceLine::Wire::end(bool drain)
 {
+    // What was said before this goes before it: a write posted before this takes it. But a write that was at its eighth
+    // taking as this was posted posts itself again behind this, and what the line said in that moment (a goodbye said
+    // by close(), the line thrown away at once) would be thrown away unsent. So where something is still to go, it is
+    // taken now, and this is said again behind that (a few times at the most: a line whose socket takes nothing is let
+    // go of as it always was, by its time). The outside review of 0.2.1, 1.15.
+    constexpr int passesAtMost = 4;
+    if (m_socket != nullptr && !resetAsked() && m_endDeferred < passesAtMost && waitsToGo()) {
+        ++m_endDeferred;
+        write();
+        QMetaObject::invokeMethod(this, [this, drain] { end(drain); }, Qt::QueuedConnection);
+        return;
+    }
     if (m_socket != nullptr) {
         // (What was said went before this: a write posted before this one handed it over, unless the line was reset.)
         // Thrown away after its goodbye, before the KVM has ended it: the socket goes with this, and
@@ -947,9 +1129,12 @@ DeviceLine::~DeviceLine()
     }
     Wire* const wire = std::exchange(m_wire, nullptr);
     const bool drain = m_leaving && !m_gone;
-    // (Let go of before its end is posted: until that end, the thread runs.)
-    lines::letGo(std::exchange(m_thread, nullptr));
-    QMetaObject::invokeMethod(wire, [wire, drain] { wire->end(drain); }, Qt::QueuedConnection);
+    // Let go of, and its end posted, under the lock that thread takes as it ends: until that end, the thread runs, and
+    // it does not end, nor let go of its loop, before the post is over. (Qt wakes that loop at the end of its post,
+    // after the call is in the thread's list, which the thread may take, run and end on meanwhile: line_threads.h.)
+    lines::letGo(std::exchange(m_thread, nullptr), [wire, drain] {
+        QMetaObject::invokeMethod(wire, [wire, drain] { wire->end(drain); }, Qt::QueuedConnection);
+    });
 }
 
 void DeviceLine::open()
@@ -1044,6 +1229,32 @@ void DeviceLine::wireLate()
     if (!m_over) {
         end(End::Late);
     }
+}
+
+void DeviceLine::wireUnasked()
+{
+    // (As where it is late: wireLate.)
+    if (!m_over) {
+        end(End::Unasked);
+    }
+}
+
+bool DeviceLine::pastItsTime() const
+{
+    if (m_shared == nullptr) {
+        return false;
+    }
+    const QMutexLocker locked(&m_shared->mutex);
+    return m_shared->pastItsTime;
+}
+
+bool DeviceLine::givenPast(qint64 mark) const
+{
+    if (m_shared == nullptr) {
+        return false;
+    }
+    const QMutexLocker locked(&m_shared->mutex);
+    return m_shared->given > mark;
 }
 
 void DeviceLine::wireCame()
@@ -1174,6 +1385,13 @@ void DeviceLine::receiveRaw()
 
 std::optional<DeviceLine::End> DeviceLine::takeRaw()
 {
+    // Not from inside what it hands out: where whoever hears a piece turns the loop there, the rest is handed out once
+    // that one returns, one piece at a time (the outside review of 0.2.1, 1.11: handed out from in there, each piece
+    // beyond the one in their hands was held by this program, and counted nowhere against its bound).
+    if (m_handingOut) {
+        return std::nullopt;
+    }
+    const QScopedValueRollback handing(m_handingOut, true);
     while (available() > 0) {
         if (m_heldBack && !m_over) {
             return std::nullopt; // (held back from inside what was handed out last: the rest waits)
@@ -1344,9 +1562,11 @@ std::optional<DeviceLine::End> DeviceLine::refusedBy(const QByteArray& head) con
             return End::NotLetIn;
         }
     }
-    // A server's live line, and a line that reads what a device says with no subprotocol: "you are in"
-    // in WebSocket's own words, and nothing that nobody asked for.
-    if (m_live || ((m_receivesText || m_receivesBytes) && m_protocol.isEmpty())) {
+    // Every line: "you are in" in WebSocket's own words, and nothing that nobody asked for (the subprotocol asked for
+    // is looked at above), as the web's WebSocket library holds every line to. (The outside review of 0.2.1, 1.18: only
+    // a server's live line and one that reads with no subprotocol were, and a line of a subprotocol took a 101 that
+    // said no upgrade to WebSocket, or an extension nobody asked for.)
+    {
         bool upgrade = false;
         bool connection = false;
         int accepts = 0;
@@ -1356,7 +1576,7 @@ std::optional<DeviceLine::End> DeviceLine::refusedBy(const QByteArray& head) con
                 continue;
             const QByteArray name = line.first(colon).trimmed().toLower();
             const QByteArray value = line.sliced(colon + 1).trimmed().toLower();
-            if (name == "sec-websocket-extensions" || name == "sec-websocket-protocol")
+            if (name == "sec-websocket-extensions" || (name == "sec-websocket-protocol" && m_protocol.isEmpty()))
                 return End::NotLetIn;
             if (name == "upgrade") {
                 if (upgrade || value != "websocket")
@@ -1509,7 +1729,12 @@ std::optional<DeviceLine::End> DeviceLine::throwAway()
             }
             if (kind == kindAreYouThere && !m_leaving) {
                 // Answered with what it sent, hidden the way a caller has to hide what it sends.
-                // (Not behind the goodbye from here, after which nothing is said.)
+                // (Not behind the goodbye from here, after which nothing is said.) Held to what may wait unsent, as
+                // all that is said is: a device that asks faster than it takes the answers ends the line (the outside
+                // review of 0.2.1, 1.17: the answers were not, and grew by a batch of them past the bound).
+                if (unsent() + onTheLine(with.size()) > m_limits.mostUnsentBytes) {
+                    return End::TakesNothing;
+                }
                 write(message(kindIAm, with));
             }
             continue;
@@ -1551,7 +1776,14 @@ std::optional<DeviceLine::End> DeviceLine::throwAway()
             }
             continue;
         }
-        if (m_hearsUpTo > 0 && kind == kindText && (first & 0x80) != 0 && length <= m_hearsUpTo) {
+        // A message in parts, taken or not, is followed by its own parts alone, and a part follows only a message
+        // begun, as on a line that takes them (the outside review of 0.2.1, 1.19: here a short text could be handed out
+        // from the middle of another message, and a part with nothing begun was passed over).
+        const bool final = (first & 0x80) != 0;
+        if ((kind == 0) != (m_fragmentedKind != 0)) {
+            return End::Misbehaved;
+        }
+        if (m_hearsUpTo > 0 && kind == kindText && final && length <= m_hearsUpTo) {
             // A short text in one part, on a line that hears those (hearShortTexts): handed out whole, as it came.
             if (available() < beginning + length) {
                 return std::nullopt;
@@ -1568,6 +1800,7 @@ std::optional<DeviceLine::End> DeviceLine::throwAway()
             continue;
         }
         skipCame(beginning);
+        m_fragmentedKind = final ? 0 : (kind == 0 ? m_fragmentedKind : kind);
         if (tooMuch(1, beginning)) {
             return End::Misbehaved; // more messages in a second than a KVM has reason to send
         }
@@ -1589,19 +1822,19 @@ bool DeviceLine::tooMuch(int messages, qint64 bytes)
     return m_heard > m_limits.mostMessagesASecond || m_heardBytes > m_limits.mostBytesASecond;
 }
 
-void DeviceLine::write(const QByteArray& bytes)
+void DeviceLine::write(const QByteArray& bytes, QDeadlineTimer by)
 {
-    hand(bytes, false);
+    hand(bytes, false, by);
 }
 
 void DeviceLine::writeCopied(QByteArrayView copied)
 {
     // (A copy of its own for the socket's thread, which writes it over once Qt has made its own of it: of whoever's
     // these are, nothing is kept.)
-    hand(QByteArray(copied.data(), copied.size()), true);
+    hand(QByteArray(copied.data(), copied.size()), true, QDeadlineTimer(QDeadlineTimer::Forever));
 }
 
-void DeviceLine::hand(QByteArray bytes, bool wiped)
+void DeviceLine::hand(QByteArray bytes, bool wiped, QDeadlineTimer by, bool asks)
 {
     forgetWhatLeft();
     if (m_shared == nullptr || m_reset) {
@@ -1617,7 +1850,7 @@ void DeviceLine::hand(QByteArray bytes, bool wiped)
     const bool timed = m_in || m_over;
     {
         const QMutexLocker locked(&m_shared->mutex);
-        m_shared->out.append(Shared::Said{std::move(bytes), wiped, m_shared->clock.elapsed(), timed});
+        m_shared->out.append(Shared::Said{std::move(bytes), wiped, timedBy(m_shared->clock), timed, asks, by});
         if (!std::exchange(m_shared->writeAsked, true)) {
             Wire* const wire = m_wire;
             QMetaObject::invokeMethod(wire, [wire] { wire->write(); }, Qt::QueuedConnection);
@@ -1630,7 +1863,7 @@ void DeviceLine::hand(QByteArray bytes, bool wiped)
 
 void DeviceLine::noteWritten()
 {
-    const qint64 now = m_clock.elapsed();
+    const qint64 now = timedBy(m_clock);
     if (!m_waiting.isEmpty() && m_waiting.last().atMs == now) {
         m_waiting.last().upTo = m_written;
     } else {
@@ -1657,7 +1890,7 @@ void DeviceLine::lookWhetherLate()
     }
     if (!m_waiting.isEmpty()) {
         m_lateWatch.start(static_cast<int>(
-            std::max<qint64>(1, m_waiting.first().atMs + m_limits.lateAfterMs + 1 - m_clock.elapsed())));
+            std::max<qint64>(1, m_waiting.first().atMs + m_limits.lateAfterMs + 1 - timedBy(m_clock))));
     }
 }
 
@@ -1682,13 +1915,13 @@ bool DeviceLine::late()
         }
     }
     forgetWhatLeft();
-    return !m_waiting.isEmpty() && m_clock.elapsed() - m_waiting.first().atMs > m_limits.lateAfterMs;
+    return !m_waiting.isEmpty() && timedBy(m_clock) - m_waiting.first().atMs > m_limits.lateAfterMs;
 }
 
 qint64 DeviceLine::waitedMs()
 {
     forgetWhatLeft();
-    return m_waiting.isEmpty() ? 0 : m_clock.elapsed() - m_waiting.first().atMs;
+    return m_waiting.isEmpty() ? 0 : timedBy(m_clock) - m_waiting.first().atMs;
 }
 
 bool DeviceLine::hasLeft(qint64 mark) const
@@ -1713,12 +1946,38 @@ bool DeviceLine::say(const QByteArray& text)
     return sayAs(kindText, text);
 }
 
-bool DeviceLine::sayBytes(const QByteArray& bytes)
+bool DeviceLine::sayBytes(const QByteArray& bytes, QDeadlineTimer by)
 {
-    return sayAs(kindBytes, bytes);
+    return sayAs(kindBytes, bytes, by);
 }
 
-bool DeviceLine::sayAs(quint8 kind, const QByteArray& text)
+bool DeviceLine::askBytes(const QByteArray& question, QDeadlineTimer by)
+{
+    if (!m_raw || !m_in || m_over || m_shared == nullptr || m_where.address.scheme() != "http"_L1) {
+        return false;
+    }
+    bool came = available() > 0;
+    if (!came) {
+        // (From here on what the socket's thread takes off its socket, before it hands it the question, ends the line
+        // there: Wire::take. Under the one lock, so nothing it took is neither here nor found there.)
+        const QMutexLocker locked(&m_shared->mutex);
+        came = !m_shared->in.isEmpty();
+        m_shared->askingWaits = !came;
+    }
+    if (came) {
+        end(End::Unasked);
+        return false;
+    }
+    return sayAs(kindBytes, question, by, true);
+}
+
+bool DeviceLine::mayCarry(qsizetype length, const Limits& limits)
+{
+    // (A raw line, the only one that asks, says it as it is: sayAs.)
+    return length <= limits.mostUnsentBytes;
+}
+
+bool DeviceLine::sayAs(quint8 kind, const QByteArray& text, QDeadlineTimer by, bool asks)
 {
     if (!m_in || m_over) {
         return false;
@@ -1739,8 +1998,14 @@ bool DeviceLine::sayAs(quint8 kind, const QByteArray& text)
         return false;
     }
     // (On a raw line as it is: RFB's own messages, with nothing around them.) Handed to Windows by the socket's thread
-    // at once, and not at the next turn of this loop.
-    write(m_raw ? text : message(kind, text));
+    // at once, and not at the next turn of this loop. A question (askBytes: one may carry a password) as a copy of its
+    // own, which that thread writes over once Qt has made its own: the caller's it writes over itself, and a copy that
+    // shared its block was left unwritten over once the caller's was written over (the outside review of 0.2.1, 1.6).
+    if (asks && m_raw) {
+        hand(QByteArray(text.constData(), text.size()), true, by, true);
+        return !m_over;
+    }
+    hand(m_raw ? text : message(kind, text), false, by, asks);
     return !m_over;
 }
 
@@ -1813,6 +2078,11 @@ void DeviceLine::fell()
         sayGone();
         return;
     }
+    m_fellUnread = available() > 0;
+    if (m_shared != nullptr) {
+        const QMutexLocker locked(&m_shared->mutex);
+        m_fellUnread = m_fellUnread || m_shared->fellUnread || !m_shared->in.isEmpty();
+    }
     end(fallen());
 }
 
@@ -1869,12 +2139,12 @@ DeviceLine::End DeviceLine::fallen() const
     if (const std::optional<End> found = objection()) {
         return *found;
     }
-    // Reset by its socket's thread for what had waited there too long (Wire::foundLate): the socket's own end, which
-    // that reset brings about, may be heard here before the word that it was late.
+    // Reset by its socket's thread for what had waited there too long, or for what came before a question
+    // (Wire::foundOver): the socket's own end, which that reset brings about, may be heard here before the word of it.
     if (m_shared != nullptr) {
         const QMutexLocker locked(&m_shared->mutex);
-        if (m_shared->lateFound) {
-            return End::Late;
+        if (m_shared->lateFound || m_shared->unaskedFound) {
+            return m_shared->lateFound ? End::Late : End::Unasked;
         }
     }
     return m_asked ? End::Fell : End::NotReached;

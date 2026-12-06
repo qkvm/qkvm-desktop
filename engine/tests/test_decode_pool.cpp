@@ -6,7 +6,6 @@
 #include <thread>
 #include <vector>
 
-#include <QElapsedTimer>
 #include <QTest>
 
 #include <qkvm/base/clock.h>
@@ -36,7 +35,9 @@ public:
         }
         {
             const std::lock_guard<std::mutex> lock(m_mutex);
-            ++m_runs;
+            if (m_runs++ == 0) {
+                m_firstRanUs = qkvm::base::steadyNowUs();
+            }
             m_running = true;
         }
         m_changed.notify_all();
@@ -62,6 +63,12 @@ public:
         const std::lock_guard<std::mutex> lock(m_mutex);
         return m_runs;
     }
+    // When it first began to run, on the steady clock; 0 before.
+    std::int64_t firstRanUs()
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return m_firstRanUs;
+    }
 
     const int name;
     // Shared by the works of one test: the order they began in, and the lock it is written under (the
@@ -75,6 +82,7 @@ private:
     bool m_letGo = false;
     bool m_running = false;
     int m_runs = 0;
+    std::int64_t m_firstRanUs = 0;
 };
 
 // The works of one test. Gone, they are let go and forgotten by the pool first, also where the test
@@ -296,18 +304,35 @@ private slots:
 
     // 2c's reading, L4: work that is retired while it runs is ended by the pool once its run is over,
     // and the one who retired it does not wait; work that does not run is ended at once, and what of it
-    // waits is taken out of line.
+    // waits is taken out of line. Retired from a thread of its own, so that a retire that waits for the
+    // run says it hung (the test lets the run go then, and the thread is joined), and it came back while
+    // the run was still under way, which only the release below ends: said by that, not by the time it
+    // took, which a busy PC lengthens. (How long it took at the most is test_engine_realtime's: a retire
+    // that waits a while and goes on comes back while the run is under way too. Before: retired on this
+    // thread, which a retire that waited for the run left waiting for good, ended by CTest's limit with
+    // no word; the review of 0.2.1.)
     void retiredWorkEndsOnceItsRunIsOverAndNobodyWaits()
     {
+        // (Made before the pool, whose threads end the work by it: it ends after them, however the case ends.)
+        std::atomic<int> ended{0};
         DecodePool pool(2);
         Works works(pool, 3);
         pool.wake(&works[0], true);
         QTRY_VERIFY(works[0].isRunning());
-        std::atomic<int> ended{0};
-        QElapsedTimer took;
-        took.start();
-        pool.retire(&works[0], [&] { ++ended; });
-        QVERIFY2(took.elapsed() < 50, qPrintable(QString::number(took.elapsed())));
+        std::atomic<bool> back{false};
+        bool underWay = false;
+        std::thread retiring([&] {
+            pool.retire(&works[0], [&] { ++ended; });
+            underWay = works[0].isRunning();
+            back = true;
+        });
+        const bool cameBack = QTest::qWaitFor([&] { return back.load(); }, 10000);
+        if (!cameBack) {
+            works[0].release();
+        }
+        retiring.join();
+        QVERIFY2(cameBack, "hung: retiring work that runs waited 10 s for its run to be over");
+        QVERIFY2(underWay, "retiring work that runs came back once its run was over");
         QTest::qWait(100);
         QCOMPARE(ended.load(), 0);
         works[0].release();
@@ -333,10 +358,12 @@ private slots:
         DecodePool pool(2);
         Works works(pool, 5);
         works.releaseAll();
-        pool.wakeAt(&works[0], qkvm::base::steadyNowUs() + 300'000);
-        QTest::qWait(100);
-        QCOMPARE(works[0].ran(), 0);
+        // (Not before its time, by when it began on the steady clock: a PC that held this thread past that time would
+        // otherwise see a lawful run as an early one.)
+        const std::int64_t at = qkvm::base::steadyNowUs() + 300'000;
+        pool.wakeAt(&works[0], at);
         QTRY_COMPARE(works[0].ran(), 1);
+        QVERIFY2(works[0].firstRanUs() >= at, qPrintable(QString::number(at - works[0].firstRanUs())));
         QTest::qWait(300);
         QCOMPARE(works[0].ran(), 1);
         // Asked for a minute from now and then for a moment from now; and the other way round.

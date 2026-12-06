@@ -304,7 +304,15 @@ qkvm_add_test(test_ui_live_picture SOURCES tests/test_live_picture.cpp LIBRARIES
 qkvm_add_test(test_ui_look SOURCES tests/test_look.cpp LIBRARIES qkvm_ui)
 qkvm_add_test(test_ui_video_host SOURCES tests/test_video_host.cpp LIBRARIES qkvm_ui)
 target_compile_definitions(test_ui_video_host PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
-qkvm_add_test(test_ui_machine_actions SOURCES tests/test_machine_actions.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
+# Its limit is measured, as the gate's time margins ask (it took 104.1 s of the two minutes, 87%, under the address
+# sanitizer in gate int1202p): under the address sanitizer too, the slowest of its presets, on a builder VM of 24 cores at
+# 155 cases: 98.2 s alone, 91.5 to 133.4 s four at once, 96.5 to 97.8 s eight at once beside 24 busy processes, and 119.7
+# to 124.8 s sixteen at once beside 48 (Debug, beside other builders' jobs: 88 s). 240, about 80% above the worst.
+qkvm_add_test(test_ui_machine_actions SOURCES tests/test_machine_actions.cpp LIBRARIES qkvm_ui qkvm_core_stand_in
+    TIMEOUT 240)
+# (More tests than the sections an object file holds by default in Debug, C1128: the sixth re-check of the outside
+# review of 0.2.1 added some.)
+target_compile_options(test_ui_machine_actions PRIVATE /bigobj)
 qkvm_add_test(test_ui_machine_menu SOURCES tests/test_machine_menu.cpp LIBRARIES qkvm_ui)
 # The menu of this PC's own wall where no server says what a machine can be asked (P5: Fingerbot, BIOS setup).
 qkvm_add_test(test_ui_own_machine_menu SOURCES tests/test_own_machine_menu.cpp LIBRARIES qkvm_ui)

@@ -34,13 +34,18 @@ constexpr int looksInARow = 200;
 // that end a line for good until a person does something (signed out, not confirmed by the
 // identity proxy, the machine changed, a line that broke the rules: Part D of 2026-10-26; a word
 // this program does not know is the line's own to tell, Live::endsForGood). And a JetKVM whose one
-// viewer somebody else took ("in_use", M6 2h): only "Show here" takes it back (openAgain).
+// viewer somebody else took ("in_use", M6 2h): only "Show here" takes it back (openAgain). And a
+// pass a server 0.4.0 gave none of, since the tile is at another machine than the views showed
+// ("machine_changed"): the wall is asked for again (ServerClient::wallToAskAgain), and a person
+// opens the machine shown then, as after "gone".
 bool isANo(std::string_view code)
 {
-    constexpr std::array<std::string_view, 12> words = {"no_live",   "not_found",      "not_allowed", "forbidden",
-                                                        "live_form", core::tlsDamaged, "signed_out",  "unconfirmed",
-                                                        "gone",      "flooding",       "bad_message", "in_use"};
-    return std::ranges::find(words, code) != words.end();
+    constexpr std::array<std::string_view, 13> words = {
+        "no_live",     "not_found", "not_allowed", "forbidden",   "live_form", core::tlsDamaged, "signed_out",
+        "unconfirmed", "gone",      "flooding",    "bad_message", "in_use",    "machine_changed"};
+    // (And the program's own words for a machine its wall named in a shape it does not know, core::unknownMark, and for
+    // one it named none at, of a server that names them, core::notWhereItWas: the outside review of 0.2.1, 3.1.)
+    return std::ranges::find(words, code) != words.end() || code == core::unknownMark || code == core::notWhereItWas;
 }
 
 // The engine's counts of steps between pictures, and the steps they are counted in, for QML.
@@ -132,6 +137,9 @@ void LivePicture::show(const QString& machine, int pixels, bool live)
         // had live from is what its key reaches now, for as long as it stays shown.
         m_machine = machine;
         m_at = m_machine.isEmpty() ? Reached{} : m_around.place(m_machine);
+        m_target = m_machine.isEmpty() || !m_around.target ? QString() : m_around.target(m_machine);
+        m_where = m_machine.isEmpty() || !m_around.where ? QString() : m_around.where(m_machine);
+        m_lost = false;
         m_stoppedOnANo = false;
         m_letGoEarlier = 0;
         m_letGoOfLine = 0;
@@ -139,6 +147,13 @@ void LivePicture::show(const QString& machine, int pixels, bool live)
         drop(m_held);
         holdWhatWasFed(false);
         resetDiagnostics();
+    }
+    // The same machine, said again as the wall comes: where its tile is at another machine by now, or the machine is
+    // reached elsewhere (an edit of this PC's own KVM), nothing of the one shown before stays up under its header, its
+    // line ends, and none is opened again while it stays shown (the outside review of 0.2.1, 4.7). (Whoever said this
+    // asks what is drawn now.)
+    if (!m_machine.isEmpty() && !m_lost && !stillAsShown()) {
+        lose();
     }
     if (live && !machine.isEmpty()) {
         if (!m_statistics.isActive()) {
@@ -178,14 +193,40 @@ void LivePicture::ask()
     if (!m_at) {
         return;
     }
-    const auto open = m_around.open ? m_around.open : OpenLive([](const Reached& at, core::Live::Need need, auto done) {
-        at.place->openLive(at.machine, need, std::move(done));
-    });
-    open(m_at, need(),
+    // (0.4.0) Only for the machine its tile was at as it came to be shown: where the wall names it otherwise by now (an
+    // admin pointed the tile elsewhere, say while a dropped line waited to be opened again; or the server names the
+    // same machine anew as it learns more of it, or gave no name at all before an upgrade to 0.4.0), as after a `gone`.
+    // The pass is asked for the machine taken then (below), which is the one the wall names then. Said in words that
+    // hold for each of those (the fresh review of the round's fixes, L3).
+    if (m_lost) {
+        return;
+    }
+    if (!stillAsShown()) {
+        lose();
+        emit changed();
+        return;
+    }
+    // (For the machine this view shows, as it took it when it was shown: never what a later answer of the wall named,
+    // the outside review of 0.2.1, 3.2.)
+    const OpenLive ofThePlace = [](const Reached& at, const QString& target, core::Live::Need need, auto done) {
+        at.place->openLive(at.machine, target, need, std::move(done));
+    };
+    const OpenLive& open = m_around.open ? m_around.open : ofThePlace;
+    open(m_at, m_target, need(),
          [self = QPointer<LivePicture>(this), turn = m_turn](base::Result<std::unique_ptr<core::Live>> live) {
              // (A line for a machine that is asked for no more is nobody's: it ends
              // here, with what was handed over, before it has said anything.)
              if (self == nullptr || turn != self->m_turn) {
+                 return;
+             }
+             // (Held to the machine as it came to be shown again as it is handed over: one at its tile, or reached
+             // elsewhere, by now is not had live under this view's header, however short the while since it was asked
+             // for. The outside review of 0.2.1, 4.7.)
+             if (live && (self->m_lost || !self->stillAsShown())) {
+                 if (!self->m_lost) {
+                     self->lose();
+                     emit self->changed();
+                 }
                  return;
              }
              if (live) {
@@ -194,14 +235,49 @@ void LivePicture::ask()
                  // Not reached, or refused without a word that says there is none to be had.
                  self->tryAgainLater();
              } else {
+                 // Refused for good while it stays shown: why is said (L3 of the fresh review of the 0.4.0 manners).
                  self->m_stoppedOnANo = true;
+                 emit self->refused(self->m_machine, QString::fromStdString(live.error().code),
+                                    QString::fromStdString(live.error().message));
              }
          });
 }
 
+bool LivePicture::stillAsShown() const
+{
+    // (Of a machine that is not on the wall just now, where it was is not held against it: none is reached of it then.)
+    const QString where = m_around.where ? m_around.where(m_machine) : QString();
+    return (!m_around.target || m_around.target(m_machine) == m_target) && (where.isEmpty() || where == m_where);
+}
+
+void LivePicture::lose()
+{
+    const bool named = !m_around.target || m_around.target(m_machine) == m_target;
+    m_lost = true;
+    m_stoppedOnANo = true;
+    ++m_turn;
+    m_again.stop();
+    m_makingWay.stop();
+    // (What the line had drawn is kept by its end, and goes with what was kept before it.)
+    drop(m_held);
+    endLine();
+    drop(m_held);
+    holdWhatWasFed(false);
+    // Nothing of the machine before stays in what is said of the line: its counts, codec and size are not the one now
+    // at its tile's (the outside re-check of 0.2.1, n4.6).
+    m_letGoEarlier = 0;
+    m_letGoOfLine = 0;
+    resetDiagnostics();
+    publishDiagnostics();
+    emit refused(m_machine, QStringLiteral("machine_changed"),
+                 named ? tr("It is not the machine its large view was opened for: its address, or the KVM it is, "
+                            "changed since.")
+                       : tr("The machine at its tile is not named as it was when its large view was opened."));
+}
+
 void LivePicture::openAgain(const QString& machine)
 {
-    if (machine.isEmpty() || machine != m_lineFor || !m_stoppedOnANo || m_link != nullptr) {
+    if (machine.isEmpty() || machine != m_lineFor || !m_stoppedOnANo || m_link != nullptr || m_lost) {
         return;
     }
     m_stoppedOnANo = false;

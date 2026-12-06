@@ -252,6 +252,114 @@ private slots:
         QVERIFY(!kvmd::portsFrom(switchOf({true, true}, QJsonValue())).has_value());
     }
 
+    // Which computer is on screen is not known where kvmd says its state is not in step with its switch (the web's
+    // _ports_from, 0.4.0): keys that named one went to whichever the switch had.
+    void aSwitchOutOfStepSaysNoComputerOnScreen()
+    {
+        QJsonObject state = switchOf({true, true}, 1);
+        QJsonObject summary = state.value("summary"_L1).toObject();
+        // (Not said, or a plain yes. A null is no yes: the outside review of 0.2.1, 2.6.)
+        for (const QJsonValue& inStep : {QJsonValue(true), QJsonValue(QJsonValue::Undefined)}) {
+            if (inStep.isUndefined()) {
+                summary.remove(u"synced"_s);
+            } else {
+                summary[u"synced"_s] = inStep;
+            }
+            state[u"summary"_s] = summary;
+            QCOMPARE(kvmd::portsFrom(state).value_or(kvmd::Ports{}).shown, 1);
+        }
+        for (const QJsonValue& outOfStep : {QJsonValue(false), QJsonValue(1), QJsonValue(u"true"_s), QJsonValue()}) {
+            summary[u"synced"_s] = outOfStep;
+            state[u"summary"_s] = summary;
+            QVERIFY(!kvmd::portsFrom(state).has_value());
+            // (It lists two all the same: a KVM with several, which is on screen not known.)
+            QCOMPARE(kvmd::inputsListed(state), 2);
+        }
+    }
+
+    // What an answer of its switch is, as kvmd says it (the web's _switch_said, _says_no_switch, _no_switch_there): its
+    // state, its own word that it has none, or no word of kvmd's at all.
+    void whatASwitchSaysIsItsStateItsWordOfNoneOrNothing()
+    {
+        const auto kvmdSays = [](const QJsonObject& result) {
+            return QJsonDocument(QJsonObject{{u"ok"_s, true}, {u"result"_s, result}}).toJson(QJsonDocument::Compact);
+        };
+        const QByteArray unavailable = R"({"ok": false, "result": {"error": "UnavailableError", "error_msg": ""}})";
+        // A switch that is there: its state, read by portsFrom and inputsListed.
+        const std::optional<kvmd::SwitchSaid> listing =
+            kvmd::switchSaid(200, kvmdSays(switchOf({true, true, false}, 2)));
+        const kvmd::SwitchSaid listed = listing.value_or(kvmd::SwitchSaid{true, {}});
+        QVERIFY(listing.has_value() && !listed.none);
+        QCOMPARE(kvmd::inputsListed(listed.state), 3);
+        QCOMPARE(kvmd::portsFrom(listed.state).value_or(kvmd::Ports{}).shown, 2);
+        // Its word that it has none: a Comet of one input, a kvmd from before switches, stock kvmd's empty state.
+        const QJsonObject empty{{u"model"_s, QJsonObject{{u"units"_s, QJsonArray{}}, {u"ports"_s, QJsonArray{}}}},
+                                {u"summary"_s, QJsonObject{{u"active_port"_s, -1}, {u"synced"_s, true}}},
+                                {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{}}}}};
+        for (const auto& [status, answer] :
+             QList<std::pair<int, QByteArray>>{{503, unavailable},
+                                               {404, "404: Not Found"},
+                                               {404, R"({"ok": false, "result": {"error": "NotFoundError"}})"},
+                                               {200, kvmdSays(empty)}}) {
+            const std::optional<kvmd::SwitchSaid> none = kvmd::switchSaid(status, answer);
+            QVERIFY2(none.has_value() && none->none, answer.constData());
+        }
+        // A switch there that lists nothing yet, or one out of step: no word that there is none.
+        QJsonObject starting = empty;
+        starting[u"model"_s] = QJsonObject{{u"units"_s, QJsonArray{QJsonObject{}}}, {u"ports"_s, QJsonArray{}}};
+        QVERIFY(!kvmd::switchSaid(200, kvmdSays(starting)).value_or(kvmd::SwitchSaid{true, {}}).none);
+        QJsonObject unsure = empty;
+        unsure[u"summary"_s] = QJsonObject{{u"active_port"_s, -1}, {u"synced"_s, false}};
+        QVERIFY(!kvmd::switchSaid(200, kvmdSays(unsure)).value_or(kvmd::SwitchSaid{true, {}}).none);
+        QVERIFY(!kvmd::switchSaid(200, kvmdSays(QJsonObject{})).value_or(kvmd::SwitchSaid{true, {}}).none);
+        // Nor where anything in the empty state says otherwise, or is not of its shape: links that are no list, or
+        // list one; a port on screen; its being in step said as no plain yes (the outside review of 0.2.1, 2.6: such
+        // an answer let keys go as for a KVM of one input).
+        const auto with = [&empty](const QString& part, const QString& key, const QJsonValue& value) {
+            QJsonObject changed = empty;
+            QJsonObject inner = changed.value(part).toObject();
+            inner[key] = value;
+            changed[part] = inner;
+            return changed;
+        };
+        QJsonObject videoNoObject = empty;
+        videoNoObject[u"video"_s] = QJsonArray{};
+        for (const QJsonObject& contradicts :
+             {with(u"video"_s, u"links"_s, QJsonObject{{u"0"_s, true}}), with(u"video"_s, u"links"_s, u"none"_s),
+              with(u"video"_s, u"links"_s, QJsonValue()), with(u"video"_s, u"links"_s, QJsonArray{false}),
+              videoNoObject, with(u"summary"_s, u"active_port"_s, 1), with(u"summary"_s, u"active_port"_s, 0),
+              with(u"summary"_s, u"active_port"_s, u"-1"_s), with(u"summary"_s, u"synced"_s, QJsonValue())}) {
+            const std::optional<kvmd::SwitchSaid> said = kvmd::switchSaid(200, kvmdSays(contradicts));
+            QVERIFY2(said.has_value() && !said->none, kvmdSays(contradicts).constData());
+        }
+        // Nor where its `ok` is no plain yes: a string, a number or a null says nothing of kvmd's (the outside review
+        // of 0.2.1, 2.6). Not said at all, or a plain yes, is as before.
+        for (const QJsonValue& notAYes : {QJsonValue(u"false"_s), QJsonValue(u"true"_s), QJsonValue(0), QJsonValue(1),
+                                          QJsonValue(), QJsonValue(QJsonArray{}), QJsonValue(QJsonObject{})}) {
+            const QJsonObject body{{u"ok"_s, notAYes}, {u"result"_s, empty}};
+            const QByteArray said = QJsonDocument(body).toJson(QJsonDocument::Compact);
+            QVERIFY2(!kvmd::switchSaid(200, said).has_value(), said.constData());
+        }
+        const QByteArray withoutOk = QJsonDocument(QJsonObject{{u"result"_s, empty}}).toJson(QJsonDocument::Compact);
+        QVERIFY(kvmd::switchSaid(200, withoutOk).value_or(kvmd::SwitchSaid{false, {}}).none);
+        // A 404 is kvmd's word of none in its own words alone: the plain one, or its NotFoundError.
+        QVERIFY(!kvmd::switchSaid(404, R"({"ok": false, "result": {"error": "UnavailableError"}})").has_value());
+        QVERIFY(!kvmd::switchSaid(404, R"({"ok": false, "result": {"error": "AnotherError"}})").has_value());
+        // No word of kvmd's: its web server's 502 while it restarts, a page before it, another trouble, its error
+        // object at a 200, what is not of its shape.
+        for (const auto& [status, answer] :
+             QList<std::pair<int, QByteArray>>{{502, "502 Bad Gateway"},
+                                               {503, "Service Unavailable"},
+                                               {503, R"({"ok": false, "result": {"error": "MsdIsBusyError"}})"},
+                                               {404, "<html>Not here</html>"},
+                                               {500, unavailable},
+                                               {200, unavailable},
+                                               {200, "not json"},
+                                               {200, R"({"ok": true, "result": [1, 2]})"}}) {
+            QVERIFY2(!kvmd::switchSaid(status, answer).has_value(), answer.constData());
+        }
+    }
+
     void noMoreComputersThanAKvmHas()
     {
         const auto ports = kvmd::portsFrom(switchOf(QList<bool>(200, true), 3));

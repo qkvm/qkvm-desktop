@@ -269,6 +269,27 @@ private slots:
         QCOMPARE(box.counts().runsLost, quint64{0});
         QCOMPARE(numbers(box.take()), (QList<int>{0, 1, 2}));
     }
+    // Outside review of 0.2.1, 5.2: a loss's asking decided at once (the library's thread) but sent 450 ms later (the
+    // interface thread away meanwhile) starts the pace when it went: a window's wish 51 ms after it is refused, not let
+    // through as the pace since the decision ran out (two askings 51 ms apart at the far end). An earlier moment moves
+    // nothing.
+    void thePaceCountsFromWhenAnAskingWent()
+    {
+        PictureBox box = madeBox({8, 500});
+        Film film;
+        film.next(box, true);
+        film.deltas(box, 7);
+        QVERIFY(!film.next(box, false));
+        const qint64 decided = film.nowUs;
+        QVERIFY(box.lostAndAsks(decided));
+        box.askWentAt(decided + 450'000);
+        QVERIFY(!box.mayAsk(decided + 501'000));
+        QCOMPARE(box.paceLeftUs(decided + 501'000), 449'000);
+        box.askWentAt(decided + 100'000);
+        QCOMPARE(box.paceLeftUs(decided + 501'000), 449'000);
+        QVERIFY(box.wishAsks(decided + 950'000));
+        QCOMPARE(box.counts().keyAsks, quint64{2});
+    }
     // Waiting for the next key frame (a window that opened, or a card's connection shown large again)
     // asks for one at the box's pace, and stops once one came.
     void waitingForTheNextKeyFrameAsksForOne()

@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -14,15 +15,18 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QSet>
 #include <QSignalSpy>
 #include <QTcpServer>
+#include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
 
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/local_wall.h>
+#include <qkvm/core/redfish_answers.h>
 #include <qkvm/core/setup_overrides.h>
 
 #include "jetkvm_by_hand.h"
@@ -47,6 +51,7 @@ using core::testing::refusal;
 using core::testing::savedFor;
 using core::testing::saysItWakes;
 using core::testing::StandIn;
+using core::testing::turnUntil;
 using core::testing::Waited;
 using core::testing::Woke;
 
@@ -70,13 +75,32 @@ bool heardOnlyTheQuestions(const StandIn& stand, int times = 1)
            stand.count(jetKvmsQuestion) == times && stand.count(redfishsQuestion) == times;
 }
 
+// How many lines to an address had something said on them: every line made to it, but those Qt's HTTP made and
+// never said a word on (StandIn::silentLines). Nothing went to the KVM on those.
+int spokenLines(const StandIn& stand)
+{
+    return stand.lines - stand.silentLines();
+}
+
 // Whether nothing went to an address, or nothing but the three questions of one asking, each on
 // a line of its own: what a KVM hears that the wall has no password for. Nothing at all where it
-// is kept that the KVM was asked what it is (one over HTTPS); and the three questions, once,
-// where it is asked anew in every run (one over plain HTTP).
+// is kept that the KVM was asked what it is (one over HTTPS), not a line either; and the three
+// questions, once, where it is asked anew in every run (one over plain HTTP), and on no other line
+// a word. (Every line was counted here, and Qt's HTTP makes one now and then that it says nothing
+// on: in more than half of this case's rows on the builders' VMs once the case waited in the loop,
+// 2026-11-27.) Of those, no more than two to one asking, which makes three questions: one in every
+// row seen. So a second asking that was cut before it said a word, three lines more, is seen too.
+// (Outside review of 0.2.1.)
 bool heardNoMoreThanTheQuestions(const StandIn& stand)
 {
-    return (stand.asked.isEmpty() && stand.lines == 0) || (heardOnlyTheQuestions(stand) && stand.lines == 3);
+    if (stand.asked.isEmpty() && stand.lines == 0) {
+        return true;
+    }
+    QSet<int> on;
+    for (const Asked& one : stand.asked) {
+        on.insert(one.line);
+    }
+    return heardOnlyTheQuestions(stand) && on.size() == 3 && spokenLines(stand) == 3 && stand.silentLines() <= 2;
 }
 
 // Whether all that was asked at an address from the `since`-th asking on is the three questions
@@ -125,13 +149,41 @@ public:
                 calledAt.append(sinceTheTestsBegan());
                 ++lines;
                 connect(caller, &QTcpSocket::disconnected, caller, &QObject::deleteLater);
+                if (m_hangsUp) {
+                    caller->abort();
+                    caller->deleteLater();
+                    continue;
+                }
+                m_callers.append(caller);
             }
         });
+    }
+
+    // From here on it hangs up on every caller, on a line already or calling later: what asks it ends there and then,
+    // whatever its times, as an asking of a KVM that is switched off while it is asked, and is told so.
+    void hangsUp()
+    {
+        m_hangsUp = true;
+        for (const QPointer<QTcpSocket>& caller : std::as_const(m_callers)) {
+            if (caller != nullptr) {
+                caller->abort();
+                caller->deleteLater();
+            }
+        }
+        m_callers.clear();
     }
 
     QString address(bool encrypted) const
     {
         return u"%1://127.0.0.1:%2"_s.arg(encrypted ? u"https"_s : u"http"_s).arg(m_server.serverPort());
+    }
+
+    // How many of the lines made to it are on still: what asks on them has not let go of them, its asking goes on.
+    int linesOn() const
+    {
+        return static_cast<int>(std::ranges::count_if(m_callers, [](const QPointer<QTcpSocket>& caller) {
+            return caller != nullptr && caller->state() == QAbstractSocket::ConnectedState;
+        }));
     }
 
     // How often it was asked what it is: the lines of one asking come within a moment of each
@@ -153,7 +205,25 @@ public:
 
 private:
     QTcpServer m_server;
+    QList<QPointer<QTcpSocket>> m_callers;
+    bool m_hangsUp = false;
 };
+
+// Turns this thread's loop until a call posted to `here` behind all that waits for it has run, three times over, each
+// behind what the one before let come: so what the wall posted itself by then (a call a turn of the loop later), and
+// what that posted in turn, it has done. A step, not a time: a minute at the most, against a hang alone. Whether so.
+// (Where a case looks that nothing more was done: outside review of 0.2.1.)
+bool turnThroughWhatWaits(QObject& here)
+{
+    for (int round = 0; round < 3; ++round) {
+        bool ran = false;
+        QMetaObject::invokeMethod(&here, [&ran] { ran = true; }, Qt::QueuedConnection);
+        if (!turnUntil([&ran] { return ran; }, 60'000)) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // What a tile says of a KVM: its state, and under it the code and the sentence that came with
 // it, where one did.
@@ -258,7 +328,7 @@ private:
     {
         QList<base::Result<Answer>> answers;
         ask([&](base::Result<Answer> answer) { answers.append(std::move(answer)); });
-        if (!QTest::qWaitFor([&] { return !answers.isEmpty(); }, 20000)) {
+        if (!turnUntil([&] { return !answers.isEmpty(); }, 20000)) {
             return base::Error{"never", "The call was never answered."};
         }
         return answers.takeFirst();
@@ -270,6 +340,12 @@ private:
     static QHash<QString, core::Status> statusOf(LocalWall& wall)
     {
         return answerTo<QHash<QString, core::Status>>([&](auto done) { wall.askStatus(std::move(done)); }).value();
+    }
+    // How the KVMs are after a look at these alone (WallSource::askStatusAt).
+    static QHash<QString, core::Status> statusAt(LocalWall& wall, const QStringList& machines)
+    {
+        return answerTo<QHash<QString, core::Status>>([&](auto done) { wall.askStatusAt(machines, std::move(done)); })
+            .value();
     }
     // How a KVM is once it has been looked at: asked until it is no longer "connecting".
     static core::Status settled(LocalWall& wall, const QString& id)
@@ -357,6 +433,30 @@ private:
         // (What a driver that had a password would have sent has arrived by now.)
         QTest::qWait(150);
         return next;
+    }
+
+    // A card with its password kept (kind 0), or with none kept as a card that never had one has none (the sixth
+    // re-check of the outside review of 0.2.1, w2.5: the fixtures took the record out of the store of a card that was
+    // marked as having a password, which is a card whose password was lost): taken from a file without one (kind 1:
+    // nothing is kept for it, no mark), or added with an empty one (kind 2: its lines alone are kept, no mark).
+    static QString addedAs(LocalWall& wall, const OwnKvm& kvm, int kind)
+    {
+        if (kind == 1) {
+            LocalWall::FromAFile one;
+            one.kvm = kvm;
+            const QList<base::Result<QString>> came = wall.takeFromAFile({one});
+            return came.size() == 1 && came.constFirst().ok() ? came.constFirst().value() : QString();
+        }
+        const base::Result<QString> added = wall.add(kvm, kind == 2 ? QString() : u"secret"_s);
+        return added.ok() ? added.value() : QString();
+    }
+    // What is kept for such a card at its address.
+    static QByteArray keptOfKind(int kind, const QString& address)
+    {
+        if (kind == 0) {
+            return savedFor("secret", address);
+        }
+        return kind == 2 ? savedFor("", address) : QByteArray();
     }
 
 private slots:
@@ -776,14 +876,322 @@ private slots:
         QCOMPARE(gone.errorMessage, u"Device is unreachable"_s);
         QCOMPARE(settled(wall, wrong).state, u"auth"_s);
         // The wall of the others is as ever: a picture of the one that is there, and none of the rest.
-        QVERIFY(answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(up, 400, 1, std::move(done)); }).ok());
-        QCOMPARE(
-            answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(down, 400, 1, std::move(done)); }).error().code,
-            std::string("unreachable"));
-        QCOMPARE(answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(u"nobody"_s, 400, 1, std::move(done)); })
+        QVERIFY(answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(up, 400, 1, {}, std::move(done)); }).ok());
+        QCOMPARE(answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(down, 400, 1, {}, std::move(done)); })
                      .error()
                      .code,
-                 std::string("not_found"));
+                 std::string("unreachable"));
+        QCOMPARE(
+            answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(u"nobody"_s, 400, 1, {}, std::move(done)); })
+                .error()
+                .code,
+            std::string("not_found"));
+    }
+
+    // What was asked for a KVM of the wall is held to what the wall knew it by when it was asked (Action::ownMark, as
+    // its card names it: Machine::ownMark), at the moment it would go: where an edit made it another since, nothing
+    // goes, however soon after (the outside review of 0.2.1). And keys for one computer of several go to its driver
+    // named so, a saved action's too, which holds them to its switch.
+    void whatWasAskedOfAKvmGoesOnlyWhereTheWallKnowsItAsItWas()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.stand->keepsLines = true; // (as a real kvmd's web server keeps them: KvmdDevice::act)
+        MadeUpKvm other;
+        other.ports = {true, true};
+        other.stand->keepsLines = true;
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        const core::Wall seen = wallOf(wall);
+        QCOMPARE(seen.machines.size(), 1);
+        const core::Machine machine = seen.machines.constFirst();
+        QCOMPARE(machine.ownMark, wall.markOf(wall.kvms().constFirst()));
+        QVERIFY(machine.ownMark.contains(kvm.stand->address()));
+        const core::Status now = settled(wall, id);
+        QCOMPARE(now.shownPort, 0);
+        QVERIFY(now.severalInputs);
+        const core::SavedAction lock =
+            wall.actions().add(core::OwnActions::Typed{u"Lock"_s, false, u"MetaLeft,KeyL"_s, {}, false, false}).value();
+        // Aimed as the menu aims it: with the wall's mark of it, and the computer on screen as it was then.
+        const auto aimed = [&](const core::Action& action) {
+            return core::aimed(action, machine, &now).value_or(core::Action{});
+        };
+        QCOMPARE(aimed(core::Action::run(lock)).input, std::optional<int>(0));
+        QVERIFY(doneBy(wall, id, aimed(core::Action::run(lock))).ok());
+        QCOMPARE(kvm.did, QList<QByteArray>{"keys MetaLeft,KeyL"_ba});
+        kvm.shown = 1;
+        QCOMPARE(codeOf(doneBy(wall, id, aimed(core::Action::run(lock)))), std::string("input_changed"));
+        QCOMPARE(kvm.did.size(), 1);
+        kvm.shown = 0;
+        // Edited to another address: what was asked before goes nowhere, at once, and nothing reaches either KVM.
+        core::OwnKvm moved = wall.kvms().constFirst();
+        moved.address = other.stand->address();
+        QVERIFY(wall.change(id, moved, u"secret"_s).ok());
+        for (const core::Action& asked :
+             {aimed(core::Action::press(u"ShiftLeft"_s)), aimed(core::Action::plain(u"reboot"_s))}) {
+            const auto refused = doneBy(wall, id, asked);
+            QCOMPARE(codeOf(refused), std::string(core::notWhereItWas));
+            QCOMPARE(QString::fromStdString(refused.error().message), QString::fromLatin1(core::notWhereItWasSaid));
+        }
+        QVERIFY(kvm.did.size() == 1 && other.did.isEmpty());
+        // (Asked without a mark, as before; and with the one it has now.)
+        QCOMPARE(settled(wall, id).state, u"online"_s);
+        QVERIFY(doneBy(wall, id, core::Action::plain(u"reboot"_s)).ok());
+        const core::Machine there = wallOf(wall).machines.constFirst();
+        QVERIFY(there.ownMark != machine.ownMark);
+        QVERIFY(doneBy(wall, id, core::aimed(core::Action::plain(u"reboot"_s), there, nullptr).value_or(core::Action{}))
+                    .ok());
+        QCOMPARE(other.did, (QList<QByteArray>{"reboot"_ba, "reboot"_ba}));
+        // An edit of the user it signs in as, at the same address, is another KVM to it as well.
+        core::OwnKvm otherUser = wall.kvms().constFirst();
+        otherUser.user = u"operator"_s;
+        QVERIFY(wall.change(id, otherUser, u"secret"_s).ok());
+        QCOMPARE(codeOf(doneBy(wall, id,
+                               core::aimed(core::Action::plain(u"reboot"_s), there, nullptr).value_or(core::Action{}))),
+                 std::string(core::notWhereItWas));
+        QCOMPARE(other.did.size(), 2);
+        // Keys named for one computer of several go to no family whose driver does not ask which is on screen (as the
+        // web's `reads_input`): refused, nothing sent (and nothing asked of the address, which is none of a test's).
+        OwnKvm jet;
+        jet.address = u"http://192.0.2.9"_s;
+        jet.name = u"Rack JetKVM"_s;
+        jet.kind = u"jetkvm"_s;
+        const QString jetId = wall.add(jet, u"secret"_s).value();
+        core::Action named = core::Action::press(u"ShiftLeft"_s);
+        named.input = 0;
+        for (core::Action keys : {named, core::Action::type(u"x"_s, false), core::Action::plain(u"ctrl_alt_del"_s)}) {
+            keys.input = 1;
+            QCOMPARE(codeOf(doneBy(wall, jetId, keys)), std::string("input_changed"));
+        }
+    }
+
+    // The review of the 0.2.1 round, L4 and L2: a KVM that keyboard and mouse are held on, and whose input is asked
+    // about every second (MachineControl::useInputLook), is looked at by an asking of it alone (askStatusAt), however
+    // fresh what is known of it; once; and no other KVM of the wall is looked at for it, however stale it is.
+    void aKvmAskedAboutAloneIsLookedAtHoweverFreshItIs()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        core::KvmdDevice::Pace pace = quick();
+        pace.freshMs = 60'000;
+        LocalWall wall(settings, secrets, pace);
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, id).shownPort, 0);
+        // (The first look of a driver of a KVM with a switch says nothing of its picture, and is looked over again at
+        // the next asking: the sixth re-check of the outside review of 0.2.1, u2.7. Once that look has said it, the
+        // KVM is fresh.)
+        QTRY_VERIFY_WITH_TIMEOUT(statusOf(wall).value(id).signal.has_value(), 60000);
+        kvm.shown = 1;
+        QCOMPARE(statusOf(wall).value(id).shownPort, 0);
+        QCOMPARE(statusAt(wall, {id}).value(id).shownPort, 1);
+        // (A look that found another computer on screen says nothing of its picture, and is looked over again at the
+        // next asking: the fifth re-check of the outside review of 0.2.1, u2.7. Once that look has said it, the KVM is
+        // fresh.)
+        QTRY_VERIFY_WITH_TIMEOUT(!statusOf(wall).value(id).videoUnsure, 60000);
+        QCOMPARE(statusOf(wall).value(id).shownPort, 1);
+        kvm.shown = 0;
+        QCOMPARE(statusOf(wall).value(id).shownPort, 1);
+        // (Nor of a KVM that is not on the wall.)
+        QCOMPARE(statusAt(wall, {u"0badc0de"_s}).value(id).shownPort, 1);
+    }
+
+    void aKvmAskedAboutAloneIsTheOnlyOneLookedAt()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        core::KvmdDevice::Pace pace = quick();
+        pace.freshMs = 150;
+        LocalWall wall(settings, secrets, pace);
+        MadeUpKvm held;
+        MadeUpKvm other;
+        held.ports = {true, true};
+        const QString heldId = wall.add(at(held, u"Rack KVM"_s), u"secret"_s).value();
+        const QString otherId = wall.add(at(other, u"NAS KVM"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, heldId).shownPort, 0);
+        static_cast<void>(settled(wall, otherId));
+        // Both are stale by now. An asking of one of them alone looks at that one, and at nothing else of the wall.
+        QTest::qWait(400);
+        const auto looks = [](const MadeUpKvm& kvm) { return kvm.asked("/api/hid"); };
+        const int heldBefore = looks(held);
+        const int otherBefore = looks(other);
+        held.shown = 1;
+        QCOMPARE(statusAt(wall, {heldId}).value(heldId).shownPort, 1);
+        // (Answered once its switch has said that, its look goes on: the outside re-check of 0.2.1, n2.3.)
+        QVERIFY(QTest::qWaitFor([&] { return looks(held) > heldBefore; }, 5000));
+        QCOMPARE(looks(other), otherBefore);
+        QCOMPARE(statusAt(wall, {heldId}).value(otherId).state, u"online"_s); // (as last known)
+        QCOMPARE(looks(other), otherBefore);
+        // Whereas the wall's own asking looks at every one that is stale.
+        QTest::qWait(300);
+        static_cast<void>(statusOf(wall));
+        QVERIFY(looks(other) > otherBefore);
+    }
+
+    // The outside re-check of 0.2.1, n2.3: such an asking is answered once the KVM's switch has said which input it
+    // shows, and not held until every other part of its look is in. On a KVM whose /api/info answers slowly, keys held
+    // for the input it showed were given back only at the look's patience, or once that answer came. And asked again
+    // while that look is still under way, its switch is read anew beside it, and that answers. (Red before: the input
+    // it showed before, said at the look's patience.) The info answer is held by the test until both askings were
+    // answered, and not by a clock the test's own time can outrun: an asking answered while it is held was answered by
+    // the switch, which says it was read for it (the second re-check of the outside review of 0.2.1, r2.9: a loaded
+    // PC took over a second, and the switch's answer came before the stand-in had counted the info request on its own
+    // line).
+    void aKvmAskedAboutAloneSaysItsInputAtOnceThoughTheRestOfItsLookIsSlow()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        core::KvmdDevice::Pace pace = quick();
+        pace.freshMs = 60'000;
+        pace.quietMs = 30'000;
+        pace.transferMs = 30'000;
+        // (Room for the switch's answer on a busy PC; a look that ends at its patience says the input was not read.)
+        pace.lookPatienceMs = 8000;
+        LocalWall wall(settings, secrets, pace);
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, id).shownPort, 0);
+        // From here on its info comes once the test lets it.
+        const auto infoHeld = std::make_shared<std::atomic<bool>>(true);
+        Answered slowInfo = good({{u"health"_s, QJsonObject{}}});
+        slowInfo.held = infoHeld;
+        kvm.instead["/api/info"_ba] = slowInfo;
+        const int infoBefore = kvm.asked("/api/info");
+        kvm.shown = 1;
+        const core::Status first = statusAt(wall, {id}).value(id);
+        QCOMPARE(first.shownPort, 1);
+        // (Said by its switch: an asking that ended at the look's patience says it was not read.)
+        QVERIFY(!first.inputNotRead);
+        QVERIFY(infoHeld->load());
+        // (Its info goes out on a line of its own: counted when the stand-in has it.)
+        QVERIFY(
+            QTest::qWaitFor([&] { return kvm.asked("/api/info") == infoBefore + 1; }, 30'000)); // (its look under way)
+        const int switchBefore = kvm.asked("/api/switch");
+        kvm.shown = 0;
+        const core::Status second = statusAt(wall, {id}).value(id);
+        QCOMPARE(second.shownPort, 0);
+        QVERIFY(!second.inputNotRead);
+        QVERIFY(infoHeld->load());
+        QCOMPARE(kvm.asked("/api/switch"), switchBefore + 1);
+        QCOMPARE(kvm.asked("/api/info"), infoBefore + 1); // (no other look begun beside it)
+        infoHeld->store(false);
+    }
+
+    // The review of the 0.2.1 re-check's fixes, M2(b): a KVM asked about alone whose switch does not answer within the
+    // look's patience is answered with the input known before, and its row says that input was not read for it
+    // (Status::inputNotRead), so that it is no word of the input to keyboard and mouse held on it. One whose switch
+    // answers says it was read.
+    void aKvmAskedAboutAloneWhoseSwitchDoesNotAnswerInTimeSaysItsInputWasNotRead()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        core::KvmdDevice::Pace pace = quick();
+        pace.freshMs = 60'000;
+        pace.quietMs = 30'000;
+        pace.transferMs = 30'000;
+        pace.lookPatienceMs = 800;
+        LocalWall wall(settings, secrets, pace);
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, id).shownPort, 0);
+        const core::Status read = statusAt(wall, {id}).value(id);
+        QCOMPARE(read.shownPort, 0);
+        QVERIFY(!read.inputNotRead);
+        kvm.switchAfterMs = 6000;
+        kvm.shown = 1;
+        const core::Status late = statusAt(wall, {id}).value(id);
+        QCOMPARE(late.shownPort, 0);
+        QVERIFY(late.inputNotRead);
+    }
+
+    // A server's controller is kept for one server (OwnKvm::machine): an edit with its password that signs in for
+    // another server at the same address, as the same user, by the same certificate, makes it another to what was
+    // asked before, as an edit of its address does (the outside review of 0.2.1, 2.7). Nothing goes, at once.
+    void whatWasAskedOfAServerGoesNowhereOnceItsControllerIsKeptForAnother()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        OwnKvm server;
+        server.kind = u"redfish"_s;
+        server.address = u"https://127.0.0.1:1"_s;
+        server.name = u"Rack server"_s;
+        server.machine = u"00000000-0000-4000-8000-000000000001"_s;
+        const base::Result<QString> added = wall.add(server, u"secret"_s);
+        QVERIFY2(added.ok(), codeOf(added).c_str());
+        const QString& id = added.value();
+        const core::Machine machine = wallOf(wall).machines.constFirst();
+        QCOMPARE(machine.ownMark, wall.markOf(wall.kvms().constFirst()));
+        core::OwnKvm another = wall.kvms().constFirst();
+        another.machine = u"00000000-0000-4000-8000-000000000002"_s;
+        QVERIFY(wall.change(id, another, u"secret"_s).ok());
+        QCOMPARE(wall.kvms().constFirst().machine, another.machine);
+        QCOMPARE(wall.kvms().constFirst().address, server.address);
+        const core::Machine there = wallOf(wall).machines.constFirst();
+        QVERIFY(there.ownMark != machine.ownMark);
+        for (const char* kind : {"power_off", "reset"}) {
+            const core::Action asked = core::Action::plain(QString::fromLatin1(kind));
+            const std::optional<core::Action> aimed = core::aimed(asked, machine, nullptr);
+            QVERIFY(aimed && aimed->ownMark == machine.ownMark);
+            QCOMPARE(codeOf(doneBy(wall, id, *aimed)), std::string(core::notWhereItWas));
+        }
+    }
+
+    // ...and so is one that gives no number of its own (known by its controller's alone) that is signed in to for
+    // another node of that controller (the place its controller keeps its computer at, OwnKvm::serverPlace); where the
+    // place was none before, or the server gives its number (which tells it wherever it stands), nothing is held back.
+    // (The outside review of 0.2.1, 2.7: the mark was the same whichever node was taken.)
+    void whatWasAskedOfAServerThatGivesNoNumberGoesNowhereOnceItsPlaceIsKeptForAnotherNode()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        OwnKvm server;
+        server.kind = u"redfish"_s;
+        server.address = u"https://127.0.0.1:1"_s;
+        server.name = u"Rack node"_s;
+        server.machine = QString(core::redfish::saidNone) + QString(32, u'a');
+        const base::Result<QString> added = wall.add(server, u"secret"_s);
+        QVERIFY2(added.ok(), codeOf(added).c_str());
+        const QString& id = added.value();
+        const auto aimedAt = [&wall](const char* kind) {
+            const core::Machine machine = wallOf(wall).machines.constFirst();
+            const std::optional<core::Action> aimed =
+                core::aimed(core::Action::plain(QString::fromLatin1(kind)), machine, nullptr);
+            return std::pair{machine, aimed};
+        };
+        const auto changedTo = [&](const QString& place, bool amongSeveral) {
+            core::OwnKvm node = wall.kvms().constFirst();
+            node.serverPlace = {place, amongSeveral};
+            return wall.change(id, node, u"secret"_s);
+        };
+        // A place found where none was kept: the same node, as it learns where it stands.
+        const auto [learning, learned] = aimedAt("power_off");
+        QVERIFY(learned);
+        QVERIFY(changedTo(u"/redfish/v1/Systems/1"_s, false).ok());
+        QCOMPARE(wallOf(wall).machines.constFirst().ownMark, learning.ownMark);
+        // That its controller lists several is no other node either.
+        QVERIFY(changedTo(u"/redfish/v1/Systems/1"_s, true).ok());
+        QCOMPARE(wallOf(wall).machines.constFirst().ownMark, learning.ownMark);
+        // Another place: another node of it.
+        const auto [machine, aimed] = aimedAt("power_off");
+        QVERIFY(aimed && aimed->ownMark == machine.ownMark);
+        QVERIFY(changedTo(u"/redfish/v1/Systems/2"_s, true).ok());
+        QCOMPARE(wall.kvms().constFirst().serverPlace.place, u"/redfish/v1/Systems/2"_s);
+        QVERIFY(wallOf(wall).machines.constFirst().ownMark != machine.ownMark);
+        QCOMPARE(codeOf(doneBy(wall, id, *aimed)), std::string(core::notWhereItWas));
     }
 
     void somethingIsDoneToAKvmOfTheWall()
@@ -799,7 +1207,7 @@ private slots:
         QVERIFY(doneBy(wall, id, core::Action::plain(u"atx_power"_s)).ok());
         QCOMPARE(kvm.did, QList<QByteArray>{"atx power"_ba});
         const auto targets =
-            answerTo<QList<core::WakeTarget>>([&](auto done) { wall.askWakeTargets(id, std::move(done)); });
+            answerTo<QList<core::WakeTarget>>([&](auto done) { wall.askWakeTargets(id, {}, std::move(done)); });
         QCOMPARE(targets.value().size(), 1);
         // To one that is not on the wall, nothing; and a wall for which no action was saved hands
         // none out, and runs none (test_own_actions.cpp has the ones that are saved).
@@ -837,7 +1245,7 @@ private slots:
         const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
         // Refused; and later, as everything is answered: never from inside the asking.
         QList<base::Result<QUrl>> ways;
-        wall.askConsole(id, [&](const base::Result<QUrl>& way) { ways.append(way); });
+        wall.askConsole(id, {}, [&](const base::Result<QUrl>& way) { ways.append(way); });
         QVERIFY(ways.isEmpty());
         QTRY_COMPARE(ways.size(), 1);
         QVERIFY(!ways.constFirst().ok());
@@ -936,9 +1344,9 @@ private slots:
         QList<base::Result<core::Snapshot>> pictures;
         QList<base::Result<QList<core::WakeTarget>>> targets;
         const auto picture = [&pictures](const base::Result<core::Snapshot>& answer) { pictures.append(answer); };
-        wall.askSnapshot(id, 400, 1, picture);
+        wall.askSnapshot(id, 400, 1, {}, picture);
         wall.askWakeTargets(
-            id, [&targets](const base::Result<QList<core::WakeTarget>>& answer) { targets.append(answer); });
+            id, {}, [&targets](const base::Result<QList<core::WakeTarget>>& answer) { targets.append(answer); });
         QTRY_VERIFY(kvm.asked("/api/streamer/snapshot") == 1 && kvm.asked("/api/wol/list") == 1);
         QVERIFY(wall.remove(id).ok());
         // Whoever asked is told by the wall that the KVM is not there: later, and once.
@@ -959,10 +1367,11 @@ private slots:
         away.address = nobody.address();
         const QString gone = wall.add(away, u"secret"_s).value();
         QCOMPARE(settled(wall, gone).state, u"offline"_s);
-        const auto told = answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(gone, 400, 1, std::move(done)); });
+        const auto told =
+            answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(gone, 400, 1, {}, std::move(done)); });
         QCOMPARE(told.error().code, std::string("unreachable"));
         // Asked again, and taken off before the loop has turned: the wall's word, not the driver's.
-        wall.askSnapshot(gone, 400, 1, picture);
+        wall.askSnapshot(gone, 400, 1, {}, picture);
         QVERIFY(wall.remove(gone).ok());
         QTest::qWait(300);
         QCOMPARE(pictures.size(), 2);
@@ -1190,7 +1599,7 @@ private slots:
         QCOMPARE(settled(wall, id).state, u"online"_s);
         kvm.pictureAfterMs = 300;
         QList<base::Result<core::Snapshot>> pictures;
-        wall.askSnapshot(id, 400, 1, [&](const base::Result<core::Snapshot>& answer) { pictures.append(answer); });
+        wall.askSnapshot(id, 400, 1, {}, [&](const base::Result<core::Snapshot>& answer) { pictures.append(answer); });
         QTRY_COMPARE(kvm.asked("/api/streamer/snapshot"), 1);
         // The password is typed anew: another driver. A card that never heard of its picture
         // again would never ask for the next one.
@@ -1205,7 +1614,8 @@ private slots:
         kvm.pictureAfterMs = 0;
         QVERIFY(QTest::qWaitFor(
             [&] {
-                return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 400, 1, std::move(done)); }).ok();
+                return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 400, 1, {}, std::move(done)); })
+                    .ok();
             },
             20000));
         QCOMPARE(kvm.signIns, 2);
@@ -1536,9 +1946,10 @@ private slots:
             QCOMPARE(wall.secretWrites(id), before);
 
             // The password before cannot be put back either: what is kept is another now, and
-            // whoever read the KVM before that sees it by the count.
+            // whoever read the KVM before that sees it by the count. (And that is said, and not that nothing was
+            // changed: the fifth re-check of the outside review of 0.2.1, v2.2, the same of every putting back.)
             secrets.refusesTheKeep = secrets.keeps + 2;
-            QCOMPARE(wall.change(id, known, u"a third one"_s).error().code, std::string("not_saved"));
+            QCOMPARE(wall.change(id, known, u"a third one"_s).error().code, std::string("password_not_kept"));
             QVERIFY(secrets.all.value(name) != keptBefore);
             QCOMPARE(wall.secretWrites(id), before + 1);
         }
@@ -2011,6 +2422,28 @@ private slots:
         QCOMPARE(settings.remembered().kvmPasswordsKept, QSet<QString>{with});
     }
 
+    // The seventh re-check of the outside review of 0.2.1, x2.4: a certificate somebody says yes to, for a card whose
+    // password was lost (the mark says one is kept, and the store holds none for it as it was), where the store holds a
+    // record saved for that very certificate at the address (a settings backup put back left it): the card has that
+    // one from now on, as its next asking reads the store, and its mark says so, and not that none is kept. (Planted:
+    // the mark taken away as where the store holds none, red at the mark.)
+    void aYesToACertificateThatTheStoreHoldsARecordForMarksThatRecordAsTheCardsPassword()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const core::testing::NobodyThere nobody;
+        const QString address = u"https://127.0.0.1:%1"_s.arg(nobody.port());
+        const QString lost = wall.add(knownAt(address, QByteArray(32, 'c')), u"secret"_s).value();
+        secrets.all.insert(LocalWall::secretOf(lost), savedFor("dormant", address, QByteArray(32, 'f')));
+        QVERIFY(wall.marksAPasswordFor(lost));
+        QVERIFY(wall.knowBy(lost, QByteArray(32, 'f')).ok());
+        QVERIFY(wall.marksAPasswordFor(lost));
+        QCOMPARE(settings.remembered().kvmPasswordsKept, QSet<QString>{lost});
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(lost)), savedFor("dormant", address, QByteArray(32, 'f')));
+    }
+
     void whereTheListCannotBeWrittenTheMarksAndTheStoreAreWhatTheyWere()
     {
         const QTemporaryDir folder;
@@ -2267,7 +2700,7 @@ private slots:
         // its last moment is noted there when the loop next turns.)
         QTest::qWait(300);
         const qsizetype asked = kvm.stand->asked.size();
-        const int lines = kvm.stand->lines;
+        const int spoken = spokenLines(*kvm.stand);
         const QByteArray& stays = given;
 
         // The same where the KVM had no password kept, and the new one cannot be taken out of the
@@ -2287,13 +2720,1065 @@ private slots:
         QVERIFY(next.read);
         QCOMPARE(next.address, kvm.stand->address());
         QCOMPARE(next.status.errorCode, u"no_password"_s);
-        // (Asked what it is once more at this start, and nothing else.)
+        // (Asked what it is once more at this start, and nothing else: on three lines, and nothing on any other.)
         QVERIFY(heardOnlyTheQuestionsSince(*kvm.stand, asked));
-        QCOMPARE(kvm.stand->lines, lines + 3);
+        QCOMPARE(spokenLines(*kvm.stand), spoken + 3);
         QCOMPARE(kvm.signIns, 2);
         QVERIFY(elsewhere.stand->asked.isEmpty());
         QCOMPARE(elsewhere.stand->lines, 0);
         QCOMPARE(secrets.all.value(name), stays);
+    }
+
+    void aNewUserAtTheSameAddressNeverLeavesTheUserBeforeWithTheNewPassword_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::newRow("a password is kept for the card") << 0;
+        QTest::newRow("none is kept: taken from a file without one") << 1;
+        QTest::newRow("none is kept: added with an empty one, its lines alone are kept") << 2;
+    }
+
+    // A new user at the same address and certificate, given a new password: the two are saved for the same, and cannot
+    // stand side by side. Where the list cannot be written, the password kept before (where there is one) is put back,
+    // and the next start signs in with it; where the list was written and the new password cannot be kept, the list is
+    // put back. (Red before: the new password was kept first, in the place of the one before, which was gone where
+    // that could not be put back: the outside review of 0.2.1, 2.8. And where none was kept, the new password was kept
+    // first all the same: the fifth re-check of the outside review of 0.2.1, v2.1.) The sixth re-check of the outside
+    // review of 0.2.1, w2.5: a card with no password is one that never had one (see addedAs), and not one marked as
+    // having one whose record was taken out of the store.
+    void aNewUserAtTheSameAddressNeverLeavesTheUserBeforeWithTheNewPassword()
+    {
+        QFETCH(int, kind);
+        const bool kept = kind == 0;
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        const MadeUpKvm kvm;
+        QString id;
+        QString user;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, quick());
+            id = addedAs(wall, at(kvm, u"Build server"_s), kind);
+            QVERIFY(!id.isEmpty());
+            if (kept) {
+                QCOMPARE(settled(wall, id).state, u"online"_s);
+            } else {
+                QCOMPARE(settled(wall, id).errorCode, u"no_password"_s);
+            }
+            const QList<OwnKvm> before = wall.kvms();
+            user = before.constFirst().user;
+            QFile held(file);
+            QVERIFY(held.open(QIODevice::ReadOnly));
+            OwnKvm as = before.constFirst();
+            as.user = u"operator"_s;
+            QVERIFY(as.user != user);
+            const auto refused = wall.change(id, as, u"given for operator"_s);
+            QVERIFY(!refused.ok());
+            QCOMPARE(refused.error().code, std::string("not_saved"));
+            QCOMPARE(wall.kvms(), before);
+        }
+        const QString name = LocalWall::secretOf(id);
+        const QByteArray keptRecord = keptOfKind(kind, kvm.stand->address());
+        QCOMPARE(secrets.all.value(name), keptRecord);
+        QCOMPARE(secrets.all.contains(name), kind != 1);
+        const NextStart next = atTheNextStart(file, secrets, id);
+        QVERIFY(next.read);
+        if (kept) {
+            QCOMPARE(next.status.state, u"online"_s);
+        } else {
+            QCOMPARE(next.status.errorCode, u"no_password"_s);
+        }
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, quick());
+            const QList<OwnKvm> before = wall.kvms();
+            OwnKvm as = before.constFirst();
+            as.user = u"operator"_s;
+            secrets.refusesTheKeep = secrets.keeps + 1;
+            const auto refused = wall.change(id, as, u"given for operator"_s);
+            QVERIFY(!refused.ok());
+            QCOMPARE(refused.error().code, std::string("not_saved"));
+            QCOMPARE(wall.kvms(), before);
+        }
+        QCOMPARE(core::Settings(file).remembered().kvms.constFirst().user, user);
+        QCOMPARE(secrets.all.value(name), keptRecord);
+        QCOMPARE(secrets.all.contains(name), kind != 1);
+    }
+
+    void aChangeOfUserIsNeverCutOffBesideAPasswordNotTypedForTheUser_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::newRow("a password is kept for the card") << 0;
+        QTest::newRow("none is kept: taken from a file without one") << 1;
+        QTest::newRow("none is kept: added with an empty one, its lines alone are kept") << 2;
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, v2.1 and v2.4: a change of user at the same address and
+    // certificate is cut off at every point at which the store or the list is written or read (as the program or
+    // Windows may end there), and what a start finds at each of them signs in only with a pair that was typed
+    // together: the user before with its password, or the new user with the one given for it, never the new password
+    // beside the user before (where none was kept for the card, the new one was kept first), nor the old password
+    // beside the new user. And where the change is made, the wall's own driver signs in as the new user at once, and
+    // the next start does too (the made-up KVM takes the new user alone: a driver or a list with the user before is
+    // refused). (Red before: where none was kept, the new password stood beside the user before between the two
+    // writings.) The sixth re-check, w2.5 and w2.6: a card with no password is one that never had one (addedAs); a cut
+    // whose copy of the file failed is no cut left out (the test failed to look at it, and passed on the rest); and
+    // the starts at the cuts are not all alike: at every one that signs in with nothing, the card asks for a password,
+    // and the pair of the new user was signed in with at one of them at least (and the one before where the card had
+    // a password), so that the test does not pass where no start looked at a saved pair.
+    void aChangeOfUserIsNeverCutOffBesideAPasswordNotTypedForTheUser()
+    {
+        QFETCH(int, kind);
+        const bool kept = kind == 0;
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        MadeUpKvm kvm;
+        QString id;
+        struct Cut {
+            QString file;
+            QHash<QString, QByteArray> store;
+        };
+        QList<Cut> cuts;
+        int notCopied = 0;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, quick());
+            id = addedAs(wall, at(kvm, u"Build server"_s), kind);
+            QVERIFY(!id.isEmpty());
+            if (kept) {
+                QCOMPARE(settled(wall, id).state, u"online"_s);
+            } else {
+                QCOMPARE(settled(wall, id).errorCode, u"no_password"_s);
+            }
+            // From here the KVM takes the new user alone, with the password given for it.
+            kvm.user = u"operator"_s;
+            kvm.password = u"given for operator"_s;
+            OwnKvm as = wall.kvms().constFirst();
+            as.user = u"operator"_s;
+            const auto cutHere = [&] {
+                const QString copy = folder.filePath(u"cut%1.json"_s.arg(cuts.size() + notCopied));
+                if (QFile::copy(file, copy)) {
+                    cuts.append({copy, secrets.all});
+                } else {
+                    ++notCopied;
+                }
+            };
+            secrets.aroundKeep = cutHere;
+            secrets.aroundForget = [&](const QString&) { cutHere(); };
+            secrets.onRead = [&](const QString&) { cutHere(); };
+            const auto changed = wall.change(id, as, u"given for operator"_s);
+            secrets.aroundKeep = {};
+            secrets.aroundForget = {};
+            secrets.onRead = {};
+            QVERIFY2(changed.ok(), codeOf(changed).c_str());
+            // The driver the change made signs in as the new user, with the new password.
+            QCOMPARE(settled(wall, id).state, u"online"_s);
+            QVERIFY(kvm.signedInAs.contains(u"operator:given for operator"_s));
+        }
+        QCOMPARE(notCopied, 0);
+        QVERIFY(cuts.size() >= 3);
+        const QStringList typedTogether{u"admin:secret"_s, u"operator:given for operator"_s};
+        QStringList signedIn;
+        for (const Cut& cut : cuts) {
+            // The pair the cut leaves: the user the list names, and the password the store holds for it (a record is
+            // three lines and the password); one that was typed together, or none.
+            const QList<QByteArray> lines = cut.store.value(LocalWall::secretOf(id)).split('\n');
+            const QString password = lines.size() >= 4 && lines.constFirst() == "QKVM-KVM-2"
+                                         ? QString::fromUtf8(lines.mid(3).join('\n'))
+                                         : QString();
+            const QString pair = password.isEmpty()
+                                     ? QString()
+                                     : core::Settings(cut.file).remembered().kvms.constFirst().user + u":"_s + password;
+            QVERIFY2(pair.isEmpty() || typedTogether.contains(pair),
+                     qPrintable(u"a cut leaves %1, which nobody typed together"_s.arg(pair)));
+            MemorySecrets atTheCut;
+            atTheCut.all = cut.store;
+            const qsizetype signedBefore = kvm.signedInAs.size();
+            const NextStart next = atTheNextStart(cut.file, atTheCut, id);
+            QVERIFY(next.read);
+            for (qsizetype i = signedBefore; i < kvm.signedInAs.size(); ++i) {
+                const QString attempt = kvm.signedInAs.at(i);
+                const QString said = u"a start signed in with %1, which nobody typed together"_s.arg(attempt);
+                QVERIFY2(typedTogether.contains(attempt), qPrintable(said));
+                signedIn.append(attempt);
+            }
+            if (kvm.signedInAs.size() == signedBefore) {
+                // A start that signs in with nothing asks for the password; or it is held back from a pair that was
+                // refused to an earlier start (the sign-in pacing is the program's, not a wall's).
+                const QString said = u"a start that signed in with nothing, for the pair \"%1\", said \"%2\""_s.arg(
+                    pair, next.status.errorCode);
+                if (pair.isEmpty()) {
+                    QVERIFY2(next.status.errorCode == u"no_password"_s, qPrintable(said));
+                } else {
+                    QVERIFY2(next.status.errorCode == u"auth_failed"_s && signedIn.contains(pair), qPrintable(said));
+                }
+            }
+        }
+        QVERIFY2(signedIn.contains(u"operator:given for operator"_s), "no start signed in with the saved new pair");
+        QCOMPARE(signedIn.contains(u"admin:secret"_s), kept);
+        // Where the change was made, the list names the new user, the store holds its password, and the next start
+        // signs in as that user.
+        QCOMPARE(core::Settings(file).remembered().kvms.constFirst().user, u"operator"_s);
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(id)), savedFor("given for operator", kvm.stand->address()));
+        const NextStart next = atTheNextStart(file, secrets, id);
+        QVERIFY(next.read);
+        QCOMPARE(next.status.state, u"online"_s);
+        QCOMPARE(kvm.signedInAs.constLast(), u"operator:given for operator"_s);
+    }
+
+    void aRefusedChangeOfUserSaysWhetherThePasswordKeptUntilThenIsKept_data()
+    {
+        QTest::addColumn<int>("how");
+        QTest::addColumn<QString>("code");
+        QTest::addColumn<bool>("kept");
+        QTest::addColumn<int>("counted");
+        QTest::addColumn<bool>("unsure");
+        QTest::newRow("the list is refused, the password is put back") << 0 << u"not_saved"_s << true << 0 << false;
+        QTest::newRow("the list is refused, the putting back is refused")
+            << 1 << u"password_not_kept"_s << false << 1 << false;
+        QTest::newRow("the list is refused, the putting back is refused, and the record stands")
+            << 2 << u"not_saved"_s << true << 0 << false;
+        QTest::newRow("the new password is refused, and the putting back")
+            << 3 << u"password_not_kept"_s << false << 1 << false;
+        QTest::newRow("the new password is refused, the putting back too, and the record stands")
+            << 4 << u"not_saved"_s << true << 0 << false;
+        QTest::newRow("it is not told whether the record is out, the putting back is refused, and it never went")
+            << 5 << u"not_saved"_s << true << 0 << false;
+        QTest::newRow("the list is refused, the putting back is refused, and the store cannot be read after it")
+            << 6 << u"password_not_kept"_s << false << 1 << true;
+        QTest::newRow("the same, and the record stands") << 7 << u"password_not_kept"_s << true << 1 << true;
+        QTest::newRow("the list is refused, the putting back says it was done, and the store holds none")
+            << 8 << u"password_not_kept"_s << false << 1 << false;
+        QTest::newRow("the new password is refused, the putting back says it was done, and the store holds none")
+            << 9 << u"password_not_kept"_s << false << 1 << false;
+        QTest::newRow("it is not told whether the record is out, the putting back is refused, and no read follows")
+            << 10 << u"password_not_kept"_s << false << 1 << true;
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, v2.2 and v2.5: of a change of user that is refused after the
+    // password kept for the card was taken out of the store, it is said that the password is gone (`password_not_kept`)
+    // where the store holds nothing of it after the putting back was tried, whichever way the change was refused (the
+    // settings could not be written: the answer was the settings' alone; or the new password could not be kept), and
+    // that nothing was changed where the store holds it after all (it is read back, whatever the putting back said:
+    // the person was told to type a password that is kept). A writing is counted where what the store holds is not
+    // what it held. The sixth re-check, v2.2: where the putting back is said to have been done and the store does not
+    // hold the record after it (rows 8 and 9), that is said as well, and not hidden by the answer to the putting back.
+    // And v2.5: where the store cannot be read after the putting back (rows 6, 7 and 10), that is said as what it is,
+    // that it could not be seen whether the password is still kept, and it is not taken for none: the person is not
+    // told that nothing was changed, nor that the password is gone where it is there. (Planted: the answer to the
+    // putting back taken for the store's word, red at rows 8 and 9; an unreadable store taken for none, red at 6, 7
+    // and 10.)
+    void aRefusedChangeOfUserSaysWhetherThePasswordKeptUntilThenIsKept()
+    {
+        QFETCH(int, how);
+        QFETCH(QString, code);
+        QFETCH(bool, kept);
+        QFETCH(int, counted);
+        QFETCH(bool, unsure);
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        const MadeUpKvm kvm;
+        core::Settings settings(file);
+        LocalWall wall(settings, secrets, quick());
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, id).state, u"online"_s);
+        const QString name = LocalWall::secretOf(id);
+        const QByteArray record = savedFor("secret", kvm.stand->address());
+        QCOMPARE(secrets.all.value(name), record);
+        const QList<OwnKvm> before = wall.kvms();
+        OwnKvm as = before.constFirst();
+        as.user = u"operator"_s;
+        const quint64 writtenBefore = wall.secretWrites(id);
+        std::unique_ptr<QFile> held;
+        if (how <= 2 || how == 6 || how == 7 || how == 8) {
+            // (Something else has the file open: the list cannot be written.)
+            held = std::make_unique<QFile>(file);
+            QVERIFY(held->open(QIODevice::ReadOnly));
+        }
+        int readsSeen = 0;
+        if (how == 1 || how == 2 || how == 6 || how == 7 || how == 9 || how == 10) {
+            secrets.refusesTheKeep = secrets.keeps + 1; // (the putting back, or the new password: the first keep)
+        }
+        if (how == 3 || how == 4) {
+            secrets.refuses = true; // (the new password, and the putting back)
+        } else if (how == 5) {
+            secrets.forgetsNothing = true;
+            secrets.refusesTheRead = secrets.reads + 2; // (the one that says whether it is out)
+            secrets.refusesTheKeep = secrets.keeps + 1;
+        } else if (how == 6 || how == 7) {
+            secrets.refusesTheRead = secrets.reads + 3; // (the one that follows the putting back)
+        } else if (how == 10) {
+            // (The one that says whether it is out, and the one that follows the putting back: no read from the
+            // second.)
+            secrets.refusesTheRead = secrets.reads + 2;
+            secrets.onRead = [&](const QString&) {
+                if (++readsSeen >= 2) {
+                    secrets.refusesReads = true;
+                }
+            };
+        }
+        if (how == 2 || how == 4 || how == 7) {
+            // (A store that refuses the keeping, and holds the record all the same.)
+            secrets.aroundKeep = [&] { secrets.all.insert(name, record); };
+        } else if (how == 8 || how == 9) {
+            // (A store that says it kept the record, and does not hold it: put back by somebody else's restore of it.)
+            secrets.aroundKeep = [&] { secrets.all.remove(name); };
+        }
+        const auto refused = wall.change(id, as, u"given for operator"_s);
+        secrets.aroundKeep = {};
+        secrets.onRead = {};
+        secrets.refuses = false;
+        secrets.refusesReads = false;
+        secrets.refusesTheRead = 0;
+        secrets.forgetsNothing = false;
+        QVERIFY(!refused.ok());
+        QCOMPARE(QString::fromStdString(refused.error().code), code);
+        const QString said = QString::fromStdString(refused.error().message);
+        if (unsure) {
+            QVERIFY2(said.contains(u"could not be read to see whether the password kept until now is still kept"_s),
+                     qPrintable(said));
+            QVERIFY2(!said.contains(u"nothing was changed"_s), qPrintable(said));
+            QVERIFY2(!said.contains(u"could not be put back"_s), qPrintable(said));
+        } else if (kept) {
+            QVERIFY2(said.endsWith(u"so nothing was changed."_s), qPrintable(said));
+            QVERIFY2(!said.contains(u"has to be typed again"_s), qPrintable(said));
+        } else {
+            QVERIFY2(said.contains(u"could not be put back: it has to be typed again"_s), qPrintable(said));
+            QVERIFY2(!said.contains(u"nothing was changed"_s), qPrintable(said));
+        }
+        QCOMPARE(wall.kvms(), before);
+        QCOMPARE(secrets.all.contains(name), kept);
+        QCOMPARE(secrets.all.value(name), kept ? record : QByteArray());
+        QCOMPARE(wall.secretWrites(id), writtenBefore + static_cast<quint64>(counted));
+        held.reset();
+        // The device as it stands signs in with it, or asks for it.
+        const NextStart next = atTheNextStart(file, secrets, id);
+        QVERIFY(next.read);
+        if (kept) {
+            QCOMPARE(next.status.state, u"online"_s);
+        } else {
+            QCOMPARE(next.status.errorCode, u"no_password"_s);
+        }
+    }
+
+    void aRefusedChangeOfUserOfACardThatNeverHadAPasswordSaysNothingOfOneToTypeAgain_data()
+    {
+        QTest::addColumn<int>("how");
+        QTest::newRow("the list is refused, and the putting back") << 0;
+        QTest::newRow("the new password is refused, and the putting back") << 1;
+    }
+
+    // The sixth re-check of the outside review of 0.2.1, w2.4: a card added with an empty password has its lines alone
+    // kept in the store, and no password. Where its change of user is refused after that record was taken out and the
+    // store takes it back no more, nothing is lost that has to be typed again: it is told as any refused change that
+    // lost nothing (the record that was there held no password), and not as a password that is gone. (Red before: the
+    // lines alone counted as a record that was kept, and `password_not_kept` said the password was to be typed again.)
+    void aRefusedChangeOfUserOfACardThatNeverHadAPasswordSaysNothingOfOneToTypeAgain()
+    {
+        QFETCH(int, how);
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        const MadeUpKvm kvm;
+        core::Settings settings(file);
+        LocalWall wall(settings, secrets, quick());
+        const QString id = addedAs(wall, at(kvm, u"Build server"_s), 2);
+        QVERIFY(!id.isEmpty());
+        QCOMPARE(settled(wall, id).errorCode, u"no_password"_s);
+        const QString name = LocalWall::secretOf(id);
+        QCOMPARE(secrets.all.value(name), savedFor("", kvm.stand->address()));
+        const QList<OwnKvm> before = wall.kvms();
+        OwnKvm as = before.constFirst();
+        as.user = u"operator"_s;
+        std::unique_ptr<QFile> held;
+        if (how == 0) {
+            held = std::make_unique<QFile>(file);
+            QVERIFY(held->open(QIODevice::ReadOnly));
+            secrets.refusesTheKeep = secrets.keeps + 1; // (the putting back)
+        } else {
+            secrets.refuses = true; // (the new password, and the putting back)
+        }
+        const auto refused = wall.change(id, as, u"given for operator"_s);
+        secrets.refuses = false;
+        QVERIFY(!refused.ok());
+        QCOMPARE(refused.error().code, std::string("not_saved"));
+        const QString said = QString::fromStdString(refused.error().message);
+        QVERIFY2(said.endsWith(u"so nothing was changed."_s), qPrintable(said));
+        QVERIFY2(!said.contains(u"typed again"_s), qPrintable(said));
+        QCOMPARE(wall.kvms(), before);
+        // (What the store holds is not what it held: counted as a writing, as ever.)
+        QVERIFY(!secrets.all.contains(name));
+        held.reset();
+        QCOMPARE(atTheNextStart(file, secrets, id).status.errorCode, u"no_password"_s);
+    }
+
+    // The sixth re-check of the outside review of 0.2.1, w2.1: where the list goes first (a new user at the same
+    // address, given a password), what stood for a server on no card of the list that is written (its note of a start
+    // into BIOS setup, its doubt over: SetupOverrides::prune) went with the list, and was not brought back with the
+    // list that is put back where the store does not keep the new password. The note goes after the new password is
+    // kept, and not before: the card as it was has its server and its note. Where the change is made, it goes as ever.
+    // (Planted: the list pruned as it is written, red at the note after the refusal.)
+    void aServersEditRefusedAfterItsListWentFirstKeepsTheNoteOfItsStartIntoSetup()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        core::DriverPaces paces = quickDrivers();
+        paces.redfish.overrides = std::make_shared<core::SetupOverrides>();
+        LocalWall wall(settings, secrets, paces);
+        OwnKvm server;
+        server.kind = u"redfish"_s;
+        server.address = u"https://127.0.0.1:1"_s;
+        server.name = u"Rack node"_s;
+        server.machine = u"server:"_s + QString(32, u'b');
+        const base::Result<QString> added = wall.add(server, u"secret"_s);
+        QVERIFY2(added.ok(), codeOf(added).c_str());
+        const QString& id = added.value();
+        const QDateTime over = QDateTime::currentDateTimeUtc().addSecs(-60);
+        static_cast<void>(paces.redfish.overrides->mayBeSet(QUrl(server.address), server.machine, over));
+        QVERIFY(paces.redfish.overrides->standing(QUrl(server.address), server.machine).has_value());
+        // Its user is edited and the password typed, as the server of another number: what a sign-in of the person
+        // found there (the card's own mark stays the one it was unless a password is typed).
+        OwnKvm as = wall.kvms().constFirst();
+        as.user = u"operator"_s;
+        as.machine = u"server:"_s + QString(32, u'c');
+        secrets.refusesTheKeep = secrets.keeps + 1;
+        const auto refused = wall.change(id, as, u"given for operator"_s);
+        QVERIFY(!refused.ok());
+        QCOMPARE(wall.kvms().constFirst().machine, server.machine);
+        QVERIFY2(paces.redfish.overrides->standing(QUrl(server.address), server.machine).has_value(),
+                 "the note of its start into BIOS setup went with a list that was put back");
+        // Where the same edit is made, the server that is on no card any more has no note.
+        const auto changed = wall.change(id, as, u"given for operator"_s);
+        QVERIFY2(changed.ok(), codeOf(changed).c_str());
+        QCOMPARE(wall.kvms().constFirst().machine, as.machine);
+        QVERIFY2(!paces.redfish.overrides->standing(QUrl(server.address), server.machine).has_value(),
+                 "the note of a server on no card stayed where the list was changed");
+    }
+
+    // The sixth re-check of the outside review of 0.2.1, w2.2: a card that goes to another address with a new user,
+    // whose store holds a record kept for that address and none for the one the card is at (what a settings backup put
+    // back after an earlier move left under its id), has no password kept for it as it stands, and the list went first:
+    // cut between the list and the new password, a start signed in as the new user with the password of that old
+    // record, which nobody typed for it. The new password is kept first there, in the place of the old record, as where
+    // one is kept for the card, and the list after it. At every point at which the store or the list is written or
+    // read, a start signs in with nothing but the pair that was typed. (Planted: the list first, red at the cut after
+    // it.)
+    void aMoveToWhereTheStoreHoldsAnOldRecordNeverPairsTheNewUserWithItsPassword()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        MadeUpKvm from;
+        MadeUpKvm to;
+        to.user = u"operator"_s;
+        to.password = u"typed"_s;
+        QString id;
+        struct Cut {
+            QString file;
+            QHash<QString, QByteArray> store;
+        };
+        QList<Cut> cuts;
+        int notCopied = 0;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, quick());
+            id = wall.add(at(from, u"Build server"_s), u"secret"_s).value();
+            QCOMPARE(settled(wall, id).state, u"online"_s);
+            // What a put back backup of the settings left in the store: a record kept for the address the card will go
+            // to (an old password, another user's), and none for the one it is at.
+            secrets.all.insert(LocalWall::secretOf(id), savedFor("dormant", to.stand->address()));
+            OwnKvm as = wall.kvms().constFirst();
+            as.address = to.stand->address();
+            as.user = u"operator"_s;
+            const auto cutHere = [&] {
+                const QString copy = folder.filePath(u"cut%1.json"_s.arg(cuts.size() + notCopied));
+                if (QFile::copy(file, copy)) {
+                    cuts.append({copy, secrets.all});
+                } else {
+                    ++notCopied;
+                }
+            };
+            secrets.aroundKeep = cutHere;
+            secrets.aroundForget = [&](const QString&) { cutHere(); };
+            secrets.onRead = [&](const QString&) { cutHere(); };
+            const auto changed = wall.change(id, as, u"typed"_s);
+            secrets.aroundKeep = {};
+            secrets.aroundForget = {};
+            secrets.onRead = {};
+            QVERIFY2(changed.ok(), codeOf(changed).c_str());
+            // (And the cut at the end, after the list is written and the password kept: the cuts before it are all
+            // before the list was written, and no start of theirs signs in as the new user at the new place: the
+            // seventh re-check of the outside review of 0.2.1, x2.6.)
+            cutHere();
+            QCOMPARE(settled(wall, id).state, u"online"_s);
+            QVERIFY(to.signedInAs.contains(u"operator:typed"_s));
+        }
+        QCOMPARE(notCopied, 0);
+        QVERIFY(cuts.size() >= 3);
+        bool signedInAsTheNewUser = false;
+        for (const Cut& cut : cuts) {
+            MemorySecrets atTheCut;
+            atTheCut.all = cut.store;
+            const qsizetype signedAtFrom = from.signedInAs.size();
+            const qsizetype signedAtTo = to.signedInAs.size();
+            const NextStart next = atTheNextStart(cut.file, atTheCut, id);
+            QVERIFY(next.read);
+            for (qsizetype i = signedAtTo; i < to.signedInAs.size(); ++i) {
+                const QString said =
+                    u"a start signed in with %1, which nobody typed together"_s.arg(to.signedInAs.at(i));
+                QVERIFY2(to.signedInAs.at(i) == u"operator:typed"_s, qPrintable(said));
+                signedInAsTheNewUser = true;
+            }
+            // (The old record is saved for the address the card goes to: the card at the address it is at has none.)
+            QCOMPARE(from.signedInAs.size(), signedAtFrom);
+        }
+        // A replay that signs in to no place at all passes the loop above and proves nothing: some start signed in as
+        // the new user, with the password typed for it, at the place it went to. (Planted: the new password not kept
+        // for the place it goes to, red here.)
+        QVERIFY2(signedInAsTheNewUser, "no start signed in as the new user at the new place");
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(id)), savedFor("typed", to.stand->address()));
+    }
+
+    // ...and where that is cut off after the list is written and before the new password is kept (the program ended
+    // there, or Windows did not answer), what the next start finds is the new user and no password: the password kept
+    // for the user before stood beside the new user, and went to whatever answers at that address and certificate (a
+    // controller put there anew among them), as the new one's. (Red before: the old record was taken out only once the
+    // new password was kept; the outside re-check of 0.2.1, n2.1.)
+    void aNewUserAtTheSameAddressNeverStandsBesideThePasswordKeptForTheOneBefore()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        const QString cut = folder.filePath(u"cut.json"_s);
+        MemorySecrets secrets;
+        const MadeUpKvm kvm;
+        QString id;
+        bool cutAt = false;
+        QHash<QString, QByteArray> storeThen;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, quick());
+            id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+            QCOMPARE(settled(wall, id).state, u"online"_s);
+            OwnKvm as = wall.kvms().constFirst();
+            as.user = u"operator"_s;
+            // The program ends right before the new password is kept: what the next start finds is what stands then.
+            secrets.aroundKeep = [&] {
+                if (!cutAt) {
+                    cutAt = QFile::copy(file, cut);
+                    storeThen = secrets.all;
+                }
+            };
+            const auto changed = wall.change(id, as, u"given for operator"_s);
+            secrets.aroundKeep = {};
+            QVERIFY2(changed.ok(), codeOf(changed).c_str());
+        }
+        QVERIFY(cutAt);
+        const QString name = LocalWall::secretOf(id);
+        QVERIFY(!storeThen.contains(name));
+        QCOMPARE(secrets.all.value(name), savedFor("given for operator", kvm.stand->address()));
+        QCOMPARE(core::Settings(cut).remembered().kvms.constFirst().user, u"operator"_s);
+        MemorySecrets atTheCut;
+        atTheCut.all = storeThen;
+        const int logins = kvm.asked("/api/auth/login");
+        const NextStart next = atTheNextStart(cut, atTheCut, id);
+        QVERIFY(next.read);
+        QCOMPARE(next.status.errorCode, u"no_password"_s);
+        QCOMPARE(kvm.asked("/api/auth/login"), logins);
+    }
+
+    void aNewUserWhoseListCannotBePutBackIsNotLeftBesideTheDriverOfTheOneBefore_data()
+    {
+        QTest::addColumn<int>("kind");
+        QTest::newRow("a password is kept for the card") << 0;
+        QTest::newRow("none is kept: taken from a file without one") << 1;
+        QTest::newRow("none is kept: added with an empty one, its lines alone are kept") << 2;
+    }
+
+    // ...and where the list was written, the new password could not be kept, and the list cannot be put back either,
+    // the list stands with the new user and no password is kept beside it, and the KVM's driver is made for that: one
+    // that asks for a password, and not the one of the user before, which would stand beside a list of the new user.
+    // (Red before: the password before stayed in the store beside the new user, and the driver went on with it: the
+    // outside re-check of 0.2.1, n2.7.)
+    void aNewUserWhoseListCannotBePutBackIsNotLeftBesideTheDriverOfTheOneBefore()
+    {
+        QFETCH(int, kind);
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        const MadeUpKvm kvm;
+        QString id;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, quick());
+            id = addedAs(wall, at(kvm, u"Build server"_s), kind);
+            QVERIFY(!id.isEmpty());
+            if (kind == 0) {
+                QCOMPARE(settled(wall, id).state, u"online"_s);
+            } else {
+                QCOMPARE(settled(wall, id).errorCode, u"no_password"_s);
+            }
+            OwnKvm as = wall.kvms().constFirst();
+            as.user = u"operator"_s;
+            // The list is written; the new password is refused; and something else has the file open then, so that
+            // the list as it was is not written back.
+            std::unique_ptr<QFile> held;
+            secrets.refusesTheKeep = secrets.keeps + 1;
+            secrets.aroundKeep = [&] {
+                if (!held) {
+                    held = std::make_unique<QFile>(file);
+                    static_cast<void>(held->open(QIODevice::ReadOnly));
+                }
+            };
+            const auto refused = wall.change(id, as, u"given for operator"_s);
+            secrets.aroundKeep = {};
+            QVERIFY(held && held->isOpen());
+            QVERIFY(!refused.ok());
+            // It is said to be saved, with the password not kept, and not to have changed nothing (the second re-check
+            // of the outside review of 0.2.1, r2.5: "so nothing was changed", with the new user on disk).
+            QCOMPARE(refused.error().code, std::string("password_not_kept"));
+            const QString said = QString::fromStdString(refused.error().message);
+            QVERIFY2(said.startsWith(u"The change to this device was saved, but its password could not be kept"_s),
+                     qPrintable(said));
+            QVERIFY2(!said.contains(u"nothing was changed"_s), qPrintable(said));
+            // What stands is one thing: the new user, with no password kept beside it, and a driver with none.
+            QCOMPARE(wall.kvms().constFirst().user, u"operator"_s);
+            QVERIFY(!secrets.all.contains(LocalWall::secretOf(id)));
+            QCOMPARE(settled(wall, id).errorCode, u"no_password"_s);
+        }
+        QCOMPARE(core::Settings(file).remembered().kvms.constFirst().user, u"operator"_s);
+        QVERIFY(!secrets.all.contains(LocalWall::secretOf(id)));
+    }
+
+    // The second re-check of the outside review of 0.2.1, r2.1: the password kept for the user before is taken out of
+    // the store, and read back to be sure it is out, before the list is written; where that read does not answer, the
+    // password may be out, and the change, refused, said nothing of it. It is put back then, so that the device as it
+    // stands (the user before, in the list) has its password, and nothing is changed. (Red before: the store was left
+    // without it, and the device's next start found no password.)
+    void aPasswordThatCannotBeReadBackAfterItsDeletionIsPutBackAndNothingIsChanged()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        const MadeUpKvm kvm;
+        QString id;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, quick());
+            id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+            QCOMPARE(settled(wall, id).state, u"online"_s);
+            const QList<OwnKvm> before = wall.kvms();
+            OwnKvm as = before.constFirst();
+            as.user = u"operator"_s;
+            // The reads of this change: what is kept now (first), and the one that says it is out (second).
+            secrets.refusesTheRead = secrets.reads + 2;
+            const auto refused = wall.change(id, as, u"given for operator"_s);
+            secrets.refusesTheRead = 0;
+            QVERIFY(!refused.ok());
+            QCOMPARE(refused.error().code, std::string("not_saved"));
+            QVERIFY(QString::fromStdString(refused.error().message).endsWith(u"so nothing was changed."_s));
+            QCOMPARE(wall.kvms(), before);
+        }
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(id)), savedFor("secret", kvm.stand->address()));
+        // ...and the next start signs in with it.
+        const NextStart next = atTheNextStart(file, secrets, id);
+        QVERIFY(next.read);
+        QCOMPARE(next.status.state, u"online"_s);
+    }
+
+    // ...and where the store does not take it back in either, that is said, and not that nothing was changed: the
+    // device is as it was in the list, with no password, and says what to do.
+    void aPasswordThatCannotBePutBackIsSaidSo()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        const MadeUpKvm kvm;
+        core::Settings settings(file);
+        LocalWall wall(settings, secrets, quick());
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, id).state, u"online"_s);
+        const QList<OwnKvm> before = wall.kvms();
+        OwnKvm as = before.constFirst();
+        as.user = u"operator"_s;
+        secrets.refusesTheRead = secrets.reads + 2;
+        secrets.refusesTheKeep = secrets.keeps + 1;
+        const auto refused = wall.change(id, as, u"given for operator"_s);
+        QVERIFY(!refused.ok());
+        QCOMPARE(refused.error().code, std::string("password_not_kept"));
+        const QString said = QString::fromStdString(refused.error().message);
+        QVERIFY2(said.contains(u"could not be put back: it has to be typed again"_s), qPrintable(said));
+        QVERIFY2(!said.contains(u"nothing was changed"_s), qPrintable(said));
+        QCOMPARE(wall.kvms(), before);
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, v2.6: a card whose KVM has another computer on its screen
+    // since, with no look that has said its video yet (its card says the video is unsure, which holds a short press of
+    // the power button), is made a driver anew by an edit of its password, and that driver goes on as unsure until a
+    // look of its own says the video: the wall hands it what the one before left (KvmdKept). (Planted: nothing handed
+    // on, red at the card after the edit.)
+    void aPasswordEditedWhereNoLookHasSaidTheVideoOfTheComputerOnScreenLeavesItUnsure()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.powerLight = false;
+        kvm.ports = {true, true};
+        kvm.signal = false;
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        static_cast<void>(settled(wall, id));
+        // (The first look of a KVM with several inputs says nothing of its video: the sixth re-check of the outside
+        // review of 0.2.1, u2.7. The next asking looks again, and it says it.)
+        QTRY_VERIFY_WITH_TIMEOUT(!statusOf(wall).value(id).videoUnsure, 60000);
+        // Somebody presses the button on the KVM: another computer is on screen, and its streamer says nothing of a
+        // picture from then on (as one does that rests).
+        kvm.shown = 1;
+        kvm.instead["/api/streamer"_ba] = good({{u"streamer"_s, QJsonValue::Null}});
+        QTRY_VERIFY_WITH_TIMEOUT(statusOf(wall).value(id).shownPort == 1, 60000);
+        QVERIFY(statusOf(wall).value(id).videoUnsure);
+        // Its password is edited: the driver is made anew, and has not looked yet.
+        kvm.password = u"another one"_s;
+        QVERIFY(wall.change(id, wall.kvms().constFirst(), u"another one"_s).ok());
+        // And before that driver has looked at all, a short press of the power button is refused, with nothing pressed
+        // (the sixth re-check of the outside review of 0.2.1, v2.6: a confirmation opened before the edit still reached
+        // the board in that window). (Planted: the refusal only where a look has been, red here.)
+        const auto early = doneBy(wall, id, core::Action::plain(u"atx_power"_s));
+        QVERIFY(!early.ok());
+        QCOMPARE(early.error().code, std::string("power_unknown"));
+        QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        QCOMPARE(settled(wall, id).state, u"online"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(statusOf(wall).value(id).shownPort == 1, 60000);
+        QVERIFY(statusOf(wall).value(id).videoUnsure);
+    }
+
+    // The fifth re-check of the outside review of 0.2.1, u2.6: the id a new card is given is none that the store holds
+    // a record under, whoever's it is (the store is the Windows account's: another list of the account, a copy of the
+    // settings, or a card taken off, may have one there), and the record stays as it was: the new card's password was
+    // kept over it, and read as its own. (Planted: the id drawn against the lists alone, red at the asking.)
+    void aNewKvmsIdIsNoneThatTheStoreHoldsARecordUnder()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm kvm;
+        const QByteArray another = savedFor("of another list", kvm.stand->address());
+        QStringList asked;
+        // (The first id drawn is one a record of another list stands under.)
+        secrets.onRead = [&](const QString& name) {
+            if (asked.isEmpty()) {
+                secrets.all.insert(name, another);
+            }
+            if (!asked.contains(name)) {
+                asked.append(name);
+            }
+        };
+        const auto added = wall.add(at(kvm, u"Build server"_s), u"secret"_s);
+        secrets.onRead = {};
+        QVERIFY2(added.ok(), codeOf(added).c_str());
+        QVERIFY(asked.size() >= 2);
+        const QString name = LocalWall::secretOf(added.value());
+        QVERIFY(name != asked.constFirst());
+        QCOMPARE(secrets.all.value(asked.constFirst()), another);
+        QCOMPARE(secrets.all.value(name), savedFor("secret", kvm.stand->address()));
+    }
+
+    // The sixth re-check of the outside review of 0.2.1, u2.6 (the part that was left): where the store cannot say
+    // whether it holds a record under an id (it says so of every id asked about), nine ids in turn are asked about and
+    // there is no id for a new card then, and the add is refused, and each card of an import with it: the ninth id
+    // stood, unasked, and the password kept after could have been written over a record of another list, or a card
+    // taken without one forgot what was there. What stands under the ids asked about stays as it was, and nothing is
+    // kept or forgotten. The seventh re-check, x2.9: and the budget is shown to be nine reads for each draw, no more
+    // and no fewer: the refusal comes at the ninth failure, and not at the first (the next case) or the tenth.
+    // (Planted: the ninth id taken, red at what stands under it; the refusal at the first failure, red at the number
+    // of reads.)
+    void aNewKvmIsRefusedWhereTheStoreCannotSayWhetherItHoldsARecordUnderItsId()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm first;
+        const MadeUpKvm second;
+        const MadeUpKvm third;
+        const QByteArray another = savedFor("of another list", first.stand->address());
+        // (A record of another list stands under every id asked about, and the store says nothing of it.)
+        QStringList asked;
+        secrets.refusesReads = true;
+        secrets.onRead = [&](const QString& name) {
+            asked.append(name);
+            secrets.all.insert(name, another);
+        };
+        int forgotten = 0;
+        secrets.aroundForget = [&](const QString&) { ++forgotten; };
+        const auto added = wall.add(at(first, u"Build server"_s), u"secret"_s);
+        LocalWall::FromAFile with;
+        with.kvm = at(second, u"With one"_s);
+        with.password = u"from the file"_s;
+        LocalWall::FromAFile without;
+        without.kvm = at(third, u"Without one"_s);
+        const QList<base::Result<QString>> came = wall.takeFromAFile({with, without});
+        secrets.onRead = {};
+        secrets.aroundForget = {};
+        secrets.refusesReads = false;
+        QVERIFY(!added.ok());
+        QCOMPARE(added.error().code, std::string("not_saved"));
+        QCOMPARE(came.size(), 2);
+        QVERIFY(!came.at(0).ok());
+        QVERIFY(!came.at(1).ok());
+        QCOMPARE(came.at(1).error().code, std::string("not_saved"));
+        QVERIFY(wall.kvms().isEmpty());
+        // Nine reads for each of the three draws (the add's, and one for each row of the import).
+        QCOMPARE(secrets.reads, 27);
+        QCOMPARE(secrets.keeps, 0);
+        QCOMPARE(forgotten, 0);
+        // Every record that stood there stands as it was (as bytes of their own, not those they were put there as), and
+        // what stands there is what was asked about.
+        const QSet<QString> names(secrets.all.keyBegin(), secrets.all.keyEnd());
+        QCOMPARE(names, QSet<QString>(asked.cbegin(), asked.cend()));
+        for (auto one = secrets.all.cbegin(); one != secrets.all.cend(); ++one) {
+            QCOMPARE(one.value(), savedFor("of another list", first.stand->address()));
+        }
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, x2.9: a store that cannot say of eight ids in a row, and
+    // says of the ninth, gives the ninth: the add is made, with the ninth id. (Planted: the refusal at the first
+    // failure, red at the add.)
+    void aStoreThatCouldNotSayOfEightIdsInARowIsAskedAboutTheNinth()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm kvm;
+        secrets.onRead = [&](const QString&) { secrets.refusesReads = secrets.reads <= 8; };
+        const auto added = wall.add(at(kvm, u"Build server"_s), u"secret"_s);
+        secrets.onRead = {};
+        secrets.refusesReads = false;
+        QVERIFY2(added.ok(), codeOf(added).c_str());
+        QCOMPARE(secrets.reads, 9);
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(added.value())), savedFor("secret", kvm.stand->address()));
+    }
+
+    // ...and the nine are of ids in turn (the seventh re-check of the outside review of 0.2.1, x2.8): a record that is
+    // there under one is an answer, and ends the turn; eight failures, a record, eight failures and an id that the
+    // store says none of give that id, and the record stands as it was. (Planted: the count never reset, red at the
+    // add.)
+    void aRecordThatStandsUnderAnIdEndsTheCountOfIdsTheStoreCouldNotSayOf()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm kvm;
+        const QByteArray another = savedFor("of another list", kvm.stand->address());
+        QString planted;
+        // (Reads 1 to 8 fail, the 9th finds a record, 10 to 17 fail, the 18th says there is none.)
+        secrets.onRead = [&](const QString& name) {
+            secrets.refusesReads = secrets.reads != 9 && secrets.reads < 18;
+            if (secrets.reads == 9) {
+                planted = name;
+                secrets.all.insert(name, another);
+            }
+        };
+        const auto added = wall.add(at(kvm, u"Build server"_s), u"secret"_s);
+        secrets.onRead = {};
+        secrets.refusesReads = false;
+        QVERIFY2(added.ok(), codeOf(added).c_str());
+        QCOMPARE(secrets.reads, 18);
+        QVERIFY(!planted.isEmpty() && planted != LocalWall::secretOf(added.value()));
+        QCOMPARE(secrets.all.value(planted), savedFor("of another list", kvm.stand->address()));
+    }
+
+    void aStoreThatHoldsOrCannotSayOfEveryIdIsAskedAboutNoMoreThanSixtyFour_data()
+    {
+        QTest::addColumn<bool>("alternates");
+        QTest::newRow("a record under every id") << false;
+        QTest::newRow("every second answer an error, and a record under the others") << true;
+    }
+
+    // ...and in all: a store that holds a record under every id it is asked about, or answers every second one with an
+    // error, gives no id either, and the add does not wait for one for ever: it is refused after sixty-four reads, and
+    // what stands there stands as it was. (Planted: a bound of 640, red at the number of reads.)
+    void aStoreThatHoldsOrCannotSayOfEveryIdIsAskedAboutNoMoreThanSixtyFour()
+    {
+        QFETCH(bool, alternates);
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm kvm;
+        const QByteArray another = savedFor("of another list", kvm.stand->address());
+        secrets.onRead = [&](const QString& name) {
+            secrets.refusesReads = alternates && secrets.reads % 2 == 1;
+            secrets.all.insert(name, another);
+        };
+        const auto added = wall.add(at(kvm, u"Build server"_s), u"secret"_s);
+        secrets.onRead = {};
+        secrets.refusesReads = false;
+        QVERIFY(!added.ok());
+        QCOMPARE(added.error().code, std::string("not_saved"));
+        QCOMPARE(secrets.reads, 64);
+        QCOMPARE(secrets.keeps, 0);
+        QVERIFY(wall.kvms().isEmpty());
+        for (auto one = secrets.all.cbegin(); one != secrets.all.cend(); ++one) {
+            QCOMPARE(one.value(), savedFor("of another list", kvm.stand->address()));
+        }
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, x2.5: a batch of an import whose list cannot be written
+    // takes out of the store what the batch wrote, and no more: a card taken without a password wrote nothing, and a
+    // record that stands under its id by then (another profile's restore put it there between the drawing of the id and
+    // the failure) is not the batch's to take out, nor is the id forgotten at all where nothing was written under it.
+    // (Planted: every row forgotten at the failure, red at the record; the row without a password forgetting its id
+    // as it is taken, red at what was forgotten.)
+    void aBatchThatIsNotKeptTakesOutOnlyWhatItWrote()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::Settings settings(file);
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm already;
+        QVERIFY(wall.add(at(already, u"Already"_s), u"secret"_s).ok());
+        const MadeUpKvm without;
+        const MadeUpKvm with;
+        const QByteArray another = savedFor("of another list", without.stand->address());
+        QStringList asked;
+        QStringList forgotten;
+        QString planted;
+        secrets.onRead = [&](const QString& name) { asked.append(name); };
+        secrets.aroundForget = [&](const QString& name) { forgotten.append(name); };
+        // (The second row's password is kept after both ids were drawn, and nothing was written for the first row.)
+        secrets.aroundKeep = [&] {
+            if (planted.isEmpty() && asked.size() >= 2) {
+                planted = asked.at(0);
+                secrets.all.insert(planted, another);
+            }
+        };
+        LocalWall::FromAFile bare;
+        bare.kvm = at(without, u"Without one"_s);
+        LocalWall::FromAFile kept;
+        kept.kvm = at(with, u"With one"_s);
+        kept.password = u"from the file"_s;
+        const QList<base::Result<QString>> came = [&] {
+            QFile inTheWay(file); // (something else has the list open: it cannot be written)
+            return inTheWay.open(QIODevice::ReadOnly) ? wall.takeFromAFile({bare, kept})
+                                                      : QList<base::Result<QString>>{};
+        }();
+        secrets.onRead = {};
+        secrets.aroundKeep = {};
+        secrets.aroundForget = {};
+        QCOMPARE(came.size(), 2);
+        QVERIFY(!came.at(0).ok());
+        QVERIFY(!came.at(1).ok());
+        QCOMPARE(came.at(0).error().code, std::string("not_saved"));
+        QCOMPARE(wall.kvms().size(), 1);
+        QCOMPARE(asked.size(), 2);
+        QCOMPARE(planted, asked.at(0));
+        // (Only the row that wrote a password is taken out again.)
+        QCOMPARE(forgotten, QStringList{asked.at(1)});
+        QCOMPARE(secrets.all.value(planted), savedFor("of another list", without.stand->address()));
+        QVERIFY(!secrets.all.contains(asked.at(1)));
+    }
+
+    void aRefusedMoveToWhereTheStoreHoldsAnOldRecordSaysThatRecordIsLost_data()
+    {
+        QTest::addColumn<bool>("readFails");
+        QTest::addColumn<QString>("said");
+        QTest::newRow("it could not be put back") << false << u"could not be put back"_s;
+        QTest::newRow("the store cannot be read after it") << true << u"could not be read to see whether"_s;
+    }
+
+    // The seventh re-check of the outside review of 0.2.1, x2.2: a card that goes to another address with a new user,
+    // and the store's only record under its id is one kept for that address (what a settings backup put back left): the
+    // new password is kept over it, and where the list cannot be written, the old record is not put back, or the store
+    // cannot be read to see whether it is, that is said, and not that nothing was changed. (Planted: only the record
+    // of the card as it is looked at, red at the code.)
+    void aRefusedMoveToWhereTheStoreHoldsAnOldRecordSaysThatRecordIsLost()
+    {
+        QFETCH(bool, readFails);
+        QFETCH(QString, said);
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::Settings settings(file);
+        MemorySecrets secrets;
+        MadeUpKvm from;
+        MadeUpKvm to;
+        LocalWall wall(settings, secrets, quick());
+        const QString id = wall.add(at(from, u"Build server"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, id).state, u"online"_s);
+        // The card's own record is out, and one kept for the address it will go to stands in the store.
+        secrets.all.insert(LocalWall::secretOf(id), savedFor("dormant", to.stand->address()));
+        OwnKvm as = wall.kvms().constFirst();
+        as.address = to.stand->address();
+        as.user = u"operator"_s;
+        const QString before = wall.kvms().constFirst().address;
+        base::Result<void> refused = base::Error{"never", "the change was not made"};
+        {
+            QFile inTheWay(file); // (something else has the list open: it cannot be written)
+            QVERIFY(inTheWay.open(QIODevice::ReadOnly));
+            if (readFails) {
+                secrets.refusesTheRead = secrets.reads + 2; // (what is kept now; and the one after the putting back)
+            } else {
+                secrets.refusesTheKeep = secrets.keeps + 2; // (the new password; and the putting back of the old)
+            }
+            refused = wall.change(id, as, u"typed"_s);
+            secrets.refusesTheRead = 0;
+            secrets.refusesTheKeep = 0;
+        }
+        QVERIFY(!refused.ok());
+        QCOMPARE(refused.error().code, std::string("password_not_kept"));
+        const QString words = QString::fromStdString(refused.error().message);
+        QVERIFY2(words.contains(u"at another address or certificate"_s), qPrintable(words));
+        QVERIFY2(words.contains(said), qPrintable(words));
+        QVERIFY2(!words.contains(u"nothing was changed"_s), qPrintable(words));
+        QCOMPARE(wall.kvms().constFirst().address, before);
+    }
+
+    // The second re-check of the outside review of 0.2.1, n2.8: a window's asking for a KVM live is answered a turn
+    // later, from the KVM as it is on the wall then, and an edit between the call and that turn made it another KVM,
+    // and opened the new driver's live for a window that asked for what stood there before. It is refused instead, as a
+    // question held to its KVM is, and nothing is asked of the one that is there now. (Red before: handed over live,
+    // and the new KVM asked for its stream.)
+    void aKvmEditedBetweenTheAskingAndItsTurnIsNotHadLive()
+    {
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm kvm;
+        const MadeUpKvm other;
+        const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        QList<base::Error> refused;
+        int handedOver = 0;
+        const auto noted = [&](const base::Result<std::unique_ptr<core::Live>>& made) {
+            if (made) {
+                ++handedOver;
+            } else {
+                refused.append(made.error());
+            }
+        };
+        wall.openLive(id, {}, {1920, 30}, noted);
+        // (The turn has not come: this is the very turn of the call.)
+        QVERIFY(wall.change(id, at(other, u"Build server"_s), u"secret"_s).ok());
+        QTRY_COMPARE(refused.size(), 1);
+        QCOMPARE(refused[0].code, std::string(core::notWhereItWas));
+        QCOMPARE(handedOver, 0);
+        QTest::qWait(300);
+        QVERIFY(other.stand->asked.isEmpty());
+        // A name or a group is no other KVM: it is had live as it was.
+        OwnKvm renamed = wall.kvms().constFirst();
+        renamed.name = u"Storage"_s;
+        wall.openLive(id, {}, {1920, 30}, noted);
+        QVERIFY(wall.change(id, renamed, std::nullopt).ok());
+        QTRY_COMPARE(handedOver, 1);
+        QCOMPARE(refused.size(), 1);
     }
 
     void aRecordOfTwoACutLeftIsMadeOneAtTheNextStart_data()
@@ -2417,6 +3902,7 @@ private slots:
         QTest::qWait(300);
         const qsizetype asked = kvm.stand->asked.size();
         const int lines = kvm.stand->lines;
+        const int spoken = spokenLines(*kvm.stand);
         const int signIns = kvm.signIns;
         // The keeping was done, and the writing never came.
         const QByteArray stays = what == "another address"
@@ -2437,7 +3923,7 @@ private slots:
             QCOMPARE(kvm.stand->lines, lines);
         } else {
             QVERIFY(heardOnlyTheQuestionsSince(*kvm.stand, asked));
-            QCOMPARE(kvm.stand->lines, lines + 3);
+            QCOMPARE(spokenLines(*kvm.stand), spoken + 3);
         }
         QCOMPARE(kvm.signIns, signIns);
         QVERIFY(elsewhere.stand->asked.isEmpty());
@@ -2678,7 +4164,7 @@ private slots:
         kvm.picture = core::testing::jpeg(480, 270); // (as small as a card is sent one)
         const QString id = wall.add(at(kvm, u"Build server"_s), u"secret"_s).value();
         const auto pictureOf = [&wall, &id] {
-            return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 400, 1, std::move(done)); });
+            return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 400, 1, {}, std::move(done)); });
         };
         // The first look: it is there, and nothing is known of its video. (Waited for: its first look signs in, which
         // took longer than an asking waits on the loaded slow cores; this round's whole runs found it "connecting".)
@@ -2691,13 +4177,13 @@ private slots:
         // card asks, and whether it keeps its line is not seen from here, so the wait is not heldAwake's; the driver's
         // own first waking is test_core_kvmd_device's.)
         QCOMPARE(pictureOf().error().code, std::string("no_stream"));
-        const Waited woken =
-            askedAgainUntil([&kvm] { return kvm.stand->live.isConnected(); }, [] { return false; },
-                            [&wall, &id](const std::function<void(Woke)>& answered) {
-                                wall.askSnapshot(id, 400, 1, [answered](const base::Result<core::Snapshot>& answer) {
-                                    answered(saysItWakes(answer) ? Woke::maybe : Woke::nothing);
-                                });
-                            });
+        const Waited woken = askedAgainUntil(
+            [&kvm] { return kvm.stand->live.isConnected(); }, [] { return false; },
+            [&wall, &id](const std::function<void(Woke)>& answered) {
+                wall.askSnapshot(id, 400, 1, {}, [answered](const base::Result<core::Snapshot>& answer) {
+                    answered(saysItWakes(answer) ? Woke::maybe : Woke::nothing);
+                });
+            });
         QVERIFY2(woken, qPrintable(woken.why()));
         QTest::qWait(pace.holdMs / 2 + 50);
         QVERIFY(pictureOf().ok());
@@ -3199,7 +4685,7 @@ private slots:
         core::WallSource& source = wall;
         std::unique_ptr<core::Live> live;
         QList<base::Error> refused;
-        source.openLive(id, {1920, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
+        source.openLive(id, {}, {1920, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
             if (made) {
                 live = std::move(made).value();
             } else {
@@ -3229,7 +4715,7 @@ private slots:
 
         // A second who asks shares what is asked of the KVM: its stream is not asked for again.
         std::unique_ptr<core::Live> other;
-        source.openLive(id, {1280, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
+        source.openLive(id, {}, {1280, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
             if (made) {
                 other = std::move(made).value();
             }
@@ -3268,13 +4754,13 @@ private slots:
                 refused.append(made.error());
             }
         };
-        wall.openLive(u"nobody"_s, {1920, 30}, noted);
+        wall.openLive(u"nobody"_s, {}, {1920, 30}, noted);
         QVERIFY(refused.isEmpty());
         QTRY_COMPARE(refused.size(), 1);
         QCOMPARE(refused[0].code, std::string("not_found"));
         QCOMPARE(refused[0].message, std::string("Unknown device"));
         // Nor a KVM that was taken off between the asking and the answer.
-        wall.openLive(id, {1920, 30}, noted);
+        wall.openLive(id, {}, {1920, 30}, noted);
         QVERIFY(wall.remove(id).ok());
         QTRY_COMPARE(refused.size(), 2);
         QCOMPARE(refused[1].code, std::string("not_found"));
@@ -3684,7 +5170,7 @@ private slots:
         QCOMPARE(other.count(signInQuestion), 0);
         // Nothing is to be had of a KVM that is away so, as of one where nothing answers.
         const base::Result<core::Snapshot> picture =
-            answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 480, 1, std::move(done)); });
+            answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 480, 1, {}, std::move(done)); });
         QVERIFY(!picture.ok());
         QCOMPARE(picture.error().code, std::string("not_asked_yet"));
 
@@ -4478,6 +5964,121 @@ private slots:
                  qPrintable(tileOf(statusOf(wall).value(id))));
     }
 
+    // The same two, and the one it is held for is known by another certificate first (renewed), then taken off: the
+    // hold goes over to the other, still known by the certificate the JetKVM's HTTPS showed, at once, on disk, and so
+    // from the next start. Then that one taken off too, it goes.
+    // (Red before: it went by the certificate the one taken off was known by then: the outside review of 0.2.1, 2.3.)
+    void aHoldGoesByTheCertificateItWasMadeForWhereItsCardWasRenewedFirst()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        JetKvmByHand plain;
+        const StandIn secure(
+            [](const Asked&) { return Answered(404, R"({"error":"Not Found"})"_ba, "application/json"_ba); },
+            tls("first"));
+        const core::testing::NobodyThere nobody;
+        const core::testing::NobodyThere nobodyToo;
+        core::DriverPaces paces = quickDrivers();
+        paces.jetkvm.otherWay = [from = plain.address(), to = QUrl(secure.address())](const QUrl& address) {
+            return address == from ? std::optional<QUrl>(to) : std::nullopt;
+        };
+        QString id;
+        QString itsVncId;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, paces);
+            OwnKvm pikvm = knownAt(u"https://127.0.0.1:%1"_s.arg(nobody.port()), sha256Of("first"));
+            pikvm.kind = u"kvmd"_s;
+            const QString pikvmId = wall.add(pikvm, u"its own"_s).value();
+            OwnKvm itsVnc = knownAt(u"vncs://127.0.0.1:%1"_s.arg(nobodyToo.port()), sha256Of("first"));
+            itsVnc.kind = u"vnc"_s;
+            itsVnc.keptBesideItsTwin = true;
+            itsVncId = wall.add(itsVnc, u"its own"_s).value();
+            LocalWall::FromAFile one;
+            one.kvm.address = plain.address().toString();
+            one.kvm.kind = u"jetkvm"_s;
+            one.password = u"secret"_s;
+            id = wall.takeFromAFile({one}).constFirst().value();
+            QVERIFY(QTest::qWaitFor([&] { return statusOf(wall).value(id).errorCode == u"same_device"_s; }, 15000));
+            QCOMPARE(settings.remembered().kvmsHeldForATwin.value(id), pikvmId);
+            // (Renewed and taken off in one turn of the loop: no look of the JetKVM's HTTPS between the two finds the
+            // other one by itself.)
+            QVERIFY(wall.knowBy(pikvmId, sha256Of("second")).ok());
+            QCOMPARE(settings.remembered().kvmsHeldForATwin.value(id), pikvmId);
+            QVERIFY(wall.remove(pikvmId).ok());
+            QCOMPARE(settings.remembered().kvmsHeldForATwin.value(id), itsVncId);
+            QCOMPARE(core::Settings(file).remembered().kvmsHeldForATwin.value(id), itsVncId);
+            QCOMPARE(plain.signIns, 0);
+        }
+        core::Settings settings(file);
+        QCOMPARE(settings.remembered().kvmsHeldForATwin.value(id), itsVncId);
+        LocalWall wall(settings, secrets, paces);
+        QVERIFY(wall.remove(itsVncId).ok());
+        QVERIFY(!settings.remembered().kvmsHeldForATwin.contains(id));
+        QVERIFY(!core::Settings(file).remembered().kvmsHeldForATwin.contains(id));
+    }
+
+    // The same two, held for the one, whose card is renewed, and a look at the JetKVM's HTTPS then shows the
+    // certificate it is renewed to and finds the same KVM there: the hold is made for that certificate from then on,
+    // and written so. Taken off, it goes where no KVM is known by that one, and not over to another still known by the
+    // one the hold was made for first. (Red before: a look that found the same KVM kept the hold as it was made, for
+    // the older certificate: the outside re-check of 0.2.1, n2.4.)
+    void aHoldFollowsTheCertificateItsKvmsHttpsShowsOnceItsTwinsCardWasRenewedToIt()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        JetKvmByHand plain;
+        const auto notFound = [](const Asked&) {
+            return Answered(404, R"({"error":"Not Found"})"_ba, "application/json"_ba);
+        };
+        const StandIn first(notFound, tls("first"));
+        const StandIn second(notFound, tls("second"));
+        const core::testing::NobodyThere nobody;
+        const core::testing::NobodyThere nobodyToo;
+        QUrl shows(first.address());
+        core::DriverPaces paces = quickDrivers();
+        paces.jetkvm.otherWay = [from = plain.address(), &shows](const QUrl& address) {
+            return address == from ? std::optional<QUrl>(shows) : std::nullopt;
+        };
+        core::Settings settings(file);
+        LocalWall wall(settings, secrets, paces);
+        OwnKvm pikvm = knownAt(u"https://127.0.0.1:%1"_s.arg(nobody.port()), sha256Of("first"));
+        pikvm.kind = u"kvmd"_s;
+        const QString pikvmId = wall.add(pikvm, u"its own"_s).value();
+        LocalWall::FromAFile one;
+        one.kvm.address = plain.address().toString();
+        one.kvm.kind = u"jetkvm"_s;
+        one.password = u"secret"_s;
+        const QString id = wall.takeFromAFile({one}).constFirst().value();
+        QVERIFY(QTest::qWaitFor([&] { return statusOf(wall).value(id).errorCode == u"same_device"_s; }, 15000));
+        QCOMPARE(settings.remembered().kvmsHeldForATwin.value(id), pikvmId);
+        QCOMPARE(settings.remembered().kvmsHeldForATwinShown.value(id), sha256Of("first"));
+        // (Renewed, and its HTTPS shows the new one, in one turn of the loop: no look between the two finds nobody.)
+        shows = QUrl(second.address());
+        QVERIFY(wall.knowBy(pikvmId, sha256Of("second")).ok());
+        // (The wall looks at a KVM it holds back only when it is asked how the KVMs are: asked so until it has.)
+        QVERIFY(QTest::qWaitFor(
+            [&] {
+                static_cast<void>(statusOf(wall));
+                return settings.remembered().kvmsHeldForATwinShown.value(id) == sha256Of("second");
+            },
+            40000));
+        QCOMPARE(settings.remembered().kvmsHeldForATwinShown.value(id), sha256Of("second"));
+        QCOMPARE(settings.remembered().kvmsHeldForATwin.value(id), pikvmId);
+        QTRY_COMPARE_WITH_TIMEOUT(core::Settings(file).remembered().kvmsHeldForATwinShown.value(id), sha256Of("second"),
+                                  20000);
+        // Another KVM still known by the certificate it was held for first: the hold does not go over to it.
+        OwnKvm itsVnc = knownAt(u"vncs://127.0.0.1:%1"_s.arg(nobodyToo.port()), sha256Of("first"));
+        itsVnc.kind = u"vnc"_s;
+        itsVnc.keptBesideItsTwin = true;
+        QVERIFY(wall.add(itsVnc, u"its own"_s).ok());
+        QVERIFY(wall.remove(pikvmId).ok());
+        QVERIFY(!settings.remembered().kvmsHeldForATwin.contains(id));
+        QVERIFY(!settings.remembered().kvmsHeldForATwinShown.contains(id));
+    }
+
     void aKvmTakenOffTheWallHasWhatWasKeptOfItsSignInsCleared()
     {
         // a9: its wrong-password counts and their waits go with it, whoever signed in and with whatever password (in
@@ -4531,7 +6132,7 @@ private slots:
         QVERIFY2(QTest::qWaitFor(
                      [&] {
                          static_cast<void>(answerTo<core::Snapshot>(
-                             [&](auto done) { wall.askSnapshot(id, 400, 1, std::move(done)); }));
+                             [&](auto done) { wall.askSnapshot(id, 400, 1, {}, std::move(done)); }));
                          return wall.kvms().constFirst().number == its;
                      },
                      15000),
@@ -4558,7 +6159,7 @@ private slots:
         QVERIFY(QTest::qWaitFor(
             [&] {
                 const auto card =
-                    answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 400, 1, std::move(done)); });
+                    answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 400, 1, {}, std::move(done)); });
                 return !card.ok() && card.error().code == "another_machine";
             },
             15000));
@@ -4664,7 +6265,7 @@ private slots:
         // goes the same road: test_jetkvm_device, itsHttpsIsLookedAtBeforeEverySignInWhereThatIsAsked.)
         twinThere = true;
         const auto cardAsks = [&wall, &id] {
-            wall.askSnapshot(id, 320, 0, [](const base::Result<core::Snapshot>&) {});
+            wall.askSnapshot(id, 320, 0, {}, [](const base::Result<core::Snapshot>&) {});
         };
         QElapsedTimer watch;
         watch.start();
@@ -5205,7 +6806,7 @@ private slots:
         const QString& id = added.value();
         QCOMPARE(settled(wall, id).state, u"online"_s);
         const auto card = [&wall, &id] {
-            return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 320, 0, std::move(done)); });
+            return answerTo<core::Snapshot>([&](auto done) { wall.askSnapshot(id, 320, 0, {}, std::move(done)); });
         };
         QTRY_VERIFY_WITH_TIMEOUT(card().ok(), 20000);
         viewer.handOver();
@@ -5911,9 +7512,14 @@ private slots:
     {
         // A wall as an earlier program left it, which says of no KVM that it was asked: thirty
         // of them. The first ten are off: eight are switched off (each takes the call and never
-        // says a word, so nothing is let in until the time for that is over), and at two
-        // nothing listens. Behind them stand twenty that are well. With the times and the
-        // numbers the program has: nobody chose any.
+        // says a word, so nothing is let in), and at two nothing listens. Behind them stand twenty
+        // that are well. With the program's numbers of places (eight at once, 48 askings in all).
+        // When a place's hold is over is the case's to say (Own::holdsAPlace, in the place of its
+        // timer), and nothing is given up on by its times here (a minute): so every step below is
+        // what the wall did with what the case did, in its order, and no verdict is how long
+        // anything took. (It was when the first and the last that are well were asked, against
+        // the hold of 0.4 s and half the time a line may take to be let in: 3.9 and 4.5 s on the
+        // loaded build box, 2026-11-16, and the case was red.)
         const QTemporaryDir folder;
         const QString file = folder.filePath(u"settings.json"_s);
         std::vector<std::unique_ptr<NeverSpeaks>> switchedOff;
@@ -5948,45 +7554,58 @@ private slots:
         written.close();
         core::Settings settings(file);
         QCOMPARE(settings.remembered().kvms.size(), 30);
-        LocalWall wall(settings, secrets);
-        const LocalWall::Own own;
-        const core::KvmdDevice::Pace pace;
+        // Every place taken, in the order it was, for which KVM, and what ends its hold.
+        QStringList placesFor;
+        QList<std::function<void()>> holdsOver;
+        LocalWall::Own own;
+        own.holdsAPlace = [&placesFor, &holdsOver](const QString& id, std::function<void()> over) {
+            placesFor.append(id);
+            holdsOver.append(std::move(over));
+        };
+        core::KvmdDevice::Pace pace;
+        pace.connectWithinMs = 60'000;
+        pace.quietMs = 60'000;
+        pace.transferMs = 60'000;
+        LocalWall wall(settings, secrets, pace, own);
+        const auto inWords = [&placesFor] { return placesFor.join(u", "_s); };
+        const auto heard = [&well] {
+            return std::ranges::count_if(well, [](const auto& kvm) { return !kvm->stand->asked.isEmpty(); });
+        };
 
-        // The wall is asked how its KVMs are, once, as a window asks it when it starts. When
-        // the first and when the last of those that are well has heard a question:
-        QElapsedTimer watch;
-        watch.start();
+        // The wall is asked how its KVMs are, once, as a window asks it when it starts. Eight at
+        // once, in the eight places: the first eight of the wall, those that are switched off.
         wall.askStatus([](const base::Result<QHash<QString, core::Status>>&) {});
-        qint64 firstWellAt = -1;
-        qint64 lastWellAt = -1;
-        const bool allWereAsked = QTest::qWaitFor(
-            [&] {
-                const auto heard =
-                    std::ranges::count_if(well, [](const auto& kvm) { return !kvm->stand->asked.isEmpty(); });
-                if (heard > 0 && firstWellAt < 0) {
-                    firstWellAt = watch.elapsed();
-                }
-                if (heard == static_cast<qsizetype>(well.size())) {
-                    lastWellAt = watch.elapsed();
-                }
-                return lastWellAt >= 0;
-            },
-            30000);
-        qInfo().noquote() << u"ten that are off before twenty that are well: the first that is well was asked "
-                             "after %1 ms, the last after %2 ms"_s.arg(firstWellAt)
-                                 .arg(lastWellAt);
-        QVERIFY(allWereAsked);
-        // Not while the eight places were held by the first eight: there are eight, and no more
-        // are asked at once while each of those may still end within the moment.
-        QVERIFY2(firstWellAt >= own.placeHeldMs - 30, qPrintable(QString::number(firstWellAt)));
-        // And within a moment of that: long before one of those that are off was given up on,
-        // which takes as long as a line may take to be let in. (It was that long: every place
-        // was held by one that is off, and the first that is well was asked when the first of
-        // those had been given up on.)
-        QVERIFY2(lastWellAt < pace.connectWithinMs / 2, qPrintable(QString::number(lastWellAt)));
-        for (const auto& off : switchedOff) {
-            QVERIFY(off->firstCalledAt >= 0);
+        QVERIFY2(placesFor == offIds.mid(0, 8), qPrintable(inWords()));
+        QVERIFY2(turnUntil(
+                     [&switchedOff] {
+                         return std::ranges::all_of(switchedOff,
+                                                    [](const auto& off) { return off->firstCalledAt >= 0; });
+                     },
+                     60'000),
+                 "the eight that are switched off were never called: hung");
+        // Not while the eight places are held by the first eight: no more are asked at once while
+        // each of those may still end within the moment, now or by what the wall does next.
+        QVERIFY2(turnThroughWhatWaits(wall), "the wall's loop hung");
+        QVERIFY2(placesFor.size() == 8 && heard() == 0, qPrintable(inWords()));
+        // Their holds over, and the rest are asked in their order, in the places they leave and in
+        // those that each that ends leaves (where nothing listens, and those that are well, end
+        // within the moment): all twenty that are well while the eight are still being asked, which
+        // they are for as long as a line may take to be let in. What is off does not keep its
+        // place. (It did: every place was held by one that is off, and the first that is well was
+        // asked when the first of those had been given up on.) Against a hang alone: two minutes,
+        // past the minute those askings may take, so that a wall that waits for them says so
+        // below, not as a hang.
+        for (qsizetype index = 0; index < 8; ++index) {
+            const std::function<void()> over = holdsOver.at(index);
+            over();
         }
+        QVERIFY2(turnUntil([&heard, &well] { return heard() == static_cast<qsizetype>(well.size()); }, 120'000),
+                 qPrintable(u"%1 of the twenty that are well were asked: hung (%2)"_s.arg(heard()).arg(inWords())));
+        for (const auto& off : switchedOff) {
+            QVERIFY2(off->linesOn() > 0, "the twenty that are well were asked only once an asking of one that is "
+                                         "off had ended: it kept its place");
+        }
+        QVERIFY2(placesFor == offIds + wellIds, qPrintable(inWords()));
         // Each of those that are well is signed in to, once, behind the three questions; and
         // what is off says "connecting" and nothing else for as long as it is being asked.
         for (const QString& id : std::as_const(wellIds)) {
@@ -5996,15 +7615,16 @@ private slots:
             QCOMPARE(kvm->signIns, 1);
             QCOMPARE(kvm->stand->count(jetKvmsQuestion), 1);
         }
-        if (watch.elapsed() < pace.connectWithinMs - 500) {
-            const QHash<QString, core::Status> all = statusOf(wall);
-            for (qsizetype index = 0; index < 8; ++index) {
-                QCOMPARE(tileOf(all.value(offIds.at(index))), u"connecting"_s);
-            }
+        const QHash<QString, core::Status> meanwhile = statusOf(wall);
+        for (qsizetype index = 0; index < 8; ++index) {
+            QCOMPARE(tileOf(meanwhile.value(offIds.at(index))), u"connecting"_s);
         }
-        // An asking that went on without its place ends as any does: each of the ten is
-        // "offline" when it was given up on, in the sentence for an address where nothing
-        // answers, and nothing else is ever said of it.
+        // An asking that went on without its place ends as any does: the eight are switched off
+        // while they are asked (each hangs up), and each of the ten is "offline", in the sentence
+        // for an address where nothing answers, and nothing else is ever said of it.
+        for (const auto& off : switchedOff) {
+            off->hangsUp();
+        }
         QStringList saidOtherwise;
         const auto allAreOffline = [&wall, &offIds, &saidOtherwise] {
             const QHash<QString, core::Status> all = statusOf(wall);
@@ -6018,7 +7638,7 @@ private slots:
             }
             return offline;
         };
-        QTRY_VERIFY_WITH_TIMEOUT(allAreOffline(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(allAreOffline(), 60'000); // (against a hang alone)
         QVERIFY2(saidOtherwise.isEmpty(), qPrintable(saidOtherwise.join(u" | "_s)));
         for (const QString& id : std::as_const(offIds)) {
             QVERIFY(!wall.wasAskedWhatItIs(id));
@@ -6028,83 +7648,122 @@ private slots:
     void asManyAreAskedAtOnceAsThereMayBeAndNoMoreWhateverTheWallHolds()
     {
         // A wall of eight that are off: each takes the call, hears the questions and never says
-        // a word, so that its asking is over when nothing has come for as long as nothing may
-        // (two seconds, here). And a wall with two places, each held for four tenths of a
-        // second, and four askings in all.
+        // a word. And a wall with two places, and four askings in all. When a place's hold is
+        // over is the case's to say (Own::holdsAPlace, in the place of its timer), and nothing is
+        // given up on by its times here (a minute): one of them hangs up when the case says. So
+        // every step below is what the wall did with what the case did, in its order, and no
+        // verdict is how long anything took: a loaded PC only makes it slower. (It was when each
+        // was first called, against the hold of 0.4 s and the quiet of 2 s: a hold of 400 ms came
+        // to 1064 on a test VM beside a wall's run on another of its host, 2026-11-27, and the case was red.)
         const QTemporaryDir folder;
         const QString file = folder.filePath(u"settings.json"_s);
         std::vector<std::unique_ptr<NeverSpeaks>> off;
+        QStringList ids;
         MemorySecrets secrets;
         QJsonArray entries;
         for (int number = 0; number < 8; ++number) {
             off.push_back(std::make_unique<NeverSpeaks>());
-            const QString id = u"0f00000%1"_s.arg(number);
-            entries.append(
-                QJsonObject{{u"kind"_s, u"kvmd"_s}, {u"id"_s, id}, {u"address"_s, off.back()->address(false)}});
-            secrets.all.insert(LocalWall::secretOf(id), savedFor("secret", off.back()->address(false)));
+            ids.append(u"0f00000%1"_s.arg(number));
+            entries.append(QJsonObject{
+                {u"kind"_s, u"kvmd"_s}, {u"id"_s, ids.constLast()}, {u"address"_s, off.back()->address(false)}});
+            secrets.all.insert(LocalWall::secretOf(ids.constLast()), savedFor("secret", off.back()->address(false)));
         }
         QFile written(file);
         QVERIFY(written.open(QIODevice::WriteOnly));
         written.write(QJsonDocument(QJsonObject{{u"kvms"_s, entries}}).toJson());
         written.close();
         core::Settings settings(file);
+        // Every place taken, in the order it was, for which KVM, and what ends its hold.
+        QStringList placesFor;
+        QList<std::function<void()>> holdsOver;
         LocalWall::Own own;
         own.askedAtOnce = 2;
-        own.placeHeldMs = 400;
         own.askedInAll = 4;
+        own.holdsAPlace = [&placesFor, &holdsOver](const QString& id, std::function<void()> over) {
+            placesFor.append(id);
+            holdsOver.append(std::move(over));
+        };
         core::KvmdDevice::Pace pace = quick();
-        pace.quietMs = 2000;
+        pace.connectWithinMs = 60'000;
+        pace.quietMs = 60'000;
+        pace.transferMs = 60'000;
         LocalWall wall(settings, secrets, pace, own);
-        const qint64 began = sinceTheTestsBegan();
-        wall.askStatus([](const base::Result<QHash<QString, core::Status>>&) {});
-        // When each of them was first called, in the order they were, counted from the asking.
-        const auto calledAfter = [&off, began] {
-            QList<qint64> after;
-            for (const auto& one : off) {
-                if (one->firstCalledAt >= 0) {
-                    after.append(one->firstCalledAt - began);
+        const auto inWords = [&placesFor] { return placesFor.join(u", "_s); };
+        // (A copy is called: what it does may take another place, and the list grows meanwhile.)
+        const auto endHold = [&holdsOver](qsizetype index) {
+            const std::function<void()> over = holdsOver.at(index);
+            over();
+        };
+        // None but those called from `from` on, what the wall posted itself meanwhile done (turnThroughWhatWaits):
+        // whether so, and in words where not.
+        const auto noneCalledFrom = [&wall, &off](std::size_t from) {
+            if (!turnThroughWhatWaits(wall)) {
+                return u"the wall's loop hung"_s;
+            }
+            for (std::size_t number = from; number < off.size(); ++number) {
+                if (off[number]->lines > 0) {
+                    return u"the KVM at %1 of the wall's order was called"_s.arg(number + 1);
                 }
             }
-            std::ranges::sort(after);
-            return after;
+            return QString();
         };
-        QTRY_COMPARE_WITH_TIMEOUT(calledAfter().size(), 8, 20000);
-        const QList<qint64> after = calledAfter();
-        const auto inWords = [&after] {
-            QStringList words;
-            for (const qint64 one : after) {
-                words.append(QString::number(one));
-            }
-            return words.join(u", "_s);
-        };
-        qInfo().noquote() << u"eight that are off, two places, four askings in all: each was first called after "_s +
-                                 inWords() + u" ms"_s;
-        // Two at once, in the two places.
-        QVERIFY2(after.at(1) < own.placeHeldMs - 30, qPrintable(inWords()));
-        // The next two when those have held their places for as long as a place is held, and
-        // not when they were given up on: what is off does not keep its place.
-        QVERIFY2(after.at(2) >= own.placeHeldMs - 30, qPrintable(inWords()));
-        QVERIFY2(after.at(3) < pace.quietMs / 2, qPrintable(inWords()));
-        // And then nobody, for as long as four are under way: the fifth when one of the four was
-        // given up on, whatever the wall still holds.
-        QVERIFY2(after.at(4) >= pace.quietMs - pace.quietMs / 8, qPrintable(inWords()));
-        // Each in the wall's order. (Two that are called together, as a place each comes free, may be heard of the
-        // other way round, a moment apart: 94 ms on the loaded slow cores, in this round's whole runs. Less than half
-        // a place's hold apart, then, which still tells one called before those whose places came free before it.)
-        for (std::size_t number = 1; number < off.size(); ++number) {
-            QVERIFY2(off[number]->firstCalledAt + own.placeHeldMs / 2 >= off[number - 1]->firstCalledAt,
-                     qPrintable(inWords()));
+        // The wall is asked how its KVMs are, once, as a window asks it when it starts. Two at
+        // once, in the two places: the first two of the wall.
+        wall.askStatus([](const base::Result<QHash<QString, core::Status>>&) {});
+        QVERIFY2(placesFor == ids.mid(0, 2), qPrintable(inWords()));
+        // Each of them is called: the asking is out. And no more than those two, while their
+        // places are held.
+        QVERIFY2(turnUntil([&off] { return off[0]->firstCalledAt >= 0 && off[1]->firstCalledAt >= 0; }, 60'000),
+                 "the first two were never called: hung");
+        QString more = noneCalledFrom(2);
+        QVERIFY2(more.isEmpty() && placesFor == ids.mid(0, 2), qPrintable(more + u": "_s + inWords()));
+        // The next two when those two have held their places for as long as a place is held, and
+        // not when they were given up on, which they have not been: what is off does not keep its
+        // place.
+        endHold(0);
+        endHold(1);
+        QVERIFY2(placesFor == ids.mid(0, 4), qPrintable(inWords()));
+        QVERIFY2(turnUntil([&off] { return off[2]->firstCalledAt >= 0 && off[3]->firstCalledAt >= 0; }, 60'000),
+                 "the next two were never called: hung");
+        // And then nobody, for as long as four are under way, whatever the wall still holds:
+        // their holds over too, no place is taken, now or by what the wall does next.
+        endHold(2);
+        endHold(3);
+        more = noneCalledFrom(4);
+        QVERIFY2(more.isEmpty() && placesFor == ids.mid(0, 4), qPrintable(more + u": "_s + inWords()));
+        // The fifth when one of the four has ended: the first hangs up, and its asking ends there.
+        // The next of the wall's order is asked, in a place.
+        off[0]->hangsUp();
+        QVERIFY2(turnUntil([&placesFor] { return placesFor.size() > 4; }, 60'000),
+                 "the fifth was never asked once one of the four had ended: hung");
+        QVERIFY2(placesFor == ids.mid(0, 5), qPrintable(inWords()));
+        QVERIFY2(turnUntil([&off] { return off[4]->firstCalledAt >= 0; }, 60'000), "the fifth was never called: hung");
+        // ...and no more than that one, now or by what the wall does next.
+        more = noneCalledFrom(5);
+        QVERIFY2(more.isEmpty() && placesFor == ids.mid(0, 5), qPrintable(more + u": "_s + inWords()));
+        // And every one of the eight in the end, once each: every one hangs up, and each asking that ends there makes
+        // room for the next.
+        for (const auto& one : off) {
+            one->hangsUp();
         }
+        QVERIFY2(turnUntil([&off] { return std::ranges::all_of(off, [](const auto& one) { return one->lines > 0; }); },
+                           60'000),
+                 qPrintable(u"not all eight were called in the end: hung (%1)"_s.arg(inWords())));
+        QVERIFY2(placesFor == ids, qPrintable(inWords()));
     }
 
     void whoeverAsksHowTheKvmsAreDoesNotWaitForAnAskingThatHasGoneOnWithoutItsPlace()
     {
-        // One KVM that was not asked yet and is switched off, and one that is well. A place is
-        // held for six tenths of a second; whoever asks how the KVMs are waits three seconds
-        // for a look, at the most; and what is off is given up on after four.
+        // One KVM that was not asked yet and is switched off, and one that is well. When a place's
+        // hold is over is the case's to say (Own::holdsAPlace, in the place of its timer), what is
+        // off is given up on after a minute, and whoever asks how the KVMs are waits two minutes
+        // for a look at the most: so every step below is what the wall did with what the case did,
+        // and no verdict is how long anything took. (It was how long the first answer took,
+        // against the hold of 0.6 s and half the patience of 3 s: 2.1 and 2.2 s on the loaded
+        // build box, 2026-11-16, and the case was red.)
         const QTemporaryDir folder;
         const QString file = folder.filePath(u"settings.json"_s);
-        const NeverSpeaks off;
+        NeverSpeaks off;
         const MadeUpKvm well;
         const QString offId = u"0f100001"_s;
         const QString wellId = u"0f100002"_s;
@@ -6123,37 +7782,71 @@ private slots:
                 .toJson());
         written.close();
         core::Settings settings(file);
+        // Every place taken, in the order it was, for which KVM, and what ends its hold.
+        QStringList placesFor;
+        QList<std::function<void()>> holdsOver;
         LocalWall::Own own;
-        own.placeHeldMs = 600;
+        own.holdsAPlace = [&placesFor, &holdsOver](const QString& id, std::function<void()> over) {
+            placesFor.append(id);
+            holdsOver.append(std::move(over));
+        };
         core::KvmdDevice::Pace pace = quick();
-        pace.connectWithinMs = 4000;
-        pace.quietMs = 4000;
-        pace.lookPatienceMs = 3000;
+        pace.connectWithinMs = 60'000;
+        pace.quietMs = 60'000;
+        pace.transferMs = 60'000;
+        pace.lookPatienceMs = 120'000;
         LocalWall wall(settings, secrets, pace, own);
         const QSignalSpy said(&wall, &LocalWall::cameToSomething);
+        // What an asking of the wall was answered (none until it was).
+        using Answer = std::optional<QHash<QString, core::Status>>;
+        const auto answeredInto = [](Answer& into) {
+            return [&into](const base::Result<QHash<QString, core::Status>>& all) {
+                if (all.ok()) {
+                    into = all.value();
+                }
+            };
+        };
 
         // The first answer waits for the two askings while each holds its place, and for the
-        // look at the one that is well: it has that one online. It does not wait for the one
-        // that is off beyond that. (It did, for as long as an answer waits at all: with one
-        // KVM of a wall off, every answer came that late.)
-        QElapsedTimer watch;
-        watch.start();
-        QHash<QString, core::Status> all = statusOf(wall);
-        const qint64 first = watch.elapsed();
-        QCOMPARE(tileOf(all.value(wellId)), u"online"_s);
-        QCOMPARE(tileOf(all.value(offId)), u"connecting"_s);
-        QVERIFY2(first >= own.placeHeldMs - 30 && first < pace.lookPatienceMs / 2, qPrintable(QString::number(first)));
-        // Nor does one that asks while that asking goes on: it is answered there and then.
-        watch.restart();
-        all = statusOf(wall);
-        const qint64 second = watch.elapsed();
-        QCOMPARE(tileOf(all.value(wellId)), u"online"_s);
-        QCOMPARE(tileOf(all.value(offId)), u"connecting"_s);
-        QVERIFY2(second < own.placeHeldMs, qPrintable(QString::number(second)));
+        // look at the one that is well: while the one that is off holds its place it does not
+        // come, also once the one that is well has been asked and signed in to, and what the wall
+        // posted itself by then is done.
+        Answer first;
+        wall.askStatus(answeredInto(first));
+        QVERIFY2((placesFor == QStringList{offId, wellId}), qPrintable(placesFor.join(u", "_s)));
+        QVERIFY2(turnUntil([&off, &well] { return off.firstCalledAt >= 0 && well.signIns > 0; }, 60'000),
+                 "the two were never asked, or the one that is well never signed in to: hung");
+        QVERIFY2(turnThroughWhatWaits(wall), "the wall's loop hung");
+        QVERIFY2(!first.has_value(), "the answer came while the one that is off held its place");
+        // Its hold over, the answer comes: the one that is well online, the one that is off
+        // connecting, its asking still under way. It does not wait for the one that is off
+        // beyond its place. (It did, for as long as an answer waits at all: with one KVM of a
+        // wall off, every answer came that late.) Against a hang alone, a minute: a wall that
+        // waits for that asking is answered when it is given up on, at that minute, and is said
+        // below, if not as a hang.
+        const std::function<void()> holdOver = holdsOver.at(0);
+        holdOver();
+        QVERIFY2(turnUntil([&first] { return first.has_value(); }, 60'000),
+                 "no answer came once the hold of the one that is off was over: it waited for its asking: hung");
+        const QHash<QString, core::Status> firstSaid = first.value_or(QHash<QString, core::Status>{});
+        QCOMPARE(tileOf(firstSaid.value(wellId)), u"online"_s);
+        QCOMPARE(tileOf(firstSaid.value(offId)), u"connecting"_s);
+        QVERIFY2(off.linesOn() > 0, "the answer came once the asking of the one that is off had ended");
+        // Nor does one that asks while that asking goes on: it is answered with nothing more done
+        // by the case, the asking of the one that is off still under way.
+        Answer second;
+        wall.askStatus(answeredInto(second));
+        QVERIFY2(turnUntil([&second] { return second.has_value(); }, 60'000),
+                 "no answer came while the asking of the one that is off went on: hung");
+        const QHash<QString, core::Status> secondSaid = second.value_or(QHash<QString, core::Status>{});
+        QCOMPARE(tileOf(secondSaid.value(wellId)), u"online"_s);
+        QCOMPARE(tileOf(secondSaid.value(offId)), u"connecting"_s);
+        QVERIFY2(off.linesOn() > 0, "the second answer came once the asking of the one that is off had ended");
         // What the one that is off comes to, the wall says by itself: nobody has to ask until
-        // then to hear of it. (The wall's word for the first look at the one that is well may
-        // still be on its way here, and is not the one that is meant: the one that counts is
-        // the word at which the tile of the one that is off says so.)
+        // then to hear of it. It is switched off while it is asked (it hangs up), and its asking
+        // ends there. (The wall's word for the first look at the one that is well may still be on
+        // its way here, and is not the one that is meant: the one that counts is the word at which
+        // the tile of the one that is off says so.)
         QStringList offAtEachWord;
         const QObject hears;
         connect(&wall, &LocalWall::cameToSomething, &hears, [&wall, &offAtEachWord, offId] {
@@ -6161,8 +7854,9 @@ private slots:
                 offAtEachWord.append(tileOf(now.value().value(offId)));
             });
         });
+        off.hangsUp();
         QTRY_VERIFY2_WITH_TIMEOUT(offAtEachWord.contains(nothingAnswersThere), qPrintable(offAtEachWord.join(u" | "_s)),
-                                  10000);
+                                  60'000); // (against a hang alone)
         QVERIFY(said.count() > 0);
     }
 

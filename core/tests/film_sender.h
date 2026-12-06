@@ -1,6 +1,8 @@
 #pragma once
 
 #include "clips.h"
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -67,13 +69,76 @@ public:
         return m_sentAt;
     }
 
+    // Which of the pictures sent were key frames, by the number each was sent as (its place in sentAt).
+    std::vector<bool> keyFramesSent() const
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return m_keys;
+    }
+    // Which were sent in answer to a request for a key frame (keyFrameNext), by number.
+    std::vector<bool> answersSent() const
+    {
+        const std::lock_guard<std::mutex> lock(m_mutex);
+        return m_answers;
+    }
+
     std::atomic<bool> sending{true};
     std::atomic<int> sent{0};
     std::atomic<bool> failed{false};
     // The next picture sent is the film's next key frame (a far end that answers a request for one).
     std::atomic<bool> keyFrameNext{false};
+    // What a test lets the far end send, where it takes it in hand; as it begins, all (-1). Set to a number, only the
+    // pictures numbered below it are sent (numbered from 0 as sent counts them): the next one waits, each at its own
+    // time again, until it is raised. A test that only ever raises it knows which pictures were sent, whatever the
+    // pace of the PC: so it is never more than it let go.
+    std::atomic<std::int64_t> sendBelow{-1};
+    // Where a test sets it, at the next picture's time the film's next key frame is sent, and nothing after it
+    // (sendBelow is set to one past its number as it goes): for a test that takes the far end in hand after it sent
+    // freely, where what was sent before may have been let go of. Asked again where the sending failed.
+    std::atomic<bool> keyFrameThenHold{false};
+    // Where a test sets it before the sending starts, each picture carries the number it is sent as in an SEI of user
+    // data in front of it, which a decoder passes over: a picture handed on the far side says which one it is
+    // (numberIn), so that a loss is counted by its number. Off, the pictures are the film's own, byte for byte.
+    std::atomic<bool> numbered{false};
+    // The number a picture carries (numbered), or -1.
+    static std::int64_t numberIn(const char* data, std::size_t size)
+    {
+        const char* end = data + size;
+        const char* at = std::search(data, end, numberHead.begin(), numberHead.end(),
+                                     [](char a, unsigned char b) { return static_cast<unsigned char>(a) == b; });
+        if (end - at < static_cast<std::ptrdiff_t>(numberLength)) {
+            return -1;
+        }
+        std::int64_t number = 0;
+        for (std::size_t digit = 0; digit < numberDigits; ++digit) {
+            number = (number << 7) | (static_cast<unsigned char>(at[numberHead.size() + digit]) & 0x7F);
+        }
+        return number;
+    }
 
 private:
+    // The SEI's start: a start code, an NAL of type 6 with one message of user data with no registered owner (type 5)
+    // of 21 bytes: its 16 bytes of name, then the number in five bytes of seven bits each with the top bit set (so that
+    // no two bytes of it are 0, which would need escaping in H.264), and the bit that ends the NAL.
+    static constexpr std::array<unsigned char, 23> numberHead = [] {
+        std::array<unsigned char, 23> head{0, 0, 0, 1, 6, 5, 21};
+        const char* name = "qKVM-film-number";
+        for (std::size_t at = 0; at < 16; ++at) {
+            head[7 + at] = static_cast<unsigned char>(name[at]);
+        }
+        return head;
+    }();
+    static constexpr std::size_t numberDigits = 5;
+    static constexpr std::size_t numberLength = numberHead.size() + numberDigits + 1;
+    static void numberInto(char* into, std::int64_t number)
+    {
+        std::memcpy(into, numberHead.data(), numberHead.size());
+        for (std::size_t digit = 0; digit < numberDigits; ++digit) {
+            const auto shift = static_cast<int>(7 * (numberDigits - 1 - digit));
+            into[numberHead.size() + digit] = static_cast<char>(0x80 | ((number >> shift) & 0x7F));
+        }
+        into[numberLength - 1] = static_cast<char>(0x80);
+    }
     static std::int64_t nowUs()
     {
         using namespace std::chrono;
@@ -120,7 +185,13 @@ private:
             if (!sending || !rtcIsOpen(track)) {
                 continue;
             }
-            if (keyFrameNext.exchange(false)) {
+            // (Before a key frame asked for is taken: one asked while the far end waits goes with the next it sends.)
+            if (const std::int64_t below = sendBelow; below >= 0 && sent >= below) {
+                continue;
+            }
+            const bool thenHold = keyFrameThenHold.exchange(false);
+            const bool answer = keyFrameNext.exchange(false);
+            if (answer || thenHold) {
                 for (std::size_t looked = 0; looked < m_cuts.size() && !m_cuts[index % m_cuts.size()].keyFrame;
                      ++looked) {
                     ++index;
@@ -129,16 +200,28 @@ private:
             const bench::Cut cut = m_cuts[index % m_cuts.size()];
             ++index;
             rtcSetTrackRtpTimestamp(track, static_cast<std::uint32_t>(index) * step);
-            std::vector<char> picture(cut.size);
-            std::memcpy(picture.data(), m_bytes.data() + cut.from, cut.size);
+            const std::size_t head = numbered ? numberLength : 0;
+            std::vector<char> picture(head + cut.size);
+            if (head != 0) {
+                numberInto(picture.data(), sent);
+            }
+            std::memcpy(picture.data() + head, m_bytes.data() + cut.from, cut.size);
             const std::int64_t at = nowUs();
             if (rtcSendMessage(track, picture.data(), static_cast<int>(picture.size())) < 0) {
                 failed = true;
+                keyFrameThenHold = keyFrameThenHold || thenHold;
                 continue;
             }
+            {
+                const std::lock_guard<std::mutex> lock(m_mutex);
+                m_sentAt.push_back(at);
+                m_keys.push_back(cut.keyFrame);
+                m_answers.push_back(answer);
+            }
             ++sent;
-            const std::lock_guard<std::mutex> lock(m_mutex);
-            m_sentAt.push_back(at);
+            if (thenHold) {
+                sendBelow = sent;
+            }
         }
         if (timer != nullptr) {
             CloseHandle(timer);
@@ -151,5 +234,7 @@ private:
     mutable std::mutex m_mutex;
     std::atomic<bool> m_stopping{false};
     std::vector<std::int64_t> m_sentAt;
+    std::vector<bool> m_keys;
+    std::vector<bool> m_answers;
 };
 } // namespace qkvm::core::testing

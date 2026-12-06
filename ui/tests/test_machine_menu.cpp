@@ -550,6 +550,8 @@ private slots:
         QCOMPARE(asked.done, u"starting into BIOS setup"_s);
         QCOMPARE(sent(menu, u"power:bios_setup"_s), QJsonObject({{u"action"_s, u"bios_setup"_s}}));
         QCOMPARE(ui::abilityFor(asked.action), u"bios_setup"_s);
+        // Held to the power it is asked in, which says what is done (the outside review of 0.2.1, 4.1); never sent.
+        QCOMPARE(asked.action.askedOn, std::optional<bool>(true));
 
         // It is off: it is switched on into the setup.
         of.status->power = false;
@@ -561,6 +563,14 @@ private slots:
         QCOMPARE(asked.question, u"Rack server will be switched on and start straight into its BIOS setup screen, "
                                  "once. Its large view opens so you can watch the setup."_s);
         QCOMPARE(asked.yes, u"Switch on into setup"_s);
+        QCOMPARE(asked.action.askedOn, std::optional<bool>(false));
+        QCOMPARE(sent(menu, u"power:bios_setup"_s), QJsonObject({{u"action"_s, u"bios_setup"_s}}));
+        // Its power not known: asked as a restart, the question that says the most.
+        of.status->power.reset();
+        asked = ask(ui::menuFor(of), u"power:bios_setup"_s);
+        QCOMPARE(asked.yes, u"Restart into setup"_s);
+        QCOMPARE(asked.action.askedOn, std::optional<bool>(true));
+        of.status->power = false;
         // A question of any other row says yes with its own name.
         QCOMPARE(ui::shown(ask(menu, u"power:atx_reset"_s)).value(u"yes"_s).toString(), u"Press reset button"_s);
 

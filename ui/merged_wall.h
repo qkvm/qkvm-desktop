@@ -201,6 +201,9 @@ private:
 
     Side* sideOf(const Source* source);
     Side* sideNamed(const QString& id);
+    // Asks the place of the machine of this key anew how it is, its KVM's input among it
+    // (MachineControl::useInputLook).
+    void lookAtInputOf(const QString& key);
     // What the source and its feed say is heard here from now on.
     void listenTo(Source& added);
     // Somebody is at the source's wall from now on (know: whoever it is now, where somebody is
@@ -295,8 +298,12 @@ private:
         bool hasFrame = false;                      // a picture of it has come, and the last one asked for did not fail
         engine::Codec codec = engine::Codec::Still; // what its card is drawn from (cardCodecOf)
         bool still = false; // the last picture was a still kept between sessions (its card says its age)
+        // The machine it is of: as the wall named the tile's (Machine::target, Machine::ownMark) when it was made.
+        QString of;
     };
     QHash<QString, Pictured> m_streams;
+    // Streams of tiles drawn afresh for another machine, which go once no card names them (join).
+    QList<quint32> m_retired;
     // The walls are being given their machines, one wall after the other: what is in sight is
     // asked for once all of them have theirs, and not by what the first shows alone.
     bool m_filling = false;

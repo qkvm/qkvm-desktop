@@ -2,7 +2,7 @@
 
     python -B tools/test_jetkvm_joint.py --web-app <the app's folder> --rig <qkvm-jetkvm-rig.exe> --output <folder>
 
-M6 2i (plan-increment2.md section 3.2): the web's FakeJetKvm (tests/fake_jetkvm.py, which follows the device's
+M6 2i: the web's FakeJetKvm (tests/fake_jetkvm.py, which follows the device's
 firmware) on 127.0.0.1 only, and the program's qkvm-jetkvm-rig against it: what it is, how it is, a card's picture (an
 H.264 key frame with its SPS), its picture live, how it is over its connection, its one viewer taken by another
 (the fake's hand_over, as when another viewer's offer comes) and the program stepping aside ("in_use", a look says

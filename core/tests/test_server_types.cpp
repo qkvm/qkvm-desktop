@@ -1,3 +1,4 @@
+#include <initializer_list>
 #include <string>
 
 #include <QJsonArray>
@@ -68,6 +69,19 @@ private slots:
         QVERIFY(bare.value().apis.isEmpty());
         QCOMPARE(bare.value().version, QString());
         QVERIFY(!bare.value().locked);
+        // Said or not (the seventh re-check of the outside review of 0.2.1, w3.1): one that says none is of a server
+        // from before it was said; one said in another shape than the line of text a QKVM says (a number, nothing, an
+        // object, a text that has to be cut or cleaned to be shown) is said, and read as none.
+        QVERIFY(!bare.value().versionSaid);
+        QVERIFY(health.value().versionSaid);
+        for (const QByteArray& shape :
+             {"4"_ba, "null"_ba, "{}"_ba, R"("")"_ba, R"(" 0.3.1")"_ba, R"("0.3.1 ")"_ba, R"("0.3.1\n")"_ba}) {
+            const base::Result<core::Health> odd =
+                core::healthFrom(R"({"status": "ok", "api": ["v1"], "version": )" + shape + "}");
+            QVERIFY2(odd.ok(), shape.constData());
+            QVERIFY2(odd.value().versionSaid, shape.constData());
+            QVERIFY2(odd.value().version.isEmpty(), shape.constData());
+        }
         // What else it says is not gone into, however it is nested.
         const QByteArray deep = QByteArray(500, '[') + QByteArray(500, ']');
         QVERIFY(core::healthFrom(R"({"status": "ok", "api": ["v1"], "page": )" + deep + "}").ok());
@@ -174,11 +188,13 @@ private slots:
             return core::healthFrom(healthWith(u"version"_s, version)).value().version;
         };
         QCOMPARE(versionOf(u"0.1.0"_s), u"0.1.0"_s);
-        // Never longer than a version is, whatever was sent.
-        QCOMPARE(versionOf(QString(5000, u'9')), QString(40, u'9'));
-        // What does not print is no part of it: a line break, a sign that turns the writing round.
-        QCOMPARE(versionOf(u"0.1.0\r\nand more"_s), u"0.1.0 and more"_s);
-        QCOMPARE(versionOf(u"0.1"_s + QString(QChar(0x202E)) + u"0"_s), u"0.1 0"_s);
+        // Never longer than a version is, nor with anything in it that does not print (a line break, a sign that turns
+        // the writing round): what would have to be cut or cleaned to be one short line is none (the seventh re-check
+        // of the outside review of 0.2.1, w3.1: cleaned, a damaged one was read as a version).
+        QCOMPARE(versionOf(QString(40, u'9')), QString(40, u'9'));
+        QCOMPARE(versionOf(QString(5000, u'9')), QString());
+        QCOMPARE(versionOf(u"0.1.0\r\nand more"_s), QString());
+        QCOMPARE(versionOf(u"0.1"_s + QString(QChar(0x202E)) + u"0"_s), QString());
         // What is no text is no version: nothing is made of a number, a list, a yes or nothing.
         QCOMPARE(versionOf(1.5), QString());
         QCOMPARE(versionOf(QJsonArray{u"0.1.0"_s}), QString());
@@ -268,6 +284,163 @@ private slots:
         QVERIFY(!wall.value().machines[1].hasPicture);
     }
 
+    void aTileOfAServer040NamesTheMachineItIsAt_data()
+    {
+        QTest::addColumn<QJsonValue>("target");
+        QTest::addColumn<QString>("kept");
+        // (server.py, target_of: the first 32 hex digits of a SHA-256, as hexdigest() writes them.)
+        const QString mark = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        const QString unknown = QString::fromLatin1(core::unknownMark);
+        QTest::newRow("as a server 0.4.0 makes it") << QJsonValue(mark) << mark;
+        QTest::newRow("not said: a server before 0.4.0") << QJsonValue(QJsonValue::Undefined) << QString();
+        QTest::newRow("null") << QJsonValue(QJsonValue::Null) << QString();
+        // Anything else is no mark of the server's: that machine's is unknownMark, which refuses what is asked of it
+        // (L5 of the fresh review of the 0.4.0 manners: before, the whole wall was not understood).
+        QTest::newRow("one digit short") << QJsonValue(mark.left(31)) << unknown;
+        QTest::newRow("one digit more") << QJsonValue(mark + u'0') << unknown;
+        QTest::newRow("in capitals") << QJsonValue(mark.toUpper()) << unknown;
+        QTest::newRow("a letter that is no hex digit") << QJsonValue(mark.left(31) + u'g') << unknown;
+        QTest::newRow("with a line feed") << QJsonValue(mark + QChar(0x0A)) << unknown;
+        QTest::newRow("empty") << QJsonValue(u""_s) << unknown;
+        QTest::newRow("this program's own word for one") << QJsonValue(unknown) << unknown;
+        QTest::newRow("a number") << QJsonValue(1234) << unknown;
+        QTest::newRow("a list") << QJsonValue(QJsonArray{mark}) << unknown;
+        QTest::newRow("a yes") << QJsonValue(true) << unknown;
+    }
+
+    void aTileOfAServer040NamesTheMachineItIsAt()
+    {
+        // GET /api/v1/wall's `target` (0.4.0) goes back to the server with what is asked of the machine (an action, a
+        // live line's pass, a PC's view): what comes is the server's to say, and is taken only in the shape it makes
+        // it. One in another shape is that machine's alone: the wall, and the machine beside it, are as ever.
+        QFETCH(const QJsonValue, target);
+        QFETCH(const QString, kept);
+        const QString beside = u"0123456789abcdef0123456789abcdef"_s;
+        QJsonObject device{
+            {u"id"_s, u"a"_s}, {u"name"_s, u"NAS"_s}, {u"host"_s, u"192.168.1.22"_s}, {u"kind"_s, u"kvmd"_s}};
+        if (!target.isUndefined()) {
+            device[u"target"_s] = target;
+        }
+        const QJsonObject other{{u"id"_s, u"b"_s},
+                                {u"name"_s, u"Build box"_s},
+                                {u"host"_s, u"192.168.1.23"_s},
+                                {u"kind"_s, u"kvmd"_s},
+                                {u"target"_s, beside}};
+        const QJsonObject said{{u"devices"_s, QJsonArray{device, other}}};
+        const base::Result<core::Wall> wall = core::wallFrom(QJsonDocument(said).toJson());
+        QVERIFY(wall.ok());
+        QCOMPARE(wall.value().machines.size(), 2);
+        QCOMPARE(wall.value().machines.value(0).target, kept);
+        QCOMPARE(wall.value().machines.value(0).name, u"NAS"_s);
+        QCOMPARE(wall.value().machines.value(1).target, beside);
+        QVERIFY(!core::isListedMark(QString::fromLatin1(core::unknownMark)));
+    }
+
+    // GET /api/v1/status's rows say the machine each was found at (0.4.0 as released, `target`), read as the wall's is:
+    // a row of another machine than the tile's is not taken (WallFeed), and one that says none is taken as ever.
+    void aRowOfHowAMachineIsNamesTheMachineItWasFoundAt_data() { aTileOfAServer040NamesTheMachineItIsAt_data(); }
+
+    void aRowOfHowAMachineIsNamesTheMachineItWasFoundAt()
+    {
+        QFETCH(const QJsonValue, target);
+        QFETCH(const QString, kept);
+        const QString beside = u"0123456789abcdef0123456789abcdef"_s;
+        QJsonObject row{{u"state"_s, u"online"_s}};
+        if (!target.isUndefined()) {
+            row[u"target"_s] = target;
+        }
+        const QJsonObject said{{u"a"_s, row}, {u"b"_s, QJsonObject{{u"state"_s, u"offline"_s}, {u"target"_s, beside}}}};
+        const base::Result<QHash<QString, core::Status>> status = core::statusFrom(QJsonDocument(said).toJson());
+        QVERIFY(status.ok());
+        QCOMPARE(status.value().size(), 2);
+        QCOMPARE(status.value().value(u"a"_s).target, kept);
+        QCOMPARE(status.value().value(u"a"_s).state, u"online"_s);
+        QCOMPARE(status.value().value(u"b"_s).target, beside);
+    }
+
+    void aKvmOfSeveralInputsSaysSoOnlyPlainly()
+    {
+        // (0.4.0) `several_inputs`: said beside `ports`, which is null while the KVM's switch does not answer.
+        const auto several = [](const QJsonValue& said) {
+            QJsonObject kvm{{u"state"_s, u"online"_s}, {u"ports"_s, QJsonValue::Null}};
+            if (!said.isUndefined()) {
+                kvm[u"several_inputs"_s] = said;
+            }
+            const base::Result<QHash<QString, core::Status>> all =
+                core::statusFrom(QJsonDocument(QJsonObject{{u"a"_s, kvm}}).toJson());
+            return all.ok() && all.value().value(u"a"_s).severalInputs;
+        };
+        QVERIFY(several(true));
+        QVERIFY(!several(false));
+        QVERIFY(!several(QJsonValue(QJsonValue::Undefined)));
+        QVERIFY(!several(QJsonValue(QJsonValue::Null)));
+        QVERIFY(!several(u"yes"_s));
+        QVERIFY(!several(1));
+    }
+
+    // `ports` said in a shape this program does not read (more inputs than it lists, one alone, no list, not an
+    // object) is a switch it cannot read, never a KVM of one input: keys and text for a server 0.4.0's machine are not
+    // sent until a status that reads comes (the outside review of 0.2.1, 3.10). Not said, null or false: no switch,
+    // one input, as ever; and a server before 0.4.0 is sent its keys as before.
+    void aSwitchThatCannotBeReadIsNoKvmOfOneInput_data()
+    {
+        QTest::addColumn<QJsonValue>("ports");
+        QTest::addColumn<bool>("unreadable");
+        QJsonArray many;
+        for (int input = 0; input <= 64; ++input) {
+            many.append(QJsonObject{{u"name"_s, QString::number(input)}, {u"signal"_s, true}});
+        }
+        const QJsonObject one{{u"name"_s, u"web-01"_s}, {u"signal"_s, true}};
+        QTest::newRow("not said") << QJsonValue(QJsonValue::Undefined) << false;
+        QTest::newRow("null") << QJsonValue(QJsonValue::Null) << false;
+        QTest::newRow("false") << QJsonValue(false) << false;
+        QTest::newRow("65 inputs") << QJsonValue(QJsonObject{{u"active"_s, 0}, {u"list"_s, many}}) << true;
+        QTest::newRow("one input listed")
+            << QJsonValue(QJsonObject{{u"active"_s, 0}, {u"list"_s, QJsonArray{one}}}) << true;
+        QTest::newRow("no list") << QJsonValue(QJsonObject{{u"active"_s, 0}}) << true;
+        QTest::newRow("a list alone") << QJsonValue(QJsonArray{one, one}) << true;
+        QTest::newRow("a word") << QJsonValue(u"two"_s) << true;
+        // (A list whose entries are no objects is no list of inputs: not two inputs of no name; the outside re-check of
+        // 0.2.1, 3.10.)
+        QTest::newRow("two entries that are null")
+            << QJsonValue(QJsonObject{{u"active"_s, 0}, {u"list"_s, QJsonArray{QJsonValue::Null, QJsonValue::Null}}})
+            << true;
+        QTest::newRow("one entry that is a word")
+            << QJsonValue(QJsonObject{{u"active"_s, 1}, {u"list"_s, QJsonArray{one, u"two"_s}}}) << true;
+    }
+
+    void aSwitchThatCannotBeReadIsNoKvmOfOneInput()
+    {
+        QFETCH(const QJsonValue, ports);
+        QFETCH(const bool, unreadable);
+        QJsonObject kvm{{u"state"_s, u"online"_s}};
+        if (!ports.isUndefined()) {
+            kvm[u"ports"_s] = ports;
+        }
+        const base::Result<QHash<QString, core::Status>> all =
+            core::statusFrom(QJsonDocument(QJsonObject{{u"a"_s, kvm}}).toJson());
+        QVERIFY(all.ok());
+        const core::Status status = all.value().value(u"a"_s);
+        QCOMPARE(status.portsUnreadable, unreadable);
+        QVERIFY(status.ports.isEmpty());
+        core::Machine machine;
+        machine.id = u"a"_s;
+        machine.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        const core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        const std::optional<core::Action> aimed = core::aimed(keys, machine, &status);
+        QCOMPARE(aimed.has_value(), !unreadable);
+        QCOMPARE(aimed.value_or(core::Action{}).oneInput, !unreadable);
+        // Keys taken for one input before such a status came are not sent after it.
+        core::Status ofOne;
+        ofOne.state = u"online"_s;
+        const core::Action single = core::aimed(keys, machine, &ofOne).value_or(core::Action{});
+        QVERIFY(single.oneInput);
+        QCOMPARE(core::aimedAmiss(single, machine, &status), unreadable);
+        machine.target.clear();
+        QVERIFY(core::aimed(keys, machine, &status).has_value());
+        QVERIFY(!core::aimed(keys, machine, &status).value_or(core::Action{}).oneInput);
+    }
+
     void aServerThatHasLivePicturesSaysWhichFormOfThemItSpeaks()
     {
         QCOMPARE(core::wallFrom(R"({"live": 2, "devices": []})").value().liveForm, 2);
@@ -296,6 +469,38 @@ private slots:
             core::wallFrom(QJsonDocument(QJsonObject{{u"devices"_s, many}}).toJson(QJsonDocument::Compact));
         QVERIFY(!wall.ok());
         QCOMPARE(wall.error().code, std::string("too_large"));
+    }
+
+    // Each tile's id is what all asked of its machine goes by (a live line's ticket, an action): a wall that names two
+    // alike, or one longer than any this program keeps (cut short, two would be alike), is not understood; nor is a
+    // row of how a machine is taken by an id cut short (the outside review of 0.2.1, 3.5).
+    void aWallWhoseTilesAreNotEachOfAnIdOfTheirOwnIsRefused()
+    {
+        const QString longest(core::longestText, u'x');
+        const auto wallOf = [](const QStringList& ids) {
+            QJsonArray devices;
+            for (const QString& id : ids) {
+                devices.append(QJsonObject{{u"id"_s, id}, {u"name"_s, id}});
+            }
+            return core::wallFrom(QJsonDocument(QJsonObject{{u"devices"_s, devices}}).toJson(QJsonDocument::Compact));
+        };
+        QCOMPARE(wallOf({u"a"_s, u"b"_s, longest}).value().machines.size(), 3);
+        QCOMPARE(wallOf({u"a"_s, u"b"_s, longest}).value().machines.constLast().id, longest);
+        // (Each refused as not understood: one taken is a FAIL here, never a read of what is no error.)
+        const auto codeOf = [&wallOf](const QStringList& ids) {
+            const base::Result<core::Wall> wall = wallOf(ids);
+            return wall.ok() ? std::string("taken") : wall.error().code;
+        };
+        QCOMPARE(codeOf({u"a"_s, u"b"_s, u"a"_s}), std::string("bad_answer"));
+        QCOMPARE(codeOf({longest + u'1', longest + u'2'}), std::string("bad_answer"));
+        QCOMPARE(codeOf({u"a"_s, longest + u'1'}), std::string("bad_answer"));
+        const base::Result<QHash<QString, core::Status>> rows =
+            core::statusFrom(QJsonDocument(QJsonObject{{longest, QJsonObject{{u"state"_s, u"online"_s}}},
+                                                       {longest + u'1', QJsonObject{{u"state"_s, u"offline"_s}}}})
+                                 .toJson(QJsonDocument::Compact));
+        QVERIFY(rows.ok());
+        QCOMPARE(rows.value().keys(), QStringList{longest});
+        QCOMPARE(rows.value().value(longest).state, u"online"_s);
     }
 
     void aNameIsNeverLongerThanACardCanShow()
@@ -851,6 +1056,238 @@ private slots:
                                      << QJsonObject{{u"action"_s, u"custom"_s},
                                                     {u"custom_id"_s, u"a1b2c3d4"_s},
                                                     {u"custom_changed"_s, 3}};
+        // (0.4.0) The machine the question was shown for, with every action; and with keys and text the input on
+        // screen, or that the KVM has one, never both and never with anything else.
+        const QString mark = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        core::Action power = core::Action::plain(u"atx_power"_s);
+        power.target = mark;
+        power.input = 2;
+        power.oneInput = true;
+        QTest::newRow("a power button for the machine it was asked for")
+            << power << QJsonObject{{u"action"_s, u"atx_power"_s}, {u"target"_s, mark}};
+        core::Action port = core::Action::show(1);
+        port.target = mark;
+        port.input = 0;
+        QTest::newRow("another computer shown")
+            << port << QJsonObject{{u"action"_s, u"port"_s}, {u"port"_s, 1}, {u"target"_s, mark}};
+        core::Action keys = core::Action::press(u"ControlLeft,AltLeft,Delete"_s);
+        keys.target = mark;
+        keys.input = 2;
+        keys.oneInput = true;
+        QTest::newRow("keys for the computer on input 3") << keys
+                                                          << QJsonObject{{u"action"_s, u"keys"_s},
+                                                                         {u"keys"_s, u"ControlLeft,AltLeft,Delete"_s},
+                                                                         {u"target"_s, mark},
+                                                                         {u"input"_s, 2}};
+        core::Action typed = core::Action::type(u"ipconfig"_s, true);
+        typed.target = mark;
+        typed.oneInput = true;
+        QTest::newRow("text for a KVM of one input") << typed
+                                                     << QJsonObject{{u"action"_s, u"text"_s},
+                                                                    {u"text"_s, u"ipconfig"_s},
+                                                                    {u"enter"_s, true},
+                                                                    {u"target"_s, mark},
+                                                                    {u"one_input"_s, true}};
+        core::Action ofSaved = core::Action::run(saved);
+        ofSaved.target = mark;
+        ofSaved.input = 0;
+        QTest::newRow("a saved one for the computer on input 1") << ofSaved
+                                                                 << QJsonObject{{u"action"_s, u"custom"_s},
+                                                                                {u"custom_id"_s, u"a1b2c3d4"_s},
+                                                                                {u"custom_changed"_s, 3},
+                                                                                {u"target"_s, mark},
+                                                                                {u"input"_s, 0}};
+    }
+
+    void anActionIsAimedAsItsQuestionWasShown()
+    {
+        // As the web app's guide for clients asks it of a client of 0.4.0 (picksOf, inputLit, pickSent): the machine
+        // the tile is at with every action; with keys and text the input on screen, or that the KVM has one; and keys
+        // and text not sent at all where which computer would take them cannot be said.
+        const QString mark = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        core::Machine kvm;
+        kvm.id = u"a"_s;
+        kvm.target = mark;
+        core::Status onInput2;
+        onInput2.state = u"online"_s;
+        onInput2.ports = {core::Port{}, core::Port{}, core::Port{}};
+        onInput2.shownPort = 1;
+        core::Status ofOne;
+        ofOne.state = u"online"_s;
+        core::Status severalUnknown = ofOne;
+        severalUnknown.severalInputs = true;
+        core::Status neverSeen; // "connecting", never seen
+        core::Status seenOnce = neverSeen;
+        seenOnce.lastSeenSecondsAgo = 40;
+        const core::Action keys = core::Action::press(u"ShiftLeft"_s);
+
+        QVERIFY(core::aimed(keys, kvm, &onInput2).has_value());
+        const core::Action onScreen = core::aimed(keys, kvm, &onInput2).value_or(core::Action{});
+        QCOMPARE(onScreen.target, mark);
+        QCOMPARE(onScreen.input, std::optional<int>(1));
+        QVERIFY(!onScreen.oneInput);
+        const core::Action typed = core::Action::type(u"x"_s, false);
+        QVERIFY(core::aimed(typed, kvm, &ofOne).has_value());
+        const core::Action single = core::aimed(typed, kvm, &ofOne).value_or(core::Action{});
+        QCOMPARE(single.target, mark);
+        QVERIFY(!single.input.has_value());
+        QVERIFY(single.oneInput);
+        // Several inputs, which one is on screen not known; no word of the machine yet, or none at all: nothing to
+        // send.
+        QVERIFY(!core::aimed(keys, kvm, &severalUnknown).has_value());
+        core::Status portsWithoutWhich = ofOne; // (its inputs listed, and which is on screen not said)
+        portsWithoutWhich.ports = {core::Port{}, core::Port{}};
+        QVERIFY(!core::aimed(keys, kvm, &portsWithoutWhich).has_value());
+        QVERIFY(!core::aimed(keys, kvm, &neverSeen).has_value());
+        QVERIFY(!core::aimed(keys, kvm, nullptr).has_value());
+        QVERIFY(!core::aimed(core::Action::run(core::SavedAction{}), kvm, nullptr).has_value());
+        // A machine that was seen once and is being reached again is one of a single input as before.
+        QVERIFY(core::aimed(keys, kvm, &seenOnce).value_or(core::Action{}).oneInput);
+        // What sends no keys names the machine alone, whatever is known of its inputs.
+        for (const core::Status* status :
+             {&onInput2, &severalUnknown, &neverSeen, static_cast<core::Status*>(nullptr)}) {
+            const core::Action plain = core::Action::plain(u"atx_power"_s);
+            QVERIFY(core::aimed(plain, kvm, status).has_value());
+            const core::Action power = core::aimed(plain, kvm, status).value_or(core::Action{});
+            QCOMPARE(power.target, mark);
+            QVERIFY(!power.input.has_value());
+            QVERIFY(!power.oneInput);
+        }
+        // A wall that gives no target (a server before 0.4.0) is sent none of the three, as before: keys go also where
+        // nothing is known of the machine.
+        core::Machine older = kvm;
+        older.target.clear();
+        for (const core::Status* status : {&onInput2, &ofOne, &severalUnknown, static_cast<core::Status*>(nullptr)}) {
+            QVERIFY(core::aimed(keys, older, status).has_value());
+            const core::Action asBefore = core::aimed(keys, older, status).value_or(core::Action::plain(u"none"_s));
+            QCOMPARE(asBefore.kind, u"keys"_s);
+            QVERIFY(asBefore.target.isEmpty());
+            QVERIFY(!asBefore.input.has_value());
+            QVERIFY(!asBefore.oneInput);
+        }
+        // What an action carried of another question is not kept.
+        core::Action stale = keys;
+        stale.target = u"0123456789abcdef0123456789abcdef"_s;
+        stale.input = 3;
+        QCOMPARE(core::aimed(stale, older, &onInput2).value_or(core::Action{}).target, QString());
+        QVERIFY(!core::aimed(stale, older, &onInput2).value_or(core::Action{}).input.has_value());
+        QCOMPARE(core::aimed(stale, kvm, &ofOne).value_or(core::Action{}).target, mark);
+        QVERIFY(!core::aimed(stale, kvm, &ofOne).value_or(core::Action{}).input.has_value());
+    }
+
+    // A KVM of this PC's own wall: keys and text for one with several inputs name the one on screen (its driver holds
+    // them to it, KvmdDevice), and none goes while that is not known; one with no inputs to choose from is sent what it
+    // was sent before; what its wall knows it by goes with every action (Action::ownMark, LocalWall holds it to it).
+    void anActionOfThisPcsOwnWallIsAimedAtTheInputOnScreen()
+    {
+        core::Machine own;
+        own.id = u"a1b2c3d4"_s;
+        own.own = true;
+        own.ownMark = u"kvmd\nhttp://192.168.1.22\nadmin\nwindows\n\n0"_s;
+        core::Status onInput2;
+        onInput2.state = u"online"_s;
+        onInput2.ports = {core::Port{}, core::Port{}, core::Port{}};
+        onInput2.ports[1].name = u"NAS"_s; // (what its switch calls the one on screen: the keys are held to it too)
+        onInput2.shownPort = 1;
+        onInput2.severalInputs = true;
+        core::Status severalUnknown;
+        severalUnknown.state = u"online"_s;
+        severalUnknown.severalInputs = true;
+        core::Status listedWithoutWhich = severalUnknown;
+        listedWithoutWhich.severalInputs = false;
+        listedWithoutWhich.ports = {core::Port{}, core::Port{}};
+        core::Status ofOne;
+        ofOne.state = u"online"_s;
+        for (core::Action keys : {core::Action::press(u"ShiftLeft"_s), core::Action::type(u"x"_s, true),
+                                  core::Action::plain(u"ctrl_alt_del"_s), core::Action::run(core::SavedAction{})}) {
+            keys.inputName = u"named before"_s; // (never carried over: what is on screen now names it, or nothing)
+            const core::Action onScreen = core::aimed(keys, own, &onInput2).value_or(core::Action{});
+            QCOMPARE(onScreen.kind, keys.kind);
+            QCOMPARE(onScreen.input, std::optional<int>(1));
+            QCOMPARE(onScreen.inputName, u"NAS"_s);
+            QVERIFY(onScreen.target.isEmpty() && !onScreen.oneInput);
+            QCOMPARE(onScreen.ownMark, own.ownMark);
+            QVERIFY(!core::aimed(keys, own, &severalUnknown).has_value());
+            QVERIFY(!core::aimed(keys, own, &listedWithoutWhich).has_value());
+            // With no inputs to choose from, or nothing heard of it yet: as before.
+            for (const core::Status* status : std::initializer_list<const core::Status*>{&ofOne, nullptr}) {
+                const core::Action asBefore = core::aimed(keys, own, status).value_or(core::Action::plain(u"none"_s));
+                QCOMPARE(asBefore.kind, keys.kind);
+                QVERIFY(!asBefore.input.has_value() && !asBefore.oneInput && asBefore.target.isEmpty());
+                QVERIFY(asBefore.inputName.isEmpty());
+                QCOMPARE(asBefore.ownMark, own.ownMark);
+            }
+        }
+        // What sends no keys names no input, whatever is known of its inputs.
+        const core::Action power =
+            core::aimed(core::Action::plain(u"atx_power"_s), own, &severalUnknown).value_or(core::Action{});
+        QVERIFY(!power.input.has_value());
+        QCOMPARE(power.ownMark, own.ownMark);
+        // Keys taken for it while it had no inputs to choose from go nowhere once it is said to have several (as the
+        // page's learnedSeveral), and keys that named one are held to it by its driver.
+        const core::Action single =
+            core::aimed(core::Action::press(u"ShiftLeft"_s), own, &ofOne).value_or(core::Action{});
+        QVERIFY(!core::aimedAmiss(single, own, &ofOne));
+        QVERIFY(!core::aimedAmiss(single, own, nullptr));
+        QVERIFY(core::aimedAmiss(single, own, &severalUnknown));
+        QVERIFY(core::aimedAmiss(single, own, &onInput2));
+        const core::Action named =
+            core::aimed(core::Action::press(u"ShiftLeft"_s), own, &onInput2).value_or(core::Action{});
+        QVERIFY(!core::aimedAmiss(named, own, &severalUnknown));
+        QVERIFY(!core::aimedAmiss(power, own, &onInput2));
+        // (And a machine of a server, whatever it says of its inputs, carries no mark of this PC's.)
+        core::Machine ofAServer = own;
+        ofAServer.own = false;
+        ofAServer.ownMark.clear();
+        QVERIFY(core::aimed(core::Action::press(u"ShiftLeft"_s), ofAServer, &severalUnknown).has_value());
+        QVERIFY(core::aimed(core::Action::press(u"ShiftLeft"_s), ofAServer, &severalUnknown)
+                    .value_or(core::Action{})
+                    .ownMark.isEmpty());
+    }
+
+    void keysAimedAtOneInputAreNotSentOnceItIsKnownToHaveSeveral()
+    {
+        // As the page's learnedSeveral: taken for a KVM of one input, its tile still at that machine, and its status
+        // says since that it has several, or which is on screen, or nothing of it.
+        const QString mark = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        core::Machine kvm;
+        kvm.id = u"a"_s;
+        kvm.target = mark;
+        core::Status ofOne;
+        ofOne.state = u"online"_s;
+        const core::Action keys =
+            core::aimed(core::Action::press(u"ShiftLeft"_s), kvm, &ofOne).value_or(core::Action{});
+        QVERIFY(!core::aimedAmiss(keys, kvm, &ofOne));
+        core::Status several = ofOne;
+        several.severalInputs = true;
+        QVERIFY(core::aimedAmiss(keys, kvm, &several));
+        core::Status onScreen = ofOne;
+        onScreen.ports = {core::Port{}, core::Port{}};
+        onScreen.shownPort = 0;
+        QVERIFY(core::aimedAmiss(keys, kvm, &onScreen));
+        QVERIFY(core::aimedAmiss(keys, kvm, nullptr));
+        // At another machine by now: the server refuses it (409 machine_changed), as the page leaves it to.
+        core::Machine moved = kvm;
+        moved.target = u"0123456789abcdef0123456789abcdef"_s;
+        QVERIFY(!core::aimedAmiss(keys, moved, &several));
+        // Keys that named an input, and what sends no keys, are held to it by the server alone.
+        const core::Action named =
+            core::aimed(core::Action::press(u"ShiftLeft"_s), kvm, &onScreen).value_or(core::Action{});
+        QVERIFY(!core::aimedAmiss(named, kvm, &several));
+        QVERIFY(!core::aimedAmiss(named, kvm, &ofOne));
+        const core::Action power =
+            core::aimed(core::Action::plain(u"atx_power"_s), kvm, &ofOne).value_or(core::Action{});
+        QVERIFY(!core::aimedAmiss(power, kvm, &several));
+    }
+
+    void whatWasNotSentForAnotherMachineOrComputerIsKnownAsThat()
+    {
+        QVERIFY(core::notAsSeen(base::Error{"machine_changed", "Not the machine you saw."}));
+        QVERIFY(core::notAsSeen(base::Error{"input_changed", "Another computer is on screen."}));
+        QVERIFY(core::notAsSeen(base::Error{core::inputUnknown, core::inputUnknownSaid}));
+        QVERIFY(!core::notAsSeen(base::Error{"changed", "The saved action was changed."}));
+        QVERIFY(!core::notAsSeen(base::Error{"busy", "Something else is being done."}));
+        QVERIFY(!core::notAsSeen(base::Error{"moved", "The media list is another machine's."}));
     }
 
     void whatIsAskedOfAMachineIsWrittenAsTheServerTakesIt()

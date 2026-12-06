@@ -37,6 +37,10 @@ struct WallTile {
     // in its Details, as the page says it there; empty otherwise.
     QString powerNote;
     QVariantList ports; // a KVM with several computers behind it: {label, hint, shown, empty} for each
+    // It has several inputs and which is on screen is not known, or nothing is known of it yet where its keys would
+    // name one (core::aimed gives none): its large view offers no Ctrl+Alt+Del, Alt+F4 or Type text, as the page's
+    // offers none while no input is lit (renderControl).
+    bool keysUnnamed = false;
     // A server seen through its controller has no picture and shows how it is doing instead:
     // {power: "on" or "off", tone: "ok", "warn" or "bad", tag, locating, hardware,
     //  readings: [{label, value, tone}]}. Empty for a KVM.
@@ -89,7 +93,8 @@ public:
         LargeMetaRole,
         AmtViewRole,
         PictureSizeRole,
-        PowerNoteRole, // why its power is unknown, for its Details (WallTile::powerNote)
+        PowerNoteRole,   // why its power is unknown, for its Details (WallTile::powerNote)
+        KeysUnnamedRole, // its keys and text name no computer on its screen (WallTile::keysUnnamed)
     };
 
     explicit WallModel(QObject* parent = nullptr);

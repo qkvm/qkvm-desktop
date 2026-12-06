@@ -720,7 +720,7 @@ private slots:
         client.setSession(QByteArray(43, 's'));
         ui::MediaView::UnderWay underWay;
         ui::MediaView& media = *desk.windows.actions(1)->media();
-        media.open(&client, u"kvm"_s, u"Build server"_s, u"wall:kvm"_s, &underWay, u"one:kvm"_s);
+        media.open(&client, u"kvm"_s, {}, u"Build server"_s, u"wall:kvm"_s, &underWay, u"one:kvm"_s, u"srv"_s);
         QTRY_VERIFY(!media.images().isEmpty());
         media.pick(u"debian-13.iso"_s);
         media.chooseDrive(u"cd"_s);

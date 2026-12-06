@@ -144,6 +144,9 @@ private slots:
         // The same device as the first: known by the certificate that one is known by.
         const QString twin = held.put(u"https://127.0.0.1:20104"_s, u"Rack 1 again"_s, 'a');
         QVERIFY(!rack.isEmpty() && !unnamed.isEmpty() && !nas.isEmpty() && !twin.isEmpty());
+        // (Each add asked the store whether it holds a record under the new id: the fifth re-check of the outside
+        // review of 0.2.1, u2.6. The view is counted from here.)
+        held.secrets.reads.clear();
         ui::OwnKvmsView view;
         view.use(&held.wall);
         // Not shown: nothing is listed, and nothing is read.
@@ -377,7 +380,13 @@ private slots:
         view.begin();
         QCOMPARE(readsFor([&] { renamed(u"One"_s); }), byARename);
         QCOMPARE(readsFor([&] { given(u"another"_s); }), byAPassword);
-        QCOMPARE(readsFor([&] { QVERIFY(!held.put(u"http://127.0.0.1:20154"_s, u"Four"_s).isEmpty()); }), 0);
+        // An add reads one record only: the store is asked whether it holds one under the new id (the fifth re-check
+        // of the outside review of 0.2.1, u2.6), and no KVM's password.
+        QString four;
+        const int byAnAdd = readsFor([&] { four = held.put(u"http://127.0.0.1:20154"_s, u"Four"_s); });
+        QVERIFY(!four.isEmpty());
+        QCOMPARE(byAnAdd, 1);
+        QCOMPARE(held.secrets.readsOf(four), 1);
         QCOMPARE(readsFor([&] { QVERIFY(held.wall.remove(one).ok()); }), 0);
         // Nor when the wall says by itself that its KVMs came to something, once their drivers
         // have looked (which reads nothing either).

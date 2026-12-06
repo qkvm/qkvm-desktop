@@ -15,7 +15,7 @@ using core::testing::Asked;
 using core::testing::StandIn;
 
 // A machine's virtual media through a QKVM server (0.3.0): its list, a mount, an unmount and a deletion, as the
-// server's routes take them (FOR-THE-DESKTOP-APP, the 0.3.0 row; app/qkvm/server.py, media_*), and what comes back
+// server's routes take them (the web app's guide for clients, 0.3.0; app/qkvm/server.py, media_*), and what comes back
 // said as the server says it.
 class TestServerClientMedia : public QObject {
     Q_OBJECT
@@ -69,7 +69,7 @@ private slots:
         Wall wall;
         wall.media = [](const Asked&) { return Answered{200, aList()}; };
         const base::Result<core::MediaList> list =
-            answerTo<core::MediaList>([&](const auto& done) { wall.client.askMedia(u"kvm 1"_s, done); });
+            answerTo<core::MediaList>([&](const auto& done) { wall.client.askMedia(u"kvm 1"_s, {}, done); });
         QVERIFY2(list.ok(), list.ok() ? "" : list.error().message.c_str());
         QCOMPARE(list.value().images.size(), 1);
         QCOMPARE(list.value().offers.where, u"device"_s);
@@ -150,7 +150,7 @@ private slots:
                                          : Answered{200, R"({"ok": true, "note": null, "mounted": null})"};
         };
         const base::Result<core::MediaList> list =
-            answerTo<core::MediaList>([&](const auto& done) { wall.client.askMedia(u"kvm"_s, done); });
+            answerTo<core::MediaList>([&](const auto& done) { wall.client.askMedia(u"kvm"_s, {}, done); });
         QVERIFY(list.ok());
         QVERIFY(list.value().listed.isEmpty());
         core::MediaMount mount;
@@ -189,7 +189,7 @@ private slots:
         const QByteArray said = QJsonDocument(list032).toJson(QJsonDocument::Compact);
         wall.media = [said](const Asked&) { return Answered{200, said}; };
         const base::Result<core::MediaList> list =
-            answerTo<core::MediaList>([&](const auto& done) { wall.client.askMedia(u"kvm"_s, done); });
+            answerTo<core::MediaList>([&](const auto& done) { wall.client.askMedia(u"kvm"_s, {}, done); });
         QVERIFY2(list.ok(), list.ok() ? "" : list.error().message.c_str());
         QCOMPARE(list.value().listed, QString::fromLatin1(aMark));
     }

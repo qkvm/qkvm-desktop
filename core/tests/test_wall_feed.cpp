@@ -1,7 +1,13 @@
+#include <algorithm>
+#include <atomic>
+#include <memory>
+#include <utility>
+
 #include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QSet>
 #include <QSignalSpy>
 #include <QTest>
@@ -193,6 +199,706 @@ private slots:
         QTRY_COMPARE(looked.count(), 4);
         QTest::qWait(700);
         QCOMPARE(looked.count(), 4);
+    }
+
+    // The review of the 0.2.1 round, L2: said of one machine (lookNowAt), a server's wall is asked as for any: one ask
+    // of how the machines are, which the server answers for the whole wall from its own looks; said while that is
+    // asked, it is asked once more when it has come, however often and of whichever machines it was said meanwhile.
+    void lookingAtOneMachineOfAServersWallIsOneAskingOfHowTheMachinesAre()
+    {
+        // (Its second answer of how they are is held, its line kept open, until the test lets it go: the three looks
+        // are said while it is outstanding, however fast the PC answers; counting the request at the server proved no
+        // more than that it came. The outside re-check of 0.2.1, n3.12.)
+        int statusAsked = 0;
+        StandIn server([&statusAsked](const Asked& asked) {
+            Answered answer = ordinary(asked);
+            if (asked.path == "/api/v1/status" && ++statusAsked == 2) {
+                answer.streams = true;
+            }
+            return answer;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        const QSignalSpy looked(&feed, &core::WallFeed::statusChanged);
+        // Stopped, it asks nothing, and notes nothing for later.
+        feed.lookNowAt(u"a"_s);
+        QTest::qWait(200);
+        QVERIFY(server.asked.isEmpty());
+        feed.start();
+        QTRY_COMPARE(looked.count(), 1);
+        QCOMPARE(server.count("/api/v1/status"), 1);
+        feed.lookNowAt(u"a"_s);
+        QTRY_VERIFY(server.isStreaming());
+        QCOMPARE(server.count("/api/v1/status"), 2);
+        feed.lookNowAt(u"a"_s);
+        feed.lookNowAt(u"b"_s);
+        feed.lookNowAt(u"a"_s);
+        QTest::qWait(300);
+        QCOMPARE(server.count("/api/v1/status"), 2);
+        QCOMPARE(looked.count(), 1);
+        server.endStream();
+        QTRY_COMPARE_WITH_TIMEOUT(server.count("/api/v1/status"), 3, 1000);
+        QTRY_COMPARE(looked.count(), 3);
+        QTest::qWait(700);
+        QCOMPARE(server.count("/api/v1/status"), 3);
+        QCOMPARE(server.count("/api/v1/wall"), 1);
+    }
+
+    // L4 of the fresh review of the 0.4.0 manners: the wall asked for anew while how the machines are is being asked (a
+    // tile was edited: a server's live line ended `bye gone`, or it refused 409 machine_changed) has how they are asked
+    // once more when that answer has come, as the list is: the answer on its way may have been made before the edit,
+    // and say of the tile's machine what was so of the one before (its ports, whether it has several inputs).
+    void aWallAskedAnewWhileHowTheMachinesAreIsAskedAsksThatOnceMore()
+    {
+        // (Its second answer of how they are is held, its line kept open, until the test lets it go: no clock decides
+        // which comes first; the fresh review of the round's fixes, L5.)
+        int statusAsked = 0;
+        StandIn server([&statusAsked](const Asked& asked) {
+            Answered answer = ordinary(asked);
+            if (asked.path == "/api/v1/status" && ++statusAsked == 2) {
+                answer.streams = true;
+            }
+            return answer;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        // (At its usual pace this feed looks once a minute.)
+        core::WallFeed feed(client, 60'000);
+        const QSignalSpy looked(&feed, &core::WallFeed::statusChanged);
+        feed.start();
+        QTRY_COMPARE(looked.count(), 1);
+        feed.lookNow();
+        QTRY_VERIFY(server.isStreaming());
+        // The list at once; how they are once more, when the answer on its way has come.
+        feed.askAnew();
+        QTRY_COMPARE(server.count("/api/v1/wall"), 2);
+        QTest::qWait(300);
+        QCOMPARE(server.count("/api/v1/status"), 2);
+        QCOMPARE(looked.count(), 1);
+        // (The look once more is asked as that answer comes, and may be answered before the test looks.)
+        server.endStream();
+        QTRY_COMPARE(server.count("/api/v1/status"), 3);
+        QTRY_COMPARE(looked.count(), 3);
+        // And then no more.
+        QTest::qWait(1200);
+        QCOMPARE(server.count("/api/v1/status"), 3);
+        QCOMPARE(server.count("/api/v1/wall"), 2);
+    }
+
+    // 0.4.0 as released: every row of how the machines are says the machine it was found at (`target`). A row of
+    // another machine than the wall names at the tile is not taken (its state, ports, inputs and what it can do are
+    // that one's: its tile was pointed at it since the wall was fetched), the row taken before stays, and the wall is
+    // asked for again; once the wall names the machine there now, the row taken before goes with the wall, and the next
+    // row is taken. A row that names none is taken as ever (a server before 0.4.0), and two marks in a shape this
+    // program does not know are no machine's, nor a reason to ask for the wall again.
+    void aRowOfAnotherMachineThanTheWallNamesAtItsTileIsNotTaken()
+    {
+        const QString first = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        const QString other = u"0123456789abcdef0123456789abcdef"_s;
+        const QString beside = u"fedcba9876543210fedcba9876543210"_s;
+        QString wallNamesA = first;
+        QString rowNamesA = first;
+        QString rowSaysA = u"online"_s;
+        QString namesB = beside;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                const QJsonArray devices{
+                    QJsonObject{{u"id"_s, u"a"_s}, {u"name"_s, u"Build server"_s}, {u"target"_s, wallNamesA}},
+                    QJsonObject{{u"id"_s, u"b"_s}, {u"name"_s, u"NAS"_s}, {u"target"_s, namesB}},
+                    QJsonObject{{u"id"_s, u"s"_s}, {u"name"_s, u"Database server"_s}, {u"picture"_s, false}}};
+                return Answered{200, QJsonDocument(QJsonObject{{u"interval"_s, 1}, {u"devices"_s, devices}}).toJson()};
+            }
+            if (asked.path == "/api/v1/status") {
+                const QJsonObject rows{{u"a"_s, QJsonObject{{u"state"_s, rowSaysA}, {u"target"_s, rowNamesA}}},
+                                       {u"b"_s, QJsonObject{{u"state"_s, u"online"_s}, {u"target"_s, namesB}}},
+                                       {u"s"_s, QJsonObject{{u"state"_s, u"online"_s}, {u"picture"_s, false}}}};
+                return Answered{200, QJsonDocument(rows).toJson()};
+            }
+            return Answered{404, R"({"code": "not_found", "message": "Unknown"})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        // (At its usual pace this feed looks once a minute.)
+        core::WallFeed feed(client, 60'000);
+        const QSignalSpy observed(&feed, &core::WallFeed::statusObserved);
+        feed.start();
+        QTRY_COMPARE(feed.status().size(), 3);
+        QCOMPARE(feed.status().value(u"a"_s).target, first);
+        QCOMPARE(server.count("/api/v1/wall"), 1);
+        // Its tile pointed at another machine, whose row comes before the wall says so: not taken; the row of the
+        // machine the wall names there stays, and the wall is asked for again.
+        rowNamesA = other;
+        rowSaysA = u"no_signal"_s;
+        feed.lookNow();
+        QTRY_COMPARE(server.count("/api/v1/wall"), 2);
+        QTRY_COMPARE(observed.count(), 2);
+        QCOMPARE(feed.status().value(u"a"_s).state, u"online"_s);
+        QCOMPARE(feed.status().value(u"a"_s).target, first);
+        QVERIFY(feed.status().contains(u"b"_s) && feed.status().contains(u"s"_s));
+        // The wall names it now: the row of the one before goes with that wall, before anybody is told of it (and they
+        // are told of its going), and how the machine there now is is asked at once and taken.
+        wallNamesA = other;
+        // (Latched, at every notification of the wall that names the new machine: the first may show the row of the
+        // one before beside it, and a later one not; the row taken after it, of the new machine, is no such row. The
+        // outside re-check of 0.2.1, n3.10.)
+        bool staleRowSeen = false;
+        bool newWallSeen = false;
+        bool toldWithout = false;
+        connect(&feed, &core::WallFeed::wallChanged, this, [&] {
+            const bool names = feed.machines().value(0).target == other;
+            newWallSeen = newWallSeen || names;
+            staleRowSeen = staleRowSeen ||
+                           (names && feed.status().contains(u"a"_s) && feed.status().value(u"a"_s).target != other);
+        });
+        connect(&feed, &core::WallFeed::statusChanged, this, [&] {
+            toldWithout = toldWithout || (feed.machines().value(0).target == other && !feed.status().contains(u"a"_s));
+        });
+        const int rowsAsked = server.count("/api/v1/status");
+        feed.lookNow();
+        QTRY_COMPARE(server.count("/api/v1/wall"), 3);
+        QTRY_COMPARE(feed.machines().value(0).target, other);
+        QVERIFY(newWallSeen);
+        QVERIFY(!staleRowSeen);
+        QVERIFY(toldWithout);
+        QTRY_COMPARE(feed.status().value(u"a"_s).state, u"no_signal"_s);
+        QCOMPARE(feed.status().value(u"a"_s).target, other);
+        QCOMPARE(server.count("/api/v1/status"), rowsAsked + 2);
+        QTest::qWait(300);
+        QCOMPARE(server.count("/api/v1/wall"), 3);
+        QCOMPARE(server.count("/api/v1/status"), rowsAsked + 2);
+        // Marks in a shape this program does not know, the same in the wall and in the row: taken (nothing is sent to
+        // such a machine, ServerClient), and no reason to ask for the wall again.
+        namesB = u"not a mark"_s;
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().value(1).target, QString::fromLatin1(core::unknownMark));
+        // (A row answered before that wall came, of the wall before, may have asked for it once more.)
+        QTest::qWait(300);
+        const int walls = server.count("/api/v1/wall");
+        const qsizetype looks = observed.count();
+        feed.lookNow();
+        QTRY_VERIFY(observed.count() > looks);
+        QCOMPARE(feed.status().value(u"b"_s).target, QString::fromLatin1(core::unknownMark));
+        QCOMPARE(feed.status().value(u"a"_s).target, other);
+        QVERIFY(feed.status().contains(u"s"_s));
+        QTest::qWait(300);
+        QCOMPARE(server.count("/api/v1/wall"), walls);
+    }
+
+    // The outside review of 0.2.1, 3.1: a row that names no machine (no `target`, as a server before 0.4.0 answers) is
+    // not taken for a tile the wall names one at: it may be of the machine that was there before the server was put to
+    // 0.4.0 and the tile pointed elsewhere, or come late from before. The row taken before of the machine there stays,
+    // and the wall is asked for again. A tile that gains a mark loses the row it had, which named none, before anybody
+    // is told of that wall. A tile the wall names none at takes a row that names none, as ever.
+    void aRowThatNamesNoMachineIsNotTakenForATileTheWallNamesOneAt()
+    {
+        const QString mark = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        QString wallNamesA;
+        QString rowNamesA;
+        QString rowSaysA = u"online"_s;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                QJsonObject a{{u"id"_s, u"a"_s}, {u"name"_s, u"Build server"_s}};
+                if (!wallNamesA.isEmpty()) {
+                    a.insert(u"target"_s, wallNamesA);
+                }
+                const QJsonArray devices{
+                    a, QJsonObject{{u"id"_s, u"s"_s}, {u"name"_s, u"Database server"_s}, {u"picture"_s, false}}};
+                return Answered{200, QJsonDocument(QJsonObject{{u"interval"_s, 1}, {u"devices"_s, devices}}).toJson()};
+            }
+            if (asked.path == "/api/v1/status") {
+                QJsonObject a{{u"state"_s, rowSaysA}};
+                if (!rowNamesA.isEmpty()) {
+                    a.insert(u"target"_s, rowNamesA);
+                }
+                const QJsonObject rows{{u"a"_s, a},
+                                       {u"s"_s, QJsonObject{{u"state"_s, u"online"_s}, {u"picture"_s, false}}}};
+                return Answered{200, QJsonDocument(rows).toJson()};
+            }
+            return Answered{404, R"({"code": "not_found", "message": "Unknown"})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        // (At its usual pace this feed looks once a minute.)
+        core::WallFeed feed(client, 60'000);
+        const QSignalSpy observed(&feed, &core::WallFeed::statusObserved);
+        feed.start();
+        // A server before 0.4.0: rows that name none, of tiles that name none, taken.
+        QTRY_COMPARE(feed.status().size(), 2);
+        QCOMPARE(feed.status().value(u"a"_s).state, u"online"_s);
+        // The server put to 0.4.0: its wall names the machine at the tile. The row of before goes with that wall,
+        // before anybody is told of it; how the machine there is is asked at once (beside the look asked with the
+        // wall, which may have been made before it, and so once more), and a row that still names none (made before)
+        // is not taken, and has the wall asked for again.
+        wallNamesA = mark;
+        // (Latched at every notification of the wall that names it, as above: the outside re-check of 0.2.1, n3.10.)
+        bool staleRowSeen = false;
+        bool newWallSeen = false;
+        connect(&feed, &core::WallFeed::wallChanged, this, [&] {
+            const bool names = feed.machines().value(0).target == mark;
+            newWallSeen = newWallSeen || names;
+            staleRowSeen =
+                staleRowSeen || (names && feed.status().contains(u"a"_s) && feed.status().value(u"a"_s).target != mark);
+        });
+        const int walls = server.count("/api/v1/wall");
+        const int looks = server.count("/api/v1/status");
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().value(0).target, mark);
+        QVERIFY(newWallSeen);
+        QVERIFY(!staleRowSeen);
+        QTRY_VERIFY(server.count("/api/v1/status") >= looks + 2);
+        QTRY_VERIFY(server.count("/api/v1/wall") >= walls + 2);
+        QTest::qWait(300);
+        QVERIFY(!feed.status().contains(u"a"_s));
+        QVERIFY(feed.status().contains(u"s"_s));
+        // A row of the machine the wall names there: taken.
+        rowNamesA = mark;
+        feed.lookNow();
+        QTRY_COMPARE(feed.status().value(u"a"_s).target, mark);
+        // One that names none comes after it (made before; or the server put back): not taken, the row of the machine
+        // there stays, and the wall is asked for again.
+        rowNamesA.clear();
+        rowSaysA = u"no_signal"_s;
+        const int wallsNow = server.count("/api/v1/wall");
+        const qsizetype seen = observed.count();
+        feed.lookNow();
+        QTRY_VERIFY(observed.count() > seen);
+        QCOMPARE(feed.status().value(u"a"_s).state, u"online"_s);
+        QCOMPARE(feed.status().value(u"a"_s).target, mark);
+        QTRY_COMPARE(server.count("/api/v1/wall"), wallsNow + 1);
+        QVERIFY(feed.status().contains(u"s"_s));
+    }
+
+    // 0.4.0 as released: a picture is asked for the machine the wall names at its tile (`&target=`); one that comes
+    // once the wall names another machine there is that one's, and is not shown on the tile; and one the server refuses
+    // for another machine at the tile (409 machine_changed) is no failure of the machine's: nothing is told of it, the
+    // wall is asked for again (ServerClient), and the next picture is of the machine there now.
+    void aPictureOfAMachineTheWallNamesAtItsTileNoLongerIsNotShown()
+    {
+        const QByteArray first = "9f86d081884c7d659a2feaa0c55ad015";
+        const QByteArray other = "0123456789abcdef0123456789abcdef";
+        QByteArray wallNames = first;
+        QByteArray serverHas = first;
+        bool slowFirst = true;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                return Answered{200, R"({"interval": 0.25, "devices": [{"id": "a", "name": "Build server", )"
+                                     R"("picture": true, "target": ")" +
+                                         wallNames + R"("}]})"};
+            }
+            if (asked.path == "/api/v1/status") {
+                return Answered{200, R"({"a": {"state": "online", "target": ")" + serverHas + R"("}})"};
+            }
+            const QByteArray named = asked.path.mid(asked.path.indexOf("&target=") + 8);
+            if (named != serverHas) {
+                return Answered{409, R"({"code": "machine_changed", "message": "Build server is not the machine you )"
+                                     R"(saw any more. Nothing was sent: look at it again."})"};
+            }
+            Answered picture{200, core::testing::aPicture() + named, "image/jpeg"};
+            if (std::exchange(slowFirst, false)) {
+                picture.afterMs = 600;
+            }
+            return picture;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        // (As the source of a server's wall has it: ServerSource.)
+        connect(&client, &core::ServerClient::wallToAskAgain, &feed, &core::WallFeed::askAnew);
+        QList<QByteArray> shown;
+        QStringList failed;
+        connect(&feed, &core::WallFeed::pictureCame, this,
+                [&](const QString&, const QByteArray& picture, bool) { shown.append(picture.right(32)); });
+        connect(&feed, &core::WallFeed::pictureFailed, this,
+                [&](const QString&, const QString& code, const QString&) { failed.append(code); });
+        const auto askedFor = [&server](const QByteArray& mark) {
+            return std::ranges::count_if(server.asked, [&](const Asked& one) {
+                return one.path.startsWith("/api/v1/devices/a/snapshot?") && one.path.endsWith("&target=" + mark);
+            });
+        };
+        feed.setShown({{u"a"_s, 320}});
+        feed.start();
+        // The first picture is on its way, slowly; the wall names the machine put at the tile meanwhile.
+        QTRY_COMPARE(askedFor(first), 1);
+        wallNames = other;
+        serverHas = other;
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().value(0).target, QString::fromLatin1(other));
+        QTRY_VERIFY(askedFor(other) >= 2);
+        QTRY_VERIFY(!shown.isEmpty());
+        QVERIFY2(std::ranges::all_of(shown, [&](const QByteArray& one) { return one == other; }),
+                 qPrintable(QString::fromLatin1(shown.join(' '))));
+        QVERIFY(failed.isEmpty());
+        // Its tile pointed elsewhere again before the wall says so: the pictures asked for the machine the wall names
+        // are refused, which is told as no failure, and has the wall asked for again.
+        const int walls = server.count("/api/v1/wall");
+        serverHas = first;
+        QTRY_VERIFY(server.count("/api/v1/wall") > walls);
+        wallNames = first;
+        QTRY_COMPARE(feed.machines().value(0).target, QString::fromLatin1(first));
+        const qsizetype before = shown.size();
+        QTRY_VERIFY(shown.size() > before);
+        QCOMPARE(shown.constLast(), first);
+        QVERIFY(failed.isEmpty());
+    }
+
+    // A tile pointed at another machine is a tile anew, as the page's buildTiles makes it (the outside review of
+    // 0.2.1): what was known of its picture (that one came, a still's age, when the next is due) is the other
+    // machine's, and the first picture of the one there now is asked at once, also while the wall's pictures are
+    // paused.
+    void aTilePointedAtAnotherMachineHasItsFirstPictureAskedAtOnceAlsoWhilePaused()
+    {
+        const QByteArray first = "9f86d081884c7d659a2feaa0c55ad015";
+        const QByteArray other = "0123456789abcdef0123456789abcdef";
+        QByteArray wallNames = first;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                return Answered{200, R"({"interval": 3600, "devices": [{"id": "a", "name": "Build server", )"
+                                     R"("picture": true, "target": ")" +
+                                         wallNames +
+                                         R"("}, {"id": "b", "name": "Spare", "picture": true, )"
+                                         R"("target": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}]})"};
+            }
+            if (asked.path == "/api/v1/status") {
+                return Answered{200,
+                                R"({"a": {"state": "online", "target": ")" + wallNames +
+                                    R"("}, "b": {"state": "online", "target": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}})"};
+            }
+            return Answered{200, core::testing::aPicture(), "image/jpeg"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        const auto askedFor = [&server](const char* machine, const QByteArray& mark) {
+            return std::ranges::count_if(server.asked, [&](const Asked& one) {
+                return one.path.startsWith("/api/v1/devices/"_ba + machine + "/snapshot?") &&
+                       one.path.endsWith("&target=" + mark);
+            });
+        };
+        feed.setPictureEvery(0); // (paused: each tile its first picture, and nothing more)
+        feed.setShown({{u"a"_s, 320}, {u"b"_s, 320}});
+        feed.start();
+        QTRY_COMPARE(askedFor("a", first), 1);
+        QTRY_COMPARE(askedFor("b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1);
+        QTest::qWait(300);
+        QCOMPARE(askedFor("a", first), 1);
+        // The wall comes naming another machine at the tile: its first picture asked at once, of that one; the other
+        // tile's, not again.
+        wallNames = other;
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().value(0).target, QString::fromLatin1(other));
+        QTRY_COMPARE(askedFor("a", other), 1);
+        QTest::qWait(300);
+        QCOMPARE(askedFor("b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 1);
+        QCOMPARE(askedFor("a", other), 1);
+        // And a wall that names the same machine there again asks nothing more.
+        feed.askAnew();
+        QTest::qWait(300);
+        QCOMPARE(askedFor("a", other), 1);
+    }
+
+    // ...also where the wall names the other machine while the first picture of the one before is still on its way:
+    // that picture is not shown, and the first of the one there now is asked as soon as it is back, not a pace later
+    // (the outside review of 0.2.1: here an hour, the server's pace while the wall's own is paused). (That picture held
+    // by the test until the feed has the wall that names the other: the second re-check of the outside review of 0.2.1,
+    // r3.8; it waited 1.5 s before, which a loaded PC can outrun.)
+    void aTilePointedAtAnotherMachineWhileItsPictureIsOutHasItsFirstAskedOnceThatIsBack()
+    {
+        const QByteArray first = "9f86d081884c7d659a2feaa0c55ad015";
+        const QByteArray other = "0123456789abcdef0123456789abcdef";
+        QByteArray wallNames = first;
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                return Answered{200, R"({"interval": 3600, "devices": [{"id": "a", "name": "Build server", )"
+                                     R"("picture": true, "target": ")" +
+                                         wallNames + R"("}]})"};
+            }
+            if (asked.path == "/api/v1/status") {
+                return Answered{200, R"({"a": {"state": "online", "target": ")" + wallNames + R"("}})"};
+            }
+            const QByteArray named = asked.path.mid(asked.path.indexOf("&target=") + 8);
+            Answered picture{200, core::testing::aPicture() + named, "image/jpeg"};
+            if (named == first) {
+                picture.held = held;
+            }
+            return picture;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        QList<QByteArray> shown;
+        connect(&feed, &core::WallFeed::pictureCame, this,
+                [&](const QString&, const QByteArray& picture, bool) { shown.append(picture.right(32)); });
+        const auto askedFor = [&server](const QByteArray& mark) {
+            return std::ranges::count_if(server.asked, [&](const Asked& one) {
+                return one.path.startsWith("/api/v1/devices/a/snapshot?") && one.path.endsWith("&target=" + mark);
+            });
+        };
+        feed.setPictureEvery(0);
+        feed.setShown({{u"a"_s, 320}});
+        feed.start();
+        QTRY_COMPARE(askedFor(first), 1);
+        wallNames = other;
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().value(0).target, QString::fromLatin1(other));
+        QCOMPARE(askedFor(other), 0);
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(askedFor(other), 1, 5000);
+        QTRY_VERIFY(!shown.isEmpty());
+        QCOMPARE(shown, QList<QByteArray>{other});
+        QTest::qWait(300);
+        QCOMPARE(askedFor(other), 1);
+    }
+
+    // A server before 0.4.0 names no machine at its tiles: one its wall lists at another address now is another machine
+    // all the same (the outside review of 0.2.1, 3.4). A picture asked for at the address before, that comes once the
+    // wall lists the other, is not shown on the tile, and the first of the machine there now is asked as soon as it is
+    // back, also while the wall's pictures are paused. And a tile the wall lists no more, and then again, has its first
+    // picture asked at once, as any new tile has (3.9).
+    void aTileOfAServerBefore040AtAnotherAddressIsAMachineAnewAndSoIsOneThatCameBack()
+    {
+        QByteArray host = "192.168.1.21";
+        bool listed = true;
+        // (The first picture held by the test until the feed lists the other address: r3.8, as above.)
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                if (!listed) {
+                    return Answered{200, R"({"interval": 3600, "devices": []})"};
+                }
+                return Answered{200, R"({"interval": 3600, "devices": [{"id": "a", "name": "Build server", "host": ")" +
+                                         host + R"(", "kind": "kvmd", "picture": true}]})"};
+            }
+            if (asked.path == "/api/v1/status") {
+                return Answered{200, listed ? R"({"a": {"state": "online"}})" : "{}"};
+            }
+            // (Of the address the wall lists as it is asked.)
+            Answered picture{200, core::testing::aPicture() + host, "image/jpeg"};
+            if (host == "192.168.1.21") {
+                picture.held = held;
+            }
+            return picture;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        QList<QByteArray> shown;
+        connect(&feed, &core::WallFeed::pictureCame, this,
+                [&](const QString&, const QByteArray& picture, bool) { shown.append(picture.right(12)); });
+        const auto asked = [&server] { return server.count("/api/v1/devices/a/snapshot"); };
+        feed.setPictureEvery(0);
+        feed.setShown({{u"a"_s, 320}});
+        feed.start();
+        QTRY_COMPARE(asked(), 1);
+        host = "192.168.1.99";
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().value(0).host, u"192.168.1.99"_s);
+        QCOMPARE(asked(), 1);
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(asked(), 2, 5000);
+        QTRY_VERIFY(!shown.isEmpty());
+        QTest::qWait(300);
+        QCOMPARE(shown, QList<QByteArray>{"192.168.1.99"});
+        QCOMPARE(asked(), 2);
+        // Listed no more, then again: its first picture at once, though the wall's are paused.
+        listed = false;
+        feed.askAnew();
+        QTRY_VERIFY(feed.machines().isEmpty());
+        listed = true;
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().size(), 1);
+        QTRY_COMPARE(asked(), 3);
+        QTRY_COMPARE(shown.size(), 2);
+    }
+
+    // A picture that was asked for before its tile pointed at another machine (or was listed no more) and again at the
+    // one it was asked for is not shown on the tile once it is back (the outside review of 0.2.1, 3.4 and 3.9, as it
+    // stood after them): it left in the tile's time before, and says nothing of the machine that is there now, though
+    // the mark (or the address, of a server before 0.4.0) is what it was. The first picture of the tile as it is now is
+    // asked as soon as that one is back, and is the one shown. (That picture held by the test until the feed has the
+    // wall that names the tile as it was again, so that it is out across both changes whatever the PC's load: the
+    // second re-check of the outside review of 0.2.1, r3.6 and r3.8; it waited 1.5 s before.)
+    void aPictureAskedBeforeATileWentAndCameBackIsNotShownOnTheTileThatCameBack_data()
+    {
+        QTest::addColumn<bool>("removed");
+        QTest::newRow("pointed at another machine, then back") << false;
+        QTest::newRow("listed no more, then again") << true;
+    }
+
+    void aPictureAskedBeforeATileWentAndCameBackIsNotShownOnTheTileThatCameBack()
+    {
+        QFETCH(const bool, removed);
+        const QByteArray first = "9f86d081884c7d659a2feaa0c55ad015";
+        const QByteArray other = "0123456789abcdef0123456789abcdef";
+        QByteArray wallNames = first;
+        bool listed = true;
+        int pictures = 0;
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                if (!listed) {
+                    return Answered{200, R"({"interval": 3600, "devices": []})"};
+                }
+                // (A server of 0.4.0 names the machine at the tile; one before it names none.)
+                const QByteArray names = removed ? QByteArray() : R"(, "target": ")" + wallNames + R"(")";
+                return Answered{200, R"({"interval": 3600, "devices": [{"id": "a", "name": "Build server", )"
+                                     R"("host": "192.168.1.21", "kind": "kvmd", "picture": true)" +
+                                         names + "}]}"};
+            }
+            if (asked.path == "/api/v1/status") {
+                if (!listed) {
+                    return Answered{200, "{}"};
+                }
+                const QByteArray names = removed ? QByteArray() : R"(, "target": ")" + wallNames + R"(")";
+                return Answered{200, R"({"a": {"state": "online")" + names + "}}"};
+            }
+            // (The first picture is held: all of what follows happens while it is out.)
+            const int number = ++pictures;
+            Answered picture{200, core::testing::aPicture() + "pic" + QByteArray::number(number), "image/jpeg"};
+            if (number == 1) {
+                picture.held = held;
+            }
+            return picture;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        QList<QByteArray> shown;
+        connect(&feed, &core::WallFeed::pictureCame, this,
+                [&](const QString&, const QByteArray& picture, bool) { shown.append(picture.right(4)); });
+        feed.setPictureEvery(0);
+        feed.setShown({{u"a"_s, 320}});
+        feed.start();
+        QTRY_COMPARE(server.count("/api/v1/devices/a/snapshot"), 1);
+        if (removed) {
+            listed = false;
+            feed.askAnew();
+            QTRY_VERIFY(feed.machines().isEmpty());
+            listed = true;
+            feed.askAnew();
+            QTRY_COMPARE(feed.machines().size(), 1);
+        } else {
+            wallNames = other;
+            feed.askAnew();
+            QTRY_COMPARE(feed.machines().value(0).target, QString::fromLatin1(other));
+            wallNames = first;
+            feed.askAnew();
+            QTRY_COMPARE(feed.machines().value(0).target, QString::fromLatin1(first));
+        }
+        // (Out across both changes: nothing of the tile as it is now asked yet, nothing shown.)
+        QCOMPARE(server.count("/api/v1/devices/a/snapshot"), 1);
+        QVERIFY(shown.isEmpty());
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(server.count("/api/v1/devices/a/snapshot"), 2, 5000);
+        QTRY_VERIFY(!shown.isEmpty());
+        QTest::qWait(300);
+        QCOMPARE(shown, QList<QByteArray>{"pic2"});
+        QCOMPARE(server.count("/api/v1/devices/a/snapshot"), 2);
+    }
+
+    // The second re-check of the outside review of 0.2.1, r3.3: what the feed keeps of tiles that went, or now show
+    // another machine, so that a picture on its way of one is not shown on it, is kept only while such a picture is
+    // out. A server that numbers its tiles anew at every wall (or a hostile one) had every id that ever went kept for
+    // as long as the program ran. (Here the first wall's tiles have their pictures out, held, as they go: a word is
+    // kept of each of those, and of no other, and each goes as its picture's answer comes; the third re-check of the
+    // outside review of 0.2.1, t3.5: no picture was out before, and nothing showed that a word is kept at all.) Each
+    // picture is let go of by itself, and takes its own word only (the fourth re-check, u3.7: one let go of all four,
+    // and one answer that took every word passed). What the feed is shown follows each wall, as the window's cards do:
+    // nothing is asked of a tile that went, the fifth of the first wall among them, and only the last wall's tiles are
+    // asked once pictures may go again (u3.8: the first wall's stayed shown, and a picture asked of a tile that went
+    // was the fixture's own).
+    void whatIsKeptOfTilesThatWentDoesNotGrowWithEveryWall()
+    {
+        int walls = 0;
+        bool wallAsItIs = false; // (once the walls below are over, the wall stays as it is)
+        QHash<QString, std::shared_ptr<std::atomic<bool>>> held; // (each tile's pictures, until the test lets them go)
+        const auto tileOf = [](const QByteArray& path) { return QString::fromLatin1(path.split('/').value(4)); };
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/wall") {
+                if (!wallAsItIs) {
+                    ++walls;
+                }
+                QJsonArray devices;
+                for (int tile = 0; tile < 5; ++tile) {
+                    devices.append(QJsonObject{{u"id"_s, u"t%1-%2"_s.arg(walls).arg(tile)},
+                                               {u"name"_s, u"Machine %1"_s.arg(tile)},
+                                               {u"host"_s, u"192.168.1.%1"_s.arg(20 + tile)},
+                                               {u"kind"_s, u"kvmd"_s},
+                                               {u"picture"_s, true}});
+                }
+                return Answered{200,
+                                QJsonDocument(QJsonObject{{u"interval"_s, 3600}, {u"devices"_s, devices}}).toJson()};
+            }
+            if (asked.path == "/api/v1/status") {
+                return Answered{200, "{}"};
+            }
+            Answered picture{200, core::testing::aPicture(), "image/jpeg"};
+            const QString tile = tileOf(asked.path);
+            if (!held.contains(tile)) {
+                held.insert(tile, std::make_shared<std::atomic<bool>>(true));
+            }
+            picture.held = held.value(tile);
+            return picture;
+        });
+        const auto tilesAsked = [&server, &tileOf] {
+            QStringList tiles;
+            for (const Asked& one : std::as_const(server.asked)) {
+                if (one.path.contains("/snapshot")) {
+                    tiles.append(tileOf(one.path));
+                }
+            }
+            return tiles;
+        };
+        const auto tilesOf = [](int number) {
+            QHash<QString, int> shown;
+            for (int tile = 0; tile < 5; ++tile) {
+                shown.insert(u"t%1-%2"_s.arg(number).arg(tile), 320);
+            }
+            return shown;
+        };
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        const auto letGo = qScopeGuard([&held] {
+            for (const auto& one : std::as_const(held)) {
+                one->store(false);
+            }
+        });
+        feed.setPictureEvery(0);
+        feed.setShown(tilesOf(1));
+        feed.start();
+        // (Four at a time: the fifth waits.)
+        QTRY_COMPARE(tilesAsked().size(), qsizetype{4});
+        const QStringList out = tilesAsked();
+        for (int again = 1; again <= 20; ++again) {
+            const int was = walls;
+            feed.askAnew();
+            QTRY_VERIFY(walls > was);
+            QTRY_COMPARE(feed.machines().value(0).id, u"t%1-0"_s.arg(walls));
+            feed.setShown(tilesOf(walls));
+        }
+        // (From here the wall stays as it is. The feed asks for it once more by itself where a look at how the machines
+        // are names none of the wall's, as this server's "{}" does; such a wall, answered after the last one shown
+        // here, named tiles that are not shown and marked the picture on its way of one that is: one more marked than
+        // below, and `walls` one ahead of the tiles whose pictures are asked at the end. Seen on the build machines in
+        // one run of this case in eight to twenty.)
+        wallAsItIs = true;
+        QVERIFY(walls > 20);
+        QCOMPARE(feed.picturesMarked(), 4);
+        QCOMPARE(tilesAsked(), out);
+        // Let go of one at a time: each answer takes its own word.
+        for (qsizetype one = 0; one < out.size(); ++one) {
+            QVERIFY2(out.at(one).startsWith(u"t1-"_s), qPrintable(out.at(one)));
+            held.value(out.at(one))->store(false);
+            QTRY_COMPARE_WITH_TIMEOUT(feed.picturesMarked(), out.size() - one - 1, 10'000);
+        }
+        // Pictures go again, of the last wall's tiles only.
+        QTRY_VERIFY(tilesAsked().size() >= out.size() + 4);
+        const QStringList asked = tilesAsked();
+        for (qsizetype at = out.size(); at < asked.size(); ++at) {
+            QVERIFY2(asked.at(at).startsWith(u"t%1-"_s.arg(walls)), qPrintable(asked.join(u", "_s)));
+        }
     }
 
     void aPictureIsAskedOnlyForAMachineThatIsLookedAt()

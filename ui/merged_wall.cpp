@@ -5,6 +5,7 @@
 #include <utility>
 
 #include <QCoreApplication>
+#include <QPointer>
 #include <QSet>
 
 #include <qkvm/base/clock.h>
@@ -182,6 +183,14 @@ void MergedWall::lookWhetherItOnlyShows()
             wall.stopArranging();
             wall.setDisplaying(true);
         });
+        // And nothing that waits at a server to be done to a machine goes from now on (the sixth re-check of the
+        // outside review of 0.2.1, w3.2: a press asked right before the lock went once the server's word of what it is
+        // came).
+        for (const auto& side : m_sides) {
+            if (core::ServerClient* client = side->source->detailsClient()) {
+                client->stopWhatWaitsToAct();
+            }
+        }
     }
     // Whoever sits here may act nowhere from now on, or where each source says again.
     tellWhoMayAct();
@@ -232,6 +241,31 @@ void MergedWall::listenTo(Source& added)
         // whoever does things to them fills a menu anew.
         source->looked();
         emit statusChanged();
+    });
+    // A look at that place was answered and taken: a word of which input each KVM it holds shows, to every control that
+    // holds one of them, so that none holds keyboard and mouse on what was known before a look that never comes back
+    // (MachineControl::inputWordCame; the outside re-check of 0.2.1, n3.9). Only where the row of that machine says
+    // which input it shows, read for this answer: not one that says none (a server's, or this PC's after a read of its
+    // switch that failed), nor one of this PC's own wall whose look ended at its patience with the input known before,
+    // or that was not looked at and is no longer fresh (Status::inputNotRead). Either held it for ever (the review of
+    // the 0.2.1 re-check's fixes, M2).
+    connect(&feed, &core::WallFeed::statusObserved, this, [this, source](bool contact) {
+        const Side* side = contact ? sideOf(source) : nullptr;
+        if (side == nullptr || !side->who) {
+            return;
+        }
+        for (const Screen& screen : m_screens) {
+            if (screen.control == nullptr) {
+                continue;
+            }
+            const QString enlarged = screen.wall->enlarged();
+            const Reached at = m_reached.value(enlarged);
+            const auto row = m_status.constFind(enlarged);
+            if (at && at.source == side->id && row != m_status.constEnd() && row->shownPort >= 0 &&
+                !row->inputNotRead) {
+                screen.control->inputWordCame();
+            }
+        }
     });
     connect(&feed, &core::WallFeed::pictureCame, this,
             [this, source](const QString& machine, const QByteArray& picture, bool) {
@@ -479,8 +513,19 @@ void MergedWall::build(Side& side)
         // with Intel AMT in health only (hasAScreenToShow).
         if (core::hasAScreenToShow(machine, said)) {
             Pictured& pictured = m_streams[*key];
+            // A tile its wall names another machine at now (its `target`; what this PC's own wall knows its KVM by; its
+            // address, all a server before 0.4.0 tells it by: core::pictureOf): what it showed is the other's, and its
+            // card is drawn afresh, from a stream of its own with nothing in it, in every window, as the page makes
+            // such a tile anew (buildTiles: the outside review of 0.2.1, and 3.4). The stream of before goes once no
+            // card names it (join).
+            const QString of = core::pictureOf(machine);
+            if (pictured.number != 0 && pictured.of != of) {
+                m_retired.append(pictured.number);
+                pictured = Pictured{};
+            }
             if (pictured.number == 0) {
                 pictured.number = ++m_lastStream;
+                pictured.of = of;
                 pictured.codec = cardCodecOf(machine);
                 for (Screen& screen : m_screens) {
                     addStream(screen, *key, pictured.number, pictured.codec);
@@ -559,6 +604,14 @@ void MergedWall::join()
             }
         }
         known = m_streams.erase(known);
+    }
+    // (And a stream of a tile that is drawn afresh: build.)
+    for (const quint32 number : std::exchange(m_retired, {})) {
+        for (Screen& screen : m_screens) {
+            if (engine::Scene* scene = screen.scene(); scene != nullptr) {
+                scene->remove(number);
+            }
+        }
     }
     askForPictures();
 }
@@ -682,11 +735,44 @@ void MergedWall::add(WallView& wall, ActionsView& actions, Engine drawsIn)
     connect(&wall, &WallView::unseenChanged, this, &MergedWall::askForPictures);
     connect(&wall, &WallView::orderAsked, this,
             [this, &wall, &actions](const QStringList& keys) { arrange(wall, actions, keys); });
-    screen.live = std::make_unique<LivePicture>(LivePicture::Around{screen.scene, [this] { return ++m_lastStream; },
-                                                                    [this](const QString& key) { return reach(key); },
-                                                                    m_openLive},
-                                                m_livePace);
+    const auto machineAt = [this](const QString& key) -> const core::Machine* {
+        const auto found = std::ranges::find(m_machines, key, &core::Machine::id);
+        return found == m_machines.end() ? nullptr : &*found;
+    };
+    screen.live = std::make_unique<LivePicture>(
+        LivePicture::Around{screen.scene, [this] { return ++m_lastStream; },
+                            [this](const QString& key) { return reach(key); }, m_openLive,
+                            [machineAt](const QString& key) {
+                                const core::Machine* machine = machineAt(key);
+                                return machine == nullptr ? QString() : machine->target;
+                            },
+                            [machineAt](const QString& key) {
+                                const core::Machine* machine = machineAt(key);
+                                return machine == nullptr ? QString() : MachineActions::whereOf(*machine);
+                            }},
+        m_livePace);
     connect(screen.live.get(), &LivePicture::changed, this, &MergedWall::askForPictures);
+    // The large view's keys go for the machine in its picture (MachineActions::keysOfTheView).
+    screen.actions->useShownFor([live = QPointer<LivePicture>(screen.live.get())](const QString& key) {
+        return live == nullptr ? std::optional<ShownAs>() : live->shownFor(key);
+    });
+    // Why the machine shown large is not had live, where nothing opens it again by itself (L3 of the fresh review of
+    // the 0.4.0 manners): told in the corner of its window, and, where the machine at its tile is another now than when
+    // the view was opened, that the view is to be opened again. Not where it has no live picture at all (the bar says
+    // so), nor a JetKVM whose viewer is somebody else's (its card says so, with Show here).
+    connect(screen.live.get(), &LivePicture::refused, &actions,
+            [machineAt, &actions](const QString& key, const QString& code, const QString& message) {
+                if (code == "no_live"_L1 || code == "in_use"_L1) {
+                    return;
+                }
+                const core::Machine* machine = machineAt(key);
+                const QString name = machine == nullptr ? QString() : machine->name;
+                actions.notices()->tell(
+                    Notices::Kind::Failed,
+                    code == "machine_changed"_L1
+                        ? words("%1: %2 To see it live, close its large view and open it again.").arg(name, message)
+                        : words("%1: %2").arg(name, message));
+            });
     // "Show here" in any window takes a JetKVM's viewer back for every window that shows it (M6 2h).
     connect(screen.actions.get(), &MachineActions::resumed, this, &WallMachines::liveMayOpenAgain);
     connect(this, &WallMachines::liveMayOpenAgain, screen.live.get(), &LivePicture::openAgain);
@@ -784,7 +870,27 @@ void MergedWall::drive(WallView& wall, MachineControl& control)
     }
     screen->control = &control;
     screen->actions->useControl(control);
+    // Which input the KVM it holds keyboard and mouse on shows, asked anew of its place about every second while they
+    // are held (the review of the 0.2.1 round, L4): its feed asks how the machines are at once, whose answer reaches
+    // the control (tellControl). On this PC's own wall the place looks at that KVM alone then, however fresh what it
+    // knows, and at no other KVM of the wall for it (the review of the 0.2.1 round, L2); a server's wall is asked its
+    // one status, once a second.
+    control.useInputLook([merged = QPointer<MergedWall>(this)](const QString& key) {
+        if (merged != nullptr) {
+            merged->lookAtInputOf(key);
+        }
+    });
     tellControl(wall);
+}
+
+void MergedWall::lookAtInputOf(const QString& key)
+{
+    const Reached at = m_reached.value(key);
+    Side* side = at ? sideNamed(at.source) : nullptr;
+    if (side == nullptr || !side->who) {
+        return;
+    }
+    side->source->feed().lookNowAt(at.machine);
 }
 
 void MergedWall::tellControl(const WallView& wall)
@@ -805,7 +911,14 @@ void MergedWall::tellControl(const WallView& wall)
     const Side* side = at ? sideNamed(at.source) : nullptr;
     screen->control->setTakeoverAllowed(side != nullptr && side->who && side->who->role == "admin"_L1 &&
                                         !side->who->isDisplay && !side->who->mustEnroll && !onlyShows());
-    screen->control->have(screen->live->live(), enlarged);
+    // (With which machine its tile is at, to hold what may still be down there to: KeysKept.)
+    const auto machine = std::ranges::find(m_machines, enlarged, &core::Machine::id);
+    screen->control->have(screen->live->live(), enlarged,
+                          machine == m_machines.end() ? QString() : MachineActions::markOf(*machine));
+    // (And the input its KVM says it shows: keyboard and mouse taken on one go no further once it says another. The
+    // outside review of 0.2.1, 4.6.)
+    const auto status = m_status.constFind(enlarged);
+    screen->control->setShownInput(enlarged.isEmpty() || status == m_status.constEnd() ? -1 : status->shownPort);
 }
 
 void MergedWall::tellDetails(WallView& wall)

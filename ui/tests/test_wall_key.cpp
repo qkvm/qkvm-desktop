@@ -64,7 +64,8 @@ public:
         ++statusAsked;
         later([this, done = std::move(done)] { done(status); });
     }
-    void askSnapshot(const QString&, int, double, std::function<void(base::Result<core::Snapshot>)> done) override
+    void askSnapshot(const QString&, int, double, const QString&,
+                     std::function<void(base::Result<core::Snapshot>)> done) override
     {
         later([done = std::move(done)] { done(base::Error{"no_stream", "No picture"}); });
     }
@@ -77,11 +78,12 @@ public:
     {
         later([done = std::move(done)] { done(QList<core::SavedAction>{}); });
     }
-    void askWakeTargets(const QString&, std::function<void(base::Result<QList<core::WakeTarget>>)> done) override
+    void askWakeTargets(const QString&, const QString&,
+                        std::function<void(base::Result<QList<core::WakeTarget>>)> done) override
     {
         later([done = std::move(done)] { done(QList<core::WakeTarget>{}); });
     }
-    void askConsole(const QString&, std::function<void(base::Result<QUrl>)> done) override
+    void askConsole(const QString&, const QString&, std::function<void(base::Result<QUrl>)> done) override
     {
         later([done = std::move(done)] { done(base::Error{"no_console", "No console"}); });
     }
@@ -89,7 +91,7 @@ public:
     {
         later([done = std::move(done), machines] { done(machines); });
     }
-    void openLive(const QString&, core::Live::Need,
+    void openLive(const QString&, const QString&, core::Live::Need,
                   std::function<void(base::Result<std::unique_ptr<core::Live>>)> done) override
     {
         later([done = std::move(done)] { done(base::Error{"no_live", "No live picture"}); });

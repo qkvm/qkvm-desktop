@@ -114,7 +114,10 @@ public:
     // A status-only source uses saved sessions, never a display link or a password prompt.
     // Set before connecting. It does not change the last wall selected by the user.
     void setBackground() { m_background = true; }
-    void verifyAccount(std::function<void(const QString&)> done);
+    // Who is signed in, asked anew: told the account's id, or nothing. Told superseded (another question of who is
+    // signed in took its session first, behind a proxy that gives one with every answer), asked once more (the seventh
+    // re-check of the outside review of 0.2.1, x3.10).
+    void verifyAccount(std::function<void(const QString&)> done, bool mayAskAgain = true);
     void signIn(const QString& name, const QString& password, const QString& code, bool keepSignedIn);
     // Yes to the certificate the server showed: it is known by it from now on, and asked again.
     void trust();
@@ -266,6 +269,9 @@ private:
     // The key of the display link for the server that is being spoken to: pasted with its address,
     // or kept from before. Empty: there is none, and somebody signs in.
     QByteArray m_displayKey;
+    // The certificate the server showed as its yes was asked for: what is shown, and what a yes keeps (the seventh
+    // re-check of the outside review of 0.2.1, x3.2: the yes kept what the client had by the click).
+    QByteArray m_trustAsked;
     QTimer m_again;
     // How often the machines were looked at since the wall was come to: who is signed in is asked
     // with every fifteenth look, as the page asks, which is about once a minute.

@@ -2,6 +2,7 @@
 #include "rfb_console_by_hand.h"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -97,16 +98,21 @@ private slots:
         RedfishDevice device(at(rig.bmc), u"secret"_s, rfbQuick());
         static_cast<void>(lookedAt(device));
         // First the look pace of this rig, measured in the same rig (round-3 finding 5: a fixed bound was below this
-        // rig's own look pace). A card looking at the still, for a second.
+        // rig's own look pace). A card looking at the still for a second at least, and for as long as it takes to
+        // have a few requests of it, where this PC was busy with others for a while.
         const std::size_t lookBefore = rig.console.requests.size();
         QElapsedTimer looking;
         looking.start();
-        while (looking.elapsed() < 1000) {
+        while (looking.elapsed() < 1000 ||
+               (rig.console.requests.size() - lookBefore < 3 && looking.elapsed() < 20'000)) {
             device.askSnapshot(480, [](const base::Result<Snapshot>&) {});
             QTest::qWait(20);
         }
         const std::size_t lookPace = rig.console.requests.size() - lookBefore;
+        const qint64 lookMs = looking.elapsed();
         QVERIFY2(lookPace > 0, QByteArray::number(static_cast<qulonglong>(lookPace)));
+        // (Per second, over the time it took: the loop above ends after the second, and later where the PC was busy.)
+        const double lookPerSecond = static_cast<double>(lookPace) * 1000.0 / static_cast<double>(lookMs);
         // Then the live pace, while it is live.
         const std::unique_ptr<OwnLive> own = device.makeLive();
         const std::unique_ptr<Live> live = own->open(Live::Need{});
@@ -120,13 +126,33 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!sizes.empty(), 1000);
         QCOMPARE(sizes.front().width, 64);
         QVERIFY(pictures.front().keyFrame);
-        // ...at a viewer's pace: at least half again the look pace. A ratio, so load that slows both the same does not
-        // fail it; the drawing share does not throttle a screen this small.
-        const std::size_t before = rig.console.requests.size();
-        QTest::qWait(1000);
-        const std::size_t livePace = rig.console.requests.size() - before;
-        QVERIFY2(livePace * 2 >= lookPace * 3 && livePace >= lookPace + 3,
-                 qPrintable(u"look %1 live %2"_s.arg(lookPace).arg(livePace)));
+        // ...at a viewer's pace: at least half again the look pace, and three more in the second. Waited for as a
+        // condition, not as the second that follows (the fix of the flake of gate int1202p, "look 7 live 10": this PC
+        // took the second from the live side alone): a second of the rig's own clock, the time each request came to it,
+        // in which that many were asked. A ratio of two paces in the same rig, so load that slows both the same does
+        // not fail it; a live side that asks no oftener than a look does never has such a second, however long it is
+        // waited.
+        const std::size_t needed =
+            static_cast<std::size_t>(std::ceil(std::max(lookPerSecond * 1.5, lookPerSecond + 3.0)));
+        const std::size_t from = rig.console.requests.size();
+        std::size_t mostInASecond = 0;
+        const auto aSecondAtThePace = [&] {
+            const auto& asked = rig.console.requests;
+            for (std::size_t last = from, first = from; last < asked.size(); ++last) {
+                while (asked[last].atMs - asked[first].atMs >= 1000) {
+                    ++first;
+                }
+                mostInASecond = std::max(mostInASecond, last - first + 1);
+            }
+            return mostInASecond >= needed;
+        };
+        // (qWaitFor, not QTRY: where the condition is never met, QTRY waits twice as long again to say how long it
+        // would have needed, which a minute's bound makes three.)
+        const bool atThePace = QTest::qWaitFor(aSecondAtThePace, 60'000);
+        QVERIFY2(atThePace, qPrintable(u"look %1 in %2 ms: needed %3 in a second, live had %4 at most"_s.arg(lookPace)
+                                           .arg(lookMs)
+                                           .arg(needed)
+                                           .arg(mostInASecond)));
     }
 
     void anOpenBmcWithoutAConsoleHasNoScreenAndItsPasswordGoesNowhereElse()
@@ -150,19 +176,30 @@ private slots:
         // 401 (which an OpenBMC answers as AMI's door does) must not overwrite what the look then learns, and the
         // password is never posted to /api/session. The probe's answer is held back until the look has run itself().
         RedfishByHand bmc(RedfishByHand::Layout::OpenBmc); // (KVM off: no console announced)
-        // The probe's 401 is held back long enough for the look to learn the controller is OpenBMC first, and short
-        // enough that the web page's own line does not time the request out before it answers.
-        bmc.tokenTakesMs = 1000;
-        RedfishDevice device(at(bmc), u"secret"_s, rfbQuick());
+        // The probe's 401 is held back long enough for the look to learn the controller is OpenBMC first (with room for
+        // a PC that is busy with others for a second or two, as a gate's is: 32 copies of this program at once on a VM
+        // took the look past a second), and short enough that the web page's own line, given a quiet time to match,
+        // does not time the request out before it answers.
+        bmc.tokenTakesMs = 2500;
+        RedfishDevice::Pace pace = rfbQuick();
+        pace.quietMs = 5000;
+        RedfishDevice device(at(bmc), u"secret"_s, pace);
         // Kick the console path first: the unsigned /api/kvm/token probe goes out while m_hasConsole is still unknown.
+        QElapsedTimer sinceTheProbe;
+        sinceTheProbe.start();
         device.askSnapshot(480, [](const base::Result<Snapshot>&) {});
         // Then the look; wait until its itself() has read the manager (learned it runs OpenBMC) before the probe's 401
         // answers. This is the review's race: the look learns, then the probe answers.
+        QSignalSpy lookOver(&device, &RedfishDevice::looked);
         device.look();
-        QTRY_VERIFY_WITH_TIMEOUT(bmc.asked(u"GET "_s + bmc.manager()) >= 1, 900);
+        QTRY_VERIFY_WITH_TIMEOUT(bmc.asked(u"GET "_s + bmc.manager()) >= 1, 10'000);
         QVERIFY(bmc.tokenAsks >= 1); // the unsigned probe did go out (the race path was taken)
-        // Now let the probe answer (about 1 s) and the console flow run to its end.
-        QTest::qWait(1500);
+        // The look is over (its answer is what is shown), waited for as an event: where this PC is busy with others it
+        // takes a while. Then the probe answers (as long after it went out as it is held) and the console flow runs to
+        // its end: waited for by the clock from the probe, not as a stretch from here, which the look has taken some
+        // of.
+        QVERIFY2(QTest::qWaitFor([&lookOver] { return lookOver.count() >= 1; }, 20'000), "the look never ended");
+        QTRY_VERIFY_WITH_TIMEOUT(sinceTheProbe.elapsed() >= bmc.tokenTakesMs + 1000, 10'000);
         QCOMPARE(bmc.webLogins, 0); // the password was never posted to its web page
         QCOMPARE(bmc.authorizations, 0);
         // And nothing of it is shown: no AMI console, no screen, no keys offered.

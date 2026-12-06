@@ -46,16 +46,22 @@ void BulkRun::start(const QList<core::Machine>& targets, const Ask& ask, std::op
     run(targets);
 }
 
+bool BulkRun::offersAgain(const core::Machine& machine) const
+{
+    return !m_askAfresh.contains(machine.id);
+}
+
 void BulkRun::retry()
 {
-    if (m_running || (m_failed.isEmpty() && m_skipped.isEmpty())) {
+    if (m_running || (std::ranges::none_of(m_failed, [this](const core::Machine& one) { return offersAgain(one); }) &&
+                      m_skipped.isEmpty())) {
         return;
     }
     // In the order they were in.
     QList<core::Machine> again;
     for (const Row& row : std::as_const(m_rows)) {
         const auto isIt = [&](const core::Machine& one) { return one.id == row.machine.id; };
-        if (std::ranges::any_of(m_failed, isIt) || std::ranges::any_of(m_skipped, isIt)) {
+        if ((std::ranges::any_of(m_failed, isIt) && offersAgain(row.machine)) || std::ranges::any_of(m_skipped, isIt)) {
             again.append(row.machine);
         }
     }
@@ -67,6 +73,7 @@ void BulkRun::run(const QList<core::Machine>& list)
     ++m_run;
     m_queue = list;
     m_failed.clear();
+    m_askAfresh.clear();
     m_skipped.clear();
     m_total = static_cast<int>(list.size());
     m_ok = 0;
@@ -137,6 +144,12 @@ void BulkRun::answered(const core::Machine& machine, const base::Result<core::Do
     } else {
         mark(machine.id, u"bad"_s, QString::fromStdString(answer.error().message));
         m_failed.append(machine);
+        // Nothing was sent since the machine at its tile, or the computer on its screen, is not the one the question
+        // was shown for: a failure, and not offered again; that machine is asked about afresh, as it is now (the page's
+        // run).
+        if (core::notAsSeen(answer.error())) {
+            m_askAfresh.insert(machine.id);
+        }
     }
     count();
     // One after the other, with a pause where one was asked for and another machine waits.
@@ -175,6 +188,7 @@ void BulkRun::forget()
     m_pause.stop();
     m_queue.clear();
     m_failed.clear();
+    m_askAfresh.clear();
     m_skipped.clear();
     m_rows.clear();
     m_running = false;
@@ -232,12 +246,15 @@ QVariantMap BulkRun::shown() const
         rows.append(QVariantMap{{u"name"_s, row.machine.name}, {u"state"_s, row.state}, {u"text"_s, row.text}});
     }
     // Offered again: what was refused, and what was never sent. Not what got no answer, which may
-    // have been carried out: pressing a power button a second time is not a retry.
+    // have been carried out: pressing a power button a second time is not a retry. Nor what was not
+    // sent for another machine or computer than the question named (offersAgain).
+    const bool failedAgain =
+        std::ranges::any_of(m_failed, [this](const core::Machine& one) { return offersAgain(one); });
     QString again;
-    if (!m_running && (!m_failed.isEmpty() || !m_skipped.isEmpty())) {
-        again = m_skipped.isEmpty()  ? words("Retry failed")
-                : m_failed.isEmpty() ? words("Send the rest")
-                                     : words("Retry failed, send the rest");
+    if (!m_running && (failedAgain || !m_skipped.isEmpty())) {
+        again = m_skipped.isEmpty() ? words("Retry failed")
+                : !failedAgain      ? words("Send the rest")
+                                    : words("Retry failed, send the rest");
     }
     return {
         {u"title"_s, words("%1 · %2 KVMs").arg(m_ask.title).arg(m_rows.size())},

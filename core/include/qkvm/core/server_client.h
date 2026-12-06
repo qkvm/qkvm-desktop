@@ -5,6 +5,7 @@
 #include <optional>
 
 #include <QElapsedTimer>
+#include <QHash>
 #include <QIODevice>
 #include <QList>
 #include <QNetworkAccessManager>
@@ -162,7 +163,9 @@ public:
     // The certificate this server is known by, as its SHA-256; empty: none, and only a server that
     // Windows trusts is spoken to. Naming another server forgets it.
     void setKnownCertificate(const QByteArray& sha256);
-    // What the server showed the last time it was refused for its certificate; empty before that.
+    // What the server showed the last time it was refused for its certificate, on a line of this visit (a line of a
+    // visit before, or of a server named before, shows nobody anything: the seventh re-check of the outside review of
+    // 0.2.1, x3.2); empty before that.
     QByteArray shownCertificate() const { return m_shownCertificate; }
     // A certificate's SHA-256 as the server prints it when it starts: capitals, a colon between
     // every two.
@@ -171,8 +174,23 @@ public:
     // The session a sign-in left, for whoever keeps it over the program's end; empty while there
     // is none.
     QByteArray session() const { return m_session; }
-    // Carries on with a session that was kept. What is not of the shape of one is not taken.
+    // Carries on with a session that was kept. What is not of the shape of one is not taken. Each is a visit of its
+    // own, one with nothing kept too (the sixth re-check of the outside review of 0.2.1, of v3.5, v3.6 and u3.3).
     void setSession(const QByteArray& session);
+    // Nobody is signed in here from now on, whatever answer is still on its way; the server is told nothing (a
+    // sign-out tells it: signOut). For a screen that comes in by a display link, where a person's session is not to go
+    // with what it asks (ServerSource::connectTo).
+    void letGoOfTheSession();
+    // Whatever waits here to be done to a machine (for the server's word of what it is, asked anew: ask) is not sent
+    // once that word comes, and is told notSent: the program was locked, or the wall left (MergedWall, ServerSource;
+    // the sixth re-check of the outside review of 0.2.1, w3.2).
+    void stopWhatWaitsToAct() { ++m_actsStopped; }
+    // The visit to this server ends (its wall left, its source stood aside): an answer to an attempt to have a session
+    // asked before it (a sign-in, a display link, a session question) gives nothing and is told as superseded, also
+    // where the visit after it keeps the session of this one (setSession with nothing kept); and what a line of it
+    // shows of its certificate later is shown to nobody (the seventh re-check of the outside review of 0.2.1, v3.5 and
+    // x3.2).
+    void endTheVisit();
     void askWall(std::function<void(base::Result<Wall>)> done) override;
     // A machine's history. The server reads it one at a time of each account (its W4b), and so does this: each read
     // waits for the one before it to be answered, whoever on this PC asked (two windows of the same server among
@@ -189,7 +207,13 @@ public:
     void askStatus(std::function<void(base::Result<QHash<QString, Status>>)> done) override;
     // A picture at least `width` pixels wide where the machine has that many, that may be up to
     // `mayBeOldSeconds` old.
-    void askSnapshot(const QString& machine, int width, double mayBeOldSeconds,
+    //
+    // (0.4.0) This picture, the computers a KVM can wake, a way into a console and a machine's list of images are asked
+    // with the `target` they are handed (`&target=`, `?target=`) where it is one, as a server 0.4.0 takes it: it asks
+    // nothing of the machine where the tile is at another by then (409 machine_changed), and the wall is asked for
+    // again (wallToAskAgain). An empty one goes as none, as before. One its wall gave in a shape this program does not
+    // know (unknownMark) is refused here, nothing asked, as an action is.
+    void askSnapshot(const QString& machine, int width, double mayBeOldSeconds, const QString& target,
                      std::function<void(base::Result<Snapshot>)> done) override;
 
     // The wall as a file, by the server's own three calls (see server_types.h). A file is made
@@ -216,15 +240,23 @@ public:
     // An account has as many lines at the most (32, the server's W2b): where the server refused a pass in its own
     // words with a time (429 busy, Retry-After), none is asked for before that time, of any machine, five minutes at
     // the most: refused here in the words it was refused in.
+    // The pass is asked for `target`, the machine the view that asks shows at the tile (`?target=`), as it took it from
+    // the wall it showed, where that named one: never for what some other answer of the wall's named (one of an earlier
+    // sign-in among them, which came late: the outside review of 0.2.1, 3.2). A server 0.4.0 gives none where the tile
+    // is at another machine by then (409 machine_changed), and opens no line on a pass given before such an edit (`bye
+    // gone`); either way the wall is asked for again (wallToAskAgain). A mark in a shape this program does not know
+    // (unknownMark) has none asked for: refused here, as an action and a PC's view of that machine are; and so has none
+    // given, where the server names its machines (act).
     // (Virtual as a test seam only: the live-link tests hand a pass in by overriding it. Nothing in the
     // program derives from ServerClient.)
-    virtual void askLive(const QString& machine, std::function<void(base::Result<QByteArray>)> done);
+    virtual void askLive(const QString& machine, const QString& target,
+                         std::function<void(base::Result<QByteArray>)> done);
     std::unique_ptr<LiveLink> openLive(const QString& machine, QByteArray pass, LiveLink::Need need,
                                        LiveLink::Watch watch = {});
     // The two steps in one, as a wall asks for a machine live: the pass, and then the line. A
     // pass goes to the server that gave it and to no other: where another server was named
     // before the pass came, no line is opened, and that is told as a server that was not reached.
-    void openLive(const QString& machine, Live::Need need,
+    void openLive(const QString& machine, const QString& target, Live::Need need,
                   std::function<void(base::Result<std::unique_ptr<Live>>)> done) override;
 
     // Has something done to a machine. The answer comes when the machine has done it, and that can
@@ -236,7 +268,14 @@ public:
     // shape: a gateway's 502 or 504 in the middle of a long action), as the driver for a KVM has
     // it ("action_unknown"); an answer that was cut off here for its size, whatever its number,
     // since nobody read whether it was a no; and a yes (200) said with what is not understood,
-    // which is contact lost as well.
+    // which is contact lost as well. Refused here, with nothing sent, where the machine's mark it carries is no mark
+    // (unknownMark: its wall named it in another shape); and where it carries none and this server has said that it
+    // names the machine at each tile (a wall or a row with a `target`, or its version: 0.4.0 takes an action without
+    // one as an older program's, and does it to whatever machine is at the tile by then): notWhereItWas, and the wall
+    // is asked for again (wallToAskAgain), the outside review of 0.2.1, 3.1. So too a PC's view, a way into a console,
+    // the computers a KVM can wake, a live line's pass, a list of images (asked without `target`) and a change to one
+    // (without `listed`), and a picture of a tile that names none (the outside re-check of 0.2.1, n3.7). A refusal of a
+    // change to an image or of an upload has the wall asked for again as well (n3.8).
     void act(const QString& machine, const Action& what, std::function<void(base::Result<Done>)> done) override;
     // Whether an error of act() leaves open that the machine did it all the same: no answer came
     // from the server, or the server lost sight of it on the way (its own "timeout"), or the
@@ -252,13 +291,18 @@ public:
     // Where a browser enters a machine's own console, signed in: a pass the machine's controller
     // makes out, good for one use. For those who may act, and only for a machine that says it hands
     // such passes out. Making one out is written down on the server.
-    void askConsole(const QString& machine, std::function<void(base::Result<QUrl>)> done) override;
+    void askConsole(const QString& machine, const QString& target,
+                    std::function<void(base::Result<QUrl>)> done) override;
     // The computers a KVM has saved to wake over the network.
-    void askWakeTargets(const QString& machine, std::function<void(base::Result<QList<WakeTarget>>)> done) override;
-    // A PC with Intel AMT put in another of its three views: PUT .../view {view}, an operator's or
+    void askWakeTargets(const QString& machine, const QString& target,
+                        std::function<void(base::Result<QList<WakeTarget>>)> done) override;
+    // A PC with Intel AMT put in another of its three views: PUT .../view {view, target}, an operator's or
     // an admin's, signed in in person (the server refuses a token, 403 "not_allowed"). In effect at
     // once, and written in the server's activity log. What comes back is the view it is in now.
-    void setView(const QString& machine, const QString& view, std::function<void(base::Result<QString>)> done) override;
+    // `target` goes where there is one: a server 0.4.0 changes nothing where the tile is at another PC by then
+    // (409 machine_changed), and the wall is asked for again (wallToAskAgain).
+    void setView(const QString& machine, const QString& view, const QString& target,
+                 std::function<void(base::Result<QString>)> done) override;
     // The picture that set off an alert of a machine's screen watch (b7), by the stamp its entry in the
     // activity log names: GET .../alert-picture/{stamp}, an admin's. A JPEG or a PNG within the
     // picture limit (largestPictureBytes), as a snapshot is; "no_picture" (404) once the server keeps
@@ -273,7 +317,8 @@ public:
     // there is one, which a server 0.3.2 holds to (409 "moved" where the tile's machine is another by then: nothing was
     // done). A server before 0.3.2 lists none, and is sent none: what goes is then as it was.
     // The images that can be mounted on it and what is mounted, asked of the machine now.
-    void askMedia(const QString& machine, std::function<void(base::Result<MediaList>)> done) override;
+    void askMedia(const QString& machine, const QString& target,
+                  std::function<void(base::Result<MediaList>)> done) override;
     // Mounted, taken out, deleted: answered as act() is (only the server's own no is a no, and whatever else leaves
     // open whether it was done is told as no answer of the server's, `unreachable`), and given as long as the page
     // gives them: seven minutes, for a server's mount waits for its drive to show, its answer and its task.
@@ -311,6 +356,10 @@ public:
     }
     // For a test: how long an upload may go without a byte either way before it is cut off.
     void setUploadQuietMs(int ms) { m_uploadQuietMs = ms; }
+    // How old the server's last word of what it is may be for an action that names no machine (ask's `does`).
+    void setVersionWordMs(int ms) { m_versionWordMs = ms; }
+    // For a test: how long a picture may go without a byte before it is given up (twice that as a whole).
+    void setPictureWithinMs(int ms) { m_pictureWithinMs = ms; }
 
     // What this program finds itself, as the code of the error a call gives. Much hangs on each
     // (whether something may have been done, whether the wall is left, whether a certificate is
@@ -347,6 +396,11 @@ public:
     // API is told as otherVersion, and a certificate that is not the server's as that: nothing
     // was sent then either.)
     static constexpr const char* notSent = "desktop:not_sent";
+    // An answer to the session question, a sign-in or a display link that came after the session was set, taken or let
+    // go of, or another of these began, since it was asked (leftSince): nothing of it is taken, and it is not told as
+    // the answer it was (the sixth re-check of the outside review of 0.2.1, w3.4: a session question's gave its account
+    // while the session was another's).
+    static constexpr const char* superseded = "desktop:superseded";
     // (An upload stopped by whoever began it is MediaPlace::uploadStopped.)
     // An upload's file could not be read on the way (core::ReadAhead::failure, in the message): nothing more of it
     // went, and what the server has of it is a part.
@@ -356,13 +410,28 @@ public:
     // and none that outlives its answer. (For the tests, which look that this is so.)
     int limitsAlive() const { return *m_limits; }
 
+signals:
+    // What the wall said of a machine may be so no longer: a live line ended because the machine's tile was edited or
+    // removed (`bye gone`), or the server sent nothing that was asked for the machine its tile was at before (409
+    // machine_changed: an action, a live line's pass, a PC's view, a picture, the computers a KVM can wake, a way into
+    // a console, a list of images). Whoever keeps the wall asks for it again (WallFeed::askAnew), so that every view
+    // shows the tile as it is now, as the page fetches its wall again; nothing that was refused is sent again by
+    // itself.
+    void wallToAskAgain();
+    // The server sent no keys or text since another computer was on screen than the one they were for, or it could not
+    // tell which (409 input_changed): how the machines are is asked again (WallFeed::lookNow); the keys never are.
+    void statusToAskAgain();
+
 private:
+    // What a refusal says of the wall, for whoever keeps it (wallToAskAgain, statusToAskAgain).
+    void heardOfAChange(const base::Error& error);
     // `withSession`: false for the one question that is asked before it is known who answers.
     QNetworkRequest request(const QString& path, int limitMs, bool withSession = true) const;
     // How every line to a server is made, the client's own (m_network) and each one made for a question that changes
     // something (onALineOfItsOwn), from here and nowhere else, so that the two never differ: never through a proxy,
     // never somewhere else by itself. (All the rest is the question's own, the same for both: its session, its
-    // certificate rule, its time and its HTTP, in request(); its certificate looked at and its size held, in finish().)
+    // certificate rule, its time and its HTTP, in request(); its size bound the moment it is made, in sendOut() and
+    // askHealth(); its certificate looked at and its size held, in finish().)
     static void prepare(QNetworkAccessManager& network);
     // A question that changes something (anything but a GET: an action, a sign-in, a pass, media) goes out on a line
     // made for it alone (b11), by a manager of its own made as m_network is (prepare) and gone with its answer. Never
@@ -381,25 +450,67 @@ private:
     // thread (network_end.h): clearConnectionCache waited up to five seconds there for the thread they were spoken on,
     // which Windows may hold. (The lines for one question each are not the client's to end: each ends with its answer.)
     void endItsLines();
-    // The session a good answer to a sign-in brings, where the answer is to a question of this
-    // `turn`: nobody has signed out and no other server was named since it was asked.
-    void takeSessionFrom(const QNetworkReply& reply, quint64 turn);
-    // Nobody is signed in here from now on, whatever answer is still on its way.
-    void letGoOfTheSession();
+    // Whether the session was set, taken or let go of, or another attempt to have one began (a sign-in, a display
+    // link), since `had` (m_sessionsHad) was taken: an answer to the attempt of then is nothing to the session now.
+    bool leftSince(quint64 had) const;
+    // The session a good answer to an attempt brings (`given`: the server's, read once, sessionGiven), where nothing
+    // was left since the attempt began (leftSince).
+    void takeSession(const QByteArray& given, quint64 had);
+    // An attempt's question, marked with its `had` (attemptMark) before it is made: what its answer says of who answers
+    // loses no contact where the attempt was left since (finish).
+    static QNetworkRequest marked(QNetworkRequest request, quint64 had);
     // The path of something of one machine's: "api/v1/devices/<the machine>/<what>".
     static QString ofMachine(const QString& machine, const QString& what);
+    // The same, asked for the machine the tile was at (`?target=`, 0.4.0), where `target` is one: none goes where it is
+    // empty, as before.
+    static QString ofMachineAt(const QString& machine, const QString& what, const QString& target);
     // Has the reply look at the server's certificate before anything is sent.
     void watchCertificate(QNetworkReply* reply);
     // What a call's answer is handed to: the body of a good one or why not, and the reply it came
     // by (none: the call was not sent).
     using Answer = std::function<void(base::Result<QByteArray>, QNetworkReply*)>;
-    // Waits for the reply, within `largest` bytes, and hands over the body of a good answer or why not.
+    // How a call names the machine it is of, beside its place, and so which server reads it (ask's `aimed`): not at all
+    // (or by its place alone); by the mark of the list its image was picked from (`listed`, a change of media), which a
+    // server reads from 0.3.2 on (the third re-check of the outside review of 0.2.1, t3.1); by its `target` (an action,
+    // a PC's view, the pass of its live picture, its console, its wake-on-LAN targets, a picture of it, its images),
+    // which a server reads from 0.4.0 on (the outside re-check of 0.2.1, n3.3; the second re-check, r3.1); or, for a
+    // change of media, by no mark of its list (`unlisted`): picked from the list of a server before 0.3.2, and refused
+    // where the server says it reads the mark (the seventh re-check of the outside review of 0.2.1, x3.4).
+    enum class Aim : quint8 { none, byListed, byTarget, unlisted };
+    // Waits for the reply, within `largest` bytes, and hands over the body of a good answer or why not. (The reply was
+    // told its bound, a byte over `largest`, the moment it was made: server_client.cpp's boundAtOnce.)
     void finish(QNetworkReply* reply, qsizetype largest, bool signInCall, Answer done);
     // Sends a call that carries the session, and waits for its answer as finish() does. `send`
     // makes the question and hands it to the network: at once while the server is in contact;
     // after contact was lost, only behind the word of what answers there now (see the class).
-    // `takenBack`: how often this question was taken back before it left (sendOut).
-    void ask(std::function<QNetworkReply*()> send, qsizetype largest, bool signInCall, Answer done, int takenBack = 0);
+    // `takenBack`: how often this question was taken back before it left (sendOut). `unnamed`: it is of a machine, and
+    // names none (no `target`, no `listed`): not sent to a server that names the machine at each tile (namesHere), here
+    // or when it is let go after contact came back, and told notWhereItWas a turn later (the outside review of 0.2.1,
+    // 3.1).
+    // `does`: it does something (an action, a change of media, a PC's view): where it names no machine either, and this
+    // server's last word of what it is (its version, askHealth) is older than one look of the wall (m_versionWordMs),
+    // it waits for that word asked anew, as for one after contact was lost, and is refused where the server names its
+    // machines by then (the review of the 0.2.1 round, of the limit of 3.1: a server put to 0.4.0 in place between two
+    // looks). An upload that names no machine is such a call as well (the outside re-check of 0.2.1, n3.1).
+    // `aimed`: how it names the machine, which the server has to read for it to reach that machine (Aim): where
+    // contact was lost and what answers then says it is a server of a version before that, it is refused as well, since
+    // that would do it to, or give what is of, whatever machine is at the tile. Where it names its machine so and does
+    // something (`does`) or asks a pass (`bound`), it waits for that word asked after it, however fresh the last one:
+    // a server put back in place a moment before reads neither name, and nothing the wall heard says so (the seventh
+    // re-check of the outside review of 0.2.1, t3.1, r3.1 and n3.3).
+    // `bound`: it goes with the visit and the session it was asked under, as what `does` does: not where that changed
+    // while it waited, nor once the program was locked or the wall left (a console's or a live picture's pass, a wall's
+    // order, a file of the wall: the seventh re-check, x3.6 to x3.8). `tile`: the machine's place, of what does
+    // something or asks a pass: where it waited, and the wall names another machine at that tile by then, or none, it
+    // is not sent (x3.3; a tile the last wall did not have as it was asked holds it to nothing).
+    void ask(std::function<QNetworkReply*()> send, qsizetype largest, bool signInCall, Answer done, int takenBack = 0,
+             bool unnamed = false, bool does = false, Aim aimed = Aim::none, bool bound = false,
+             const QString& tile = {});
+    // Whether a call that names its machine so (`unnamed`, `aimed`: ask) is not for what answers now, by what it last
+    // said of itself: refused, unsent.
+    bool notForWhatAnswers(bool unnamed, Aim aimed) const;
+    // Whether this server's last word of what it is is older than one look of the wall (none heard: no).
+    bool versionWordIsOld() const;
     // Something said that it may not be the QKVM that answers (see the class): contact is lost.
     // `of`: the server the call was for, by `m_serverTurn` as it was when the call was made;
     // what a call to a server before this one came to says nothing of this one. What has left
@@ -413,12 +524,20 @@ private:
     void lostContact(quint64 of);
     // Asks what answers at the address now, for every call that waits for that.
     void askWhatAnswersNow();
-    // Hands a question that carries the session to the network, notes that it is out, and waits
-    // for its answer (finish). A question that only asks and is taken back before it left
-    // (lostContact) is asked anew from here, mostTakenBack times at the most: after that it is
-    // told as given up, so that nobody waits without end on a server that comes and goes.
+    // Hands a question that carries the session to the network, tells its reply its bound before anything else, notes
+    // that it is out, and waits for its answer (finish). A question that only asks and is taken back before it left
+    // (lostContact) is asked anew from here, mostTakenBack times at the most: after that it is told as given up, so
+    // that nobody waits without end on a server that comes and goes; held there to what it names as ask was (`unnamed`,
+    // `does`, `aimed`, `bound`, `tile`).
     void sendOut(const std::function<QNetworkReply*()>& send, qsizetype largest, bool signInCall, Answer done,
-                 int takenBack = 0);
+                 int takenBack = 0, bool unnamed = false, bool does = false, Aim aimed = Aim::none, bool bound = false,
+                 const QString& tile = {});
+    // A start into BIOS setup (act): the machine's power read anew after the server's word of what it is (where the
+    // start would wait for that word), and the start sent right after that read, only where the power is as the
+    // question said (Action::askedOn). Before, the word asked anew came between the read at the Yes and the start, for
+    // as long as it took (the seventh re-check of the outside review of 0.2.1, x3.5).
+    void startIntoSetup(const QString& machine, const Action& what, std::function<QNetworkReply*()> send,
+                        Answer answered, std::function<void(base::Result<Done>)> done);
     static constexpr int mostTakenBack = 3;
     // What came back to something that was to be done, read as act() reads it: the body of a yes that is
     // `understood`, or why there is none. A yes that is not understood is contact lost (`of`: the server's turn).
@@ -427,8 +546,21 @@ private:
     // The server's own 500 to something that was to be done, as it is told: "internal", whatever its word, with its
     // sentence (mayHaveBeenDone).
     static base::Error itsOwnError(const base::Error& said);
-    // A mount, an unmount or a deletion: posted to `path`, and answered as act() is.
-    void changeMedia(const QString& path, const QByteArray& body, std::function<void(base::Result<MediaDone>)> done);
+    // A mount, an unmount or a deletion of `machine`: posted to `path`, and answered as act() is. `unnamed`: it names
+    // no list (ask).
+    void changeMedia(const QString& machine, const QString& path, const QByteArray& body, bool unnamed,
+                     std::function<void(base::Result<MediaDone>)> done);
+    // What this server said that says it names the machine at each tile (0.4.0 and later): a wall or a row of how the
+    // machines are with a `target`, or its version (askHealth). From then on nothing of a machine that names none goes
+    // to it (ask). Until another server is named, or a wall asked after that word names no machine at all (the server
+    // put back to a version before 0.4.0): a wall asked before it says nothing of what answers since. `word`: the
+    // number of the question that said so (m_wordsAsked).
+    void heardItNames(quint64 word);
+    // Which machine each tile of the wall is at, as a wall asked of this server last said it (pictureOf), and since
+    // which of those walls: what waits to be done at a tile is held to that (ask's `tile`; the seventh re-check of the
+    // outside review of 0.2.1, x3.3). Of the last wall's tiles only: a server that numbers its tiles anew at every
+    // wall has nothing kept of the ones that went (as WallFeed keeps its own, r3.3 of the second re-check).
+    void noteWhereTheyAre(const QList<Machine>& machines);
 
     // Windows' own TLS, on every PC: Qt would take OpenSSL where it happens to find one lying
     // about, and the program would then trust and refuse differently from one PC to the next.
@@ -445,15 +577,66 @@ private:
     // Raised whenever the session is let go of: an answer to a sign-in that was asked before that
     // brings none any more.
     quint64 m_sessionTurn = 0;
+    // Raised whenever the session is taken, set (the same as it was too) or let go of, and as an attempt to have one
+    // begins (a sign-in, a display link): an answer to an attempt is nothing to the session where it was raised since
+    // the attempt began (leftSince; the fifth re-check of the outside review of 0.2.1, v3.5, v3.6 and of u3.3).
+    quint64 m_sessionsHad = 0;
+    // Raised as a visit begins or ends (setSession, letGoOfTheSession, endTheVisit, another server named): what a line
+    // of a visit before shows of its certificate is shown to nobody (watchCertificate; the seventh re-check of the
+    // outside review of 0.2.1, x3.2).
+    quint64 m_visits = 0;
     QByteArray m_knownCertificate;
     QByteArray m_shownCertificate;
+    // Whether this server names the machine at each tile (heardItNames); how many walls were asked of it, and how many
+    // had been when it last said so.
+    //
+    // A wall whose every tile names none clears it (the page does so too: a server put back to 0.3.x says so in just
+    // that); so a server 0.4.0 or later that sends such a wall (web 0.4.0 never does: it names every tile, or none) is
+    // taken for one that was put back, until its word of what it is is asked again (the outside review of 0.2.1, 3.1;
+    // stated here, since no server of ours breaks it).
+    bool m_namesHere = false;
+    quint64 m_wallsAsked = 0;
+    quint64 m_namedAsOf = 0;
+    // Whether the server's last word of what it is (askHealth) says a version before 0.4.0: what answers now reads no
+    // `target` (ask's `aimed`); and before 0.3.2: it reads no `listed` either.
+    bool m_saysBeforeNaming = false;
+    bool m_saysBeforeListing = false;
+    // And whether it says a version in a shape this program does not read (askHealth): one that may name its machines,
+    // to which what names none is not sent (the sixth re-check of the outside review of 0.2.1, w3.1).
+    bool m_versionUnread = false;
+    // And whether a wall asked after a word that it names its machines named none (a server put back to 0.3.x says so
+    // in just that): that word is taken for an old one, and asked anew before what names its machine goes (the seventh
+    // re-check of the outside review of 0.2.1, r3.1).
+    bool m_versionDoubted = false;
+    // Which machine each tile is at, and since which wall (noteWhereTheyAre): one taken away and put back is there
+    // anew. None: not on the last wall.
+    struct Tile {
+        QString picture;
+        quint64 since = 0;
+        bool operator==(const Tile&) const = default;
+    };
+    QHash<QString, Tile> m_tileIs;
+    quint64 m_wallsNoted = 0;
+    // How often what waits to be done to a machine was stopped (stopWhatWaitsToAct).
+    quint64 m_actsStopped = 0;
+    // How many questions were asked that say what the server is (its word of itself, a wall, the rows of how its
+    // machines are), and the number of the one these were last taken from: an answer to one asked before that says
+    // nothing of what answers since.
+    quint64 m_wordsAsked = 0;
+    quint64 m_versionAsOf = 0;
+    // When this server last said what it is, by m_clock (askHealth); none: not since it was named.
+    std::optional<qint64> m_versionHeardAtMs;
+    // How old that word may be for an action that names no machine to go without asking it anew (ask): one look of
+    // the wall at the program's pace (WallFeed). A test makes it shorter.
+    int m_versionWordMs = 4000;
     // Contact was lost, and what answers at the address has not said since that it is a QKVM
     // this program speaks to; that is being asked; and the calls that wait for its answer, each
     // told why it is not sent, or nothing. And a number that is another whenever another server
     // is named: what is said of the one before says nothing of this one.
     bool m_unsure = false;
-    // How often contact was lost: what a QKVM says of itself brings contact back only where it
-    // was asked after the last time (askHealth).
+    // How often contact was lost, or found lost again while it was (a word that found something else there): what a
+    // QKVM says of itself brings contact back only where it was asked after the last time (askHealth; the fifth
+    // re-check of the outside review of 0.2.1, v3.1).
     quint64 m_lost = 0;
     bool m_askingWhatAnswers = false;
     QList<std::function<void(const std::optional<base::Error>&)>> m_waiting;
@@ -468,6 +651,9 @@ private:
     // How long an upload may go without a byte either way (uploadMedia): longer than the server waits for its device
     // to say it has it all once the last byte is out (its UPLOAD_ANSWER, five minutes). A test makes it shorter.
     int m_uploadQuietMs = 360'000;
+    // How long a picture may go without a byte (a snapshot, an alert's): the server fetches it from the machine while
+    // it is asked. A test makes it shorter.
+    int m_pictureWithinMs = 15'000;
 
     // Where the server asked to be left alone (Retry-After), until when by m_clock: a sign-in, a live picture's pass
     // and its refusal then, and a history read. Of the server spoken to now: naming another lets go of them.

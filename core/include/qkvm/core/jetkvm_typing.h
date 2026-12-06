@@ -12,8 +12,8 @@
 #include <qkvm/core/typed_keys.h>
 
 // An action that types on a JetKVM (keys pressed together, a text), over the connection its keys are ready on, as
-// the web's JetKvmDevice.act does it (jetkvm.py, _type_over_hid and its JSON-RPC loop; rule 24 of its
-// FOR-THE-DESKTOP-APP, part 3):
+// the web's JetKvmDevice.act does it (jetkvm.py, _type_over_hid and its JSON-RPC loop; the web app's guide for
+// clients: keys and the mouse go to a JetKVM one at a time):
 // * It waits up to liveKeysWaitMs for the live line's reports still on their way over JSON-RPC (done in among these,
 //   one would land in the text, or let go of a key held for a combination), then answers `busy`.
 // * Over hidrpc, each key: the whole keyboard with it (`02`), the JetKVM's word that it has it (`33`, the answer:

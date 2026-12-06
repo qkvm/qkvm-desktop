@@ -97,7 +97,10 @@ QString machineMetaOf(const core::Status& status)
         // and "Power off" under a running machine is worse than saying nothing.
         if (status.power == std::optional<bool>(true)) {
             parts.append(words("Power on"));
-        } else if (status.power == std::optional<bool>(false) && status.signal != std::optional<bool>(true)) {
+        } else if (status.power == std::optional<bool>(false) && status.signal != std::optional<bool>(true) &&
+                   !status.videoUnsure) {
+            // (Not while another computer has come onto the KVM's screen and no look has said its video: unknown is
+            // never "off". The third re-check of the outside review of 0.2.1, t2.1.)
             parts.append(words("Power off"));
         } else if (status.power == std::optional<bool>(false) &&
                    (!status.powerNote.isEmpty() || !status.ports.isEmpty())) {
@@ -366,6 +369,8 @@ WallTile cardFor(const core::Machine& machine, const core::Status* status, quint
     if (status != nullptr && status->width > 0 && status->height > 0) {
         tile.pictureSize = QSize(status->width, status->height);
     }
+    // (Its keys would name no computer on its screen, and would not be sent: its large view offers none.)
+    tile.keysUnnamed = !core::aimed(core::Action::plain(u"keys"_s), machine, status).has_value();
     if (status == nullptr) {
         // The server has not said yet how this machine is.
         tile.state = u"connecting"_s;

@@ -82,7 +82,7 @@ struct Wall {
                     live->shown(picture, changed);
                 }
             },
-            limits);
+            std::move(limits));
         if (liveNow) {
             makeLive();
         }

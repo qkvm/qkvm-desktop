@@ -172,9 +172,16 @@ function Write-Step([string] $Number, [string] $Name, [DateTime] $Began, [System
     Write-Output ("{0} {1}-{2}{3}" -f $(if ($step.passed) { 'passed:' } else { 'FAILED:' }), $Number, $Name, $(if ($Failures.Count) { ': ' + ($Failures -join '; ') } else { '' }))
 }
 function Test-ProgramRunning { $mutex = $null; if ([Threading.Mutex]::TryOpenExisting($ProgramMutex, [ref] $mutex)) { $mutex.Dispose(); return $true }; return $false }
+# How long things take, as this script measures them itself (a wait, a setup's run), is read from a monotonic clock
+# (Get-Clock: seconds since it began), never from the wall clock, which Windows' time service may step: the Windows 10
+# test VMs start from their snapshot with the clock 8 h fast and are stepped back some minutes later, which a wait by the
+# wall clock would wait out, 8 h, and a setup's seconds read as -28786 (test_setup_vm.ps1, 2026-11-23; a fresh review of
+# its clock, L3). The steps' began and ended times stay the wall clock's, as records.
+$Clock = [Diagnostics.Stopwatch]::StartNew()
+function Get-Clock { return $script:Clock.Elapsed.TotalSeconds }
 function Wait-Until([scriptblock] $Condition, [int] $Seconds) {
-    $until = [DateTime]::UtcNow.AddSeconds($Seconds)
-    while ([DateTime]::UtcNow -lt $until) { if (& $Condition) { return $true }; Start-Sleep -Milliseconds 250 }
+    $until = (Get-Clock) + $Seconds
+    while ((Get-Clock) -lt $until) { if (& $Condition) { return $true }; Start-Sleep -Milliseconds 250 }
     return [bool] (& $Condition)
 }
 # (What a function returns is unrolled where it is taken: none comes as nothing, one as itself, and under strict mode
@@ -198,10 +205,10 @@ function Stop-Program([int] $Seconds = 10) {
     return @($how)
 }
 function Invoke-Setup([string] $File, [string] $Arguments, [int] $Seconds = 300) {
-    $began = [DateTime]::UtcNow
+    $t0 = Get-Clock
     $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
     if (-not $process.WaitForExit($Seconds * 1000)) { Stop-Process -Id $process.Id -Force; return [pscustomobject]@{ Exit = 'timeout'; Seconds = $Seconds } }
-    return [pscustomobject]@{ Exit = $process.ExitCode; Seconds = [Math]::Round(([DateTime]::UtcNow - $began).TotalSeconds, 1) }
+    return [pscustomobject]@{ Exit = $process.ExitCode; Seconds = [Math]::Round((Get-Clock) - $t0, 1) }
 }
 function Get-Version([string] $File) { if (-not (Test-Path -LiteralPath $File -PathType Leaf)) { return $null }; return ([string] [Diagnostics.FileVersionInfo]::GetVersionInfo($File).ProductVersion).Trim() }
 function Get-ProgramCredentials {

@@ -181,6 +181,50 @@ private slots:
         QCOMPARE(nas.asked("/api/streamer/snapshot"), 0);
     }
 
+    // A KVM of the wall edited to another address is another machine at its tile (what the wall knows it by,
+    // Machine::ownMark): what was known of its picture is the other's, and the first picture of the one there now is
+    // asked at once, also while the wall's pictures are paused, as for a server's tile pointed elsewhere (the outside
+    // review of 0.2.1). An edit that leaves that as it was (its name) asks nothing more.
+    void aKvmEditedToAnotherAddressHasItsFirstPictureAskedAtOnceAlsoWhilePaused()
+    {
+        Own own;
+        const MadeUpKvm before;
+        MadeUpKvm after;
+        after.width = 1280;
+        after.height = 720;
+        const QString id = own.add(before, u"Build server"_s);
+        core::WallFeed feed(own.wall, 60'000);
+        QList<QByteArray> came;
+        connect(&feed, &core::WallFeed::pictureCame, &feed,
+                [&](const QString& machine, const QByteArray& picture, bool) {
+                    if (machine == id) {
+                        came.append(picture);
+                    }
+                });
+        feed.setPictureEvery(0); // (paused: each tile its first picture, and nothing more)
+        feed.setShown({{id, 480}});
+        feed.start();
+        QTRY_COMPARE_WITH_TIMEOUT(came.size(), 1, 20'000);
+        QCOMPARE(came.constFirst(), core::testing::jpeg(before.width, before.height));
+        QTest::qWait(1500);
+        QCOMPARE(came.size(), 1);
+        OwnKvm moved = own.wall.kvms().constFirst();
+        moved.address = after.stand->address();
+        QVERIFY(own.wall.change(id, moved, u"secret"_s).ok());
+        feed.askAnew();
+        QTRY_COMPARE_WITH_TIMEOUT(came.size(), 2, 20'000);
+        QCOMPARE(came.constLast(), core::testing::jpeg(after.width, after.height));
+        const int asked = before.asked("/api/streamer/snapshot") + after.asked("/api/streamer/snapshot");
+        OwnKvm renamed = own.wall.kvms().constFirst();
+        renamed.name = u"Builder"_s;
+        QVERIFY(own.wall.change(id, renamed, std::nullopt).ok());
+        feed.askAnew();
+        QTRY_COMPARE(feed.machines().value(0).name, u"Builder"_s);
+        QTest::qWait(1500);
+        QCOMPARE(came.size(), 2);
+        QCOMPARE(before.asked("/api/streamer/snapshot") + after.asked("/api/streamer/snapshot"), asked);
+    }
+
     void aKvmThatIsNotThereIsOfflineAndTheOthersPicturesKeepComing()
     {
         Own own;

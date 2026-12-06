@@ -15,6 +15,7 @@
 #include <QList>
 #include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QTest>
 #include <QTimer>
 #include <QUrl>
@@ -75,8 +76,16 @@ public:
         const auto answer = [this](const Asked& asked) { return answered(asked); };
         stand = tls ? std::make_unique<StandIn>(answer, *tls, port) : std::make_unique<StandIn>(answer, port);
     }
+    // In the clear, on a server of the test's own making that listens already (held_in_the_clear.h).
+    explicit MadeUpKvm(std::unique_ptr<QTcpServer> server)
+    {
+        stand = std::make_unique<StandIn>([this](const Asked& asked) { return answered(asked); }, std::move(server));
+    }
 
-    // What it is.
+    // What it is. (The user it signs in: one that is changed to is made the one it takes with `user`, and the pairs it
+    // was signed in with are in `signedInAs`, as "user:password": the fifth re-check of the outside review of 0.2.1,
+    // v2.4.)
+    QString user = u"admin"_s;
     QString password = u"secret"_s;
     bool passAsCookie = false; // as the other maker hands it over
     int signInStatus = 200;
@@ -90,6 +99,9 @@ public:
     // Its state (/api/streamer) is answered only after this long: a KVM busy for a moment, whose look takes longer than
     // an asking waits for one. Taken as the question comes.
     int stateAfterMs = 0;
+    // Its switch (/api/switch) is answered only after this long: a slow round trip, or a KVM busy for a moment. Taken
+    // as the question comes.
+    int switchAfterMs = 0;
     bool atx = false;
     // Its power board, as GLKVM says it: a word of its own for the computer ("on", "off", "sleep") beside a light
     // that stays off on a real Comet whatever the computer does. None: as stock kvmd says it, the light alone. And
@@ -108,8 +120,23 @@ public:
     bool fingerbot = false;
     int battery = 101;
     bool keyboard = true;
-    QList<bool> ports; // the computers behind it, and whether one is on each; none: it has one
+    QList<bool> ports;     // the computers behind it, and whether one is on each; none: it has one
+    QStringList portNames; // what its switch calls each of them (none further: nothing)
     int shown = 0;
+    // Whether the line its switch answered on (/api/switch, whatever it answered) is kept, as a real kvmd's web server
+    // keeps its lines (a real PiKVM and Comet kept the line of a page load for the next, 2026-11-28), also where the
+    // stand-in closes its other lines after each answer (stand->keepsLines false): the driver's keys then go at once on
+    // the line their read of its switch came on (KvmdDevice::keysFor). False: as the stand-in keeps its lines.
+    bool keepsItsSwitchsLine = true;
+    // A KVM that closes every line after each answer, its switch's too: saying so (Connection: close), or without a
+    // word (`silently`). The driver's keys go on a line made for them after their read (KvmdDevice::keysFor, within
+    // Pace::keysAfterReadMs; the outside review of 0.2.1).
+    void closesAfterEachAnswer(bool silently)
+    {
+        keepsItsSwitchsLine = false;
+        stand->keepsLines = false;
+        stand->closesSilently = silently;
+    }
     // GL.iNet's firmware, with its own routes beside kvmd's; else stock kvmd, which answers 404 for those before it
     // asks who asks (kvmd 4.226).
     bool glinet = true;
@@ -232,6 +259,7 @@ public:
     // What it was asked.
     QSet<QByteArray> passes;
     int signIns = 0;
+    QStringList signedInAs;
     QList<QByteArray> did;
     QList<QUrlQuery> pictureAsks;
     // The most questions for a picture that were with it at one time: one that came while the
@@ -246,6 +274,7 @@ public:
     {
         KvmdDevice::Where where;
         where.address = address();
+        where.keptAs = stand->address();
         return where;
     }
     // How often something at this path was asked for, whatever stood behind its question mark.
@@ -277,7 +306,9 @@ private:
             return refusal(signInStatus, u"ServerError"_s);
         }
         const QUrlQuery form(QString::fromUtf8(asked.body));
-        if (form.queryItemValue(u"user"_s, QUrl::FullyDecoded) != u"admin"_s ||
+        signedInAs.append(form.queryItemValue(u"user"_s, QUrl::FullyDecoded) + u":"_s +
+                          form.queryItemValue(u"passwd"_s, QUrl::FullyDecoded));
+        if (form.queryItemValue(u"user"_s, QUrl::FullyDecoded) != user ||
             form.queryItemValue(u"passwd"_s, QUrl::FullyDecoded) != password) {
             return refusal(403, u"ForbiddenError"_s);
         }
@@ -292,6 +323,16 @@ private:
     }
 
     Answered answered(const Asked& asked)
+    {
+        Answered said = answeredAsIs(asked);
+        if (keepsItsSwitchsLine && !said.keepsItsLine &&
+            (asked.path == "/api/switch" || asked.path.startsWith("/api/switch?"))) {
+            said.keepsItsLine = true;
+        }
+        return said;
+    }
+
+    Answered answeredAsIs(const Asked& asked)
     {
         const qsizetype mark = asked.path.indexOf('?');
         const QByteArray path = mark < 0 ? asked.path : asked.path.left(mark);
@@ -373,12 +414,14 @@ private:
             QJsonArray list;
             QJsonArray links;
             for (const bool plugged : std::as_const(ports)) {
-                list.append(QJsonObject{{u"name"_s, u""_s}});
+                list.append(QJsonObject{{u"name"_s, portNames.value(list.size())}});
                 links.append(plugged);
             }
-            return good({{u"model"_s, QJsonObject{{u"ports"_s, list}}},
-                         {u"summary"_s, QJsonObject{{u"active_port"_s, shown}}},
-                         {u"video"_s, QJsonObject{{u"links"_s, links}}}});
+            Answered state = good({{u"model"_s, QJsonObject{{u"ports"_s, list}}},
+                                   {u"summary"_s, QJsonObject{{u"active_port"_s, shown}}},
+                                   {u"video"_s, QJsonObject{{u"links"_s, links}}}});
+            state.afterMs = switchAfterMs;
+            return state;
         }
         if (path == "/api/streamer/snapshot") {
             pictureAsks.append(query);

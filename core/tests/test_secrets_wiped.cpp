@@ -12,6 +12,7 @@
 
 #include <QCryptographicHash>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkCookie>
@@ -22,6 +23,7 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <qkvm/core/device_asker.h>
 #include <qkvm/core/jetkvm_device.h>
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_editing.h>
@@ -515,6 +517,65 @@ public:
     std::optional<WhatIsGivenBack> watching;
 };
 
+// A store as Windows' is as well in what it hands out: every secret it is asked for comes in bytes of its own, which
+// nobody shares (a store in memory hands out the one it keeps, which no caller may write over: wipeInPlace), so that
+// what the caller does with them is what the caller does.
+//
+// And in what it holds: its entries are bytes of its own, written over where an entry is replaced or taken out, as
+// Windows' store keeps nothing in this program's memory at all (the third re-check of the outside review of 0.2.1,
+// t1.5 and t2.6: an entry given up was freed here without being written over, and counted as a copy the program
+// left behind). What is looked at is what the program gives back of the password it was handed. A store that does
+// not take an entry out (`held.forgetsNothing`: Windows did not) keeps it as it is.
+class StoreThatHandsOutCopiesOfItsOwn final : public core::SecretStore {
+public:
+    base::Result<void> keep(const QString& name, const QByteArray& secret) override
+    {
+        QByteArray before = held.all.value(name);
+        QByteArray copy = copyOf(secret);
+        const base::Result<void> kept = held.keep(name, copy);
+        if (kept) {
+            core::wipeInPlace(before); // (replaced: what it held goes, and nobody else holds it)
+        } else {
+            // (Refused: the copy that was made for it is nobody's, and written over, not freed as it is. The fourth
+            // re-check of the outside review of 0.2.1, u1.7: it was a temporary, freed unwiped.)
+            core::wipeInPlace(copy);
+        }
+        return kept;
+    }
+    QByteArray kept(const QString& name) override { return copyOf(held.kept(name)); }
+    base::Result<std::optional<QByteArray>> read(const QString& name) override
+    {
+        base::Result<std::optional<QByteArray>> said = held.read(name);
+        if (said && said.value()) {
+            return std::optional<QByteArray>(copyOf(*said.value()));
+        }
+        return said;
+    }
+    void forget(const QString& name) override
+    {
+        QByteArray before = held.all.value(name);
+        held.forget(name);
+        if (!held.all.contains(name)) {
+            core::wipeInPlace(before); // (taken out: what it held goes, and nobody else holds it)
+        }
+    }
+    base::Result<QStringList> names() override { return held.names(); }
+    base::Result<void> erase(const QString& name) override
+    {
+        QByteArray before = held.all.value(name);
+        base::Result<void> erased = held.erase(name);
+        if (erased && !held.all.contains(name)) {
+            core::wipeInPlace(before);
+        }
+        return erased;
+    }
+
+    MemorySecrets held;
+
+private:
+    static QByteArray copyOf(const QByteArray& bytes) { return QByteArray(bytes.constData(), bytes.size()); }
+};
+
 // A Proxmox guest's console by hand, on a thread of its own (OnItsOwnThread): its WebSocket answers with the
 // subprotocol "binary", and lets in an upgrade only where its Authorization header is `consoleToken`.
 const QByteArray consoleToken = "PVEAPIToken=qkvm@pve!wall=6c1d0e2f-8a3b-4c5d-9e7f-0a1b2c3d4e5f"_ba;
@@ -834,6 +895,130 @@ private slots:
 #endif
     }
 
+    void aSignInsBodyRefusedBeforeItWentIsWrittenOverAsOneThatWentIs()
+    {
+#ifndef _DEBUG
+        QSKIP("Only a program built for debugging can look at what it gives back (the debug heap's hook).");
+#else
+        // The second re-check of the outside review of 0.2.1, r1.4: a question refused before anything went (asked in
+        // a way nothing here asks, or larger than a line of this program's own takes) had the copy of it that its asker
+        // made written over, and not what its caller handed it: the sign-in's own body went back to the heap as it was,
+        // where one that went was written over once its caller had let go of theirs (SentBody). Each way of being
+        // refused, its body made of a password, looked at from its making to the going of the asker.
+        QStringList wrong;
+        for (const bool large : {false, true}) {
+            const QString road = large ? u"a sign-in larger than a line takes"_s : u"a sign-in asked in no way"_s;
+            const char* const secret = large ? "refusedTwo4Kq7m" : "refusedOne5Lr8n";
+            lookAtWhatIsGivenBack(wrong, road, secret, [large](QString password) {
+                core::DeviceAsker::Where where;
+                where.address = nowhere;
+                const core::DeviceAsker::Times times{1500, 1500, 1500};
+                const core::DeviceAsker::Carried carried{core::DeviceAsker::Carried::In::Header, "X-Auth-Token"_ba};
+                core::DeviceAsker asker(where, times, carried);
+                asker.keepToOneConnection();
+                std::optional<std::string> code;
+                {
+                    core::DeviceAsker::Ask question;
+                    question.method = large ? "POST"_ba : "TRACE"_ba;
+                    question.path = u"/login"_s;
+                    question.largest = 4096;
+                    question.doesSomething = true;
+                    question.bodyIs = "application/json"_ba;
+                    // (One block of its whole size from the first, and what it was made of written over.)
+                    QByteArray utf8 = password.toUtf8();
+                    QByteArray body;
+                    body.reserve(qsizetype{90} * 1024);
+                    body.append(large ? QByteArray(qsizetype{80} * 1024, 'x') : QByteArray());
+                    body.append("{\"password\":\"");
+                    body.append(utf8);
+                    body.append("\"}");
+                    core::wipeInPlace(utf8);
+                    question.body = std::move(body);
+                    asker.send(question, {}, [&code](const base::Result<core::DeviceAsker::Reply>& reply) {
+                        code = reply ? std::string("ok") : reply.error().code;
+                    });
+                }
+                core::wipeInPlace(password);
+                return QTest::qWaitFor([&code] { return code.has_value(); }, 10000) && code == "invalid";
+            });
+        }
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u"; "_s)));
+#endif
+    }
+
+    void aSignInsBodyHeldByItsCallbackThatEndsTheAskerIsWrittenOverByWhoeverLetsGoLast()
+    {
+#ifndef _DEBUG
+        QSKIP("Only a program built for debugging can look at what it gives back (the debug heap's hook).");
+#else
+        // The third re-check of the outside review of 0.2.1, t1.4: a callback that holds the question it asked (a
+        // copy of its body, shared with what was sent) and ends its asker where it is told the answer was the last to
+        // let go of a password's body, and nobody wrote it over: not where the asker ended before the turn that tells
+        // a refusal, nor where it answered. Each way, its body made of a password, looked at from its making to the
+        // going of the asker.
+        struct Way {
+            QString road;
+            const char* secret;
+            bool refused; // refused before it went, and the asker ended before the turn that would have told it
+            bool own;     // asked on a line of this program's own; else on Qt's
+        };
+        const QList<Way> ways{
+            {u"a sign-in refused, its asker ended before the turn"_s, "heldOne7Nu2q", true, false},
+            {u"a sign-in answered on Qt's, its callback ending its asker"_s, "heldTwo8Pv3r", false, false},
+            {u"a sign-in answered on a line of its own, its callback ending its asker"_s, "heldTre9Qw4s", false, true},
+        };
+        QStringList wrong;
+        for (const Way& way : ways) {
+            lookAtWhatIsGivenBack(wrong, way.road, way.secret, [&way](QString password) {
+                const OnItsOwnThread<core::testing::MadeUpKvm> kvm;
+                const bool refused = way.refused;
+                core::DeviceAsker::Where where;
+                where.address = refused ? nowhere : kvm.address();
+                const core::DeviceAsker::Times times{5000, 5000, 5000};
+                const core::DeviceAsker::Carried carried{core::DeviceAsker::Carried::In::Header, "X-Auth-Token"_ba};
+                auto* const asker = new core::DeviceAsker(where, times, carried);
+                if (way.own) {
+                    asker->keepToOneConnection();
+                }
+                bool told = false;
+                // (An answer the KVM gave to the sign-in, whatever it said: not a refusal before it went, nor a line
+                // that failed. The fourth re-check of the outside review of 0.2.1, u1.2.)
+                int answeredWith = 0;
+                {
+                    core::DeviceAsker::Ask question;
+                    question.method = refused ? "TRACE"_ba : "POST"_ba;
+                    question.path = u"/api/auth/login"_s;
+                    question.largest = 4096;
+                    question.doesSomething = true;
+                    question.bodyIs = "application/x-www-form-urlencoded"_ba;
+                    // (One block of its whole size from the first, and what it was made of written over.)
+                    QByteArray utf8 = password.toUtf8();
+                    QByteArray body;
+                    body.reserve(qsizetype{4} * 1024);
+                    body.append("user=admin&passwd=");
+                    body.append(utf8);
+                    core::wipeInPlace(utf8);
+                    question.body = std::move(body);
+                    // (The callback holds the question by value, and ends the asker where it is told.)
+                    using Answer = base::Result<core::DeviceAsker::Reply>;
+                    asker->send(question, {}, [question, asker, &told, &answeredWith](const Answer& reply) {
+                        answeredWith = reply.ok() ? reply.value().status : -1;
+                        told = true;
+                        delete asker; // NOLINT(cppcoreguidelines-owning-memory): the case's own to end
+                    });
+                }
+                core::wipeInPlace(password);
+                if (refused) {
+                    delete asker; // NOLINT(cppcoreguidelines-owning-memory): before the turn that would have told it
+                    return true;
+                }
+                return QTest::qWaitFor([&told] { return told; }, 20000) && answeredWith > 0;
+            });
+        }
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u"; "_s)));
+#endif
+    }
+
     void thePasswordTypedIntoABoxIsWrittenOverWhenItEnds()
     {
 #ifndef _DEBUG
@@ -1070,6 +1255,197 @@ private slots:
             }
             // The start made the two one.
             QVERIFY(!secrets.all.value(core::LocalWall::secretOf(cut)).startsWith("QKVM-KVM-2+"));
+        }
+#endif
+    }
+
+    // The second re-check of the outside review of 0.2.1, r2.1 (and r2.8 before it): a change of the user a KVM signs
+    // in as takes the old password's record out of the store first, reads it back to see that it is out, and keeps the
+    // new one after the list: every copy made of either password on the way is written over, where the change is made
+    // and where it is refused (the list cannot be written), with the store handing out copies of its own. (Red before:
+    // the copy read back to see that the old record was out was given back as it was, where Windows did not take it
+    // out.)
+    void thePasswordsOfAChangeOfUserAreWrittenOverWhereverTheChangeEnds()
+    {
+#ifndef _DEBUG
+        QSKIP("Only a program built for debugging can look at what it gives back (the debug heap's hook).");
+#else
+        const QTemporaryDir folder;
+        StoreThatHandsOutCopiesOfItsOwn secrets;
+        const QString oldPassword = aPassword("old one 7Rq 4k");
+        const QString newPassword = aPassword("new one 3Zw 8p");
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::Settings settings(file);
+        core::LocalWall wall(settings, secrets, core::KvmdDevice::Pace{});
+        core::OwnKvm kvm;
+        kvm.address = u"https://127.0.0.1:9"_s;
+        kvm.name = u"Rack"_s;
+        kvm.knownByCertificate = true;
+        kvm.certificate = QByteArray(32, 'c');
+        const base::Result<QString> added = wall.add(kvm, oldPassword);
+        QVERIFY(added.ok());
+        const QString entry = core::LocalWall::secretOf(added.value());
+        core::OwnKvm another = wall.kvms().constFirst();
+        another.user = u"operator"_s;
+        // The list cannot be written: the old password is put back, and the user is the one before.
+        {
+            QFile held(file);
+            QVERIFY(held.open(QIODevice::ReadOnly));
+            {
+                const WhatIsGivenBack watching(newPassword, true);
+                const base::Result<void> refused = wall.change(added.value(), another, newPassword);
+                QVERIFY(!refused.ok());
+                QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+            }
+            {
+                const WhatIsGivenBack watching(oldPassword, true);
+                const base::Result<void> refused = wall.change(added.value(), another, newPassword);
+                QVERIFY(!refused.ok());
+                QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+            }
+        }
+        QCOMPARE(wall.kvms().constFirst().user, kvm.user);
+        QVERIFY(secrets.held.all.value(entry).contains(oldPassword.toUtf8()));
+        // (One entry for the KVM, whichever way a change went: a second one, kept for the user it changed to, is none
+        // the program makes any more, and is looked for here all the same. The fifth re-check of the outside review
+        // of 0.2.1, v1.4.)
+        QCOMPARE(secrets.held.all.size(), 1);
+        // The change is made.
+        {
+            const WhatIsGivenBack watching(newPassword, true);
+            const base::Result<void> changed = wall.change(added.value(), another, newPassword);
+            QVERIFY(changed.ok());
+            QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+        }
+        QCOMPARE(wall.kvms().constFirst().user, another.user);
+        QVERIFY(secrets.held.all.value(entry).contains(newPassword.toUtf8()));
+        QCOMPARE(secrets.held.all.size(), 1);
+        core::OwnKvm back = wall.kvms().constFirst();
+        back.user = kvm.user;
+        {
+            const WhatIsGivenBack watching(oldPassword, true);
+            const base::Result<void> changed = wall.change(added.value(), back, oldPassword);
+            QVERIFY(changed.ok());
+            QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+        }
+        // The third re-check of the outside review of 0.2.1, t2.6: what goes out of use in a change that is made is
+        // looked at as well as what comes in (the changes above watch the password that came in; a copy of the record
+        // that was given up, read for the change and left behind, was not looked for). Forward again, giving up the
+        // old password's record, and back again, giving up the new one's.
+        core::OwnKvm forward = wall.kvms().constFirst();
+        forward.user = another.user;
+        {
+            const WhatIsGivenBack watching(oldPassword, true);
+            const base::Result<void> changed = wall.change(added.value(), forward, newPassword);
+            QVERIFY(changed.ok());
+            QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+        }
+        QCOMPARE(wall.kvms().constFirst().user, another.user);
+        QVERIFY(secrets.held.all.value(entry).contains(newPassword.toUtf8()));
+        QCOMPARE(secrets.held.all.size(), 1);
+        core::OwnKvm backAgain = wall.kvms().constFirst();
+        backAgain.user = kvm.user;
+        {
+            const WhatIsGivenBack watching(newPassword, true);
+            const base::Result<void> changed = wall.change(added.value(), backAgain, oldPassword);
+            QVERIFY(changed.ok());
+            QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+        }
+        QCOMPARE(wall.kvms().constFirst().user, kvm.user);
+        QVERIFY(secrets.held.all.value(entry).contains(oldPassword.toUtf8()));
+        QCOMPARE(secrets.held.all.size(), 1);
+        // The fourth re-check of the outside review of 0.2.1, u1.7: the store refuses the keeping (Windows did not take
+        // the new password): the copy it made of what it was handed is written over as well, and not freed as it is.
+        {
+            const WhatIsGivenBack watching(newPassword, true);
+            const quint64 writtenBefore = wall.secretWrites(added.value());
+            secrets.held.refuses = true;
+            const base::Result<void> refused = wall.change(added.value(), forward, newPassword);
+            secrets.held.refuses = false;
+            QVERIFY(!refused.ok());
+            // (A store that refuses every keeping takes the password kept until now back no more than the new one:
+            // gone, and said so; found at the merge of the fourth re-check.)
+            QCOMPARE(refused.error().code, std::string("password_not_kept"));
+            QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+            // And the store holds something else than it did, which is counted as a writing of the password (the dialog
+            // that was open on the card is told of it): the fifth re-check of the outside review of 0.2.1, c2.
+            QCOMPARE(wall.secretWrites(added.value()), writtenBefore + 1);
+        }
+        QCOMPARE(wall.kvms().constFirst().user, kvm.user);
+        QVERIFY(!secrets.held.all.contains(entry));
+        QVERIFY(secrets.held.all.isEmpty()); // (and none under another name)
+#endif
+    }
+
+    void theRetiringPasswordOfAChangeOfUserIsWrittenOverWhetherItsEntryGoesOrStays_data()
+    {
+        // Windows does not take the retiring entry out (the change is refused, and the entry stays as it was); and a
+        // change from the second user to the first (the retiring password is the one the first change brought in).
+        QTest::addColumn<bool>("entryStays");
+        QTest::addColumn<bool>("back");
+        QTest::newRow("its entry goes") << false << false;
+        QTest::newRow("its entry stays: Windows did not take it out") << true << false;
+        QTest::newRow("back to the first user") << false << true;
+    }
+
+    // The third re-check of the outside review of 0.2.1, t1.5: of a change of the user a KVM signs in as, the password
+    // that is retired is looked at as well as the one that comes in, on a change that is made and on one where the
+    // store does not take the retiring entry out: every copy this program made of it (the record read to be kept
+    // again, the one read back to see that it is out) is written over, and where the entry stays, the change is
+    // refused and it stays as it was.
+    void theRetiringPasswordOfAChangeOfUserIsWrittenOverWhetherItsEntryGoesOrStays()
+    {
+#ifndef _DEBUG
+        QSKIP("Only a program built for debugging can look at what it gives back (the debug heap's hook).");
+#else
+        QFETCH(bool, entryStays);
+        QFETCH(bool, back);
+        const QTemporaryDir folder;
+        StoreThatHandsOutCopiesOfItsOwn secrets;
+        const QString oldPassword = aPassword("old two 6Tx 2n");
+        const QString newPassword = aPassword("new two 9Vy 5q");
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::LocalWall wall(settings, secrets, core::KvmdDevice::Pace{});
+        core::OwnKvm kvm;
+        kvm.address = u"https://127.0.0.1:9"_s;
+        kvm.name = u"Rack"_s;
+        kvm.knownByCertificate = true;
+        kvm.certificate = QByteArray(32, 'c');
+        const base::Result<QString> added = wall.add(kvm, oldPassword);
+        QVERIFY(added.ok());
+        const QString& id = added.value();
+        core::OwnKvm another = wall.kvms().constFirst();
+        another.user = u"operator"_s;
+        core::OwnKvm to = another;
+        QString retiring = oldPassword;
+        QString incoming = newPassword;
+        if (back) {
+            // (The first change, not looked at: the password the second change retires is the one it brought in.)
+            QVERIFY(wall.change(id, another, newPassword).ok());
+            to = wall.kvms().constFirst();
+            to.user = kvm.user;
+            retiring = newPassword;
+            incoming = oldPassword;
+        }
+        const QString entry = core::LocalWall::secretOf(id);
+        const QString userBefore = wall.kvms().constFirst().user;
+        QVERIFY(secrets.held.all.value(entry).contains(retiring.toUtf8()));
+        secrets.held.forgetsNothing = entryStays;
+        {
+            const WhatIsGivenBack watching(retiring, true);
+            const base::Result<void> said = wall.change(id, to, incoming);
+            QCOMPARE(said.ok(), !entryStays);
+            QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+        }
+        secrets.held.forgetsNothing = false;
+        if (entryStays) {
+            // (Left in the store as it was, and the user as it was: nothing is changed.)
+            QVERIFY(secrets.held.all.value(entry).contains(retiring.toUtf8()));
+            QCOMPARE(wall.kvms().constFirst().user, userBefore);
+        } else {
+            QVERIFY(secrets.held.all.value(entry).contains(incoming.toUtf8()));
+            QVERIFY(!secrets.held.all.value(entry).contains(retiring.toUtf8()));
+            QCOMPARE(wall.kvms().constFirst().user, to.user);
         }
 #endif
     }

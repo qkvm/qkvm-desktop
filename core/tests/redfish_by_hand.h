@@ -122,6 +122,9 @@ public:
     int systemByteEveryMs = 0;   // ...or a byte at a time, this far apart, and never to its end (0: whole)
     int rootUnsignedTakesMs = 0; // its root, asked with no session, is answered only after this long
     bool systemUnwell = false;   // its computer is answered with an error of its own (503), the rest as ever
+    // The answer to a read of its computer is held, where set, until this says false (StandIn Answered::held: a
+    // test's own gate, not a clock's guess)
+    std::shared_ptr<std::atomic<bool>> systemHeld;
     // The sensors (fake_redfish.py): the first processor's temperature and health; a list of chassis that begins
     // with a disk enclosure, which has no sensors (as an iDRAC's may); (openbmc layout) so many fans more than the
     // three, the last of them not well, each answered after so long.
@@ -150,6 +153,7 @@ public:
     LocationIs locationIs = LocationIs::Own;
     int mostSessions = 4;
     bool dawdles = false;         // a sign-out is answered a byte at a time, and never to its end
+    int dawdlesEveryMs = 100;     // ...this far apart
     bool refusesSessions = false; // it signs in, and refuses the session it gave everywhere else
 
     // What is done to it (fake_redfish.py 402-446, 643-653): the kinds of reset it offers (in its ResetActionInfo);
@@ -236,6 +240,7 @@ public:
     int tokenAsks = 0;
     QSet<QByteArray> consolePasses;
     QStringList actions;         // what it did, as "system On", "controller ForceRestart"
+    QStringList resetsAsked;     // the ResetType of every reset asked of the computer, whatever it answered
     QList<QJsonObject> changes;  // every change made to the computer's resource
     QList<QByteArray> ifMatches; // the If-Match of every change asked for ("(none)" where none came)
     int logins = 0;
@@ -376,7 +381,7 @@ private:
             }
             if (dawdles) {
                 Answered slowly(200, QByteArray(100, ' '));
-                slowly.byteEveryMs = 100;
+                slowly.byteEveryMs = dawdlesEveryMs;
                 return slowly;
             }
             return {204, {}};
@@ -426,6 +431,7 @@ private:
             tookItsOverride();
             Answered computerSaid(200, written(computer()));
             computerSaid.afterMs = systemTakesMs;
+            computerSaid.held = systemHeld;
             computerSaid.byteEveryMs = systemByteEveryMs;
             if (!putsNoMark) {
                 computerSaid.more.append("ETag: " + shownMark().toLatin1());
@@ -683,6 +689,7 @@ private:
         }
         if (asked.method == "POST" && place == system() + QStringLiteral("/Actions/ComputerSystem.Reset")) {
             const QString kind = said.value(QStringLiteral("ResetType")).toString();
+            resetsAsked.append(kind);
             if (resetStatus != 0) {
                 return error(resetStatus, QStringLiteral("Internal error"));
             }

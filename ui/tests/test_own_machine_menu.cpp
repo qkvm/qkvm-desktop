@@ -118,6 +118,13 @@ private slots:
         QVERIFY(asked.confirm);
         QVERIFY(asked.question.startsWith(u"Rack server will restart now"_s));
         QCOMPARE(asked.yes, u"Restart into setup"_s);
+        // With the power it was asked in, which its driver holds the press to (the outside review of 0.2.1, 4.1).
+        QCOMPARE(asked.action.askedOn, std::optional<bool>(true));
+        of.status->power = false;
+        const ui::Ask off = ui::menuFor(of).row(u"power:bios_setup"_s)->ask.value_or(ui::Ask{});
+        QCOMPARE(off.yes, u"Switch on into setup"_s);
+        QCOMPARE(off.action.askedOn, std::optional<bool>(false));
+        of.status->power = true;
         QVERIFY(ui::menuForSeveral({of, of}).row(u"power:bios_setup"_s) == nullptr);
         // Not offered by its controller: no row.
         of.status->capabilities->removeAll(u"bios_setup"_s);

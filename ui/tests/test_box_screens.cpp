@@ -554,7 +554,7 @@ private slots:
         QVERIFY(bringUp(window));
         QObject* box = window->findChild<QObject*>(u"mediaBox"_s);
         QVERIFY(box != nullptr);
-        actions.media()->open(&client, u"kvm"_s, u"NAS"_s, u"kvm"_s, &underWay, u"kvm"_s);
+        actions.media()->open(&client, u"kvm"_s, {}, u"NAS"_s, u"kvm"_s, &underWay, u"kvm"_s, u"srv"_s);
         QTRY_VERIFY(box->property("opened").toBool());
         // Where everything stands while nothing is listed yet: so it stands throughout.
         const auto place = [&](const QString& name) {

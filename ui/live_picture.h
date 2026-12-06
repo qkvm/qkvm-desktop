@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include <QByteArray>
 #include <QElapsedTimer>
@@ -42,7 +43,10 @@ namespace qkvm::ui {
 //
 // The place a machine is had live from is what its key reaches when it comes to be shown, and it
 // stays that place for as long as the machine stays shown: its line is never one place's and the
-// next another's. A key that reaches nothing then is asked of nobody while it stays shown.
+// next another's. A key that reaches nothing then is asked of nobody while it stays shown. So is the
+// machine its tile is at then (a qKVM server 0.4.0 names it: Around::target): where the wall names
+// another there later, no line is opened again for the view, as after a `gone`, and that is said
+// (refused).
 //
 // On the interface thread. The places its keys reach outlive it.
 class LivePicture : public QObject {
@@ -53,13 +57,22 @@ public:
     // nothing where the window has none (asked each time: an engine may end before this does).
     // `number`: a number that no other stream of the program has. `place`: which place, and which
     // machine of it, a key on the wall reaches (WallMachines::reach).
-    using OpenLive = std::function<void(const Reached&, core::Live::Need,
+    // `target`: the machine a key's tile is at as the wall names it now (core::Machine::target; nothing
+    // where it names none, or the key is of no machine); none given: none is asked.
+    // `open`: how a machine is had live, for the machine the view shows at its tile (its `target` as it was taken when
+    // it was shown: core::WallSource::openLive); none given: of the place the key reaches.
+    using OpenLive = std::function<void(const Reached&, const QString& target, core::Live::Need,
                                         std::function<void(base::Result<std::unique_ptr<core::Live>>)>)>;
     struct Around {
         std::function<engine::Scene*()> scene;
         std::function<quint32()> number;
         std::function<Reached(const QString& key)> place;
         OpenLive open;
+        std::function<QString(const QString& key)> target;
+        // `where`: where the machine a key's tile is at is reached as the wall says it now (MachineActions::whereOf:
+        // its address and page, and what this PC's own wall knows its KVM by); none given: none is held to. A view
+        // and its lines are held to it as to `target` (the outside review of 0.2.1, 4.2).
+        std::function<QString(const QString& key)> where;
     };
     // How long a machine has to stay shown before it is asked for. How long it waits before it
     // asks again, the first time, and never longer than `longestMs`; a line that held for that
@@ -101,6 +114,15 @@ public:
     // machine shown, and its line was stopped by a no (refused so, or ended for good), it is asked for at
     // once. Of any other machine, or one whose line was not stopped so, nothing.
     void openAgain(const QString& machine);
+    // The machine the tile of `machine` was at as it came to be shown here, and where it was (Around::target and
+    // Around::where, which every line for it is held to), where that is the machine shown; nothing otherwise. For what
+    // is sent from the large view to name the machine in its picture (MachineActions::useShownFor). Lost once it was
+    // seen otherwise: held to nothing until it is shown anew.
+    std::optional<ShownAs> shownFor(const QString& machine) const
+    {
+        return !machine.isEmpty() && machine == m_machine ? std::optional<ShownAs>(ShownAs{m_target, m_where, m_lost})
+                                                          : std::nullopt;
+    }
     // The machine as it is had live just now, for whoever sends keyboard and mouse to it; nothing
     // while it is not had live. This one's own: it ends when this says so.
     core::Live* live() const { return m_link.get(); }
@@ -121,6 +143,12 @@ signals:
     // whoever gave it. Said just before `liveChanged` says that there is none: whoever had asked
     // that live for something hears why no answer comes any more.
     void lineEndedBecause(const QString& message);
+    // The machine shown (by its key) is not had live, and is not asked for again by itself while it
+    // stays shown: its place said no to its line, in a word that says so (`code`) and its own words
+    // (`message`); or its tile is at another machine now than as it came to be shown (L7 of the fresh
+    // review of the 0.4.0 manners: "machine_changed", as a server 0.4.0 says it). For whoever sits
+    // here to be told why (MergedWall).
+    void refused(const QString& machine, const QString& code, const QString& message);
     void diagnosticsChanged();
 
 private:
@@ -137,6 +165,13 @@ private:
     engine::Stream* streamOf(const Kept& kept) const;
     void tellTheSize();
     void ask();
+    // Whether the machine shown is still the one at its tile, where it was as it came to be shown (Around::target,
+    // Around::where).
+    bool stillAsShown() const;
+    // It was seen otherwise: nothing of the line for it, nor of its pictures, stays, none is asked for again while it
+    // stays shown, and that is said (refused, "machine_changed"), once (the outside review of 0.2.1, 4.7). Whoever
+    // did not just say `show` is told that what is drawn changed (changed).
+    void lose();
     void hold(std::unique_ptr<core::Live> live);
     void take(const core::Live::Picture& picture);
     // Whether the engine has made a picture of what was fed: from then on it is what is drawn.
@@ -162,8 +197,14 @@ private:
     QString m_machine;
     QString m_lineFor;
     // Where the machine that is shown large is had live from: what its key reached when it came to
-    // be shown; nothing while none is, or where the key reached nothing.
+    // be shown; nothing while none is, or where the key reached nothing. And the machine its tile was
+    // at then (Around::target), which every line for it is for, as the page holds its LiveLine: a
+    // line reopened after a drop is opened only while the wall names that one there.
     Reached m_at;
+    QString m_target;
+    QString m_where;
+    // It was seen otherwise since it came to be shown (lose): held to nothing until shown anew.
+    bool m_lost = false;
     int m_pixels = 0;
     // Raised whenever the line is for another machine, or for none: an answer is to a question,
     // and the answer for a machine that is not asked for any more is nobody's.

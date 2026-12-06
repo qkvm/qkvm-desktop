@@ -1184,7 +1184,26 @@ to new windows. Changing it never takes keyboard or mouse control.
 Ctrl+Alt+Del, by the bar's button or by the leave-key with Del
 (`MachineControl::ctrlAltDel`): the three are said down in the order a hand presses
 them, whatever is held, and after they are let go what fingers still hold is as it was
-before (a modifier that was down on the machine is down there again).
+before (a modifier that was down on the machine is down there again). Of a qKVM server
+0.4.0's machine that takes keys as an action, and of a KVM of this PC's own wall that runs
+kvmd (of several inputs or one), the bar's Ctrl+Alt+Del and Alt+F4 (and the keyboard on the
+screen's chords for them) do not go over the line, which names no input: the large view hands
+them to `ActionsView::askViewKeys`, and `MachineActions::keysOfTheView` asks them in the
+program's question and sends them as a `keys` action with `input` or `one_input` (this PC's
+own: with `input`, or with none as for a KVM of one input, which `KvmdDevice` holds to the
+KVM's switch, asked right before they go: the one on screen, or kvmd's word that it has
+none), keyboard and mouse given back first (`MachineControl::textAfterRelease`) and taken
+again after it went, or was refused with nothing sent; also where the machine answered the
+giving back with a word of its own, after which nothing is sent, otherwise than the page
+(whose `answered` takes such a word for the giving back's, and whose `perform` sends them);
+not after one that got no answer, nor where the word for the giving back did not come in
+time (it is still owed then, and the page's askControl asks nothing while one is). While which computer is on
+screen is not known (`WallTile::keysUnnamed`), the bar offers none of them, nor Type text. Only
+for the machine in the picture: where the wall names
+another at its tile than the one the view was opened for (`LivePicture::shownFor`), nothing
+is asked or sent (`MachineActions::refusedAsNotShown`, which holds the view's Actions menu, its
+Type text box, its card's buttons and its console to the same). The leave-key with Del stays the
+program's own, over the line.
 
 **Keys kept back.** `MachineControl` sends a key only where the machine has the
 modifiers that the hand has: one that is down here and up there would make the next key
@@ -1729,9 +1748,9 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   picture, and a stated length takes no memory by itself. What breaks a rule ends the
   reading for good (`End`), and so does the KVM's own closing word.
   `KvmdDevice::watch()` hands out the stream (`KvmdStream`), which is the driver's own
-  question, by its rules. One at a time to a KVM: a stream holds one of the six lines
-  Qt keeps to a place, and six streams left none for a look or a button; a second is
-  told `busy` and asks the KVM nothing. What a KVM answers in the place of a stream is
+  question, by its rules. One at a time to a KVM: over HTTPS a stream holds one of the
+  six lines Qt keeps to a place, and six streams left none for a look or a button; a
+  second is told `busy` and asks the KVM nothing. What a KVM answers in the place of a stream is
   told apart. 401 or 403 under a session it has only just given is `not_allowed`: the
   stream is what it refuses, the session stays for every other question, and no stream
   is asked for under it for a while. 404 is `no_stream_here`: this KVM serves none.
@@ -1758,8 +1777,42 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   refusal is waited for as long as a stream may be silent, counted once from the
   beginning of the answer and not anew from each byte of it, and then read as far as
   it came: a refusal whose words come slowly, packed or broken off is a refusal all
-  the same, and the KVM is not counted as away for it. What waits to be read is bounded,
-  so a KVM that sends faster than it is read is held back by the line. A stream has
+  the same, and the KVM is not counted as away for it. What it holds is bounded, whatever
+  room Windows makes at this end of the line (over HTTPS, but for the moment left inside Qt's
+  `get()`: SPEC 8), so a KVM that sends faster than it is read
+  is held back by the line, by TCP. Over HTTPS the line is Qt's: its socket takes no more
+  than 64 KB at a time however much Windows holds, beside what waits to be read (1 MB) and
+  about as much again in Qt's own thread; and the reply's bound is told it the moment Qt
+  makes it, for every question (`DeviceAsker::sendOut`), since Qt's own thread reads
+  without one until a word queued to it gives one, and never counts what it took before
+  (a stream that holds more than may for that is asked for anew, once, and a second time is
+  over: SPEC 8). A question that sends a body Qt starts a turn later, and its thread hears
+  the bound only from then on: it is told once more, by a call queued right behind Qt's
+  own (a qKVM server's questions alike, `ServerClient`'s `boundAtOnce`; until 0.2.1 the
+  one word reached nobody, and those answers had no bound: SPEC 8). Over plain HTTP it is the program's own
+  (`DeviceAsker::sendOut`: `core/src/own_line_reply`, a raw `DeviceLine` read as Qt's
+  reply is, 2026-11-28), and not Qt's, because Qt 6.12 reads plain HTTP from a socket
+  that holds nothing itself, and of an answer that says no length (ustreamer's), or comes
+  in a piece of no end, takes all that Windows holds there at once, whatever the reply
+  may hold (`setReadBufferSize` bounds the first of its reads alone; no socket option
+  reaches its socket, and only behind a proxy is that socket one that holds a bound): given
+  64 MB of room at this end, 57 MB came into the program. The program's own line takes
+  nothing more while what waits to be read is full (`test_core_device_asker`'s
+  `anAnswerWithoutEndOverPlainHttpHoldsNoMoreThanItMayAndReadsOn`; the stream reads all
+  that waits each time, and a line hands on its next piece only once the one under way is
+  taken), and holds a read of 512 KB in its socket and one in itself (`test_core_kvmd_stream`'s
+  `aKvmThatSendsFasterThanItIsReadIsHeldBackByTheLine`, with 64 MB of room at this end,
+  in no length and in one piece of no end). The read is that large because the stream
+  comes to the interface thread a read a turn of its loop: at a line's usual 64 KB, a KVM
+  sending 300 KB pictures 30 a second was seen at 19 a second while the interface was busy
+  10 ms a turn, where Qt's line, which hands up to the reply's read buffer a turn, showed
+  all 30; at 512 KB all come, busy 10 to 50 ms a turn, as over Qt's
+  (`aStreamComesAsFastOverPlainHttpAsOverTlsWhileTheInterfaceIsBusy`; `DeviceAsker::endlessPieceBytes`).
+  It reads HTTP/1.0 and 1.1 itself, within bounds (a head of 16 KB with the words before
+  it and 100 headers, a line of a body in pieces of 1 KB:
+  `whatIsNoAnswerOfHttpAsThisProgramReadsItEndsIt`), ends the stream where Qt 6.12 would have
+  read a head as one of no headers (SPEC 8), and asks as Qt asks, but that its line ends
+  with the answer, and only in the clear. (`kvmd_stream.h` says what was measured.) A stream has
   no end to wait for, so it has two limits, and is over by either (`timeout`). One
   is on silence: nothing at all comes for `Pace::streamQuietMs`. The other is on each
   picture: it is whole within `Pace::streamPictureMs` of the first byte that came
@@ -1774,7 +1827,11 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   `QSslSocket`, for the two things a KVM is held a line for. Nothing of what a KVM
   sends on it is kept or read: it is thrown away, bounded in the size of a message
   and in messages and bytes a second, and "are you there" is answered. Short texts,
-  and short messages of bytes (`sayBytes`), can be said on it, each masked anew. It is
+  and short messages of bytes (`sayBytes`), can be said on it, each masked anew. (On a raw
+  line in the clear, which HTTP of the program's own goes on (`core/src/own_line_reply`), a
+  question (`askBytes`) goes only where nothing came before it, as its socket's thread looks
+  when it hands Windows the question: otherwise the line ends, `Unasked`, and nothing of the
+  question went, so that what came before it is never read as its answer.) It is
   asked for once and never a second time; what would split the asking (a line's end in
   the path or the pass) is not sent; and the certificate is looked at by the driver's
   own rule, which the two share (`core/kvm_certificate`: Windows' objections are
@@ -1845,7 +1902,22 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   names a signer to be fetched from an address that does not answer (an AIA fetch,
   on a PC without internet), Windows waits there: 17 s on the interface thread for
   a `vncs://` session, before this. So that thread is never the interface thread,
-  and never another line's: one that Windows holds holds nothing else. The line's
+  and never another line's: one that Windows holds holds nothing else. It ends at
+  the call the line posts it as the line goes, and that call is posted under the
+  lock the thread takes as it ends, before Qt lets go of its loop (`lines::letGo`):
+  Qt's post puts the call in the thread's list and wakes its loop only after that,
+  so a thread that took the call, ended and let go of its loop meanwhile had Qt wake
+  one that was gone (an access violation in `~DeviceLine`, one run of 450 on the
+  build box, 2026-11-24). Nothing waits for the thread for it: the lock is held for
+  the post alone. Test: test_device_line's
+  `aLinesThreadKeepsItsLoopUntilThePostOfItsEndIsOver`, the posting thread held
+  right after the call is in that list (`lines::afterAPostThatMayEndIt`), and under
+  the same lock right before it is posted (`lines::beforeAPostThatMayEndIt`: the
+  line's thread does not begin to end there, so its end was not posted before the
+  lock was taken, which the hold after the post alone cannot tell); and
+  `aCallThatMayEndALinesThreadIsPostedUnderTheLockThatThreadTakesAsItEnds`, a
+  poster held inside its own post, given to `lines::letGo` and
+  `lines::postWhatMayEndIt`. The line's
   own work stays on the thread it was made on, as its user sees it: the asking,
   what is said and when, what comes, its limits and its ends. What is said is handed
   to the socket's thread, which hands it to Windows at once; what waits in the
@@ -1867,7 +1939,10 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   late on any line, and only on a thread put aside for seconds between the two.)
   Test: test_device_line's
   `whatWaitedTooLongIsNotHandedOnWhereTheLinesOwnThreadWasHeldPastIt`, the line's
-  thread held past the limit while the way comes back, also with that look turned off
+  thread held past the limit while the way comes back (held until the case lets it
+  go, with the line's clocks moved on past the limit meanwhile: `lines::clocksAhead`,
+  a seam for tests, so that what was said is late where the case says so, never by
+  how long a loaded PC took over saying it), also with that look turned off
   (`lines::looksBeforeQt`, a knob for tests) to see the two guards behind it on
   their own; and, that thread put aside
   after its look and before Qt's own work (`lines::afterALook`, a seam for tests),
@@ -1886,7 +1961,9 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   L2). The asking is not held to the limit: it is no input, it may wait behind a
   judgement after the handshake, and the time to be let in bounds it (L1). What comes
   is taken there, as far as there is room for it here (one message's worth in each of
-  the two places, on every line, whatever it reads: outside review of tls, M1), and
+  the two places, on every line, whatever it reads: outside review of tls, M1; and
+  never a little over the 16 KiB Qt's TLS reads at a time, which the head of a record
+  could fill for good: then the largest record's, `readBufferFor`), and
   handed here; a line held back, or one whose user is busy, holds the device back so.
   That thread says it left something in its socket for want of room only where it
   finds none under the lock the two share, and the line asks it for more where it
@@ -1924,7 +2001,13 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   that for 300 ms at the most for all of them (`lines::endWithinMs`): one that
   Windows still holds is left to the end of the process. A VNC server's certificate
   asked for by the boxes (`vnc::askCertificate`) is asked on a thread of its own
-  the same way. (Tests: `core/tests/test_device_line_tls.cpp`, every kind of line
+  the same way, which ends as the asking is over: the call that begins the asking
+  there is posted under the same lock as a line's end (`lines::postWhatMayEndIt`),
+  as the asking may be over, and its thread end, before Qt's post of it is
+  (`aCertificatesAskingKeepsItsThreadsLoopUntilThePostOfItIsOver` in
+  `core/tests/test_device_line_tls.cpp`, a silent server and port 0, which Windows
+  refuses at once, the asker held under the lock after the post and before it, as
+  a line's end is). (Tests: `core/tests/test_device_line_tls.cpp`, every kind of line
   while Windows waits for a signer far away, and the program's end meanwhile;
   `aVncsSessionWhileWindowsFetchesItsSignerDoesNotHoldTheInterfaceThread` in
   `core/tests/test_vnc_adding.cpp`.)
@@ -2064,7 +2147,8 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   `knowBy`), a taking from a file (no mark for a device that came without one), and a
   removal, which takes the mark with the KVM before the password is forgotten. Where the
   list cannot be written, mark and store are what they were. In the file only a flag that
-  says true counts, and a mark for an id that is no KVM of the list is not written. Whoever
+  says true counts, and a mark for an id that is no KVM of the list is not written.
+  Whoever
   lists the KVMs (the settings' list, section 5) says "No password saved" by the mark, and
   by what the KVM's driver found at its last look (`foundWithoutAPassword`: its
   `no_password`, which wins over the mark, since Windows may have lost what it kept), and
@@ -4152,7 +4236,7 @@ after 10 s.
 | What makes this PC a wall screen cannot be taken away at the PC without the program. It can: the mark is an entry in Windows' store (`WallScreen`, under "wall screen"), which anybody at the unlocked Windows session can take out, with Windows' Credential Manager or a program of their own, and the next start acts on every machine again. And an entry that Windows cannot read at a start reads as no wall screen. Not tried against Windows' real store: the tests keep secrets in memory | M3d | The mark is kept in the record of the program's own password, which that password guards, and a record that cannot be read is treated as forgotten, never as a start without one (SPEC.md section 8) |
 | While the program only shows, nothing on this PC is changed by a press. Not yet: this PC's own two boxes for its wall as a file (in the settings' "Export and import": `OwnFilesView`) and the box that adds a KVM (`AddKvmView`, also from the settings' "Add KVMs") are not held. At a screen nobody sits at, a KVM can be added, this PC's wall written to a file (a sealed one, under a passphrase of whoever types it, with its KVMs' passwords), and a file's KVMs taken onto it. None of the three acts on a machine of the wall, and a file's KVMs are asked what they are before a password goes to them (section 4). Held: the box that changes or takes off a KVM (`EditKvmView::setMayChange`), and the server's boxes for its wall as a file | M3d | Held as the box that changes a KVM is, where the session serves the boxes: M3d holds them |
 | The wall as a file is read and written as the server reads and writes it (`core/exchange`). Four reviewers read it, one after each round of mending (2026-10-12 and 13); none found anything high, and the scrypt, the sealing, the bounds on a hostile file and the secrets in memory were read line by line. Held against the server: six files made by the server's own `pack`, read to what is in them; what this writer made was read by the server's own `unpack` (by hand: it is in no test program, since the tests run no Python). The fourth reading found one thing of middle weight in the last round, which is mended (a console link with a name and a password in it was written as it was, into a plain file too: `aConsoleLinkThatAServerRefusesForCertainStopsTheFile`). Open from that reading: `nameSetOff` guards the sign and not the look (signs that join two quotes, more look-alikes of a quote, a name that overprints the sentence); a file at its largest that is read whole cannot always be written again (a sign beyond ASCII is written in six or twelve bytes); `ident`, `program` and the certificate of a device that is not pinned are written unjudged, and a fingerprint is not held against the certificate beside it; two sentences name no entry; `isThisPcsOwn` does not flag `[::ffff:0.0.0.0]`, this PC's own name or its addresses on the network. Open before it: the reader leaves out a device whose console link has a zone, a `[v1.x]` or a control sign in front, which a server keeps; a device's address being ASCII rests on Qt's encoding of it; what the server's libraries make of some names is from memory (two kinds of name get a line beside the file for that); a failing call of Windows' cryptography is shown by no test (it rests on reading); this piece is used by `WallExchange` in the core (the next row), and by this PC's two boxes (the row after it) | with the wall's part of M3c | Each is mended with a test seen to fail first, or said here as what it is. The server's own reader has four weaknesses that this work showed (a password in a quoted address; the seal's associated data by the reader's version; the file key's length unchecked; numbers taken as strings): those are the server's to mend |
-| No password of a KVM of this PC's wall goes to an address that was not asked what it is; and a file's KVMs come onto the wall only as they were laid out (`LocalWall`, `KvmProbe::askAsKnown`, `WallExchange`; section 4). Two reviewers who had not seen the code read it, the first the building and the second the mending: neither found a way for a password to reach an address before it was asked, and nothing high. Tried against made-up KVMs on this PC: all of it (`core/tests/test_local_wall.cpp`, `test_kvm_probe.cpp`, `test_kvm_editing.cpp`, `test_settings.cpp`, `test_wall_exchange.cpp`). On one real KVM, which its owner named, on 2026-10-13, looking only (`qkvm-kvmd-rig --probe 1 --known`): asked under the certificate it is known by, it answered as a KVM in about 135 ms, three times of three; held to another certificate, and held to Windows' word (its certificate is its own), it heard nothing; and the merged driver signed in to it under its certificate and took pictures as before. Not watched by anybody: the program itself, started with a settings file that exists (a wall that worked the day before), against real KVMs. From the second reading: (1) Mended on 2026-10-13, and the mending read by a third reviewer, who found nothing against the rule. At a start, KVMs that are off and stood first held all eight places for as long as each was given (4.5 s and more), and those that are well waited behind them; an asking holds its place for 0.4 s now and goes on without it, 48 in all (section 4). From that third reading, mended with it: those that were asked in vain are asked again by turns (in the wall's order, beyond some two hundred that stay off, the last were never asked a second time, and said "nothing answers" also once they were well). Left from it: the tests of this hold times with less than a second to spare, and will fail on a busy PC before the code is wrong (`whoeverAsksHowTheKvmsAreDoesNotWaitForAnAskingThatHasGoneOnWithoutItsPlace`, `asManyAreAskedAtOnceAsThereMayBeAndNoMoreWhateverTheWallHolds`, `kvmsThatAreOffAndStandFirstDoNotKeepTheOnesThatAreWellWaiting`); no test counts the lines or holds the 48 at the program's numbers; beside the 48 there is one asking for each open box and a network manager for each KVM that is signed in to; and a suspicion that was not settled: 48 askings of names that do not resolve share Qt's one pool for looking names up with every driver, so a KVM that is well and is addressed by name may not be let in within its time beside them. (2) Mended: the wall says by itself what a KVM came to, and whoever shows the wall looks then (section 4). One assertion of the first-start test stays eased: a quick KVM whose asking outlasts 0.4 s, or whose first look outlasts 1.5 s, says "connecting" in the first answer, until a tenth of a second and one answer after that look. And an ordinary start has the wall asked how its KVMs are once or twice more than it needs, which costs no call to any KVM. (3) In the two boxes a mistyped address waits longer for its sentence: 4.5 s where nothing is there (it was 2), 4.5 s over HTTPS and 8 s over plain HTTP where something takes the call and never speaks (2 and 3), 36.5 s where something drips bytes (5). Cancel is still at once; the asking it leaves lives on unheard for up to 36.5 s. (4) Mended on the wall: where all that answers is a gateway's 502, 503 or 504, the KVM reads as offline, in a sentence that says only a gateway answered (section 4). Left: the box that adds a KVM and the box that changes one still say "not a KVM" of the same gateway; what answers 502 at kvmd's place and a 404 or a page elsewhere stays "not a KVM" (a KVM's own front may do that; not seen); and something that is no KVM at all behind a gateway that says 503 reads as away for ever, where it read as "not a KVM". (5) Three sentences that are finished in QML put a name in as it is ("%1 saved", "%1 added", "shows the certificate of %1"): `nameSetOff` holds for the sentences the core makes whole. (6) The box that adds a KVM by hand still keeps the address as the name where none is typed, and that name is stale after a move. (7) A wall of two thousand KVMs whose names and passwords are long and of signs beyond ASCII throughout does not fit a file even without its certificates: refused and said, nothing written. (8) In the tests: `WallOfATest` guards five calls (`askStatus`, `askSnapshot`, `act`, `askWakeTargets`, `openLive`); `forABox()` fails the test and hands the wall over all the same; other test files still hold addresses of private ranges, held off the network by each test's own care. (9) Not tried: a wall of two thousand; that memory is wiped (it rests on the types); Windows' real store of secrets; a KVM that is slow to let a line in over plain HTTP (made over TLS only). The boxes for a file call `WallExchange` (the next row). Updated on 2026-10-21: saved actions and shared wall settings are taken; server alerts remain unsupported locally | M3a, by a person who starts the program with their own settings file and watches each tile say "Connecting..." and then come online; the boxes with M3c | What a real wall does otherwise at such a start is written into `LocalWall` and the made-up KVMs. Each of those that are left is mended with a test seen to fail first, or stays said here as what it is |
+| No password of a KVM of this PC's wall goes to an address that was not asked what it is; and a file's KVMs come onto the wall only as they were laid out (`LocalWall`, `KvmProbe::askAsKnown`, `WallExchange`; section 4). Two reviewers who had not seen the code read it, the first the building and the second the mending: neither found a way for a password to reach an address before it was asked, and nothing high. Tried against made-up KVMs on this PC: all of it (`core/tests/test_local_wall.cpp`, `test_kvm_probe.cpp`, `test_kvm_editing.cpp`, `test_settings.cpp`, `test_wall_exchange.cpp`). On one real KVM, which its owner named, on 2026-10-13, looking only (`qkvm-kvmd-rig --probe 1 --known`): asked under the certificate it is known by, it answered as a KVM in about 135 ms, three times of three; held to another certificate, and held to Windows' word (its certificate is its own), it heard nothing; and the merged driver signed in to it under its certificate and took pictures as before. Not watched by anybody: the program itself, started with a settings file that exists (a wall that worked the day before), against real KVMs. From the second reading: (1) Mended on 2026-10-13, and the mending read by a third reviewer, who found nothing against the rule. At a start, KVMs that are off and stood first held all eight places for as long as each was given (4.5 s and more), and those that are well waited behind them; an asking holds its place for 0.4 s now and goes on without it, 48 in all (section 4). From that third reading, mended with it: those that were asked in vain are asked again by turns (in the wall's order, beyond some two hundred that stay off, the last were never asked a second time, and said "nothing answers" also once they were well). Left from it then: the tests of this held times with less than a second to spare, and failed on a busy PC before the code was wrong (`whoeverAsksHowTheKvmsAreDoesNotWaitForAnAskingThatHasGoneOnWithoutItsPlace`, `asManyAreAskedAtOnceAsThereMayBeAndNoMoreWhateverTheWallHolds`, `kvmsThatAreOffAndStandFirstDoNotKeepTheOnesThatAreWellWaiting`); since 2026-11-27 they hold none: when a place's hold is over is each case's to say (`LocalWall::Own::holdsAPlace`), what is off is given up on after a minute or hangs up when the case says, and every step is what the wall did with what the case did; no test counts the lines or holds the 48 at the program's numbers; beside the 48 there is one asking for each open box and a network manager for each KVM that is signed in to; and a suspicion that was not settled: 48 askings of names that do not resolve share Qt's one pool for looking names up with every driver, so a KVM that is well and is addressed by name may not be let in within its time beside them. (2) Mended: the wall says by itself what a KVM came to, and whoever shows the wall looks then (section 4). One assertion of the first-start test stays eased: a quick KVM whose asking outlasts 0.4 s, or whose first look outlasts 1.5 s, says "connecting" in the first answer, until a tenth of a second and one answer after that look. And an ordinary start has the wall asked how its KVMs are once or twice more than it needs, which costs no call to any KVM. (3) In the two boxes a mistyped address waits longer for its sentence: 4.5 s where nothing is there (it was 2), 4.5 s over HTTPS and 8 s over plain HTTP where something takes the call and never speaks (2 and 3), 36.5 s where something drips bytes (5). Cancel is still at once; the asking it leaves lives on unheard for up to 36.5 s. (4) Mended on the wall: where all that answers is a gateway's 502, 503 or 504, the KVM reads as offline, in a sentence that says only a gateway answered (section 4). Left: the box that adds a KVM and the box that changes one still say "not a KVM" of the same gateway; what answers 502 at kvmd's place and a 404 or a page elsewhere stays "not a KVM" (a KVM's own front may do that; not seen); and something that is no KVM at all behind a gateway that says 503 reads as away for ever, where it read as "not a KVM". (5) Three sentences that are finished in QML put a name in as it is ("%1 saved", "%1 added", "shows the certificate of %1"): `nameSetOff` holds for the sentences the core makes whole. (6) The box that adds a KVM by hand still keeps the address as the name where none is typed, and that name is stale after a move. (7) A wall of two thousand KVMs whose names and passwords are long and of signs beyond ASCII throughout does not fit a file even without its certificates: refused and said, nothing written. (8) In the tests: `WallOfATest` guards five calls (`askStatus`, `askSnapshot`, `act`, `askWakeTargets`, `openLive`); `forABox()` fails the test and hands the wall over all the same; other test files still hold addresses of private ranges, held off the network by each test's own care. (9) Not tried: a wall of two thousand; that memory is wiped (it rests on the types); Windows' real store of secrets; a KVM that is slow to let a line in over plain HTTP (made over TLS only). The boxes for a file call `WallExchange` (the next row). Updated on 2026-10-21: saved actions and shared wall settings are taken; server alerts remain unsupported locally | M3a, by a person who starts the program with their own settings file and watches each tile say "Connecting..." and then come online; the boxes with M3c | What a real wall does otherwise at such a start is written into `LocalWall` and the made-up KVMs. Each of those that are left is mended with a test seen to fail first, or stays said here as what it is |
 | The two boxes for this PC's wall as a file take only what a person ticked after it was shown, and nothing that takes a press comes to stand where something else stood a moment before (`OwnFilesView`, `ui/file_door`, `OwnExportBox.qml`, `OwnImportBox.qml`; section 5, "This PC's wall as a file"). Built in one round and mended in four, each read by a reviewer who had not seen the code: five readings, and none found anything high. Three readings running found a medium of one kind, a live "Take" coming to stand where another control had stood a moment before; the boxes holding still ended it (one size and place, the buttons in fixed places, a moment before anything takes a press, held in C++ by `settled` and `mayTake`), which `noButtonOfEitherBoxComesToStandWhereAnotherStood`, `noTickNoteTakingOrEndOfItsTimeComesToStandWhereAnotherStood` and `aWindowThatChangesSizeHoldsWhatTakesAndWhatSavesForTheirMoment` hold. Tried by tests only (`ui/tests/test_own_files_view.cpp`, `test_own_files_screens.cpp`). Open: the chosen file is read on the interface thread (up to 21 MB, as the server's box does); "Cancel" does not end work that is under way (it runs out unheard, and another file meanwhile is told "busy"); the wheel and dragging move the list without a moment (the hand on the pointer moves it while the person watches); a change of the screen's scale, a remote session's resize, a move to another monitor, touch and a screen reader were not tried; what Windows' Save box hands back for a name typed with a dot or a blank at its end is shown by no test (`asWindowsTakesIt`); nothing of either box was tried by a person or with Windows' real boxes; the Import box is large and mostly empty before a file is chosen; the count does not say how many devices the file has in all (the reader does not hand that number over) | M3c, by a person who writes this PC's wall to a file and takes it in again, through Windows' own boxes | Each is mended with a test seen to fail first, or stays said here as what it is |
 | A sealed file of this PC's wall leaves none of its passwords in memory. It does: they were never wiped. Each is read from the store and what was read is written over (`keptPasswordOf`), but it is handed on as a text of the file's (`exchange::Device::password`, by `LocalWall::asAFile`), which is copied into what the writer is given and kept for a second writing where the first was too large (`WallExchange::write`); none of those copies is written over. `exchange.h` and `wall_exchange.h` say that what is handed in is the caller's, and a text of Qt's cannot be wiped where it is shared | M3c | The passwords go to the writer in memory that is written over when it goes, as the passwords of a file that is taken in do (`SecretBytes` in `WallExchange`), and what was handed over is let go once the file is written |
 | The settings box looks and works in a real window as it does in the tests. It was seen only in the tests' pictures, which Qt draws in software on its platform without a screen: never in a real window, at another scale of the screen, or with a screen reader; its tooltip and where the keyboard goes after a removal and after a box closes were seen only there. Nobody has used it (section 5, "The settings") | M3a, by a person who opens it in the program, at two scales, and with Narrator | What is found is mended with a test seen to fail first, or stays said here as what it is |

@@ -55,9 +55,10 @@ public:
 
 class Place final : public QObject, public core::WallSource {
 public:
-    void openLive(const QString&, core::Live::Need, ui::SharedLive::Done done) override
+    void openLive(const QString&, const QString& target, core::Live::Need, ui::SharedLive::Done done) override
     {
         ++asked;
+        targets.append(target);
         waiting.append(std::move(done));
     }
     Line* answer()
@@ -69,21 +70,27 @@ public:
     }
     void askWall(std::function<void(base::Result<core::Wall>)>) override {}
     void askStatus(std::function<void(base::Result<QHash<QString, core::Status>>)>) override {}
-    void askSnapshot(const QString&, int, double, std::function<void(base::Result<core::Snapshot>)>) override {}
+    void askSnapshot(const QString&, int, double, const QString&,
+                     std::function<void(base::Result<core::Snapshot>)>) override
+    {}
     void act(const QString&, const core::Action&, std::function<void(base::Result<core::Done>)>) override {}
     bool mayHaveBeenDone(const QString& /*machine*/, const base::Error& /*error*/) const override { return false; }
     void askSavedActions(std::function<void(base::Result<QList<core::SavedAction>>)>) override {}
-    void askWakeTargets(const QString&, std::function<void(base::Result<QList<core::WakeTarget>>)>) override {}
-    void askConsole(const QString&, std::function<void(base::Result<QUrl>)>) override {}
+    void askWakeTargets(const QString&, const QString&,
+                        std::function<void(base::Result<QList<core::WakeTarget>>)>) override
+    {}
+    void askConsole(const QString&, const QString&, std::function<void(base::Result<QUrl>)>) override {}
     void arrange(const QStringList&, std::function<void(base::Result<QStringList>)>) override {}
     QList<ui::SharedLive::Done> waiting;
     int asked = 0;
+    QStringList targets;
 };
 
 void join(ui::SharedLive& pool, Place& source, std::unique_ptr<core::Live>& output,
-          const QString& identity = u"server-and-sign-in"_s, core::Live::Need need = {800, 15})
+          const QString& identity = u"server-and-sign-in"_s, core::Live::Need need = {800, 15},
+          const QString& target = {})
 {
-    pool.open(identity, source, source, u"a"_s, need,
+    pool.open(identity, source, source, u"a"_s, target, need,
               [&output](auto result) { output = result ? std::move(result).value() : nullptr; });
 }
 } // namespace
@@ -368,6 +375,31 @@ private slots:
         QVERIFY(late == nullptr);
     }
 
+    // The outside review of 0.2.1, 3.2: a line is shared only by windows that show the same machine at the tile, and is
+    // asked for that one; a window that shows another machine there (its wall named another since the first window
+    // opened) has a line of its own, asked for the one it shows.
+    void windowsThatShowAnotherMachineAtTheTileShareNoLine()
+    {
+        const QString shown = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        const QString other = u"0123456789abcdef0123456789abcdef"_s;
+        ui::SharedLive pool;
+        Place source;
+        std::unique_ptr<core::Live> left;
+        std::unique_ptr<core::Live> right;
+        std::unique_ptr<core::Live> beside;
+        join(pool, source, left, u"server-and-sign-in"_s, {800, 15}, shown);
+        QTRY_COMPARE(source.asked, 1);
+        join(pool, source, right, u"server-and-sign-in"_s, {800, 15}, other);
+        QTRY_COMPARE(source.asked, 2);
+        join(pool, source, beside, u"server-and-sign-in"_s, {800, 15}, shown);
+        QTRY_VERIFY(beside != nullptr);
+        QCOMPARE(source.asked, 2);
+        QCOMPARE(source.targets, (QStringList{shown, other}));
+        source.answer();
+        source.answer();
+        QTRY_VERIFY(left->isOpen() && right->isOpen() && beside->isOpen());
+    }
+
     void closingTheFirstSourceWhileOpeningDoesNotStrandOtherViewers()
     {
         ui::SharedLive pool;
@@ -378,7 +410,7 @@ private slots:
         QTRY_COMPARE(source->asked, 1);
         QSignalSpy ended(first.get(), &core::Live::closed);
         int otherEnded = 0;
-        pool.open(u"server-and-sign-in"_s, *source, *source, u"a"_s, {}, [&](auto result) {
+        pool.open(u"server-and-sign-in"_s, *source, *source, u"a"_s, {}, {}, [&](auto result) {
             second = std::move(result).value();
             connect(second.get(), &core::Live::closed, this, [&] { ++otherEnded; });
         });

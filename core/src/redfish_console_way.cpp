@@ -201,9 +201,10 @@ void RedfishDevice::consoleWay(std::function<void(base::Result<ConsoleWay>)> don
 
 void RedfishDevice::freshWayLine(const std::shared_ptr<WayAsking>& asking)
 {
-    // (A line, here, is a manager of HTTP of its own, which keeps the connections its questions made, and no other: one
-    // made for the question about the root, and for what follows on its connection, has made no other connection that a
-    // question could go on unasked. Outside review of 0.2.0, 5.4.)
+    // (A line, here, is an asker of one connection of its own: over HTTPS a manager of HTTP, which keeps the connection
+    // its questions made, over plain HTTP a line of the program's own. One made for the question about the root, and
+    // for what follows on its connection, has made no other connection that a question could go on unasked. Outside
+    // review of 0.2.0, 5.4.)
     if (asking->line != nullptr && (!m_webSignInOut || m_webSignInOut->line != asking->line)) {
         asking->line->deleteLater();
     }

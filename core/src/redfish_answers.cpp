@@ -138,6 +138,20 @@ QString link(const QJsonValue& value)
     return said;
 }
 
+QString soleMember(const QJsonObject& collection)
+{
+    const QJsonValue members = collection.value("Members"_L1);
+    const QJsonArray all = members.isArray() ? members.toArray() : QJsonArray();
+    if (all.size() != 1 || collection.contains("Members@odata.nextLink"_L1)) {
+        return {};
+    }
+    const std::optional<double> count = number(collection.value("Members@odata.count"_L1), 0, 1e9);
+    if (count && *count > 1) {
+        return {};
+    }
+    return link(all.first().toObject().value("@odata.id"_L1));
+}
+
 QString named(std::initializer_list<QJsonValue> values)
 {
     static const QRegularExpression placeholder(
