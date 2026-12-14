@@ -296,9 +296,15 @@ QString LaidOutList::inShort(const core::WallExchange::Offered& device, bool say
         // left for what stands behind the row.
         if (device.passwordInTheClear) {
             // (A VNC server's vnc:// is no HTTP, and VNC sends no password: said in its family's words, as its row in
-            // the settings says "Unencrypted (vnc)". Outside review c9a-4, L3.)
+            // the settings says "Unencrypted (vnc)". Outside review c9a-4, L3. A PC's Intel AMT engine is signed in to
+            // by Digest, which does not send the password itself: said as its row in the settings says it,
+            // "Unencrypted (http)", the page's words for it, with what that way gives away, as its card says it in
+            // short: whatever its account may do there (the second security review of 0.3.0, 3-C1).)
             said.append(core::vnc::namesOne(device.address)
                             ? words("Unencrypted (vnc): what is seen and typed goes in the clear")
+                        : device.ofAPcWithIntelAmt
+                            ? words("Unencrypted (http): anything on the way can make its engine do whatever its "
+                                    "account may")
                             : words("Plain HTTP: its password goes in the clear"));
         }
         if (device.nameInXnForm) {

@@ -1,14 +1,18 @@
 #include "single_instance.h"
 
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QDeadlineTimer>
+#include <QThread>
 
 // Windows' own headers; the first has to come first.
 #include <windows.h>
 
+#include <aclapi.h>
 #include <sddl.h>
 
 using namespace Qt::StringLiterals;
@@ -22,16 +26,14 @@ namespace {
 // not told, and the later copy ends all the same.)
 constexpr char showYourself[] = "show\n";
 constexpr int waitMs = 2000;
+// How often a pipe that is not there yet is looked for within that wait.
+constexpr unsigned long lookAgainMs = 50;
 // More than this is nothing a copy of the program says.
 constexpr qint64 longestSaying = 64;
 
-// This process's Windows user, as Windows names it (a SID: "S-1-5-21-..."); empty where it did not say.
-std::wstring thisUsersSid()
+// A token's Windows user, as Windows names it (a SID: "S-1-5-21-..."); empty where it did not say.
+std::wstring userOf(HANDLE token)
 {
-    HANDLE token = nullptr;
-    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
-        return {};
-    }
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<BYTE> user(size);
@@ -42,33 +44,39 @@ std::wstring thisUsersSid()
         sid = named;
         LocalFree(named);
     }
+    return sid;
+}
+
+// This process's Windows user; empty where Windows did not say.
+std::wstring thisUsersSid()
+{
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
+        return {};
+    }
+    std::wstring sid = userOf(token);
     CloseHandle(token);
     return sid;
 }
 
-// Whether a process runs as the Windows user whose SID this is (a process whose token cannot be read does not).
-bool runsAs(DWORD process, const std::wstring& sid)
+// Who runs a process: its Windows user, where Windows lets this copy read its token; nothing where it does not.
+std::optional<QString> whoRuns(DWORD process)
 {
     const HANDLE opened = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, process);
     if (opened == nullptr) {
-        return false;
+        return std::nullopt;
     }
     HANDLE token = nullptr;
-    bool same = false;
+    std::optional<QString> user;
     if (OpenProcessToken(opened, TOKEN_QUERY, &token) != FALSE) {
-        DWORD size = 0;
-        GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-        std::vector<BYTE> user(size);
-        LPWSTR named = nullptr;
-        if (size >= sizeof(TOKEN_USER) && GetTokenInformation(token, TokenUser, user.data(), size, &size) != FALSE &&
-            ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &named) != FALSE) {
-            same = !sid.empty() && sid == named;
-            LocalFree(named);
+        const std::wstring sid = userOf(token);
+        if (!sid.empty()) {
+            user = QString::fromStdWString(sid);
         }
         CloseHandle(token);
     }
     CloseHandle(opened);
-    return same;
+    return user;
 }
 
 } // namespace
@@ -80,7 +88,42 @@ unsigned long SingleInstance::serverOfThisUser(void* pipe)
         GetNamedPipeServerProcessId(static_cast<HANDLE>(pipe), &server) == FALSE || server == 0) {
         return 0;
     }
-    return runsAs(server, thisUsersSid()) ? server : 0;
+    return serverIfThisUsers(server, ownerOf(pipe), whoRuns(server), QString::fromStdWString(thisUsersSid()));
+}
+
+QString SingleInstance::ownerOf(void* object)
+{
+    if (object == nullptr || object == INVALID_HANDLE_VALUE) {
+        return {};
+    }
+    PSID owner = nullptr;
+    PSECURITY_DESCRIPTOR described = nullptr;
+    QString sid;
+    LPWSTR named = nullptr;
+    if (GetSecurityInfo(static_cast<HANDLE>(object), SE_KERNEL_OBJECT, OWNER_SECURITY_INFORMATION, &owner, nullptr,
+                        nullptr, nullptr, &described) == ERROR_SUCCESS &&
+        owner != nullptr && ConvertSidToStringSidW(owner, &named) != FALSE) {
+        sid = QString::fromWCharArray(named);
+        LocalFree(named);
+    }
+    LocalFree(described);
+    return sid;
+}
+
+unsigned long SingleInstance::serverIfThisUsers(unsigned long server, const QString& owner,
+                                                const std::optional<QString>& runsAs, const QString& user)
+{
+    // Its owner first. Windows gives a process's number again once that process has ended: another account that keeps
+    // instances of a pipe of this name, made by a program of its own that has ended (their handles held by another),
+    // could wait until a process of this user has that number. Nobody but a privileged program makes a pipe whose
+    // owner is another user (the second security review of 0.3.0, 10-C1).
+    if (server == 0 || user.isEmpty() || owner != user) {
+        return 0;
+    }
+    // Then who runs its server, where Windows lets this copy read that: a first copy of this account started as
+    // administrator may not let a copy that runs as the person read its token, and is this account's all the same by
+    // its pipe's owner (the second security review of 0.3.0, 10-C1: it was said to be somebody else's).
+    return !runsAs || *runsAs == user ? server : 0;
 }
 
 QString SingleInstance::ownName(const QString& name)
@@ -88,7 +131,11 @@ QString SingleInstance::ownName(const QString& name)
     return name + u'-' + QString::fromStdWString(thisUsersSid());
 }
 
-SingleInstance::SingleInstance(const QString& name, QObject* parent) : QObject(parent)
+SingleInstance::SingleInstance(const QString& name, QObject* parent)
+    : SingleInstance(name, &SingleInstance::serverOfThisUser, parent)
+{}
+
+SingleInstance::SingleInstance(const QString& name, ServerCheck ofThisUser, QObject* parent) : QObject(parent)
 {
     // Both mutexes with one list: this Windows user may do anything with them, and nobody else anything (from 0.2.0;
     // before, Windows' own list of the account's). Only waited on, never owned: SYNCHRONIZE is all a copy asks of one
@@ -140,8 +187,18 @@ SingleInstance::SingleInstance(const QString& name, QObject* parent) : QObject(p
     const QString pipe = u"%1-%2"_s.arg(older ? name : ownName(name)).arg(session);
     if (m_first) {
         listen(pipe);
-    } else {
-        tellTheFirst(pipe);
+        return;
+    }
+    // The name was there, and no copy of this account was told at its pipe: nothing is known of this account's copies
+    // then. Said, and not ended without a word (the second security review of 0.3.0, 10-C1), as what it was: a pipe of
+    // somebody else's answered (the name made first by another account's program that lets everybody at it), or none
+    // answered within the wait (a copy of this account that does not listen, is hung or is ending; or such a name with
+    // no pipe). Windows' number is what it said of the name that was there.
+    const Answer answer = tellTheFirst(pipe, ofThisUser);
+    if (answer != Answer::Told) {
+        m_cannotTell = true;
+        m_why = answer;
+        m_error = older ? sharedSaid : said;
     }
 }
 
@@ -149,6 +206,14 @@ QString SingleInstance::whyNot() const
 {
     if (!m_cannotTell) {
         return {};
+    }
+    if (m_why == Answer::None) {
+        return QCoreApplication::translate("SingleInstance",
+                                           "qKVM cannot start: qKVM seems to be running already for this Windows "
+                                           "account in this session, but no copy answered when asked to show its "
+                                           "window. Use the qKVM icon by the clock if there is one, or wait a moment "
+                                           "and start qKVM again. If this keeps happening, sign out of Windows and in "
+                                           "again.");
     }
     return QCoreApplication::translate("SingleInstance",
                                        "qKVM cannot start: Windows did not let it see whether qKVM is running already "
@@ -199,28 +264,37 @@ void SingleInstance::hear(QLocalSocket* caller)
     }
 }
 
-void SingleInstance::tellTheFirst(const QString& pipe)
+SingleInstance::Answer SingleInstance::tellTheFirst(const QString& pipe, ServerCheck ofThisUser)
 {
     QLocalSocket first;
+    // (Looked for again until the wait is over: a first copy started a moment before this one listens a moment after
+    // its mutex is there.)
+    const QDeadlineTimer wait(waitMs);
     first.connectToServer(pipe);
-    if (first.waitForConnected(waitMs)) {
-        // Said only to a copy that Windows says runs as this user: the pipe's name is the whole PC's, and another
-        // account could have made one of it first. Whoever started this copy is looking at this PC now: that copy, and
-        // no other program, may come to the front on the strength of that, which Windows otherwise lets only the
-        // program in front decide.
-        const unsigned long server = serverOfThisUser(reinterpret_cast<void*>(first.socketDescriptor()));
-        if (server == 0) {
-            first.abort();
-            return;
+    while (!first.waitForConnected(static_cast<int>(wait.remainingTime()))) {
+        if (wait.hasExpired()) {
+            return Answer::None;
         }
-        AllowSetForegroundWindow(server);
-        first.write(static_cast<const char*>(showYourself));
-        first.waitForBytesWritten(waitMs);
-        first.disconnectFromServer();
-        if (first.state() != QLocalSocket::UnconnectedState) {
-            first.waitForDisconnected(waitMs);
-        }
+        QThread::msleep(lookAgainMs);
+        first.connectToServer(pipe);
     }
+    // Said only to a copy whose pipe Windows says this user owns, and that runs as this user: the pipe's name is the
+    // whole PC's, and another account could have made one of it first. Whoever started this copy is looking at this PC
+    // now: that copy, and no other program, may come to the front on the strength of that, which Windows otherwise
+    // lets only the program in front decide.
+    const unsigned long server = ofThisUser(reinterpret_cast<void*>(first.socketDescriptor()));
+    if (server == 0) {
+        first.abort();
+        return Answer::NotThisUsers;
+    }
+    AllowSetForegroundWindow(server);
+    first.write(static_cast<const char*>(showYourself));
+    first.waitForBytesWritten(waitMs);
+    first.disconnectFromServer();
+    if (first.state() != QLocalSocket::UnconnectedState) {
+        first.waitForDisconnected(waitMs);
+    }
+    return Answer::Told;
 }
 
 } // namespace qkvm::ui

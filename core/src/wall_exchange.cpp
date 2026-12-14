@@ -10,7 +10,10 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QPointer>
+#include <QSet>
 
+#include <qkvm/core/amt_answers.h>
+#include <qkvm/core/amt_device.h>
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_editing.h>
 
@@ -100,6 +103,42 @@ public:
         if (kvm.kind == "proxmox"_L1 && !kvm.machine.isEmpty() && !m_byGuest.contains(kvm.machine)) {
             m_byGuest.insert(kvm.machine, called);
         }
+        // And how a guest knows its Proxmox: the first guest of each way, each Proxmox of each host (ofItsProxmox).
+        if (kvm.kind == "proxmox"_L1 && !ofItsProxmox(kvm).knownSo) {
+            m_guestsAt[place.host].append(kvm);
+            m_guestsCalled[place.host].append(called);
+        }
+        // (A PC with Intel AMT by its number and its way, whatever it was kept beside: LocalWall::otherWayOfTheSamePc.)
+        if (const std::optional<bool> overTls = LocalWall::overTlsAsAPc(kvm)) {
+            QHash<QString, QString>& ofItsWay = *overTls ? m_pcOverTls : m_pcInTheClear;
+            if (!ofItsWay.contains(kvm.number)) {
+                ofItsWay.insert(kvm.number, called);
+            }
+        }
+    }
+
+    // Of the guests here of a guest's Proxmox (LocalWall::waysOfItsProxmox: at its host and port, whichever guest),
+    // whether there are any, and whether the guest is known as one of them knows that Proxmox; where it is not, what
+    // the first of them is called. (Of each way only its first guest is kept: a file of two thousand guests of one
+    // Proxmox is not held against two thousand one by one.)
+    struct OfItsProxmox {
+        bool hasGuests = false;
+        bool knownSo = false;
+        QString firstCalled;
+    };
+    OfItsProxmox ofItsProxmox(const OwnKvm& kvm) const
+    {
+        const auto there = m_guestsAt.constFind(LocalWall::placeOf(kvm).host);
+        if (kvm.kind != "proxmox"_L1 || there == m_guestsAt.constEnd()) {
+            return {};
+        }
+        const QList<qsizetype> ways = LocalWall::waysOfItsProxmox(*there, kvm);
+        if (ways.isEmpty()) {
+            return {};
+        }
+        const bool knownSo = std::ranges::any_of(
+            ways, [&there, &kvm](qsizetype way) { return LocalWall::knownTheSameWay(there->at(way), kvm); });
+        return {true, knownSo, m_guestsCalled.value(there.key()).value(ways.first())};
     }
 
     // The one that is at this KVM's place, by the wall's own rule for that; nothing: none is.
@@ -154,6 +193,24 @@ public:
         return twin == m_byNumber.constEnd() ? std::nullopt : std::optional<Twin>(Twin{*twin, true});
     }
 
+    // The card of a PC with Intel AMT that is of the same PC the other way, over TLS beside over plain HTTP, whatever
+    // either was kept beside (LocalWall::otherWayOfTheSamePc, 3-V1); and whether that one is over TLS. Nothing: none
+    // is.
+    struct OtherWay {
+        QString called;
+        bool overTls = false;
+    };
+    std::optional<OtherWay> otherWayOf(const OwnKvm& kvm) const
+    {
+        const std::optional<bool> overTls = LocalWall::overTlsAsAPc(kvm);
+        if (!overTls) {
+            return std::nullopt;
+        }
+        const QHash<QString, QString>& ofTheOther = *overTls ? m_pcInTheClear : m_pcOverTls;
+        const auto other = ofTheOther.constFind(kvm.number);
+        return other == ofTheOther.constEnd() ? std::nullopt : std::optional<OtherWay>(OtherWay{*other, !*overTls});
+    }
+
     qsizetype size() const { return m_count; }
     void counted() { ++m_count; }
 
@@ -168,6 +225,10 @@ private:
     QHash<QByteArray, QString> m_saidByAnother;
     QHash<QString, QString> m_byNumber;
     QHash<QString, QString> m_byGuest;
+    QHash<QString, QList<OwnKvm>> m_guestsAt;
+    QHash<QString, QStringList> m_guestsCalled;
+    QHash<QString, QString> m_pcOverTls;
+    QHash<QString, QString> m_pcInTheClear;
     qsizetype m_count = 0;
     bool m_keptBesideToo = false;
 };
@@ -195,6 +256,16 @@ QString verdictOf(const QString& why)
     return words("It cannot be taken: %1").arg(why);
 }
 
+// What is said after a PC's card of the other way is named (Taken::otherWayOf, 3-V1), as the boxes say it
+// (LocalWall::notBothWays).
+QString notBothWays(bool otherOverTls)
+{
+    return otherOverTls ? words(" That one is over TLS, and a PC with Intel AMT has no card over plain HTTP beside one "
+                                "over TLS.")
+                        : words(" That one is over plain HTTP, and a PC with Intel AMT has no card over plain HTTP "
+                                "beside one over TLS.");
+}
+
 // What of a wall is in a KVM's way: it is at the place of one that is there, or is that one
 // under another address. Nothing: nothing of the wall is. Asked when a file is laid out, and
 // once more of each device that is taken, against the wall as it is then.
@@ -202,6 +273,15 @@ std::optional<InTheWay> onTheWallAlready(const Taken& onTheWall, const OwnKvm& k
 {
     if (const std::optional<QString> there = onTheWall.at(kvm)) {
         return InTheWay{"duplicate", words("it is on the wall already (%1).").arg(*there)};
+    }
+    // (Whatever the file says of keeping both: 3-V1.)
+    if (const std::optional<Taken::OtherWay> other = onTheWall.otherWayOf(kvm)) {
+        return InTheWay{"same_device",
+                        words("it says it is the same device as one that is on the wall already at another address "
+                              "(%1): the file names the number that one gives for itself.")
+                                .arg(other->called) +
+                            notBothWays(other->overTls),
+                        true};
     }
     if (const std::optional<Taken::Twin> twin = onTheWall.twinOf(kvm)) {
         if (twin->bySaidCertificate) {
@@ -223,12 +303,34 @@ std::optional<InTheWay> onTheWallAlready(const Taken& onTheWall, const OwnKvm& k
                                   .arg(twin->called),
                         twin->byNumber};
     }
+    // A guest of a Proxmox the wall knows, known otherwise than its guests on the wall know that Proxmox: it would be
+    // one more way in to that Proxmox, which every listing of its guests would try, and a token typed there would go
+    // to whatever shows what this file says there. Only a yes to what shows there adds a way (the second security
+    // review of 0.3.0, 7-C1).
+    if (const Taken::OfItsProxmox itsProxmox = onTheWall.ofItsProxmox(kvm);
+        itsProxmox.hasGuests && !itsProxmox.knownSo) {
+        return InTheWay{"cert_mismatch",
+                        words("a guest of its Proxmox is on the wall already (%1), and the wall knows that Proxmox "
+                              "otherwise than the file has it: by another certificate, or the one by a certificate and "
+                              "the other by Windows' word. Where what the file has is that Proxmox's own now, say yes "
+                              "to it on that guest's card first, then read the file again.")
+                            .arg(itsProxmox.firstCalled)};
+    }
     return std::nullopt;
 }
 
 InTheWay wallIsFull()
 {
     return {"too_many", words("this PC's wall is full.")};
+}
+
+// Whether a PC with Intel AMT's card, as it would be taken, would be held to no PC: it knows no number for its PC and
+// is not held to its engine's own certificate, so nothing would tell its PC from another that answers there (T24, as
+// the box that adds one refuses it: KvmAdding).
+bool heldToNoPc(const OwnKvm& kvm)
+{
+    return kvm.kind == "amt"_L1 && kvm.machine.isEmpty() &&
+           !AmtDevice::heldToItsOwnCertificate(QUrl(kvm.address), kvm.knownByCertificate, kvm.certificate);
 }
 
 // One device of a file as it is laid out, and as it would be handed to the wall: where
@@ -260,6 +362,19 @@ QString knownAs(const exchange::Device& device, WallExchange::Offered& row, OwnK
         row.knownBy = KnownBy::Nothing;
         return words("It is a VNC server spoken to in the clear: everything that is seen and typed there goes "
                      "unencrypted, and nothing shows who answers at that address.");
+    }
+    if (device.kind == "amt"_L1 && !device.address.startsWith("https://"_L1)) {
+        // A PC's Intel AMT engine is signed in to by Digest, which does not send the password itself: said as its card
+        // says it, and not as a KVM's password that goes in the clear; with what the plain way does give away (3-C1).
+        // Which PC answers is told by the number its PC gives for itself (T24: one that would know none is not taken),
+        // which no certificate backs.
+        row.passwordInTheClear = true;
+        row.knownBy = KnownBy::Nothing;
+        return words("It is a PC's Intel AMT engine spoken to over plain HTTP, unencrypted: anything on the way can "
+                     "make it do whatever its account may (switch the PC on or off, change how it starts, change the "
+                     "engine's own accounts) and type into its screen while that is open. Its password itself is not "
+                     "sent (the engine signs in by Digest), but it can be worked out from what goes. No certificate "
+                     "shows who answers at that address: only the number its PC gives for itself.");
     }
     if (!device.address.startsWith("https://"_L1) && !device.address.startsWith("vncs://"_L1)) {
         row.passwordInTheClear = true;
@@ -329,6 +444,20 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
 {
     const Taken onTheWall = thoseOn(wall);
     const Taken keptThere = thoseOn(kept);
+    // The hosts with a card over TLS at an engine's TLS port, of the wall and of the whole file, before a device or
+    // after it: a PC with Intel AMT over plain HTTP is not taken at one (X2, T27 as Add holds it), whichever comes
+    // first.
+    QSet<QString> overTls;
+    for (const OwnKvm& kvm : wall) {
+        if (const std::optional<QString> host = LocalWall::overTlsAtAnEngine(kvm.address)) {
+            overTls.insert(*host);
+        }
+    }
+    for (const exchange::Device& device : devices) {
+        if (const std::optional<QString> host = LocalWall::overTlsAtAnEngine(device.address)) {
+            overTls.insert(*host);
+        }
+    }
     // The devices of this file that can be taken, so far: each called by its place in the file.
     Taken ofTheFile;
     QList<Judged> all;
@@ -372,6 +501,16 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
         kvm.keptBesideItsTwin = device.keepBoth;
         // And the machine its card was added for (a server's: which server answers is asked by it first).
         kvm.machine = device.machine;
+        // A PC with Intel AMT is known by one number, the PC its card is held to, as the wall keeps one (T31): its
+        // machine, or where the file names none, the number it gave for itself where that is a PC's; and its view.
+        if (device.kind == "amt"_L1) {
+            if (kvm.machine.isEmpty() && amt::isOwnNumber(device.ident)) {
+                kvm.machine = device.ident;
+            }
+            kvm.number = kvm.machine;
+            kvm.amtView = device.amtView;
+            row.ofAPcWithIntelAmt = true;
+        }
         kvm.name = name ? name.value() : QString();
         kvm.address = device.address;
         kvm.user = user ? user.value() : QString();
@@ -429,6 +568,11 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
                                                : password.error();
             cannot(row, {"invalid", words("this PC's wall does not keep what the file has for it (%1).")
                                         .arg(QString::fromStdString(rule.message))});
+        } else if (heldToNoPc(kvm)) {
+            // A PC with Intel AMT whose card would know no number for its PC and not be held to its engine's own
+            // certificate: nothing would tell its PC from another that answers there. Not taken (T24), in words of its
+            // own: the file names no number for it, and nothing was asked (X3).
+            cannot(row, {"invalid", AmtDevice::notTakenUnheld()});
         } else {
             // A KVM this PC's wall could hold, as the wall would be handed it. Then what else
             // is in its way: the wall as it is, and the devices that stand before it.
@@ -440,11 +584,19 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
             if (const std::optional<InTheWay> there = onTheWallAlready(onTheWall, kvm)) {
                 cannot(row, *there);
             } else if (keptThere.at(kvm)) {
-                cannot(row, {"duplicate", words("a KVM that another version of qKVM added is kept at its address. This "
-                                                "version does not show it, and puts no other there.")});
+                cannot(row, {"duplicate", words("a KVM in the settings that this version does not show is kept at its "
+                                                "address. This version puts no other there.")});
             } else if (const std::optional<QString> first = ofTheFile.at(kvm)) {
                 cannot(row, {"duplicate",
                              words("device %1 of this file is at the same address and stands before it.").arg(*first)});
+            } else if (const std::optional<Taken::OtherWay> other = ofTheFile.otherWayOf(kvm)) {
+                // (Whatever the file says of keeping both: 3-V1.)
+                cannot(row, {"same_device",
+                             words("it says it is the same device as device %1 of this file, which stands before it: "
+                                   "the file names one number for both.")
+                                     .arg(other->called) +
+                                 notBothWays(other->overTls),
+                             true});
             } else if (const std::optional<Taken::Twin> firstTwin = ofTheFile.twinOf(kvm)) {
                 cannot(row, {"same_device",
                              firstTwin->bySaidCertificate
@@ -460,6 +612,25 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
                                          "the file names one certificate for both.")
                                        .arg(firstTwin->called),
                              firstTwin->byNumber || firstTwin->bySaidCertificate});
+            } else if (const Taken::OfItsProxmox itsProxmox = ofTheFile.ofItsProxmox(kvm);
+                       !onTheWall.ofItsProxmox(kvm).hasGuests && itsProxmox.hasGuests && !itsProxmox.knownSo) {
+                // A Proxmox the wall knows no guest of: known one way, as the first of its guests that can be taken
+                // has it (7-C1, as above).
+                cannot(row, {"cert_mismatch",
+                             words("device %1 of this file, which stands before it, is a guest of the same Proxmox, "
+                                   "and the file has that Proxmox known otherwise there: by another certificate, or "
+                                   "the one by a certificate and the other by Windows' word.")
+                                 .arg(itsProxmox.firstCalled)});
+            } else if (const std::optional<QString> host = LocalWall::engineInTheClear(kvm);
+                       host && overTls.contains(*host)) {
+                // (What to do, true of both: the file's one over TLS may not be taken itself, and is then on no wall.
+                // Refused all the same, on the strict side: N2.)
+                cannot(row, {"not_in_the_clear",
+                             words("a PC at its address is on the wall over TLS, or this file has it over TLS too. It "
+                                   "is not taken over plain HTTP beside that, where anything on the way could make "
+                                   "its engine do whatever its account may and work out a weak password from what it "
+                                   "sees. Use it over TLS; or, to use it over plain HTTP, add it by hand once the wall "
+                                   "has no card of it over TLS.")});
             } else if (wall.size() + kept.size() + ofTheFile.size() >= Remembered::mostKvms) {
                 cannot(row, wallIsFull());
             } else {
@@ -470,8 +641,9 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
                                                                  "controller (BMC).")
                               : kvm.kind == "vnc"_L1     ? words("It can be taken, as a VNC server.")
                               : kvm.kind == "proxmox"_L1 ? words("It can be taken, as a virtual machine on Proxmox VE.")
+                              : kvm.kind == "amt"_L1     ? words("It can be taken, as a PC with Intel AMT.")
                                                          : words("It can be taken, as a KVM that runs kvmd "
-                                                                 "(PiKVM, GL.iNet Comet).");
+                                                                     "(PiKVM, GL.iNet Comet).");
                 ofTheFile.add(kvm, QString::number(row.place));
                 ofTheFile.counted();
             }
@@ -897,10 +1069,21 @@ void WallExchange::writeParts(Parts parts, const QString& passphrase, QObject* a
         wall.content.wall = m_wall.portableSettings();
     }
     const QList<exchange::Device> devices = wall.content.devices.value_or(QList<exchange::Device>());
+    // (Each by its place on the wall, which is its place in the file: every KVM of the wall is in it.)
+    const QList<OwnKvm> onTheWall = m_wall.kvms();
     for (const qsizetype index : std::as_const(wall.withoutPassword)) {
         beside.append(words("%1: its password is not in this file. Windows did not hand it out, or none is kept for "
                             "this device as it is.")
-                          .arg(exchange::deviceOfTheWall(index, devices.value(index).name)));
+                          .arg(exchange::deviceOfTheWall(index, onTheWall.value(index).name)));
+    }
+    // (Nor are the KVMs of the settings that this version does not read, kept as they stand (LocalWall::keptAside):
+    // said, and not left out without a word, L9; in words that do not say who added them, which may be this version's
+    // own rules, N5.)
+    if (const qsizetype keptAside = parts.devices ? m_wall.keptAside().size() : 0; keptAside == 1) {
+        beside.append(words("A KVM in the settings that this version does not show is not in this file."));
+    } else if (keptAside > 1) {
+        beside.append(
+            words("%1 KVMs in the settings that this version does not show are not in this file.").arg(keptAside));
     }
     const bool hasCertificates =
         std::ranges::any_of(devices, [](const exchange::Device& device) { return !device.certificatePem.isEmpty(); });

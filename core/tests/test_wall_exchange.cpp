@@ -13,6 +13,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QNetworkAccessManager>
+#include <QNetworkProxy>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QSignalSpy>
 #include <QSslConfiguration>
 #include <QTemporaryDir>
@@ -21,6 +25,7 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <qkvm/core/amt_device.h>
 #include <qkvm/core/exchange.h>
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/local_wall.h>
@@ -227,6 +232,14 @@ QString keptPemOf(const char* name)
     return kept ? kept->pem : QString();
 }
 
+// Why a PC with Intel AMT of a file is not taken where its card would be held to no PC (T24), in words of its own: the
+// file names no number for it, and nothing was asked (X3).
+const QString notTakenUnheld =
+    u"The file names no number for this PC (PlatformGUID), and its card would not be held to the engine's own "
+    "certificate (the file has it over plain HTTP, or names no certificate of its own for it), so qKVM could not tell "
+    "later which PC answers there. Nothing was asked of it, and it was not taken. Add it by hand instead: with an "
+    "account that may read the PC's number, or over TLS with the engine's own certificate."_s;
+
 // A KVM as a file names one: of the family this program speaks to, with the password the
 // made-up KVMs have.
 Device kvmAt(const QString& address, const QString& name = {}, const QString& password = u"secret"_s)
@@ -284,6 +297,20 @@ bool heardOnlyTheQuestions(const StandIn& stand, int times = 1)
     });
     return nothingSaid && stand.asked.size() == qsizetype{3} * times && stand.count(kvmdsQuestion) == times &&
            stand.count(jetKvmsQuestion) == times && stand.count(redfishsQuestion) == times;
+}
+
+// A line of the test's own to a stand-in, its question answered: by then whatever came there before it has come, and
+// was counted (StandIn::lines). The positive event a check that nobody made a line there waits for, as no wait of a
+// fixed time can be one (X7).
+bool heardOursAfter(const StandIn& stand)
+{
+    QNetworkAccessManager network;
+    network.setProxy(QNetworkProxy::NoProxy);
+    QNetworkReply* const reply = network.get(QNetworkRequest(QUrl(stand.address() + u"/"_s)));
+    reply->ignoreSslErrors(); // (the stand-in's own test certificate, on this PC's loopback address)
+    const bool answered = QTest::qWaitFor([reply] { return reply->isFinished(); }, 10'000);
+    delete reply; // NOLINT(cppcoreguidelines-owning-memory)
+    return answered;
 }
 
 // Whether a type hands out its list of devices to whoever asks for it and says nothing.
@@ -596,6 +623,129 @@ private slots:
         QCOMPARE(other.settings.remembered().kvmCertificates.value(taken.at(1).id), pem);
     }
 
+    // L9: the wall's PCs with Intel AMT go into its file as the web's export writes them (exchange.py's gather): the PC
+    // each card is held to (machine, and as what it gives for itself), its view (amt_view), its user, the certificate
+    // its engine is known by, and in a sealed file its password; nothing is said of them beside the file. Read back by
+    // this program into another wall, sealed and plain, each is taken whole, and one held to no PC is refused there in
+    // Add's words (T24).
+    void aWallsPcsWithIntelAmtGoIntoAFileAsTheWebHasThemAndComeBack()
+    {
+        const std::optional<core::exchange::KeptCertificate> kept = core::exchange::certificateOf(exampleCertificate());
+        QVERIFY(kept.has_value());
+        const QString pem = kept ? kept->pem : QString();
+        const QByteArray sha256 = kept ? kept->sha256 : QByteArray();
+        const QString first = u"amt:"_s + QString(32, u'a');
+        const QString second = u"amt:"_s + QString(32, u'b');
+        const QString pinnedAt = u"https://127.0.0.1:20993"_s;
+        const QString plainAt = u"http://127.0.0.1:20992"_s;
+        const QString unheldAt = u"http://127.0.0.1:20982"_s;
+        const auto entry = [](const char* id, const char* name, const QString& address, const char* user,
+                              const QString& number, const QByteArray& certificate) {
+            return QJsonObject{{u"id"_s, QLatin1StringView(id)},
+                               {u"kind"_s, u"amt"_s},
+                               {u"name"_s, QLatin1StringView(name)},
+                               {u"address"_s, address},
+                               {u"user"_s, QLatin1StringView(user)},
+                               {u"group"_s, u"Office"_s},
+                               {u"known_by_certificate"_s, !certificate.isEmpty()},
+                               {u"certificate"_s, QString::fromLatin1(certificate.toHex())},
+                               {u"asked"_s, !certificate.isEmpty()},
+                               {u"number"_s, number},
+                               {u"machine"_s, number},
+                               {u"secret_kept"_s, true}};
+        };
+        QJsonObject pinned = entry("0a0a0001", "Reception PC", pinnedAt, "admin", first, sha256);
+        pinned.insert(u"certificate_pem"_s, pem);
+        pinned.insert(u"amt_view"_s, u"health"_s);
+        QJsonObject plain = entry("0a0a0002", "Lab PC", plainAt, "operator", second, {});
+        plain.insert(u"amt_view"_s, u"live"_s);
+        const QJsonArray kvms{pinned, plain, entry("0a0a0003", "Old PC", unheldAt, "admin", {}, {})};
+        OwnWall own(QJsonDocument(QJsonObject{{u"kvms"_s, kvms}}).toJson());
+        QCOMPARE(own.wall.kvms().size(), 3);
+        QVERIFY(own.secrets.keep(u"kvm:0a0a0001"_s, savedFor("pw-one", pinnedAt, sha256)).ok());
+        QVERIFY(own.secrets.keep(u"kvm:0a0a0002"_s, savedFor("pw-two", plainAt)).ok());
+        QVERIFY(own.secrets.keep(u"kvm:0a0a0003"_s, savedFor("pw-three", unheldAt)).ok());
+        WallExchange exchange(own.wall, quickly());
+        for (const bool sealed : {true, false}) {
+            const base::Result<Written> written = writtenBy(exchange, sealed ? thePassphrase() : QString());
+            QVERIFY2(written.ok(), written.ok() ? "" : written.error().message.c_str());
+            // (Nothing said beside it of any of them.)
+            for (const QString& line : written.value().notInIt()) {
+                QVERIFY2(!line.contains(u"Reception"_s) && !line.contains(u"Lab PC"_s) && !line.contains(u"Old PC"_s) &&
+                             !line.contains(u"Intel AMT"_s),
+                         qPrintable(line));
+            }
+            const base::Result<Content> read =
+                core::exchange::read(textOf(written.value()), sealed ? thePassphrase() : QString());
+            QVERIFY2(read.ok(), read.ok() ? "" : read.error().message.c_str());
+            QCOMPARE(read.value().leftOut, QStringList());
+            const QList<Device> devices = read.value().devices.value_or(QList<Device>());
+            QCOMPARE(devices.size(), 3);
+            for (const Device& device : devices) {
+                QCOMPARE(device.kind, u"amt"_s);
+                QCOMPARE(device.group, u"Office"_s);
+            }
+            QCOMPARE(devices.at(0).name, u"Reception PC"_s);
+            QCOMPARE(devices.at(0).address, pinnedAt);
+            QCOMPARE(devices.at(0).user, u"admin"_s);
+            QCOMPARE(devices.at(0).tls, u"pinned"_s);
+            QCOMPARE(devices.at(0).certificatePem, pem);
+            QCOMPARE(devices.at(0).certificate, sha256);
+            QCOMPARE(devices.at(0).machine, first);
+            QCOMPARE(devices.at(0).ident, first);
+            QCOMPARE(devices.at(0).amtView, u"health"_s);
+            QCOMPARE(devices.at(0).password, sealed ? u"pw-one"_s : QString());
+            QCOMPARE(devices.at(1).address, plainAt);
+            QCOMPARE(devices.at(1).user, u"operator"_s);
+            QCOMPARE(devices.at(1).machine, second);
+            QCOMPARE(devices.at(1).amtView, u"live"_s);
+            QCOMPARE(devices.at(1).password, sealed ? u"pw-two"_s : QString());
+            QCOMPARE(devices.at(2).address, unheldAt);
+            QVERIFY(devices.at(2).machine.isEmpty());
+            QCOMPARE(devices.at(2).amtView, u"stills"_s);
+            QCOMPARE(devices.at(2).password, sealed ? u"pw-three"_s : QString());
+            if (!sealed) {
+                QVERIFY(!textOf(written.value()).contains("pw-"));
+            }
+
+            // Into another wall: the two held to their PCs, whole; the one held to none, refused as Add refuses it.
+            OwnWall other;
+            WallExchange into(other.wall, quickly());
+            const base::Result<WallExchange::LaidOut> laidOut =
+                laidOutBy(into, textOf(written.value()), sealed ? thePassphrase() : QString());
+            QVERIFY2(laidOut.ok(), laidOut.ok() ? "" : laidOut.error().message.c_str());
+            const QList<WallExchange::Offered> rows = rowsOf(laidOut);
+            QCOMPARE(rows.size(), 3);
+            QVERIFY2(rows.at(0).canBeTaken, qPrintable(rows.at(0).verdict));
+            QVERIFY2(rows.at(1).canBeTaken, qPrintable(rows.at(1).verdict));
+            QCOMPARE(rows.at(2).verdict, u"It cannot be taken: "_s + notTakenUnheld);
+            const QList<WallExchange::Took> took = into.take(laidOut.value().number(), placesOf(rows));
+            QCOMPARE(took.size(), 3);
+            QCOMPARE(codeOf(took.at(0)), u"taken"_s);
+            QCOMPARE(codeOf(took.at(1)), u"taken"_s);
+            QCOMPARE(codeOf(took.at(2)), u"invalid"_s);
+            const QList<OwnKvm> taken = other.wall.kvms();
+            QCOMPARE(taken.size(), 2);
+            QCOMPARE(taken.at(0).address, pinnedAt);
+            QCOMPARE(taken.at(0).number, first);
+            QCOMPARE(taken.at(0).machine, first);
+            QCOMPARE(taken.at(0).amtView, u"health"_s);
+            QVERIFY(taken.at(0).knownByCertificate);
+            QCOMPARE(taken.at(0).certificate, sha256);
+            QCOMPARE(other.settings.remembered().kvmCertificates.value(taken.at(0).id), pem);
+            QCOMPARE(taken.at(1).address, plainAt);
+            QCOMPARE(taken.at(1).user, u"operator"_s);
+            QCOMPARE(taken.at(1).number, second);
+            QCOMPARE(taken.at(1).amtView, u"live"_s);
+            if (sealed) {
+                QCOMPARE(other.secrets.inner.all.value(u"kvm:"_s + taken.at(0).id),
+                         savedFor("pw-one", pinnedAt, sha256));
+                QCOMPARE(other.secrets.inner.all.value(u"kvm:"_s + taken.at(1).id), savedFor("pw-two", plainAt));
+            }
+            QCOMPARE(other.secrets.inner.all.size(), sealed ? 2 : 0);
+        }
+    }
+
     // Review cx3-2, M1: a sealed file with two guests of one Proxmox (one address, two numbers there), as the web
     // writes one, has both laid out and taken, each at a place of its own, with its node, its number, the number it
     // gives for itself, and its token's secret in a record of its own; one of the two again under another node is that
@@ -719,6 +869,89 @@ private slots:
             }
             QCOMPARE(whereOnTheWall(other.wall), bothAtTheirPorts);
         }
+    }
+
+    // The second security review of 0.3.0, 7-C1: the guests of one Proxmox (one host and port) come from a file only
+    // as one Proxmox known one way, and that the way its guests on the wall know it, where there are any (by a
+    // certificate, or by Windows' word): else the way the first of them that can be taken has it. A guest known
+    // otherwise cannot be taken ("cert_mismatch"), in words that name the guest that knows it so; a guest of another
+    // Proxmox (another port) is of another. And the wall as it is when they are taken: a guest of that Proxmox that
+    // came onto it since they were laid out holds them to its way.
+    void theGuestsOfOneProxmoxComeFromAFileKnownOneWay()
+    {
+        const auto guest = [](const QString& at, qint64 vmid, const char* pinnedTo) {
+            Device device = kvmAt(at, u"guest %1"_s.arg(vmid));
+            device.kind = u"proxmox"_s;
+            device.user = u"wall@pve!qkvm"_s;
+            device.node = u"pve1"_s;
+            device.vmid = vmid;
+            return pinnedTo != nullptr ? knownBy(device, pinnedTo) : saying(device, u"system"_s);
+        };
+        const QString pve = u"https://192.0.2.50:8006"_s;
+        const QString another = u"https://192.0.2.50:8007"_s;
+        const QString fileSays = u"It cannot be taken: device 1 of this file, which stands before it, is a guest of "
+                                 "the same Proxmox, and the file has that Proxmox known otherwise there: by another "
+                                 "certificate, or the one by a certificate and the other by Windows' word."_s;
+        const QString wallSays = u"It cannot be taken: a guest of its Proxmox is on the wall already (\"guest 100\" "
+                                 "at https://192.0.2.50:8006), and the wall knows that Proxmox otherwise than the file "
+                                 "has it: by another certificate, or the one by a certificate and the other by "
+                                 "Windows' word. Where what the file has is that Proxmox's own now, say yes to it on "
+                                 "that guest's card first, then read the file again."_s;
+        OwnWall own;
+        WallExchange exchange(own.wall, quickly());
+        // A Proxmox the wall does not know: as the first of its guests in the file has it.
+        const base::Result<WallExchange::LaidOut> first =
+            laidOutBy(exchange, fileOf({guest(pve, 100, "first"), guest(pve, 101, "first"), guest(pve, 102, "second"),
+                                        guest(pve, 103, nullptr), guest(another, 100, "second")}));
+        QCOMPARE(saidOf(first), u"read"_s);
+        QList<WallExchange::Offered> rows = rowsOf(first);
+        QCOMPARE(rows.size(), 5);
+        for (const qsizetype refused : {2, 3}) {
+            QVERIFY2(!rows.at(refused).canBeTaken, qPrintable(rows.at(refused).verdict));
+            QCOMPARE(rows.at(refused).whyNot, u"cert_mismatch"_s);
+            QCOMPARE(rows.at(refused).verdict, fileSays);
+        }
+        for (const qsizetype takeable : {0, 1, 4}) {
+            QVERIFY2(rows.at(takeable).canBeTaken, qPrintable(rows.at(takeable).verdict));
+        }
+        QList<WallExchange::Took> took = exchange.take(first.value().number(), placesOf(rows));
+        QCOMPARE(took.size(), 5);
+        QCOMPARE(codeOf(took.at(2)), u"cert_mismatch"_s);
+        QCOMPARE(codeOf(took.at(3)), u"cert_mismatch"_s);
+        QCOMPARE(own.wall.kvms().size(), 3);
+        // A Proxmox the wall knows: as its guests there know it.
+        const base::Result<WallExchange::LaidOut> second = laidOutBy(
+            exchange, fileOf({guest(pve, 104, "second"), guest(pve, 105, nullptr), guest(pve, 106, "first")}));
+        QCOMPARE(saidOf(second), u"read"_s);
+        rows = rowsOf(second);
+        QCOMPARE(rows.size(), 3);
+        for (const qsizetype refused : {0, 1}) {
+            QVERIFY2(!rows.at(refused).canBeTaken, qPrintable(rows.at(refused).verdict));
+            QCOMPARE(rows.at(refused).whyNot, u"cert_mismatch"_s);
+            QCOMPARE(rows.at(refused).verdict, wallSays);
+        }
+        QVERIFY2(rows.at(2).canBeTaken, qPrintable(rows.at(2).verdict));
+        // Laid out while the wall knows no guest of that Proxmox, and taken after one came onto it, known otherwise.
+        const QString third = u"https://192.0.2.50:8008"_s;
+        const base::Result<WallExchange::LaidOut> before = laidOutBy(exchange, fileOf({guest(third, 100, "second")}));
+        QCOMPARE(saidOf(before), u"read"_s);
+        rows = rowsOf(before);
+        QCOMPARE(rows.size(), 1);
+        QVERIFY2(rows.at(0).canBeTaken, qPrintable(rows.at(0).verdict));
+        OwnKvm meanwhile = knownAt(third, sha256Of("first"), u"Added meanwhile"_s);
+        meanwhile.kind = u"proxmox"_s;
+        meanwhile.user = u"wall@pve!qkvm"_s;
+        meanwhile.node = u"pve1"_s;
+        meanwhile.vmid = 101;
+        const QList<base::Result<QString>> cameMeanwhile =
+            own.wall.takeFromAFile({LocalWall::FromAFile{meanwhile, {}, {}}});
+        QVERIFY(cameMeanwhile.size() == 1 && cameMeanwhile.first().ok());
+        took = exchange.take(before.value().number(), placesOf(rows));
+        QCOMPARE(took.size(), 1);
+        QCOMPARE(codeOf(took.at(0)), u"cert_mismatch"_s);
+        QVERIFY2(sentenceOf(took.at(0)).contains(u"(\"Added meanwhile\" at https://192.0.2.50:8008)"_s),
+                 qPrintable(sentenceOf(took.at(0))));
+        QCOMPARE(own.wall.kvms().size(), 4);
     }
 
     void actionImportPreviewsMergesAndKeepsSettingsOptIn()
@@ -1305,6 +1538,450 @@ private slots:
         QVERIFY(written.content.devices->at(1).keepBoth);
     }
 
+    // --- a PC with Intel AMT (L9: a file carries one, as the web's does) ----------------------------------
+
+    // A file as the web writes one (its gather in exchange.py; the shape of its test
+    // test_an_export_takes_an_amt_pc_along_and_an_import_brings_it_back): sealed with the passwords, and plain without.
+    // Each PC is laid out as what it is and taken with the PC its card is held to (T31), its view and its certificate,
+    // its password kept as every family's. And nothing is sent to either PC, laid out or taken.
+    void aPcWithIntelAmtOfAFileAsTheWebWritesOneIsTakenAndNothingIsSentToIt_data()
+    {
+        QTest::addColumn<bool>("sealed");
+        QTest::newRow("sealed, with the passwords") << true;
+        QTest::newRow("plain, without") << false;
+    }
+
+    void aPcWithIntelAmtOfAFileAsTheWebWritesOneIsTakenAndNothingIsSentToIt()
+    {
+        QFETCH(bool, sealed);
+        const MadeUpKvm overTls(tls("first"));
+        const MadeUpKvm inTheClear;
+        const QString first = u"amt:"_s + QString(32, u'a');
+        const QString second = u"amt:"_s + QString(32, u'b');
+        const auto pc = [sealed](const QString& name, const QString& url, const QString& user) {
+            QJsonObject entry{{u"name"_s, name},
+                              {u"url"_s, url},
+                              {u"username"_s, user},
+                              {u"kind"_s, u"amt"_s},
+                              {u"group"_s, u"Office"_s},
+                              {u"tls"_s, u"pinned"_s},
+                              {u"cert_pem"_s, QJsonValue()},
+                              {u"open_url"_s, u""_s},
+                              {u"alerts"_s, true},
+                              {u"fingerbot_strength"_s, u"firm"_s},
+                              {u"no_signal_minutes"_s, 0},
+                              {u"unchanged_minutes"_s, 0}};
+            if (sealed) {
+                entry.insert(u"password"_s, u"secret"_s);
+            }
+            return entry;
+        };
+        QJsonObject desk7 = pc(u"Desk 7"_s, overTls.stand->address(), u"admin"_s);
+        desk7.insert(u"cert_pem"_s, pemOf("first"));
+        desk7.insert(u"amt_view"_s, u"health"_s);
+        desk7.insert(u"ident"_s, first);
+        desk7.insert(u"machine"_s, first);
+        QJsonObject desk8 = pc(u"Desk 8"_s, inTheClear.stand->address(), u"operator"_s);
+        desk8.insert(u"amt_view"_s, u"live"_s);
+        desk8.insert(u"ident"_s, u""_s);
+        desk8.insert(u"machine"_s, second);
+        const QJsonArray devices{desk7, desk8};
+        const QByteArray file =
+            sealed ? core::testing::sealedByHand(QJsonDocument(QJsonObject{{u"devices"_s, devices}}).toJson()).text()
+                   : plainFile({{u"devices"_s, devices}});
+        OwnWall own;
+        WallExchange exchange(own.wall, quickly());
+        const base::Result<WallExchange::LaidOut> laidOut =
+            laidOutBy(exchange, file, sealed ? thePassphrase() : QString());
+        QCOMPARE(saidOf(laidOut), u"read"_s);
+        const QList<WallExchange::Offered> rows = rowsOf(laidOut);
+        QCOMPARE(rows.size(), 2);
+        for (const WallExchange::Offered& row : rows) {
+            QVERIFY2(row.canBeTaken, qPrintable(row.verdict));
+            QCOMPARE(row.verdict, u"It can be taken, as a PC with Intel AMT."_s);
+            QCOMPARE(row.hasPassword, sealed);
+        }
+        QCOMPARE(rows.at(0).knownBy, WallExchange::KnownBy::ItsCertificate);
+        QCOMPARE(rows.at(1).knownBy, WallExchange::KnownBy::Nothing);
+        const QList<WallExchange::Took> took = exchange.take(laidOut.value().number(), placesOf(rows));
+        QCOMPARE(took.size(), 2);
+        for (const WallExchange::Took& one : took) {
+            QVERIFY2(one.came.ok(), qPrintable(sentenceOf(one)));
+        }
+        const QList<OwnKvm> taken = own.wall.kvms();
+        QCOMPARE(taken.size(), 2);
+        QCOMPARE(taken.at(0).kind, u"amt"_s);
+        QCOMPARE(taken.at(0).name, u"Desk 7"_s);
+        QCOMPARE(taken.at(0).address, overTls.stand->address());
+        QCOMPARE(taken.at(0).user, u"admin"_s);
+        QCOMPARE(taken.at(0).group, u"Office"_s);
+        QCOMPARE(taken.at(0).machine, first);
+        QCOMPARE(taken.at(0).number, first);
+        QCOMPARE(taken.at(0).amtView, u"health"_s);
+        QVERIFY(taken.at(0).knownByCertificate);
+        QCOMPARE(taken.at(0).certificate, sha256Of("first"));
+        QCOMPARE(own.settings.remembered().kvmCertificates.value(taken.at(0).id), keptPemOf("first"));
+        QCOMPARE(taken.at(1).kind, u"amt"_s);
+        QCOMPARE(taken.at(1).address, inTheClear.stand->address());
+        QCOMPARE(taken.at(1).user, u"operator"_s);
+        // (Known by the PC's number alone, which the file names as its machine: T31.)
+        QCOMPARE(taken.at(1).machine, second);
+        QCOMPARE(taken.at(1).number, second);
+        QCOMPARE(taken.at(1).amtView, u"live"_s);
+        QVERIFY(!taken.at(1).knownByCertificate);
+        // Each password as every family's is kept: for its address and for what its PC is known by. None from a plain
+        // file.
+        if (sealed) {
+            QCOMPARE(own.secrets.inner.all.size(), 2);
+            QCOMPARE(own.secrets.inner.all.value(u"kvm:"_s + taken.at(0).id),
+                     savedFor("secret", taken.at(0).address, sha256Of("first")));
+            QCOMPARE(own.secrets.inner.all.value(u"kvm:"_s + taken.at(1).id), savedFor("secret", taken.at(1).address));
+        } else {
+            QVERIFY(own.secrets.inner.all.isEmpty());
+        }
+        // And nobody made a line to either PC: the test's own is the first and only one each heard (X7).
+        QVERIFY(heardOursAfter(*overTls.stand));
+        QVERIFY(heardOursAfter(*inTheClear.stand));
+        QCOMPARE(overTls.stand->lines, 1);
+        QCOMPARE(inTheClear.stand->lines, 1);
+    }
+
+    // A PC whose card would know no number for its PC and would not be held to its engine's own certificate is not
+    // taken (T24), in words of its own (X3: not Add's, which speak of an engine that was asked): over plain HTTP, on
+    // Windows' word, unchecked. One held to its own
+    // certificate is taken, as Add takes it; so is one whose file names its PC's number only as what it gives for
+    // itself (`ident`). And the wall refuses such a card by itself, whoever hands it over.
+    void aPcWithIntelAmtOfAFileThatWouldBeHeldToNoPcIsNotTakenInWordsOfItsOwn()
+    {
+        OwnWall own;
+        WallExchange exchange(own.wall, quickly());
+        const auto pcAt = [](const QString& address, const QString& name) {
+            Device device = kvmAt(address, name);
+            device.kind = u"amt"_s;
+            return device;
+        };
+        Device byWhatItGives = pcAt(u"http://127.0.0.1:20605"_s, u"By what it gives"_s);
+        byWhatItGives.ident = u"amt:"_s + QString(32, u'c');
+        const QByteArray file =
+            fileOf({pcAt(u"http://127.0.0.1:20601"_s, u"Plain"_s),
+                    saying(pcAt(u"https://127.0.0.1:20602"_s, u"Trusted"_s), u"system"_s),
+                    saying(pcAt(u"https://127.0.0.1:20603"_s, u"Unchecked"_s), u"insecure"_s),
+                    knownBy(pcAt(u"https://127.0.0.1:20604"_s, u"Pinned"_s), "first"), byWhatItGives});
+        const QString unheld = u"It cannot be taken: "_s + notTakenUnheld;
+        const base::Result<WallExchange::LaidOut> laidOut = laidOutBy(exchange, file);
+        const QList<WallExchange::Offered> rows = rowsOf(laidOut);
+        QCOMPARE(rows.size(), 5);
+        for (qsizetype at = 0; at < 3; ++at) {
+            QVERIFY(!rows.at(at).canBeTaken);
+            QCOMPARE(rows.at(at).whyNot, u"invalid"_s);
+            QCOMPARE(rows.at(at).verdict, unheld);
+        }
+        QVERIFY2(rows.at(3).canBeTaken, qPrintable(rows.at(3).verdict));
+        QVERIFY2(rows.at(4).canBeTaken, qPrintable(rows.at(4).verdict));
+        // Chosen all the same: not taken, for what it was laid out with.
+        const QList<WallExchange::Took> took = exchange.take(laidOut.value().number(), {1, 2, 3, 4, 5});
+        QCOMPARE(took.size(), 5);
+        for (qsizetype at = 0; at < 3; ++at) {
+            QCOMPARE(codeOf(took.at(at)), u"invalid"_s);
+            QCOMPARE(sentenceOf(took.at(at)), unheld);
+        }
+        QCOMPARE(codeOf(took.at(3)), u"taken"_s);
+        QCOMPARE(codeOf(took.at(4)), u"taken"_s);
+        const OwnKvm pinned = kvmOf(own.wall, took.at(3).came.value());
+        QVERIFY(pinned.knownByCertificate);
+        QVERIFY(pinned.machine.isEmpty() && pinned.number.isEmpty());
+        const OwnKvm byItsNumber = kvmOf(own.wall, took.at(4).came.value());
+        QCOMPARE(byItsNumber.machine, u"amt:"_s + QString(32, u'c'));
+        QCOMPARE(byItsNumber.number, u"amt:"_s + QString(32, u'c'));
+
+        // The wall, handed such cards by itself.
+        const auto from = [](const QString& address, const QString& machine, const QByteArray& certificate = {}) {
+            LocalWall::FromAFile one;
+            one.kvm.kind = u"amt"_s;
+            one.kvm.address = address;
+            one.kvm.machine = machine;
+            one.kvm.knownByCertificate = !certificate.isEmpty();
+            one.kvm.certificate = certificate;
+            one.password = u"from the file"_s;
+            return one;
+        };
+        LocalWall::FromAFile saysAnother = from(u"http://127.0.0.1:20613"_s, u"amt:"_s + QString(32, u'd'));
+        saysAnother.kvm.number = u"amt:"_s + QString(32, u'e');
+        const QList<base::Result<QString>> came =
+            own.wall.takeFromAFile({from(u"http://127.0.0.1:20611"_s, {}), from(u"https://127.0.0.1:20612"_s, {}),
+                                    saysAnother, from(u"https://127.0.0.1:20614"_s, {}, sha256Of("second"))});
+        QCOMPARE(came.size(), 4);
+        QCOMPARE(saidOf(came.at(0)), u"invalid: "_s + notTakenUnheld);
+        QCOMPARE(saidOf(came.at(1)), u"invalid: "_s + notTakenUnheld);
+        QVERIFY(came.at(2).ok());
+        QVERIFY(came.at(3).ok());
+        // (Known by the one number, its PC's, whatever was handed over as what it gives for itself: T31.)
+        QCOMPARE(kvmOf(own.wall, came.at(2).value()).number, u"amt:"_s + QString(32, u'd'));
+        QCOMPARE(own.wall.kvms().size(), 4);
+        QCOMPARE(own.secrets.inner.all.size(), 4);
+    }
+
+    // A PC that is on the wall already is not taken again, as no device of any family is: at its address, or at another
+    // under the number of its PC (T31), as one of the wall's or as one before it in the file; and one whose file names
+    // the PC's number only as what it gives for itself. One the file keeps beside its twin (keep_both: the web's test
+    // test_the_pc_a_tile_was_added_for_goes_with_it_into_an_export_file_also_beside_its_twin) is taken.
+    void aPcWithIntelAmtOfAFileWhosePcIsOnTheWallAlreadyIsNotTakenAgain()
+    {
+        OwnWall own;
+        const QString n = u"amt:"_s + QString(32, u'a');
+        const QString m = u"amt:"_s + QString(32, u'b');
+        OwnKvm there;
+        there.address = u"http://127.0.0.1:20992"_s;
+        there.name = u"Desk 7"_s;
+        there.kind = u"amt"_s;
+        there.number = n;
+        there.machine = n;
+        QVERIFY(own.wall.add(there, u"secret"_s).ok());
+        WallExchange exchange(own.wall, quickly());
+        const auto pcAt = [](const QString& address, const QString& name, const QString& machine) {
+            Device device = kvmAt(address, name);
+            device.kind = u"amt"_s;
+            device.machine = machine;
+            return device;
+        };
+        Device beside = pcAt(u"http://127.0.0.1:20998"_s, u"Over the VPN"_s, n);
+        beside.keepBoth = true;
+        Device byWhatItGives = pcAt(u"http://127.0.0.1:20502"_s, u"By what it gives"_s, {});
+        byWhatItGives.ident = n;
+        const QByteArray file = fileOf({pcAt(u"http://127.0.0.1:20992"_s, u"Same address"_s, n),
+                                        pcAt(u"http://127.0.0.1:20999"_s, u"Elsewhere"_s, n), beside,
+                                        pcAt(u"http://127.0.0.1:20500"_s, u"Known"_s, m),
+                                        pcAt(u"http://127.0.0.1:20501"_s, u"Its twin"_s, m), byWhatItGives});
+        const base::Result<WallExchange::LaidOut> laidOut = laidOutBy(exchange, file);
+        const QList<WallExchange::Offered> rows = rowsOf(laidOut);
+        QCOMPARE(rows.size(), 6);
+        const QString onTheWallElsewhere =
+            u"It cannot be taken: it says it is the same device as one that is on the wall already at another address "
+            "(\"Desk 7\" at http://127.0.0.1:20992): the file names the number that one gives for itself."_s;
+        QCOMPARE(rows.at(0).whyNot, u"duplicate"_s);
+        QVERIFY2(rows.at(0).verdict.startsWith(u"It cannot be taken: it is on the wall already"_s),
+                 qPrintable(rows.at(0).verdict));
+        QCOMPARE(rows.at(1).whyNot, u"same_device"_s);
+        QVERIFY(rows.at(1).saysItIsTheSame);
+        QCOMPARE(rows.at(1).verdict, onTheWallElsewhere);
+        QVERIFY2(rows.at(2).canBeTaken, qPrintable(rows.at(2).verdict));
+        QVERIFY2(rows.at(3).canBeTaken, qPrintable(rows.at(3).verdict));
+        QCOMPARE(rows.at(4).whyNot, u"same_device"_s);
+        QCOMPARE(rows.at(4).verdict, u"It cannot be taken: it says it is the same device as device 4 of this file, "
+                                     "which stands before it: the file names one number for both."_s);
+        QCOMPARE(rows.at(5).whyNot, u"same_device"_s);
+        QCOMPARE(rows.at(5).verdict, onTheWallElsewhere);
+        const QList<WallExchange::Took> took = exchange.take(laidOut.value().number(), placesOf(rows));
+        QCOMPARE(took.size(), 6);
+        QCOMPARE(codeOf(took.at(0)), u"duplicate"_s);
+        QCOMPARE(codeOf(took.at(1)), u"same_device"_s);
+        QCOMPARE(codeOf(took.at(2)), u"taken"_s);
+        QCOMPARE(codeOf(took.at(3)), u"taken"_s);
+        QCOMPARE(codeOf(took.at(4)), u"same_device"_s);
+        QCOMPARE(codeOf(took.at(5)), u"same_device"_s);
+        const QList<OwnKvm> wall = own.wall.kvms();
+        QCOMPARE(wall.size(), 3);
+        QCOMPARE(wall.at(1).name, u"Over the VPN"_s);
+        QCOMPARE(wall.at(1).number, n);
+        QVERIFY(wall.at(1).keptBesideItsTwin);
+        QCOMPARE(wall.at(2).name, u"Known"_s);
+        QCOMPARE(wall.at(2).number, m);
+        // The same file once more adds nothing: every PC of it is on the wall.
+        const QList<WallExchange::Took> again = takenFrom(exchange, {pcAt(u"http://127.0.0.1:20500"_s, u"Known"_s, m),
+                                                                     pcAt(u"http://127.0.0.1:20700"_s, u"Moved"_s, m)});
+        QCOMPARE(again.size(), 2);
+        QCOMPARE(codeOf(again.at(0)), u"duplicate"_s);
+        QCOMPARE(codeOf(again.at(1)), u"same_device"_s);
+        QCOMPARE(own.wall.kvms().size(), 3);
+    }
+
+    // X2 (T27, as Add holds it): a PC with Intel AMT over plain HTTP is not taken from a file at a host where the wall
+    // has a card over TLS at the engine's TLS port, or where the same file has one, before it or after it: its engine
+    // is not spoken to unencrypted beside its TLS. Refused before anything of it is kept, in words of its own; the one
+    // over TLS of a file that holds both is taken, and so is a PC over plain HTTP at another host. And the wall refuses
+    // such a card by itself, whoever hands it over.
+    void aPcWithIntelAmtOfAFileOverPlainHttpBesideItsTlsIsNotTaken()
+    {
+        OwnWall own;
+        OwnKvm there;
+        there.address = u"https://127.0.0.1:16993"_s;
+        there.name = u"Desk 7"_s;
+        there.kind = u"amt"_s;
+        there.knownByCertificate = true;
+        there.certificate = sha256Of("first");
+        QVERIFY(own.wall.add(there, u"secret"_s).ok());
+        const qsizetype keptBefore = own.secrets.inner.all.size();
+        WallExchange exchange(own.wall, quickly());
+        const auto pcAt = [](const QString& address, const QString& name, QChar number) {
+            Device device = kvmAt(address, name);
+            device.kind = u"amt"_s;
+            device.machine = u"amt:"_s + QString(32, number);
+            return device;
+        };
+        const QByteArray file =
+            fileOf({pcAt(u"http://127.0.0.1:16992"_s, u"Beside the wall's"_s, u'a'),
+                    pcAt(u"http://192.0.2.10:16992"_s, u"Before its own"_s, u'c'),
+                    knownBy(pcAt(u"https://192.0.2.10:16993"_s, u"Its own over TLS"_s, u'c'), "second"),
+                    pcAt(u"http://198.51.100.7:16992"_s, u"Elsewhere"_s, u'd')});
+        // (What to do, true of both: N2. Not "remove its card over TLS", which may be in the file alone.)
+        const QString besideItsTls =
+            u"It cannot be taken: a PC at its address is on the wall over TLS, or this file has it over TLS too. It is "
+            "not taken over plain HTTP beside that, where anything on the way could make its engine do whatever its "
+            "account may and work out a weak password from what it sees. Use it over TLS; or, to use it over plain "
+            "HTTP, add it by hand once the wall has no card of it over TLS."_s;
+        const base::Result<WallExchange::LaidOut> laidOut = laidOutBy(exchange, file);
+        const QList<WallExchange::Offered> rows = rowsOf(laidOut);
+        QCOMPARE(rows.size(), 4);
+        for (qsizetype at = 0; at < 2; ++at) {
+            QVERIFY2(!rows.at(at).canBeTaken, qPrintable(rows.at(at).verdict));
+            QCOMPARE(rows.at(at).whyNot, u"not_in_the_clear"_s);
+            QCOMPARE(rows.at(at).verdict, besideItsTls);
+        }
+        QVERIFY2(rows.at(2).canBeTaken, qPrintable(rows.at(2).verdict));
+        QVERIFY2(rows.at(3).canBeTaken, qPrintable(rows.at(3).verdict));
+        // Chosen all the same: not taken, and nothing of it kept.
+        const QList<WallExchange::Took> took = exchange.take(laidOut.value().number(), placesOf(rows));
+        QCOMPARE(took.size(), 4);
+        QCOMPARE(codeOf(took.at(0)), u"not_in_the_clear"_s);
+        QCOMPARE(codeOf(took.at(1)), u"not_in_the_clear"_s);
+        QCOMPARE(sentenceOf(took.at(0)), besideItsTls);
+        QCOMPARE(codeOf(took.at(2)), u"taken"_s);
+        QCOMPARE(codeOf(took.at(3)), u"taken"_s);
+        QCOMPARE(own.wall.kvms().size(), 3);
+        QCOMPARE(own.secrets.inner.all.size(), keptBefore + 2);
+        QCOMPARE(kvmOf(own.wall, took.at(2).came.value()).address, u"https://192.0.2.10:16993"_s);
+
+        // The wall, handed such cards by itself: refused in its own words, before anything of them is kept.
+        const auto from = [](const QString& address, QChar number) {
+            LocalWall::FromAFile one;
+            one.kvm.kind = u"amt"_s;
+            one.kvm.address = address;
+            one.kvm.machine = u"amt:"_s + QString(32, number);
+            one.password = u"from the file"_s;
+            return one;
+        };
+        const QList<base::Result<QString>> came = own.wall.takeFromAFile(
+            {from(u"http://127.0.0.1:20992"_s, u'e'), from(u"http://203.0.113.5:16992"_s, u'f'),
+             from(u"https://203.0.113.5:16993"_s, u'f'), from(u"http://203.0.113.6:16992"_s, u'g')});
+        QCOMPARE(came.size(), 4);
+        const QString inItsOwnWords =
+            u"not_in_the_clear: A PC at this address is on the wall over TLS, or comes over TLS with this one. It is "
+            u"not taken over plain HTTP beside that, where anything on the way could make its engine do whatever its "
+            u"account may and work out a weak password from what it sees. Use it over TLS; or, to use it over plain "
+            u"HTTP, add it by hand once the wall has no card of it over TLS."_s;
+        QCOMPARE(saidOf(came.at(0)), inItsOwnWords);
+        QCOMPARE(saidOf(came.at(1)), inItsOwnWords);
+        QVERIFY(came.at(2).ok());
+        QVERIFY(came.at(3).ok());
+        QCOMPARE(own.wall.kvms().size(), 5);
+        QCOMPARE(own.secrets.inner.all.size(), keptBefore + 4);
+
+        // N2: a file whose own one over TLS is not taken itself (it names no number for its PC, nor a certificate of
+        // its own: T24) still keeps the one over plain HTTP beside it out, on the strict side, in the same words: they
+        // send nobody to remove a card that is not on the wall.
+        Device unheld = pcAt(u"https://192.0.2.20:16993"_s, u"Over TLS, no number"_s, u'h');
+        unheld.machine.clear();
+        const QList<WallExchange::Offered> both =
+            rowsOf(laidOutBy(exchange, fileOf({unheld, pcAt(u"http://192.0.2.20:16992"_s, u"Its number"_s, u'b')})));
+        QCOMPARE(both.size(), 2);
+        QCOMPARE(both.at(0).whyNot, u"invalid"_s);
+        QCOMPARE(both.at(1).whyNot, u"not_in_the_clear"_s);
+        QCOMPARE(both.at(1).verdict, besideItsTls);
+    }
+
+    // 3-V1 (the second security review of 0.3.0): a PC with Intel AMT has no card over plain HTTP beside its card over
+    // TLS, whatever the file says of keeping both, as the boxes refuse it: beside the wall's card (here over TLS) or
+    // beside one before it in the file (here over plain HTTP), at hosts X2 does not hold; its verdict says which way
+    // the other is. Two the same way kept both are taken as before. And the wall refuses it by itself, in the boxes'
+    // words.
+    void aPcWithIntelAmtOfAFileIsNotKeptBesideItsCardTheOtherWay()
+    {
+        OwnWall own;
+        const QString n = u"amt:"_s + QString(32, u'a');
+        const QString m = u"amt:"_s + QString(32, u'b');
+        OwnKvm there;
+        there.address = u"https://127.0.0.1:20993"_s;
+        there.name = u"Desk 7"_s;
+        there.kind = u"amt"_s;
+        there.knownByCertificate = true;
+        there.certificate = sha256Of("first");
+        there.number = n;
+        there.machine = n;
+        QVERIFY(own.wall.add(there, u"secret"_s).ok());
+        WallExchange exchange(own.wall, quickly());
+        const auto pcAt = [](const QString& address, const QString& name, const QString& machine) {
+            Device device = kvmAt(address, name);
+            device.kind = u"amt"_s;
+            device.machine = machine;
+            device.keepBoth = true;
+            return device;
+        };
+        const QByteArray file =
+            fileOf({pcAt(u"http://192.0.2.10:16992"_s, u"Plain beside the wall's"_s, n),
+                    knownBy(pcAt(u"https://192.0.2.11:16993"_s, u"Over TLS too"_s, n), "second"),
+                    pcAt(u"http://192.0.2.20:16992"_s, u"Plain"_s, m),
+                    knownBy(pcAt(u"https://192.0.2.21:16993"_s, u"Over TLS beside it"_s, m), "third"),
+                    pcAt(u"http://192.0.2.22:16992"_s, u"Plain again"_s, m)});
+        const base::Result<WallExchange::LaidOut> laidOut = laidOutBy(exchange, file);
+        const QList<WallExchange::Offered> rows = rowsOf(laidOut);
+        QCOMPARE(rows.size(), 5);
+        QVERIFY2(!rows.at(0).canBeTaken, qPrintable(rows.at(0).verdict));
+        QCOMPARE(rows.at(0).whyNot, u"same_device"_s);
+        QCOMPARE(
+            rows.at(0).verdict,
+            u"It cannot be taken: it says it is the same device as one that is on the wall already at another "
+            "address (\"Desk 7\" at https://127.0.0.1:20993): the file names the number that one gives for itself. "
+            "That one is over TLS, and a PC with Intel AMT has no card over plain HTTP beside one over TLS."_s);
+        QVERIFY2(rows.at(1).canBeTaken, qPrintable(rows.at(1).verdict));
+        QVERIFY2(rows.at(2).canBeTaken, qPrintable(rows.at(2).verdict));
+        QVERIFY2(!rows.at(3).canBeTaken, qPrintable(rows.at(3).verdict));
+        QCOMPARE(rows.at(3).whyNot, u"same_device"_s);
+        QCOMPARE(rows.at(3).verdict, u"It cannot be taken: it says it is the same device as device 3 of this file, "
+                                     "which stands before it: the file names one number for both. That one is over "
+                                     "plain HTTP, and a PC with Intel AMT has no card over plain HTTP beside one over "
+                                     "TLS."_s);
+        QVERIFY2(rows.at(4).canBeTaken, qPrintable(rows.at(4).verdict));
+        const QList<WallExchange::Took> took = exchange.take(laidOut.value().number(), placesOf(rows));
+        QCOMPARE(took.size(), 5);
+        QCOMPARE(codeOf(took.at(0)), u"same_device"_s);
+        QCOMPARE(codeOf(took.at(1)), u"taken"_s);
+        QCOMPARE(codeOf(took.at(2)), u"taken"_s);
+        QCOMPARE(codeOf(took.at(3)), u"same_device"_s);
+        QCOMPARE(codeOf(took.at(4)), u"taken"_s);
+        QCOMPARE(own.wall.kvms().size(), 4);
+
+        // The wall, handed such cards by itself: refused in the boxes' words, before anything of them is kept.
+        const qsizetype keptBefore = own.secrets.inner.all.size();
+        const auto from = [](const QString& address, const QString& machine) {
+            LocalWall::FromAFile one;
+            one.kvm.kind = u"amt"_s;
+            one.kvm.address = address;
+            one.kvm.machine = machine;
+            one.kvm.keptBesideItsTwin = true;
+            one.password = u"from the file"_s;
+            return one;
+        };
+        const QList<base::Result<QString>> came =
+            own.wall.takeFromAFile({from(u"http://203.0.113.5:16992"_s, n), from(u"https://203.0.113.6:16993"_s, m)});
+        QCOMPARE(came.size(), 2);
+        for (qsizetype at = 0; at < 2; ++at) {
+            QVERIFY2(saidOf(came.at(at)).startsWith(u"same_device: This says it is the same device as "_s),
+                     qPrintable(saidOf(came.at(at))));
+        }
+        QVERIFY2(saidOf(came.at(0))
+                     .endsWith(u" That card is over TLS, and a PC with Intel AMT has no card over plain "
+                               "HTTP beside one over TLS. Use that card, or remove it first to use this "
+                               "PC over plain HTTP."_s),
+                 qPrintable(saidOf(came.at(0))));
+        QVERIFY2(saidOf(came.at(1))
+                     .endsWith(u" That card is over plain HTTP, and a PC with Intel AMT has no card over "
+                               "plain HTTP beside one over TLS. To use this PC over TLS, change that "
+                               "card's address, or remove it first."_s),
+                 qPrintable(saidOf(came.at(1))));
+        QCOMPARE(own.wall.kvms().size(), 4);
+        QCOMPARE(own.secrets.inner.all.size(), keptBefore);
+    }
+
     void ofTwoDevicesOfOneFileThatAreTheSameTheFirstIsTheOne()
     {
         OwnWall own;
@@ -1547,6 +2224,29 @@ private slots:
         QVERIFY(!own.wall.wasAskedWhatItIs(id));
         QCOMPARE(own.secrets.inner.all.value(LocalWall::secretOf(id)),
                  savedFor("secret", kvm.stand->address(), sha256Of("first")));
+    }
+
+    void aKvmWhoseFileNamesNoCertificateAndThatSendsNoWholeChainIsToldSo()
+    {
+        // (The second security review of 0.3.0, 2-C1.) The same of a KVM that sends its certificate and the one in
+        // between, not their maker, which is on no store of this PC's either: its chain stops short, no part of it is
+        // fetched from elsewhere (certificate_fetches.h), and its tile says what to do about that. (A certificate that
+        // names no place to fetch from: Windows' side of the test's server, on this thread, fetches from none.)
+        OwnWall own;
+        const MadeUpKvm kvm(tls("signed"));
+        WallExchange exchange(own.wall, quickly());
+        const QString id = theOne(takenFrom(exchange, {saying(kvmAt(kvm.stand->address()), u"pinned"_s)}));
+        QVERIFY(!id.isEmpty());
+        const core::Status status = settled(own.wall, id);
+        QVERIFY(kvm.stand->asked.isEmpty());
+        QCOMPARE(kvm.signIns, 0);
+        QCOMPARE(status.state, u"error"_s);
+        QCOMPARE(status.errorCode, u"cert_invalid"_s);
+        QCOMPARE(status.errorMessage,
+                 u"Windows cannot complete this device's certificate chain from what it sends, and no part of it is "
+                 "fetched from elsewhere. Nothing was sent to it. Have it send its whole chain, or review its "
+                 "certificate and trust it; no password goes to it before that."_s);
+        QVERIFY(!kvmOf(own.wall, id).knownByCertificate);
     }
 
     void aKvmWhoseFileNamesNoCertificateIsNotKnownByWhatItShowsFirst_data()
@@ -2219,6 +2919,65 @@ private slots:
         }
     }
 
+    // A PC with Intel AMT spoken to over plain HTTP was said to send its password in the clear, which a KVM over plain
+    // HTTP does and its engine does not: it is signed in to by Digest, which does not send the password itself. Said
+    // as its card says it: unencrypted, anything on the way able to make its engine do whatever its account may and to
+    // type into its screen (3-C1), its password not sent but to be worked out from what goes. A KVM's and a JetKVM's
+    // over plain HTTP, and a VNC server's vnc://, are said as they
+    // were; and each of them is spoken to in the clear all the same (and so not ticked to begin with).
+    void aPcWithIntelAmtSpokenToInTheClearIsSaidOfInItsFamilysWords()
+    {
+        OwnWall own;
+        WallExchange exchange(own.wall, quickly());
+        const auto ofFamily = [](Device device, const QString& kind) {
+            device.kind = kind;
+            return device;
+        };
+        Device plainPc = ofFamily(kvmAt(u"http://127.0.0.1:20992"_s, u"Desk 7"_s), u"amt"_s);
+        plainPc.machine = u"amt:"_s + QString(32, u'a');
+        const QByteArray file =
+            fileOf({plainPc, kvmAt(u"http://127.0.0.1:20081"_s, u"A KVM"_s),
+                    ofFamily(kvmAt(u"http://127.0.0.1:20082"_s, u"A JetKVM"_s), u"jetkvm"_s),
+                    ofFamily(kvmAt(u"vnc://127.0.0.1:20590"_s, u"A VNC server"_s), u"vnc"_s),
+                    ofFamily(knownBy(kvmAt(u"https://127.0.0.1:20993"_s, u"Desk 8"_s), "first"), u"amt"_s)});
+        const QList<WallExchange::Offered> rows = rowsOf(laidOutBy(exchange, file));
+        QCOMPARE(rows.size(), 5);
+        for (const WallExchange::Offered& row : rows) {
+            QVERIFY2(row.canBeTaken, qPrintable(row.verdict));
+        }
+        QVERIFY2(rows.at(0).says.contains(
+                     u"It is a PC's Intel AMT engine spoken to over plain HTTP, unencrypted: anything on the way can "
+                     "make it do whatever its account may (switch the PC on or off, change how it starts, change the "
+                     "engine's own accounts) and type into its screen while that is open. Its password itself is not "
+                     "sent (the engine signs in by Digest), but it can be worked out from what goes. No certificate "
+                     "shows who answers at that address: only the number its PC gives for itself."_s),
+                 qPrintable(rows.at(0).says.join(u'\n')));
+        for (const QString& said : rows.at(0).says) {
+            QVERIFY2(!said.contains(u"password goes in the clear"_s), qPrintable(said));
+        }
+        QVERIFY(rows.at(0).passwordInTheClear);
+        QVERIFY(rows.at(0).ofAPcWithIntelAmt);
+        QCOMPARE(rows.at(0).knownBy, WallExchange::KnownBy::Nothing);
+        // The other families keep theirs.
+        const QString aKvmsInTheClear = u"It is spoken to over plain HTTP: its password goes in the clear, and so does "
+                                        "everything that is seen and typed there. Nothing shows who answers at that "
+                                        "address."_s;
+        QVERIFY2(rows.at(1).says.contains(aKvmsInTheClear), qPrintable(rows.at(1).says.join(u'\n')));
+        QVERIFY2(rows.at(2).says.contains(aKvmsInTheClear), qPrintable(rows.at(2).says.join(u'\n')));
+        QVERIFY2(rows.at(3).says.contains(u"It is a VNC server spoken to in the clear: everything that is seen and "
+                                          "typed there goes unencrypted, and nothing shows who answers at that "
+                                          "address."_s),
+                 qPrintable(rows.at(3).says.join(u'\n')));
+        for (qsizetype at = 1; at < 4; ++at) {
+            QVERIFY(rows.at(at).passwordInTheClear);
+            QVERIFY(!rows.at(at).ofAPcWithIntelAmt);
+        }
+        // And one over TLS, held to its engine's own certificate: nothing of it in the clear.
+        QVERIFY(rows.at(4).ofAPcWithIntelAmt);
+        QVERIFY(!rows.at(4).passwordInTheClear);
+        QCOMPARE(rows.at(4).knownBy, WallExchange::KnownBy::ItsCertificate);
+    }
+
     void everythingAPersonHasToBeShownIsLaidOutForEachDevice()
     {
         OwnWall own;
@@ -2364,7 +3123,7 @@ private slots:
         // address a device of the file is at: that device cannot be taken, and says so in its own
         // words, not as one that is on the wall.
         const QJsonObject kept{
-            {u"id"_s, u"0c000009"_s}, {u"kind"_s, u"amt"_s}, {u"address"_s, u"https://127.0.0.1:20777"_s}};
+            {u"id"_s, u"0c000009"_s}, {u"kind"_s, u"a-later-family"_s}, {u"address"_s, u"https://127.0.0.1:20777"_s}};
         OwnWall own(QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{kept}}}).toJson());
         QVERIFY(own.wall.kvms().isEmpty());
         QCOMPARE(own.wall.keptAside().size(), 1);
@@ -2375,9 +3134,41 @@ private slots:
         QCOMPARE(rows.size(), 2);
         QVERIFY(!rows.at(0).canBeTaken);
         QCOMPARE(rows.at(0).whyNot, u"duplicate"_s);
-        QVERIFY2(rows.at(0).verdict.contains(u"another version of qKVM"_s), qPrintable(rows.at(0).verdict));
+        QVERIFY2(rows.at(0).verdict.contains(u"that this version does not show"_s), qPrintable(rows.at(0).verdict));
         QVERIFY2(!rows.at(0).verdict.contains(u"on the wall already"_s), qPrintable(rows.at(0).verdict));
         QVERIFY(rows.at(1).canBeTaken);
+    }
+
+    // L9: the settings keep KVMs that this version does not read (kept aside as they stand): a file of the wall does
+    // not hold them, and says so beside the file, not without a word; in words that do not say another version added
+    // them (N5: this version's own rules keep some aside too).
+    void aFileOfTheWallSaysThatTheKvmsKeptAsideAreNotInIt_data()
+    {
+        QTest::addColumn<int>("count");
+        QTest::addColumn<QString>("said");
+        QTest::newRow("one") << 1 << u"A KVM in the settings that this version does not show is not in this file."_s;
+        QTest::newRow("two") << 2 << u"2 KVMs in the settings that this version does not show are not in this file."_s;
+    }
+
+    void aFileOfTheWallSaysThatTheKvmsKeptAsideAreNotInIt()
+    {
+        QFETCH(const int, count);
+        QFETCH(const QString, said);
+        QJsonArray kvms;
+        for (int number = 0; number < count; ++number) {
+            kvms.append(QJsonObject{{u"id"_s, u"0c00000%1"_s.arg(number + 1)},
+                                    {u"kind"_s, u"a-later-family"_s},
+                                    {u"address"_s, u"https://127.0.0.1:%1"_s.arg(20777 + number)}});
+        }
+        OwnWall own(QJsonDocument(QJsonObject{{u"kvms"_s, kvms}}).toJson());
+        QCOMPARE(own.wall.keptAside().size(), count);
+        WallExchange exchange(own.wall, quickly());
+        const base::Result<Written> written = writtenBy(exchange, QString());
+        QCOMPARE(saidOf(written), u"read"_s);
+        QCOMPARE(written.value().notInIt(),
+                 (QStringList{u"Server alert settings and this PC's accounts, app password, window layout and "
+                              "preferences are not in this file."_s,
+                              said}));
     }
 
     void aDeviceThatCannotBeTakenSaysWhyAndNothingOfHowItWouldBeKnownOrOfItsPassword()

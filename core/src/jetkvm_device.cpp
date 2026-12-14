@@ -22,6 +22,8 @@
 #include <qkvm/core/jetkvm_layouts.h>
 #include <qkvm/core/jetkvm_live.h>
 #include <qkvm/core/jetkvm_typing.h>
+#include <qkvm/core/kvm_adding.h>
+#include <qkvm/core/kvm_probe.h>
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/tls.h>
 #include <qkvm/core/typed_keys.h>
@@ -128,6 +130,8 @@ base::Error whyTheLineEnded(DeviceLine::End why)
         return DeviceAsker::certificateChanged();
     case DeviceLine::End::CertificateUntrusted:
         return DeviceAsker::certificateNotTrusted();
+    case DeviceLine::End::CertificateChainNotSent:
+        return DeviceAsker::certificateChainNotSent();
     case DeviceLine::End::CertificateOfUnknownSigner:
         return DeviceAsker::certificateOfAnUnknownSigner();
     case DeviceLine::End::Silent:
@@ -170,6 +174,30 @@ base::Result<QString> whichItSays(const base::Result<DeviceAsker::Reply>& reply)
         return notToldWhichItIs(status);
     }
     return jetkvm_words::numberFrom(reply.value().body);
+}
+
+// Over plain HTTP, why no password goes to what answered GET /device asked with no session right before a sign-in:
+// what is not a JetKVM with a password answering it. Such a one answers 401 with a JSON object that says
+// {"error":"Unauthorized"} and nothing else (its sign-in check, which comes before its /device; the web's stand-in,
+// fake_jetkvm.py, answers it so). A gateway that says that what is behind it does not answer is said as a JetKVM that
+// is away; anything else (a page, a 401 of another shape, an older JetKVM's 404) as what is no KVM. As a kvmd's
+// question is held (kvmd_device.cpp, notKvmd): the check of the second security review of 0.3.0's fixes (5-C1).
+std::optional<base::Error> notAJetKvmWithAPassword(const DeviceAsker::Reply& reply)
+{
+    QJsonParseError error{};
+    const QJsonDocument said = QJsonDocument::fromJson(reply.body, &error);
+    const bool itsOwn = error.error == QJsonParseError::NoError && said.isObject() && said.object().size() == 1 &&
+                        said.object().value("error"_L1) == QJsonValue(u"Unauthorized"_s);
+    if (reply.status == 401 && itsOwn) {
+        return std::nullopt;
+    }
+    if (reply.status >= 502 && reply.status <= 504) {
+        return base::Error{"unreachable", "Only a gateway answers at this address, and it says that what is behind it "
+                                          "does not answer just now. No password was sent."};
+    }
+    base::Error other = kvm::whyNotSignedInTo(KvmProbe::Kind::SomethingElse);
+    other.message += ". No password was sent to it.";
+    return other;
 }
 
 } // namespace
@@ -251,6 +279,11 @@ JetKvmDevice::JetKvmDevice(Where where, QString password, Pace pace, std::shared
       m_machine(m_where.machine)
 {
     m_clock.start();
+    // Held to the address of its name where it answered the probe, where it is (Where::at, T30): before anything is
+    // asked, and where it cannot be, nothing of its line goes (DeviceAsker::onlyTo refuses every question then).
+    if (!m_where.at.isNull()) {
+        static_cast<void>(m_asker.onlyTo(m_where.at));
+    }
     // The JetKVM showed the certificate it is known by: said as every driver says it (own_device.h), once.
     connect(&m_asker, &DeviceAsker::showedItsCertificate, this, &JetKvmDevice::showed);
     m_viewer = std::make_unique<JetKvmViewer>(*this, std::move(kept), m_pace.viewer);
@@ -418,22 +451,25 @@ void JetKvmDevice::signIn()
         m_wayProbe = std::make_unique<KvmProbe>(
             KvmProbe::Pace::beforeASignInWith(m_pace.connectWithinMs, m_pace.quietMs, m_pace.transferMs));
     }
-    m_wayProbe->askForAJetKvm(*https, [this, here = QPointer<JetKvmDevice>(this), from = m_where.address,
-                                       at = *https](const KvmProbe::Found& found) {
-        if (here == nullptr) {
-            return;
-        }
-        if (const std::optional<base::Error> twin = m_twinCheck ? m_twinCheck(from, found) : std::nullopt) {
-            // Nothing goes; the wall has held the KVM back (the check is its judgement of what was seen), and is told
-            // what was shown.
-            if (!found.shown.isEmpty()) {
-                emit httpsShowed(from, at, found.shown);
+    // (At the address its sign-in goes to, where it is held to one: Where::at, T30.)
+    m_wayProbe->askForAJetKvm(
+        *https,
+        [this, here = QPointer<JetKvmDevice>(this), from = m_where.address, at = *https](const KvmProbe::Found& found) {
+            if (here == nullptr) {
+                return;
             }
-            signedIn(*twin);
-            return;
-        }
-        signInNow();
-    });
+            if (const std::optional<base::Error> twin = m_twinCheck ? m_twinCheck(from, found) : std::nullopt) {
+                // Nothing goes; the wall has held the KVM back (the check is its judgement of what was seen), and is
+                // told what was shown.
+                if (!found.shown.isEmpty()) {
+                    emit httpsShowed(from, at, found.shown);
+                }
+                signedIn(*twin);
+                return;
+            }
+            signInNow();
+        },
+        m_where.at);
 }
 
 void JetKvmDevice::signInNow()
@@ -460,6 +496,20 @@ void JetKvmDevice::signInNow()
         new DeviceAsker(DeviceAsker::Where{m_where.address, m_where.knownByCertificate, m_where.certificate},
                         DeviceAsker::Times{m_pace.connectWithinMs, m_pace.quietMs, m_pace.transferMs}, "authToken"_ba,
                         this); // NOLINT(cppcoreguidelines-owning-memory): this driver's, or the program's
+    // (Held as its own line is: Where::at, T30.)
+    if (!m_where.at.isNull()) {
+        static_cast<void>(line->onlyTo(m_where.at));
+    }
+    // Over plain HTTP the question asked first (its number, below) and the password go on one connection, the password
+    // on the one that question was answered on or on none, as a controller's root and password go: Qt's several
+    // connections to a name could otherwise carry the password to another address of it than the one the question
+    // was answered at (the second security review of 0.3.0, 5-C1). Over HTTPS the certificate it is known by is
+    // checked on every connection.
+    const bool plain = m_where.address.scheme() == "http"_L1;
+    if (plain) {
+        line->keepToOneConnection();
+        login.onItsLine = true;
+    }
     connect(line, &DeviceAsker::showedItsCertificate, this, &JetKvmDevice::showed);
     const auto then = [this, line, login](const std::optional<base::Error>& down) {
         if (!down) {
@@ -472,17 +522,22 @@ void JetKvmDevice::signInNow()
         }
         sendSignIn(line, login);
     };
-    if (m_where.address.scheme() == "http"_L1) {
+    if (plain) {
         // Over plain HTTP the password goes in the clear to whatever answers. A JetKVM without a password says which it
         // is to anybody (one with a password to nobody but whoever is signed in): so what is asked first on this line,
         // whatever was heard just now, is its number, with no session; where it says one, it is judged before anything
         // goes (another one is sent nothing), and used as one that lets anybody in, with no session at all. Where it
-        // says none so (401: one with a password; an older one with no /device; none fit to be a number), the line is
+        // answers as one with a password does (its own 401, and nothing else: notAJetKvmWithAPassword), the line is
         // shown to be up, and the sign-in goes on it as before, its number asked under the session after it (the web's
-        // _login and _number_to_anybody; from the merged review, 4).
+        // _login and _number_to_anybody; from the merged review, 4). Whatever else answers there (a page, a 401 of
+        // another shape, an older one with no /device, a gateway alone) is sent nothing, and said, where the web sends
+        // the password on (the check of the second security review's fixes, 5-C1). Where the connection it was
+        // answered on has ended by then, nothing of the password goes ("line_made_anew"), and the next sign-in asks
+        // anew.
         Ask device;
         device.path = u"/device"_s;
         device.largest = largestReplyBytes;
+        device.beforeAPassword = true;
         line->send(device, {}, [this, line, then](const base::Result<Reply>& reply) {
             if (!reply) {
                 then(reply.error());
@@ -491,7 +546,7 @@ void JetKvmDevice::signInNow()
             const base::Result<QString> seen =
                 reply.value().status == 200 ? whichItSays(reply) : base::Result<QString>(QString());
             if (!seen || seen.value().isEmpty()) {
-                then(std::nullopt);
+                then(notAJetKvmWithAPassword(reply.value()));
                 return;
             }
             m_signInLineHeardAt = now();
@@ -810,22 +865,75 @@ void JetKvmDevice::askWhichItIs(const std::shared_ptr<Road>& road, const QByteAr
     // and _same_jetkvm): another one is asked for no line, and so is offered no connection, and sent no key, no text
     // and no press. Its sign-in is the one thing that goes before it is known (it says its number only to whoever is
     // signed in; over HTTPS the certificate it is known by is checked first, and over plain HTTP its HTTPS was looked
-    // at).
+    // at). The asking and the line go to one address, and to no other: the one this driver is held to (Where::at, T30),
+    // its address where that is one, or else the one its name is found at now, found once for both (as an upload's
+    // asking and bytes are: askWhichItIsAt). Asked by the name on its own line and the line finding the name anew, two
+    // JetKVMs that answer to one name had the number read at one (on a connection kept from before) and the line, with
+    // its session and every key after it, go to the other (the second security review of 0.3.0, 5-C1).
+    if (m_where.at.isNull() && QHostAddress(m_where.address.host()).isNull()) {
+        foundAt([self = QPointer<JetKvmDevice>(this), road, token](const QList<QHostAddress>& at) {
+            if (self != nullptr) {
+                self->askWhichItIsAt(road, token, at);
+            }
+        });
+        return;
+    }
     Ask device;
     device.path = u"/device"_s;
     device.largest = largestReplyBytes;
     m_asker.send(device, token, [this, road, token](const base::Result<Reply>& reply) {
-        if (reply && reply.value().status == 401) {
-            // A session it does not take: as on its signalling line (somebody signed in to it since).
-            sessionRefused(road, token);
-            return;
-        }
-        if (const std::optional<base::Error> other = judged(reply, road->taking, road->seen)) {
-            arrive(road, *other);
-            return;
-        }
-        openTheLine(road, token);
+        itSaidWhichItIs(road, token, reply, m_where.at);
     });
+}
+
+void JetKvmDevice::askWhichItIsAt(const std::shared_ptr<Road>& road, const QByteArray& token, QList<QHostAddress> at)
+{
+    // (As an upload's asking, askWhichAt: a few of the addresses it was found at, in the order they were found; one no
+    // line can be held to, or where nothing answers, is passed over. Where none is left, nothing goes: its name is not
+    // gone to in their place.)
+    constexpr qsizetype mostAddresses = 4;
+    at = at.mid(0, mostAddresses);
+    DeviceAsker* line = nullptr;
+    QHostAddress to;
+    while (line == nullptr && !at.isEmpty()) {
+        to = at.takeFirst();
+        line = lineHeldTo(to);
+    }
+    if (line == nullptr) {
+        arrive(road, failed(DeviceAsker::unreachable()));
+        return;
+    }
+    Ask device;
+    device.path = u"/device"_s;
+    device.largest = largestReplyBytes;
+    device.quietMs = m_pace.quietMs;
+    line->send(device, token,
+               [self = QPointer<JetKvmDevice>(this), road, token, at, to, line](const base::Result<Reply>& reply) {
+                   line->deleteLater();
+                   if (self == nullptr) {
+                       return;
+                   }
+                   if (!reply && reply.error().code == "unreachable" && !at.isEmpty()) {
+                       self->askWhichItIsAt(road, token, at);
+                       return;
+                   }
+                   self->itSaidWhichItIs(road, token, reply, to);
+               });
+}
+
+void JetKvmDevice::itSaidWhichItIs(const std::shared_ptr<Road>& road, const QByteArray& token,
+                                   const base::Result<Reply>& reply, const QHostAddress& at)
+{
+    if (reply && reply.value().status == 401) {
+        // A session it does not take: as on its signalling line (somebody signed in to it since).
+        sessionRefused(road, token);
+        return;
+    }
+    if (const std::optional<base::Error> other = judged(reply, road->taking, road->seen)) {
+        arrive(road, *other);
+        return;
+    }
+    openTheLine(road, token, at);
 }
 
 std::optional<base::Error> JetKvmDevice::judged(const base::Result<Reply>& reply, bool taking,
@@ -882,7 +990,7 @@ base::Error JetKvmDevice::noteAnother(const base::Error& why)
     return why;
 }
 
-void JetKvmDevice::openTheLine(const std::shared_ptr<Road>& road, const QByteArray& token)
+void JetKvmDevice::openTheLine(const std::shared_ptr<Road>& road, const QByteArray& token, const QHostAddress& at)
 {
     DeviceLine::Where where;
     where.address = m_where.address;
@@ -894,6 +1002,9 @@ void JetKvmDevice::openTheLine(const std::shared_ptr<Road>& road, const QByteArr
     }
     where.knownByCertificate = m_where.knownByCertificate;
     where.certificate = m_where.certificate;
+    // To the address its number was just read at, and to no other (askWhichItIs): its name is not found anew for it.
+    // Where its address is one, that one (`at` null).
+    where.at = at;
     DeviceLine::Limits limits;
     limits.letInWithinMs = m_pace.lineWithinMs;
     auto* line = new DeviceLine(std::move(where), limits, this);

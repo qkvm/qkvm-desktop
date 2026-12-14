@@ -625,17 +625,21 @@ private slots:
 
     void aKvmWhoseVideoRestsIsAskedAgainSoonAndThatIsNoFailure()
     {
-        // It rests whatever line it has, for most of a second.
+        // It rests whatever line it has, until it is let wake below.
         MadeUpKvm kvm;
         kvm.restsThoughWatched = true;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
         KvmdLive live(device, brisk());
         const std::unique_ptr<Live> one = live.open({1920, 30});
         const Told told(one.get());
-        QTest::qWait(900);
-        // Asked again and again, more often than three failures would have let it; its video is
-        // being woken meanwhile; and the live is there.
-        QVERIFY(kvm.asked(onePicture()) >= 2);
+        // Asked again and again, more often than three failures would have let it: the third failure in a row ends a
+        // live, and nothing more is asked after it, so a fourth asking that came says by itself that no rest was
+        // counted as one. Waited for, not looked at after a fixed time: the final gate of 0.3.0 found fewer than two
+        // askings 900 ms after the opening on a loaded PC.
+        QVERIFY2(QTest::qWaitFor([&kvm] { return kvm.asked(onePicture()) > 3; }, 20'000),
+                 qPrintable(u"asked %1 times, never a fourth: each rest counted as a failure, or it hung"_s.arg(
+                     kvm.asked(onePicture()))));
+        // Its video is being woken meanwhile; and the live is there.
         QVERIFY(device.isKeptAwake());
         QVERIFY(told.pictures.isEmpty());
         QVERIFY(told.closed.isEmpty());
@@ -1341,6 +1345,9 @@ private slots:
         one->askControl(true);
         one->askControl(false);
         QVERIFY(told.control.isEmpty());
+        // (The two words waited for, and then a while for a line that should not come: a fixed wait alone let load
+        // hold the words back past it, as the final gate of 0.3.0 found of a case of this shape.)
+        QTRY_COMPARE(told.control.size(), 2);
         QTest::qWait(400);
         QCOMPARE(kvm.stand->live.lines, 1);
         QCOMPARE(told.control,
@@ -1481,13 +1488,22 @@ private slots:
             return;
         }
         QTRY_COMPARE(told.leftDown, 1);
+        // (Every word waited for, and then a while for one too many: the final gate of 0.3.0 found a count of this
+        // shape held back past a fixed wait by load. One too many that came after the last word waited for is caught
+        // by the second look.)
         QTest::qWait(200);
         if (how == u"given back"_s) {
-            QCOMPARE(told.said, (QStringList{u"on"_s, u"left down"_s, u"off"_s}));
+            const QStringList words{u"on"_s, u"left down"_s, u"off"_s};
+            QTRY_COMPARE(told.said, words);
+            QTest::qWait(200);
+            QCOMPARE(told.said, words);
             QCOMPARE(told.control[1], (QStringList{u"off"_s, QString(), QString()}));
             QVERIFY(one->isOpen());
         } else if (how == u"ended"_s) {
-            QCOMPARE(told.said, (QStringList{u"on"_s, u"left down"_s, u"off"_s, u"closed"_s}));
+            const QStringList words{u"on"_s, u"left down"_s, u"off"_s, u"closed"_s};
+            QTRY_COMPARE(told.said, words);
+            QTest::qWait(200);
+            QCOMPARE(told.said, words);
             QCOMPARE(told.control[1], (QStringList{u"off"_s, u"not_found"_s, u"Unknown device"_s}));
         } else {
             // Whoever closed it is told that, and nothing else.
@@ -1551,8 +1567,12 @@ private slots:
         QTest::qWait(200);
         if (how == u"given back"_s) {
             // (Turned round: this recorded the word for the giving back at once, and that
-            // something may still be down after it, when the line was reset.)
-            QCOMPARE(told.said, (QStringList{u"on"_s, u"left down"_s, u"off"_s}));
+            // something may still be down after it, when the line was reset.) The words waited for, and then a while
+            // for one too many (the final gate of 0.3.0: a count held back past a fixed wait by load).
+            const QStringList words{u"on"_s, u"left down"_s, u"off"_s};
+            QTRY_COMPARE(told.said, words);
+            QTest::qWait(200);
+            QCOMPARE(told.said, words);
             QCOMPARE(told.control[1], (QStringList{u"off"_s, QString(), QString()}));
             QVERIFY(one->isOpen());
         } else {

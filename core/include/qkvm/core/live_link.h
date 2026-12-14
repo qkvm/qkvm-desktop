@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QJsonObject>
+#include <QList>
 #include <QNetworkRequest>
 #include <QObject>
 #include <QString>
@@ -127,6 +128,12 @@ private:
     bool m_ended = false;
     bool m_closing = false;
     bool m_control = false;
+    // What each control word sent and not answered yet asked for, in the order sent: the server answers each with one,
+    // in turn. Only an answer to one that asked gives control (the second security review of 0.3.0, 8-C1); and the
+    // answer to a giving back of the line's own, of control nobody asked for, is the line's, and goes to no window:
+    // the windows that share it take each answer for one to their own askings (shared_live.cpp).
+    enum class Asked : quint8 { on, off, givenBackByItself };
+    QList<Asked> m_asked;
     ControlOwner m_owner;
     Pointer m_pointer = Pointer::Unknown;
     // The server's last word before it closed the line.

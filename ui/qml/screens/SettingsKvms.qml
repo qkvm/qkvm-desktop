@@ -198,10 +198,10 @@ Section {
                 },
                 {
                     "text": host,
-                    "under": [family === "jetkvm" ? Words.jetKvmKind : family === "redfish" ? Words.serverControllerKind : family === "vnc" ? Words.vncServerKind : family === "proxmox" ? Words.proxmoxGuestKind : Words.kvmdKind]
+                    "under": [family === "jetkvm" ? Words.jetKvmKind : family === "redfish" ? Words.serverControllerKind : family === "vnc" ? Words.vncServerKind : family === "proxmox" ? Words.proxmoxGuestKind : family === "amt" ? Words.amtPcKind : Words.kvmdKind]
                 },
                 {
-                    "text": way === "certificate" ? Words.knownByItsCertificate : way === "windows" ? Words.knownByWindowsWord : family === "vnc" ? Words.plainVncUnencrypted : Words.plainHttpInTheClear
+                    "text": way === "certificate" ? Words.knownByItsCertificate : way === "windows" ? Words.knownByWindowsWord : family === "vnc" ? Words.plainVncUnencrypted : family === "amt" ? Words.plainAmtUnencrypted : Words.plainHttpInTheClear
                 }
             ]
 

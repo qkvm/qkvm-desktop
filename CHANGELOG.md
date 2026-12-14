@@ -1,5 +1,48 @@
 # Changes
 
+## 0.3.0 (beta)
+
+- New: PCs with Intel AMT on this PC's own wall, with no qKVM server needed: power, a start into BIOS setup, and the
+  PC's own screen with its keyboard and mouse. Add one by its address, or find it with Find devices. Over TLS it is
+  held to the certificate its engine showed, or to one Windows trusts for its name; plain HTTP only where you ask for
+  it, by typing http:// or picking such an address, and said to be unencrypted. Tried on two real PCs, over TLS.
+- Its card shows its power, processor and memory, and its screen as Stills (the default), Live KVM or Health only. Its
+  menu has the power buttons and, where its engine offers them, Start into BIOS setup and a switch for its KVM. Before
+  every power command and screen session the engine is asked which PC it is: another PC there is sent nothing. Where
+  user consent is on, no session is opened, and the card says how to turn it off. Export and import carry them too.
+- Adding a PiKVM, GL.iNet KVM, JetKVM, server controller or PC with Intel AMT by a name, or changing one where the
+  change asks it first, signs in only at the address that answered. Add refuses, before any sign-in, an address where
+  two kinds of device answer. Taking a KVM off says when Windows kept its password record, and names it.
+- The 22 rare edge cases that 0.2.1's release notes listed are fixed, among them a restart into BIOS setup through a
+  slow qKVM server, removing a card while its picture loads from a stalled disk or share, a JetKVM's password after a
+  settings backup is restored, and a server board's retry after its controller ends the session.
+- Also fixed: the BIOS setup question no longer promises to show the setup where the screen cannot be shown; a PiKVM
+  or GL.iNet KVM with several inputs lets no short power press through at a start before its picture is known; and the
+  first still of a server's console, a VNC server or a Proxmox VE guest is no longer taken half drawn.
+- Security, from an outside review: a server board's or Intel AMT PC's open live view, and any typing, now ends
+  and sends nothing once another machine answers at its address, even if the right one answers again a moment
+  later. Video with far more pieces than any picture has is refused. The record of refused passwords has a size
+  limit, and a hold still in force survives a restart. A qKVM server's machine ids "." and "..", and a last seen
+  time too large to hold, are refused.
+- Security, from a second review: Windows no longer fetches anything a device's or server's certificate names from
+  inside qKVM, where it could sign on as you; one taken on Windows' word that does not send its whole chain is refused,
+  and says so. A crafted still can no longer hold a picture decoder for minutes. On a PiKVM or GL.iNet KVM with several
+  inputs, virtual media is mounted, and its restart pressed, only while the computer its question named is on screen,
+  and on one whose inputs cannot be read, only where the KVM says it has no switch. A wall's file or an edit can no
+  longer bring in a second certificate for a Proxmox VE host on the wall. Over plain HTTP a KVM's password goes only on
+  the connection that just answered as such a KVM does, a JetKVM's number and its line go to one address of its name,
+  and a PC with Intel AMT says what anything on the way could do. Install and restart is refused while qKVM runs as an
+  administrator.
+- Windows on Arm: the ARM64 program does all of the above, and the test that failed there at 0.2.1 (test code only) is
+  fixed. It is still guarded less than the x64 program.
+- Known limits: narrower forms of a few of those 22, and some other rare cases, remain; each needs several unusual
+  events at once. The likeliest: a boot choice that another tool sets on a server board in the seconds of a start into
+  BIOS setup can be cleared where the board leaves its boot settings out of some answers; and quitting qKVM while a
+  picture is read from a stalled disk or share leaves it running unseen until the read ends. A name with several
+  addresses is looked up anew at each later connection, which a certificate, or a PC's number with Intel AMT, holds to
+  the device it was added for; nothing holds a KVM over plain HTTP to it. A revoked certificate taken on Windows' word
+  is let in unless Windows already knows it was revoked.
+
 ## 0.2.1 (beta)
 
 - With a qKVM server 0.4, what you ask of a machine goes to the machine you asked it of. Power buttons, keys,

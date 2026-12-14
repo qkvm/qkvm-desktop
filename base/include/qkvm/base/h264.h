@@ -225,9 +225,16 @@ inline std::optional<ParameterSet> readParameters(std::span<const std::byte> uni
     return read;
 }
 
+// The most units a packet is read as having. A slice is one macroblock at the least, and the largest picture this
+// program shows (engine/types.h: 4096 by 2304) is 36,864 of them; with every parameter set a stream may name beside
+// them (32 SPS, 256 PPS) and the few other units of a picture, a real one stays far below this (a KVM's encoder makes
+// one slice a picture, or a few). A packet of more is no picture (the outside security review of 0.3.0, 9-F4: one of
+// 4 MiB of units of a byte was read as about a million, a span each).
+inline constexpr std::size_t mostUnits = 65'536;
+
 // The units of a packet in Annex B, in their order, each without its start code (three bytes, or four: a four-byte
-// start code's first zero is its own, not the end of the unit before).
-inline std::vector<std::span<const std::byte>> units(std::span<const std::byte> packet)
+// start code's first zero is its own, not the end of the unit before); none where it has more than `mostUnits`.
+inline std::optional<std::vector<std::span<const std::byte>>> units(std::span<const std::byte> packet)
 {
     std::vector<std::span<const std::byte>> found;
     const auto nextStart = [&packet](std::size_t from) {
@@ -247,6 +254,9 @@ inline std::vector<std::span<const std::byte>> units(std::span<const std::byte> 
             --ends;
         }
         if (ends > begins) {
+            if (found.size() == mostUnits) {
+                return std::nullopt;
+            }
             found.push_back(packet.subspan(begins, ends - begins));
         }
         at = next;
@@ -255,11 +265,16 @@ inline std::vector<std::span<const std::byte>> units(std::span<const std::byte> 
 }
 
 // What is shown of the pictures of a packet (a key frame, its SPS in it), by its first SPS that reads as a size no
-// larger than `widest` by `tallest`; nothing where it has none, or that says nothing of what is shown.
+// larger than `widest` by `tallest`; nothing where it has none, or that says nothing of what is shown (or of a packet
+// of more units than any picture has).
 inline std::optional<std::pair<int, int>> shownSize(std::span<const std::byte> packet, std::uint64_t widest,
                                                     std::uint64_t tallest)
 {
-    for (const std::span<const std::byte> unit : units(packet)) {
+    const std::optional<std::vector<std::span<const std::byte>>> all = units(packet);
+    if (!all) {
+        return std::nullopt;
+    }
+    for (const std::span<const std::byte> unit : *all) {
         if ((static_cast<std::uint8_t>(unit[0]) & 0x1F) != 7) {
             continue;
         }

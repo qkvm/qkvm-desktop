@@ -135,27 +135,17 @@ void ProxmoxAdding::list(const Typed& typed, std::function<void(base::Result<Off
 
 QList<DeviceAsker::Where> ProxmoxAdding::knownByTheWall(const QUrl& origin) const
 {
-    // (A card of this Proxmox: one whose place is its host and port, whichever guest it is.)
+    // (The cards of this Proxmox: those whose place is its host and port, whichever guest each is, each way once: the
+    // wall's one rule for that, LocalWall::waysOfItsProxmox.)
     OwnKvm here;
     here.kind = u"proxmox"_s;
     here.address = origin.toString(QUrl::FullyEncoded);
-    const LocalWall::Place at = LocalWall::placeOf(here);
+    const QList<OwnKvm>& wall = m_wall.kvms();
     QList<DeviceAsker::Where> ways;
-    for (const OwnKvm& card : m_wall.kvms()) {
-        if (card.kind != "proxmox"_L1) {
-            continue;
-        }
-        LocalWall::Place there = LocalWall::placeOf(card);
-        there.guest = 0;
-        if (!LocalWall::atOnePlace(there, at)) {
-            continue;
-        }
-        const QByteArray certificate = card.knownByCertificate ? card.certificate : QByteArray();
-        if (std::ranges::none_of(ways, [&card, &certificate](const DeviceAsker::Where& way) {
-                return way.knownByCertificate == card.knownByCertificate && way.certificate == certificate;
-            })) {
-            ways.append(DeviceAsker::Where{origin, card.knownByCertificate, certificate});
-        }
+    for (const qsizetype way : LocalWall::waysOfItsProxmox(wall, here)) {
+        const OwnKvm& card = wall.at(way);
+        ways.append(DeviceAsker::Where{origin, card.knownByCertificate,
+                                       card.knownByCertificate ? card.certificate : QByteArray()});
     }
     return ways;
 }

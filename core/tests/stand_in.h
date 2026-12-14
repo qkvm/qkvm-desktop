@@ -87,6 +87,9 @@ struct Answered {
     // otherwise (StandIn::keepsLines; a server that closes silently closes it all the same); nothing: as the server
     // keeps them.
     std::optional<bool> keepsItsLine;
+    // Where its line is not kept: closed this long after the answer is written, not at once, and nothing that comes on
+    // it meanwhile is answered (a real engine's 401, step 6: "Connection: close", its close some 9 ms behind).
+    int closesAfterMs = 0;
 };
 
 // A picture of a machine's screen, as far as a stand-in's has to be one: it begins as a JPEG
@@ -314,6 +317,14 @@ public:
     // From here on nobody new is let in, as when its address has become another's: whoever is on
     // a line already is answered on it as before. (Its port is asked for before this.)
     void takeNoMore() { m_server->close(); }
+    // ...and at the addresses it answers at besides (alsoAt) as well: whatever calls any of them is refused.
+    void takeNoMoreAnywhere()
+    {
+        takeNoMore();
+        for (const std::unique_ptr<QTcpServer>& more : m_more) {
+            more->close();
+        }
+    }
     // Ends every line it holds, at once, as a server that goes away does: whoever asks next makes a new one.
     void endLines()
     {
@@ -427,6 +438,8 @@ public:
     // questions on three lines, and a fourth on which nothing came, closed as the asking ended). Nothing went to the
     // KVM there.
     int silentLines() const { return lines - static_cast<int>(m_spoke.size()); }
+    // How many times bytes came on a line it was closing (Answered::closesAfterMs), and went unread.
+    int unheard = 0;
     // Whether it closes a caller's line right after every answer without saying it would (no "Connection: close",
     // which HTTP/1.1 reads as a line that is kept), as a controller may: whoever asked finds the line gone only once
     // it uses it again.
@@ -452,6 +465,11 @@ public:
         }
         return found;
     }
+    // Whether the line of this number (Asked::line) is still there: neither the caller nor this server has closed it.
+    // Of a line the server keeps (Answered::keepsItsLine), its end is the caller's: a caller that closes its line once
+    // it has handled the answer on it says by that that it has (the eighth re-check of the outside review of 0.2.1, N5:
+    // a case waited a fixed time for it).
+    bool lineOpen(int number) const { return m_lineNumbers.key(number, nullptr) != nullptr; }
 
     // The answer that does not end (Answered::streams), on the line it was last begun on.
     // Whether that line is still there:
@@ -500,6 +518,7 @@ private:
                     m_reading.remove(line);
                     m_answeredAt.remove(line);
                     m_lineNumbers.remove(line);
+                    m_closing.remove(line);
                     line->deleteLater();
                 });
                 read(line);
@@ -511,6 +530,11 @@ private:
     {
         if (line->bytesAvailable() > 0) {
             m_spoke.insert(m_lineNumbers.value(line));
+        }
+        if (m_closing.contains(line)) {
+            unheard += line->bytesAvailable() > 0 ? 1 : 0;
+            static_cast<void>(line->readAll()); // (closing: Answered::closesAfterMs)
+            return;
         }
         if (forgetsIdleAfterMs > 0 && m_reading.value(line).isEmpty() && m_answeredAt.contains(line) &&
             m_clock.elapsed() - m_answeredAt.value(line) >= forgetsIdleAfterMs && line->bytesAvailable() > 0) {
@@ -649,9 +673,9 @@ private:
         const qsizetype body = answer.body.size();
         afterAndLetGoOf(answer.afterMs, line, answer.held,
                         [this, line, out, body, keeps, breaksOff = answer.shortBy > 0, later = answer.bodyAfterMs,
-                         goesOn = answer.moreToCome > 0, over, hook] {
-                            const auto rest = [this, line, keeps, breaksOff, goesOn, over,
-                                               hook](const QByteArray& bytes) {
+                         goesOn = answer.moreToCome > 0, over, hook, closesAfterMs = answer.closesAfterMs] {
+                            const auto rest = [this, line, keeps, breaksOff, goesOn, over, hook,
+                                               closesAfterMs](const QByteArray& bytes) {
                                 const bool written = line->write(bytes) == bytes.size();
                                 if (!written) {
                                     ++writesFailed;
@@ -665,7 +689,10 @@ private:
                                 m_answeredAt.insert(line, m_clock.elapsed());
                                 // (A server that is still sending keeps its line, whatever it
                                 // said of keeping lines: whoever asked ends it.)
-                                if ((!keeps && !goesOn) || breaksOff) {
+                                if (!keeps && !goesOn && !breaksOff && !closesSilently && closesAfterMs > 0) {
+                                    m_closing.insert(line);
+                                    QTimer::singleShot(closesAfterMs, line, [line] { line->disconnectFromHost(); });
+                                } else if ((!keeps && !goesOn) || breaksOff) {
                                     line->disconnectFromHost();
                                     if (closesSilently) {
                                         // (At once, right behind its answer, as a KVM's own close comes: not when
@@ -717,7 +744,8 @@ private:
     std::vector<std::unique_ptr<QTcpServer>> m_more; // at other addresses (alsoAt)
     QHash<QTcpSocket*, QByteArray> m_reading;
     QHash<QTcpSocket*, int> m_lineNumbers;
-    QSet<int> m_spoke; // the lines on which something has come, by their numbers
+    QSet<int> m_spoke;           // the lines on which something has come, by their numbers
+    QSet<QTcpSocket*> m_closing; // answered, and closing a while after (Answered::closesAfterMs)
     // When each line was last answered (forgetsIdleAfterMs), by m_clock.
     QHash<QTcpSocket*, qint64> m_answeredAt;
     QElapsedTimer m_clock = [] {

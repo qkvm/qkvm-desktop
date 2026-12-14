@@ -11,6 +11,7 @@
 #include <QPointer>
 #include <QTimer>
 
+#include <qkvm/core/amt_device.h>
 #include <qkvm/core/proxmox_answers.h>
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/tls.h>
@@ -99,9 +100,27 @@ base::Error knownOtherwiseThere()
     return {"certificate_differs", "At the new address this device would be known otherwise than it is known now"};
 }
 
-// (What is given up there is said by whoever asked, beside what the device is known by now.)
-base::Error plainHttpThere()
+// ...and a Proxmox guest moved to a Proxmox whose guests on the wall know it otherwise than this one would (the second
+// security review of 0.3.0, 7-C1).
+base::Error knownOtherwiseByItsGuests()
 {
+    return {"certificate_differs", "At the new address this guest would know its Proxmox otherwise than the guests of "
+                                   "that Proxmox on the wall know it"};
+}
+
+// (What is given up there is said by whoever asked, beside what the device is known by now.) A PC's Intel AMT engine in
+// its family's words: it signs in by Digest, so its password does not travel, but whatever is on the way can send any
+// question under a signed one, type into its screen, and work out a weak password from a Digest it sees (the second
+// security review of 0.3.0, 3-C1).
+base::Error plainHttpThere(const QString& kind)
+{
+    if (kind == "amt"_L1) {
+        return {"plain_http_there",
+                "At the new address this PC's Intel AMT engine would be spoken to over plain HTTP, where nothing shows "
+                "who answers, and anything on the way could make it do whatever its account may (switch the PC on or "
+                "off, change how it starts, change the engine's own accounts), type into its screen while that is "
+                "open, and work out a weak password from what it sees"};
+    }
     return {"plain_http_there", "At the new address this device would be spoken to over plain HTTP, where nothing "
                                 "shows who answers and its password travels unencrypted"};
 }
@@ -123,6 +142,30 @@ base::Error changeGivenUp()
 base::Error reviewGivenUp()
 {
     return {"given_up", "The look at the certificate was given up. Nothing was trusted."};
+}
+
+// A PC with Intel AMT's card that would be held to no PC: in Add's words (KvmAdding::identified; T24).
+base::Error heldToNoPcRefused()
+{
+    return {"invalid", AmtDevice::notAddedUnheld().toStdString()};
+}
+
+// A PC with Intel AMT's card moved to its engine's plain way at a host whose PC is on the wall over TLS: in Add's words
+// (KvmAdding's, T27; 3-C1).
+base::Error plainBesideTls()
+{
+    return {"not_in_the_clear",
+            "A PC at this address is on the wall over TLS. It is not signed in to over plain HTTP at the same "
+            "address, where anything on the way could make its engine do whatever its account may and work out a "
+            "weak password from what it sees. To use it that way, remove it from the wall and add it again."};
+}
+
+// Whether a PC with Intel AMT's card, as it would be signed in to at `address`, would be held to no PC: it knows no
+// number for its PC, and is not held there to its engine's own certificate (T24, N1).
+bool heldToNoPc(const OwnKvm& kvm, const QUrl& address)
+{
+    return kvm.kind == "amt"_L1 && kvm.machine.isEmpty() &&
+           !AmtDevice::heldToItsOwnCertificate(address, kvm.knownByCertificate, kvm.certificate);
 }
 
 // Whether the kept password failed at a new address for a reason that a typed one gets over: the
@@ -172,7 +215,11 @@ KvmEditing::KvmEditing(LocalWall& wall, QObject* parent) : KvmEditing(wall, Pace
 
 KvmEditing::KvmEditing(LocalWall& wall, Pace pace, QObject* parent)
     : QObject(parent), m_wall(wall), m_pace(std::move(pace)), m_probe(m_pace.probe)
-{}
+{
+    // At a name, each of its addresses asked, and the one where something answered told: a sign-in that follows its
+    // asking goes there alone, as when one is added (T30; X5).
+    m_probe.askAtEachAddress();
+}
 
 KvmEditing::~KvmEditing() = default;
 
@@ -248,7 +295,10 @@ void KvmEditing::change(const QString& id, Typed typed, std::function<void(Outco
     // guest typed "pve.lan" was taken to be at 443, where the Add box lists a Proxmox at 8006 (review cx3-3, M1). Its
     // node and its number are the card's: an address that names a guest moves the card to no other guest.
     const bool aGuest = known->kind == "proxmox"_L1;
-    const base::Result<QUrl> address = [&typed, aVncServer, aGuest]() -> base::Result<QUrl> {
+    // ...and a PC with Intel AMT's typed without a port at its engine's own port of its way (the web's at_its_port):
+    // 16993 over TLS, 16992 plain, and not 443 or 80, beside which its redirection port is not known.
+    const bool aPc = known->kind == "amt"_L1;
+    const base::Result<QUrl> address = [this, &typed, aVncServer, aGuest, aPc]() -> base::Result<QUrl> {
         if (aVncServer) {
             const base::Result<QString> at = vnc::addressFrom(typed.address);
             return at ? base::Result<QUrl>(QUrl(at.value())) : base::Result<QUrl>(at.error());
@@ -257,7 +307,11 @@ void KvmEditing::change(const QString& id, Typed typed, std::function<void(Outco
             const base::Result<proxmox::Address> at = proxmox::addressOf(typed.address);
             return at ? base::Result<QUrl>(at.value().origin) : base::Result<QUrl>(at.error());
         }
-        return kvm::addressFrom(typed.address);
+        base::Result<QUrl> at = kvm::addressFrom(typed.address);
+        if (aPc && at) {
+            return kvm::atItsPort(at.value(), kvm::portWasTyped(typed.address), m_pace.enginePorts);
+        }
+        return at;
     }();
     if (!address) {
         finish(address.error());
@@ -313,6 +367,28 @@ void KvmEditing::change(const QString& id, Typed typed, std::function<void(Outco
 
 void KvmEditing::goOn(bool moved)
 {
+    // A PC with Intel AMT whose card knows no number for its PC and would not be held to its engine's own certificate
+    // is sent nothing, whatever was changed and whether its password was typed or kept: refused here in Add's words,
+    // before any question, sign-in or identity, and its card stays as it is. Only a move over TLS with its password
+    // typed asks what answers there first, unsigned, and is judged by the certificate it showed before any sign-in
+    // (probed). (T24, N1.)
+    const bool judgedWhenAsked = moved && !m_password.isEmpty() && m_address.scheme() == "https"_L1;
+    if (!judgedWhenAsked && heldToNoPc(m_after, m_address)) {
+        finish(heldToNoPcRefused());
+        return;
+    }
+    // Nor is one moved to its engine's plain way at a host where another card of the wall is over TLS at the engine's
+    // TLS port: that PC is on the wall over TLS, and its password does not go in the clear to the plain port beside it,
+    // typed or kept, whatever yes was said. Refused in Add's words before the plain-HTTP question, a question or a
+    // sign-in there (T27 as Add and a file hold it; A1).
+    if (moved && m_before.kind == "amt"_L1 && m_address.scheme() == "http"_L1 &&
+        std::ranges::any_of(besides(m_wall, m_before.id), [this](const OwnKvm& known) {
+            const QUrl at(known.address);
+            return at.scheme() == "https"_L1 && at.host() == m_address.host() && at.port() == m_pace.enginePorts.tls;
+        })) {
+        finish(plainBesideTls());
+        return;
+    }
     const QString id = m_before.id;
     const bool aJetKvm = m_before.kind == "jetkvm"_L1;
     // (A VNC server has no user name: one typed for it is kept, and signs nothing in.)
@@ -340,7 +416,7 @@ void KvmEditing::goOn(bool moved)
         const QString there = m_address.authority(QUrl::FullyEncoded);
         if (givesUp && m_saidYesToPlainHttpAt != there) {
             const QByteArray remembered = m_before.knownByCertificate ? m_before.certificate : QByteArray();
-            finish(Outcome{plainHttpThere(), remembered, {}, there, false});
+            finish(Outcome{plainHttpThere(m_before.kind), remembered, {}, there, false});
             return;
         }
         // A JetKVM: both ways, as when one is added (and the way chosen is held to the same).
@@ -349,12 +425,18 @@ void KvmEditing::goOn(bool moved)
             return;
         }
         // Another address, and its password typed for it: as when a KVM is added. First what
-        // answers there, with nothing in the question that says who asks.
-        m_probe.ask(m_address, [this, turn = m_turn](const KvmProbe::Found& found) {
+        // answers there, with nothing in the question that says who asks. (A PC's Intel AMT engine: its own question
+        // alone, as the address is the one its engine is asked at.)
+        const auto heard = [this, turn = m_turn](const KvmProbe::Found& found) {
             if (turn == m_turn) {
                 probed(found);
             }
-        });
+        };
+        if (m_before.kind == "amt"_L1) {
+            m_probe.askForAnEngine(m_address, heard);
+        } else {
+            m_probe.ask(m_address, heard);
+        }
         return;
     }
     // A JetKVM spoken to the plain way that is about to be signed in to: with a password typed at the
@@ -600,7 +682,7 @@ std::optional<KvmEditing::Outcome> KvmEditing::refusalAtTheWayChosen(const Local
     const QString there = at.authority(QUrl::FullyEncoded);
     if (givesUp && saidYesToPlainHttpAt != there) {
         const QByteArray remembered = before.knownByCertificate ? before.certificate : QByteArray();
-        return Outcome{plainHttpThere(), remembered, {}, there, false};
+        return Outcome{plainHttpThere(before.kind), remembered, {}, there, false};
     }
     return std::nullopt;
 }
@@ -649,6 +731,7 @@ void KvmEditing::askedOneWay()
         m_overHttpsAsked = true;
     }
     m_address = way.value().address;
+    m_answeredAt = way.value().found.at;
     m_after.address = m_address.toString(QUrl::FullyEncoded);
     // Moved or not by the address chosen, and not by how it was typed: chosen where it is, it is as if
     // its address had been typed as it stands (nothing is signed in to that would not be then).
@@ -728,6 +811,7 @@ void KvmEditing::askedOverHttps(const QUrl& at, const KvmProbe::Found& found, bo
     }
     m_after = onto;
     m_address = at;
+    m_answeredAt = found.at;
     m_overHttps = found;
     m_knownAnew = true;
     const DriverPaces paces = m_pace.drivers();
@@ -788,6 +872,8 @@ void KvmEditing::probed(const KvmProbe::Found& found)
         finish(ofAnother ? kvm::ofAnotherFamily(found.kind, m_before.kind, where) : kvm::whyNotSignedInTo(found));
         return;
     }
+    // Where at its name it answered: the sign-in goes there alone (T30; X5).
+    m_answeredAt = found.at;
     // What it would be known by at this address, found anew: what it shows there, or Windows'
     // word, or nothing where it is spoken to in the clear.
     kvm::knowByWhatItShowed(m_after, m_address, found);
@@ -807,13 +893,27 @@ void KvmEditing::probed(const KvmProbe::Found& found)
         finish(*refusal);
         return;
     }
+    // A guest moved to a Proxmox whose guests are on the wall is held to the ways they know that Proxmox by, and not to
+    // its own certificate alone: known otherwise there, what shows there is put before somebody first, beside what the
+    // first of them knows it by, as any other certificate is (the second security review of 0.3.0, 7-C1:
+    // LocalWall::waysOfItsProxmox).
+    std::optional<OwnKvm> itsGuest;
+    if (aGuest && m_after.address != m_before.address) {
+        const QList<OwnKvm> others = besides(m_wall, m_before.id);
+        const QList<qsizetype> ways = LocalWall::waysOfItsProxmox(others, m_after);
+        if (!ways.isEmpty() && std::ranges::none_of(ways, [&others, this](qsizetype way) {
+                return LocalWall::knownTheSameWay(others.at(way), m_after);
+            })) {
+            itsGuest = others.at(ways.first());
+        }
+    }
     if (encrypted) {
         // As it is known now: by the same certificate, or by Windows' word here and there. Known
         // otherwise there, the password that was typed stays here until somebody has looked at
         // both and said yes to this very thing: this certificate, to be known by it, or by
         // Windows' word for it. (The server forgets the certificate with the address, and
         // knows the device by what it shows there. In the clear nothing is shown: step 4.)
-        const bool asNow = QUrl(m_before.address).scheme() == "https"_L1 &&
+        const bool asNow = !itsGuest && QUrl(m_before.address).scheme() == "https"_L1 &&
                            m_after.knownByCertificate == m_before.knownByCertificate &&
                            m_after.certificate == m_before.certificate;
         const bool onWindowsWord = !m_after.knownByCertificate;
@@ -825,14 +925,23 @@ void KvmEditing::probed(const KvmProbe::Found& found)
                 finish(unreachable());
                 return;
             }
-            const QByteArray remembered = m_before.knownByCertificate ? m_before.certificate : QByteArray();
+            const OwnKvm& rememberedBy = itsGuest ? *itsGuest : m_before;
+            const QByteArray remembered = rememberedBy.knownByCertificate ? rememberedBy.certificate : QByteArray();
             const bool twoDiffer = !remembered.isEmpty() && !onWindowsWord;
-            Outcome differs{twoDiffer ? certificateDiffers() : knownOtherwiseThere(), remembered, found.shown,
-                            m_address.authority(QUrl::FullyEncoded), onWindowsWord};
+            Outcome differs{itsGuest    ? knownOtherwiseByItsGuests()
+                            : twoDiffer ? certificateDiffers()
+                                        : knownOtherwiseThere(),
+                            remembered, found.shown, m_address.authority(QUrl::FullyEncoded), onWindowsWord};
             finish(std::move(differs));
             return;
         }
         m_heldToAYes = !asNow;
+    }
+    // A PC with Intel AMT whose card knows no number for its PC: signed in to here only where it is held to the
+    // certificate its engine showed, its own; known by Windows' word or by nothing, it is sent nothing (goOn; T24, N1).
+    if (heldToNoPc(m_after, m_address)) {
+        finish(heldToNoPcRefused());
+        return;
     }
     // One sign-in, by a driver of its family of its own: on lines of its own, none of them the
     // probe's, and each looked at for the certificate before a byte goes out on it. So what was
@@ -872,7 +981,8 @@ base::Result<std::unique_ptr<OneSignIn>> KvmEditing::signInWithWhatWasTyped(cons
     // typed for this address, the server that answers is taken, the web's `take`.)
     OneSignIn::Where heldTo = where;
     heldTo.machine = m_password.isEmpty() ? LocalWall::markHeldTo(m_before) : QString();
-    return OneSignIn::of(m_before.kind, heldTo, typed, paces, m_wall.twinCheckFor(m_before.id));
+    // And at a name, to the address of it where this change's asking was answered, where it was asked (T30; X5).
+    return OneSignIn::of(m_before.kind, heldTo, typed, paces, m_wall.twinCheckFor(m_before.id), m_answeredAt);
 }
 
 void KvmEditing::askedAsKnown(const KvmProbe::Found& found)
@@ -932,10 +1042,23 @@ void KvmEditing::identified(const base::Result<OneSignIn::Said>& who)
             m_after.number = *number;
         }
     }
-    // A JetKVM's number, as it gives it now (none, where it gives none fit to be one: as the web keeps it).
-    if (m_before.kind == "jetkvm"_L1) {
+    // A PC with Intel AMT's: the PC that answers with its password typed (the web's `take`), known by its number from
+    // now on (none, where it gives none); with the kept one it was held to the number kept (AmtIdentity), which stays.
+    if (m_before.kind == "amt"_L1) {
+        m_after.machine = who.value().machine;
+        // One whose engine gives this account no number for its PC, where its card would not be held to the engine's
+        // own certificate: nothing would tell its PC from another that answers there later, and its driver would send
+        // it nothing. Not saved, in Add's words (KvmAdding::identified; T24, R1).
+        if (heldToNoPc(m_after, m_address)) {
+            finish(heldToNoPcRefused());
+            return;
+        }
+    }
+    // A JetKVM's number, as it gives it now (none, where it gives none fit to be one: as the web keeps it). And a PC's
+    // with Intel AMT.
+    if (m_before.kind == "jetkvm"_L1 || m_before.kind == "amt"_L1) {
         // (A JetKVM's identity always has its number, or the none it gives: one that could not be read is refused
-        // before this, by JetKvmDevice::identify, J5.)
+        // before this, by JetKvmDevice::identify, J5; a PC's, by AmtIdentity.)
         m_after.number = who.value().number.value_or(QString());
         // Where it says by its number that it is another KVM of the wall, and the person said to keep both: kept
         // beside it, as when it is added (KvmAdding::Typed::keepBoth).
@@ -1046,6 +1169,7 @@ void KvmEditing::finish(Outcome outcome)
     m_before = OwnKvm{};
     m_after = OwnKvm{};
     m_address.clear();
+    m_answeredAt.clear();
     m_keptElsewhere = false;
     m_knownAnew = false;
     m_typed.clear();
@@ -1075,7 +1199,7 @@ KvmCertificateReview::KvmCertificateReview(LocalWall& wall, QObject* parent)
 {}
 
 KvmCertificateReview::KvmCertificateReview(LocalWall& wall, KvmProbe::Pace pace, QObject* parent)
-    : QObject(parent), m_wall(wall), m_pace(pace)
+    : QObject(parent), m_wall(wall), m_pace(std::move(pace))
 {}
 
 KvmCertificateReview::~KvmCertificateReview() = default;

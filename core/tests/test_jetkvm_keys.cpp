@@ -4,14 +4,19 @@
 #include <optional>
 #include <utility>
 
+#include <QCryptographicHash>
 #include <QElapsedTimer>
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
 #include <QSignalSpy>
+#include <QTcpSocket>
 #include <QTest>
+#include <QTimer>
 
+#include <qkvm/core/device_line.h>
 #include <qkvm/core/jetkvm_connection.h>
 #include <qkvm/core/jetkvm_device.h>
 #include <qkvm/core/jetkvm_kept.h>
@@ -170,6 +175,27 @@ QList<QByteArray> bytesOf(const QList<JetKvmViewerByHand::HidMessage>& heard)
         said.append(one.bytes);
     }
     return said;
+}
+
+// The mark a JetKVM's number is known by (OwnKvm::number).
+QString digestOf(const QString& number)
+{
+    return u"jetkvm:"_s +
+           QString::fromLatin1(QCryptographicHash::hash(number.toUtf8(), QCryptographicHash::Sha256).toHex().first(32));
+}
+
+// Its signalling line, opened (none: why not, said; within 20 s).
+QPointer<qkvm::core::DeviceLine> signalling(JetKvmDevice& device, std::string& why)
+{
+    std::optional<base::Result<qkvm::core::DeviceLine*>> opened;
+    device.openSignalling([&opened](const base::Result<qkvm::core::DeviceLine*>& line) { opened = line; });
+    static_cast<void>(QTest::qWaitFor([&opened] { return opened.has_value(); }, 20'000));
+    const base::Result<qkvm::core::DeviceLine*> came = opened.value_or(base::Error{"never", "It never opened."});
+    if (!came) {
+        why = came.error().code + ": " + came.error().message;
+        return nullptr;
+    }
+    return came.value();
 }
 
 // What came on rpc over the newest connection that is a call of `method`.
@@ -1003,6 +1029,105 @@ private slots:
         }
         QCOMPARE(pressed, 3);
         QTRY_COMPARE_WITH_TIMEOUT(rig.viewer.keyboard(), JetKvmViewerByHand::Keyboard{}, 3000);
+    }
+
+    // --- one address of its name (the second security review of 0.3.0, 5-C1)
+    // ---------------------------------------------------------------------------
+
+    // A card at a name: which JetKVM answers is asked, and its signalling line asked for, at one address of the name,
+    // found once for both (Pace::lookUp), and at no other. "localhost" here. The JetKVM the card was added for (A, with
+    // a password) answers at 127.0.0.1 and 127.0.0.3, at one port, and is signed in to by the name (where it is signed
+    // in to, which is not held: SPEC section 8) and its line opened once. Then 127.0.0.1 is another's (B: no password,
+    // a number of its own), and 127.0.0.2 as well. From then on the name is found at 127.0.0.3 the first time it is
+    // looked up for each opening, and at 127.0.0.2 after. Its line opened, and a key pressed: A's number read and its
+    // line let in at 127.0.0.3, the key at A alone; B hears nothing of a line and no session. (Before, all of it went
+    // by the name: its session to B, and, on a connection to A kept from before, the number read at A and the line,
+    // its session and the key sent to B.)
+    void theNumberAndTheLineGoToOneAddressOfItsName()
+    {
+        const QHostAddress itsOwn(u"127.0.0.3"_s);
+        const QHostAddress anothers(u"127.0.0.2"_s);
+        JetKvmByHand jet;
+        JetKvmViewerByHand viewer(jet);
+        const quint16 port = jet.stand->serverPort();
+        QVERIFY(jet.stand->alsoAt(itsOwn));
+        QList<QHostAddress> linesAt; // where each asking for its signalling line came to A
+        jet.stand->upgrade = [taken = jet.stand->upgrade, &linesAt](QTcpSocket* line, const QByteArray& asking) {
+            if (asking.startsWith("GET /webrtc/signaling/client ")) {
+                linesAt.append(line->localAddress());
+            }
+            return taken(line, asking);
+        };
+        // (-1: found at 127.0.0.3 always; else how often it was looked up since it was set to 0.)
+        auto since = std::make_shared<int>(-1);
+        auto names = std::make_shared<QStringList>();
+        JetKvmDevice::Pace pace = quick();
+        pace.lookUp = [since, names, itsOwn, anothers](const QString& name, QObject* context,
+                                                       std::function<void(QList<QHostAddress>)> found) {
+            QHostAddress at = itsOwn;
+            if (*since >= 0) {
+                names->append(name);
+                at = (*since)++ == 0 ? itsOwn : anothers;
+            }
+            QTimer::singleShot(0, context, [found = std::move(found), at] { found({at}); });
+        };
+        JetKvmDevice::Where where = at(jet);
+        where.address.setHost(u"localhost"_s);
+        where.machine = digestOf(jet.deviceId.toString());
+        JetKvmDevice device(where, u"secret"_s, pace);
+        std::string why;
+        const QPointer<qkvm::core::DeviceLine> first = signalling(device, why);
+        QVERIFY2(first != nullptr, why.c_str());
+        first->deleteLater();
+        QCOMPARE(jet.signIns, 1);
+        // 127.0.0.1 another's (taken once A's lines there are over).
+        jet.stand->takeNoMore();
+        std::unique_ptr<JetKvmByHand> taking;
+        QVERIFY(QTest::qWaitFor(
+            [&taking, port] {
+                taking = std::make_unique<JetKvmByHand>(std::nullopt, port);
+                return taking->stand->isListening();
+            },
+            10'000));
+        JetKvmByHand& other = *taking;
+        other.password.clear();
+        QVERIFY(other.stand->alsoAt(anothers, port));
+        *since = 0;
+        const QPointer<qkvm::core::DeviceLine> line = signalling(device, why);
+        QCOMPARE(other.lineAskings, 0);
+        QVERIFY2(line != nullptr, why.c_str());
+        QCOMPARE(line->reached(), itsOwn);
+        line->deleteLater();
+        // A key pressed: over a connection made now.
+        *since = 0;
+        std::optional<base::Result<qkvm::core::Done>> pressed;
+        device.act(qkvm::core::Action::press(u"KeyA"_s),
+                   [&pressed](const base::Result<qkvm::core::Done>& what) { pressed = what; });
+        static_cast<void>(QTest::qWaitFor([&pressed] { return pressed.has_value(); }, 20'000));
+        const base::Result<qkvm::core::Done> done = pressed.value_or(base::Error{"never", "Never answered."});
+        QVERIFY2(done, done ? "" : done.error().message.c_str());
+        QVERIFY(bytesOf(viewer.hidHeard()).contains(hex("020004")));
+        QCOMPARE(viewer.sessions, 1);
+        // B: no line asked for, no session sent.
+        QCOMPARE(other.lineAskings, 0);
+        QCOMPARE(other.lineCookies, QList<QByteArray>{});
+        for (const qkvm::core::testing::Asked& one : std::as_const(other.stand->asked)) {
+            QVERIFY2(!one.headers.contains("cookie"), one.path.constData());
+        }
+        // A: each line asked for at 127.0.0.3, its number asked under its session there, and the name looked up once
+        // for each opening.
+        QCOMPARE(linesAt, QList<QHostAddress>(3, itsOwn));
+        const QByteArray named = "localhost:" + QByteArray::number(port);
+        int numbers = 0;
+        for (const qkvm::core::testing::Asked& one : std::as_const(jet.stand->asked)) {
+            if (one.path == "/device" && one.headers.contains("cookie")) {
+                ++numbers;
+                QCOMPARE(one.at, itsOwn);
+                QCOMPARE(one.headers.value("host"), named);
+            }
+        }
+        QCOMPARE(numbers, 3);
+        QCOMPARE(*names, QStringList(2, u"localhost"_s));
     }
 };
 

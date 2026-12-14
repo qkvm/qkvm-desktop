@@ -1,3 +1,5 @@
+#include <atomic>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -8,6 +10,7 @@
 #include <QJsonObject>
 #include <QSignalSpy>
 #include <QTest>
+#include <QThread>
 
 #include <qkvm/core/board_holds.h>
 #include <qkvm/core/kvmd_device.h>
@@ -23,6 +26,7 @@ using core::KvmdDevice;
 using core::MediaDone;
 using core::MediaList;
 using core::MediaMount;
+using core::testing::Answered;
 using core::testing::MadeUpKvm;
 using core::testing::refusal;
 
@@ -1032,6 +1036,8 @@ private slots:
         QVERIFY(got(device.mediaOffer()).restart);
         MediaMount mount = asked(u"Alpine.iso"_s);
         mount.restart = true;
+        // (Named for the input on screen, as its box names it: 4-C2, below.)
+        mount.input = 0;
         const base::Result<MediaDone> done = mounted(device, mount);
         QVERIFY(!done);
         QCOMPARE(codeOf(done), std::string("power_unknown"));
@@ -1043,6 +1049,384 @@ private slots:
         QVERIFY(kvm.msd.connected);
         QVERIFY2(!kvm.did.contains("atx power") && !kvm.did.contains("atx reset"), kvm.did.join(", ").constData());
         QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+    }
+
+    // The second security review of 0.3.0, 4-C2: a KVM's drive is part of its USB gadget, and goes to whichever of its
+    // computers is on screen. A mount of a KVM that has shown several inputs names the input its question named (the
+    // one on screen then: MediaMount::input), and its switch is read right before the connect, as for keys (keysFor):
+    // where another input is on screen by then, or the one named is called otherwise, or the switch cannot say, nothing
+    // is connected (the image is left chosen), and that is said (`input_changed`). Where it shows the input named,
+    // called so, the image is connected. A mount that names no input of such a KVM is refused at once, as keys are
+    // (ONE_INPUT), with nothing chosen. (Red before: nothing read the switch, and the drive was connected to the
+    // computer put on screen in between.)
+    void aMountOfAKvmOfSeveralInputsIsConnectedOnlyWhereItsSwitchShowsTheInputNamed()
+    {
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.ports = {true, true};
+        kvm.portNames = {u"Build"_s, u"Web"_s};
+        kvm.shown = 0;
+        KvmdDevice device(kvm.where(), kvm.password, quick());
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.input = 0;
+        mount.inputName = u"Build"_s;
+        // Somebody at the KVM puts the other computer on its screen right after the image is chosen.
+        kvm.msd.showsAfterParams = 1;
+        base::Result<MediaDone> done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("It shows another computer than the one you saw (input 1): input 2 is on "
+                                           "screen now, and its drive goes to the computer on screen. Nothing was "
+                                           "connected: look at it again."));
+        QCOMPARE(kvm.shown, 1);
+        QVERIFY(!kvm.msd.connected);
+        QCOMPARE(kvm.msd.chosen, u"Alpine.iso"_s);
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        // The input named is on screen, and called otherwise now.
+        kvm.shown = 0;
+        kvm.portNames = {u"Other"_s, u"Web"_s};
+        done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done),
+                 std::string("It may show another computer than the one you saw: input 1 was called "
+                             "\"Build\" then, and is called \"Other\" now. Nothing was connected: look at "
+                             "it again."));
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        // Its switch cannot say (kvmd's web server's, while kvmd restarts).
+        kvm.portNames = {u"Build"_s, u"Web"_s};
+        kvm.instead.insert("/api/switch"_ba, Answered{502, "<html>502 Bad Gateway</html>"_ba, "text/html"_ba});
+        done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done),
+                 std::string("qKVM could not tell which computer it shows now (its switch did not answer: "
+                             "/api/switch failed (HTTP 502)), and its drive goes to the computer on "
+                             "screen. Nothing was connected: look at it again."));
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        kvm.instead.remove("/api/switch"_ba);
+        // One that names no input: refused at once, nothing chosen.
+        const int chosen = kvm.asked("/api/msd/set_params"_ba);
+        done = mounted(device, asked(u"Alpine.iso"_s));
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("It has several inputs, and its drive goes to the computer on screen: this "
+                                           "was asked as for a KVM of one input. Nothing was done: look at it again."));
+        QCOMPARE(kvm.asked("/api/msd/set_params"_ba), chosen);
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        QVERIFY(!kvm.msd.connected);
+        // Its switch shows the input named, called so: connected.
+        done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(kvm.msd.connected);
+        QCOMPARE(kvm.msd.chosen, u"Alpine.iso"_s);
+    }
+
+    // 4-C2, and the newest read of its switch, as keys hold to it (keysFor; the outside review of 0.3.0, part B, z2.1;
+    // the outside re-check of 0.2.1, n2.2 and x2.1): a mount's read of its switch, answered after a look's read that
+    // was asked after it and shown already, is no word of what is on screen; the look's is. Where that one does not say
+    // which input is on screen, shows another, or calls the input named otherwise, nothing is connected. (Red with that
+    // rule taken out: each was connected on the older word, which said the input named, called so.)
+    void aMountWhoseReadOfTheSwitchWasOvertakenGoesByTheNewerRead()
+    {
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.ports = {true, true};
+        kvm.portNames = {u"Build"_s, u"Web"_s};
+        KvmdDevice::Pace pace = quick();
+        pace.quietMs = 20'000; // (room for its answer, held below)
+        pace.transferMs = 20'000;
+        KvmdDevice device(kvm.where(), kvm.password, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.input = 0;
+        mount.inputName = u"Build"_s;
+        const QJsonObject asItWas{
+            {u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{{u"name"_s, u"Build"_s}},
+                                                             QJsonObject{{u"name"_s, u"Web"_s}}}}}},
+            {u"summary"_s, QJsonObject{{u"active_port"_s, 0}}},
+            {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{true, true}}}}};
+        struct Round {
+            std::function<void()> meanwhile; // what the look's read finds
+            std::string said;
+        };
+        const QList<Round> rounds{
+            {[&kvm] {
+                 kvm.instead.insert("/api/switch"_ba, Answered{502, "<html>502 Bad Gateway</html>"_ba, "text/html"_ba});
+             },
+             "qKVM could not tell which computer it shows now (a newer read of its switch does not say which input is "
+             "on "
+             "screen), and its drive goes to the computer on screen. Nothing was connected: look at it again."},
+            {[&kvm] {
+                 kvm.instead.remove("/api/switch"_ba);
+                 kvm.shown = 1;
+             },
+             "It shows another computer than the one you saw (input 1): input 2 is on screen now, and its drive goes "
+             "to "
+             "the computer on screen. Nothing was connected: look at it again."},
+            {[&kvm] {
+                 kvm.shown = 0;
+                 kvm.portNames = {u"Other"_s, u"Web"_s};
+             },
+             "It may show another computer than the one you saw: input 1 was called \"Build\" then, and is called "
+             "\"Other\" now. Nothing was connected: look at it again."},
+        };
+        for (const Round& round : rounds) {
+            // Its answer to the mount's read is held until the look below has ended, and says the input named, called
+            // so, is on screen.
+            const auto gate = std::make_shared<std::atomic<bool>>(true);
+            struct Opens {
+                std::shared_ptr<std::atomic<bool>> gate;
+                ~Opens() { gate->store(false); }
+            } opensAtTheEnd{gate};
+            Answered older = core::testing::good(asItWas);
+            older.held = gate;
+            kvm.first["/api/switch"_ba].append(older);
+            const int reads = kvm.asked("/api/switch");
+            std::optional<base::Result<MediaDone>> answer;
+            device.mountMedia(mount, [&answer](base::Result<MediaDone> came) { answer = std::move(came); });
+            QTRY_COMPARE_WITH_TIMEOUT(kvm.asked("/api/switch"), reads + 1, 20'000);
+            // A look's read of its switch, asked after the mount's and answered first.
+            round.meanwhile();
+            const QSignalSpy over(&device, &KvmdDevice::looked);
+            device.look();
+            QTRY_VERIFY_WITH_TIMEOUT(over.count() == 1, 20'000);
+            QVERIFY(!answer.has_value());
+            gate->store(false);
+            QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 20'000);
+            const base::Result<MediaDone> done = answer.value_or(MediaDone{});
+            QCOMPARE(codeOf(done), std::string("input_changed"));
+            QCOMPARE(saidOf(done), round.said);
+            QVERIFY(!kvm.msd.connected);
+            QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        }
+    }
+
+    // 4-C2, and the restart after such a mount: its switch is read again right before the board is pressed, and where
+    // another input is on screen by then, nothing is pressed: the image is mounted (and goes to the computer on
+    // screen), and the machine was not restarted, said why. Where it shows the input named, the board is pressed as
+    // ever. (Red before: the reset button was pressed.)
+    void aRestartAfterAMountOfAKvmOfSeveralInputsGoesOnlyWhereItsSwitchShowsTheInputNamed()
+    {
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerWord = u"on"_s;
+        kvm.ports = {true, true};
+        kvm.portNames = {u"Build"_s, u"Web"_s};
+        KvmdDevice device(kvm.where(), kvm.password, quick());
+        static_cast<void>(lookedAt(device));
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        QVERIFY(got(device.mediaOffer()).restart);
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.restart = true;
+        mount.input = 0;
+        mount.inputName = u"Build"_s;
+        // Somebody at the KVM puts the other computer on its screen right after the drive is connected.
+        kvm.msd.showsAfterConnect = 1;
+        base::Result<MediaDone> done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("The image is mounted, and Rack 4 was not restarted: It shows another "
+                                           "computer than the one you saw (input 1): input 2 is on screen now, and its "
+                                           "drive goes to the computer on screen. Nothing was pressed: look at it "
+                                           "again."));
+        QVERIFY(kvm.msd.connected);
+        QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        // The input named on screen: restarted with its reset button.
+        kvm.msd.connected = false;
+        kvm.shown = 0;
+        done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY2(done.value().note.startsWith("It was restarted with its reset button"_L1), saidOf(done).c_str());
+        QVERIFY(kvm.did.contains("atx reset"));
+    }
+
+    // 4-C2, and a KVM that never showed several inputs: its mount, and the restart after it, go only on kvmd's own word
+    // that it has no switch, read right before the connect and again right before the press, as keys that name no input
+    // (keysFor). Where its switch has answered nothing a KVM says since the first look, or answers as one that is
+    // there, nothing is connected or pressed: which computer is on screen is not known. (Red before: they went with no
+    // read, what could not be read taken as "one input".)
+    void aMountOfAKvmOfOneInputGoesOnlyOnItsOwnWordThatItHasNoSwitch()
+    {
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerWord = u"on"_s;
+        const Answered unread{502, "<html>502 Bad Gateway</html>"_ba, "text/html"_ba};
+        kvm.instead.insert("/api/switch"_ba, unread);
+        KvmdDevice device(kvm.where(), kvm.password, quick());
+        static_cast<void>(lookedAt(device));
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.restart = true;
+        // Its switch has not answered since the first look (kvmd's web server's, while kvmd restarts).
+        base::Result<MediaDone> done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done),
+                 std::string("qKVM could not tell which computer it shows now (its switch did not answer: "
+                             "/api/switch failed (HTTP 502)), and its drive goes to the computer on "
+                             "screen. Nothing was connected: look at it again."));
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        QVERIFY(!kvm.msd.connected);
+        QCOMPARE(kvm.msd.chosen, u"Alpine.iso"_s);
+        // It answers as a switch that is there, one input listed: no word that it has none.
+        kvm.instead.remove("/api/switch"_ba);
+        kvm.ports = {true};
+        done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("qKVM could not tell which computer it shows now (its switch answered, and "
+                                           "not as one that is not there), and its drive goes to the computer on "
+                                           "screen. Nothing was connected: look at it again."));
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        // Its word before the connect, and nothing a KVM says before the press: mounted, and nothing pressed.
+        kvm.ports.clear();
+        kvm.first["/api/switch"_ba] = {refusal(503, u"UnavailableError"_s), unread};
+        done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("The image is mounted, and Rack 4 was not restarted: qKVM could not tell "
+                                           "which computer it shows now (its switch did not answer: /api/switch failed "
+                                           "(HTTP 502)), and its drive goes to the computer on screen. Nothing was "
+                                           "pressed: look at it again."));
+        QVERIFY(kvm.msd.connected);
+        QVERIFY(!kvm.did.contains("atx reset"));
+        // Its word before each: mounted and restarted, a read before each.
+        kvm.msd.connected = false;
+        const int reads = kvm.asked("/api/switch"_ba);
+        done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(kvm.msd.connected);
+        QVERIFY(kvm.did.contains("atx reset"));
+        QCOMPARE(kvm.asked("/api/switch"_ba), reads + 2);
+        // Several inputs, listed first by the read before the connect (a switch put in): it has shown several, and
+        // nothing is connected (ONE_INPUT).
+        kvm.msd.connected = false;
+        kvm.ports = {true, true};
+        mount.restart = false;
+        done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("It has several inputs, and its drive goes to the computer on screen: this "
+                                           "was asked as for a KVM of one input. Nothing was connected: look at it "
+                                           "again."));
+        QVERIFY(!kvm.msd.connected);
+    }
+
+    // 4-C2: a connect, or a restart's press, that the KVM refuses for its session (it ran out, or kvmd was started
+    // anew) goes again, signed in anew, only after its switch is read again: where another computer is on screen by
+    // then, nothing is connected or pressed. (Red before: each went again on the read before the refusal.)
+    void aMountsConnectOrPressSignedInAnewReadsItsSwitchAgain()
+    {
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerWord = u"on"_s;
+        kvm.ports = {true, true};
+        kvm.portNames = {u"Build"_s, u"Web"_s};
+        KvmdDevice device(kvm.where(), kvm.password, quick());
+        static_cast<void>(lookedAt(device));
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.input = 0;
+        mount.inputName = u"Build"_s;
+        // Its session runs out as `outOn` comes, and the other computer is put on screen then where `switches`.
+        QByteArray outOn = "/api/msd/set_connected"_ba;
+        bool switches = true;
+        kvm.stand->beforeAnswer = [&] {
+            if (!outOn.isEmpty() && kvm.stand->asked.constLast().path.startsWith(outOn)) {
+                outOn.clear();
+                kvm.passes.clear();
+                if (switches) {
+                    kvm.shown = 1;
+                }
+            }
+        };
+        int signIns = kvm.signIns;
+        base::Result<MediaDone> done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("It shows another computer than the one you saw (input 1): input 2 is on "
+                                           "screen now, and its drive goes to the computer on screen. Nothing was "
+                                           "connected: look at it again."));
+        QCOMPARE(kvm.signIns, signIns + 1);
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 1);
+        QVERIFY(!kvm.msd.connected);
+        // Nothing switched: connected after its read again.
+        kvm.shown = 0;
+        outOn = "/api/msd/set_connected"_ba;
+        switches = false;
+        int reads = kvm.asked("/api/switch"_ba);
+        done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(kvm.msd.connected);
+        QCOMPARE(kvm.asked("/api/switch"_ba), reads + 2);
+        // The restart's press.
+        kvm.msd.connected = false;
+        mount.restart = true;
+        outOn = "/api/atx/click"_ba;
+        switches = true;
+        signIns = kvm.signIns;
+        reads = kvm.asked("/api/switch"_ba);
+        done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done), std::string("The image is mounted, and Rack 4 was not restarted: It shows another "
+                                           "computer than the one you saw (input 1): input 2 is on screen now, and its "
+                                           "drive goes to the computer on screen. Nothing was pressed: look at it "
+                                           "again."));
+        QCOMPARE(kvm.signIns, signIns + 1);
+        QCOMPARE(kvm.asked("/api/switch"_ba), reads + 3);
+        QVERIFY(kvm.msd.connected);
+        QVERIFY(!kvm.did.contains("atx reset"));
+    }
+
+    // 4-C2: the connect, and a restart's press, go within Pace::keysAfterReadMs of the answer of their read of its
+    // switch, as keys do, or not at all (DeviceAsker::Ask::outBy): where this PC is busy longer than that after the
+    // read (here, whoever is told of the read holds its thread), nothing is connected or pressed, and that is said;
+    // where it is not, they go. (Red before: each went after the hold, on a read seconds old.)
+    void aMountsConnectOrPressGoesWithinItsTimeOfTheReadOfItsSwitch()
+    {
+        constexpr int busyMs = 2500;
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerWord = u"on"_s;
+        kvm.ports = {true, true};
+        kvm.portNames = {u"Build"_s, u"Web"_s};
+        KvmdDevice::Pace pace = quick();
+        pace.keysAfterReadMs = 1000; // (room for a line made on a busy PC)
+        KvmdDevice device(kvm.where(), kvm.password, pace);
+        static_cast<void>(lookedAt(device));
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.input = 0;
+        mount.inputName = u"Build"_s;
+        // At the `busy`th read of its switch from here (1: the next), its thread is held for busyMs.
+        int busy = 1;
+        QObject::connect(&device, &KvmdDevice::switchReadCame, &device, [&busy] {
+            if (busy <= 0) {
+                return;
+            }
+            --busy;
+            if (busy == 0) {
+                QThread::msleep(busyMs);
+            }
+        });
+        const QString missed = u"qKVM could not tell which computer it shows now (nothing could go to it within half a "
+                               "second of the read of its switch), and its drive goes to the computer on screen."_s;
+        base::Result<MediaDone> done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(QString::fromStdString(saidOf(done)), missed + u" Nothing was connected: look at it again."_s);
+        QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+        QVERIFY(!kvm.msd.connected);
+        // The restart's press, at the second read.
+        mount.restart = true;
+        busy = 2;
+        done = mounted(device, mount);
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(QString::fromStdString(saidOf(done)), u"The image is mounted, and Rack 4 was not restarted: "_s +
+                                                           missed + u" Nothing was pressed: look at it again."_s);
+        QVERIFY(kvm.msd.connected);
+        QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        QVERIFY(!kvm.did.contains("atx reset"));
+        // Not held: both go.
+        kvm.msd.connected = false;
+        done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(kvm.msd.connected);
+        QVERIFY(kvm.did.contains("atx reset"));
     }
 
     void anImageIsUnmounted()

@@ -4,11 +4,14 @@
 
 #include <QLocale>
 
+#include "win/setup_wait.h"
+
 using namespace Qt::StringLiterals;
 
 namespace qkvm::ui {
 
-UpdatesView::UpdatesView(core::Updates& updates, QObject* parent) : QObject(parent), m_updates(updates)
+UpdatesView::UpdatesView(core::Updates& updates, QObject* parent)
+    : QObject(parent), m_updates(updates), m_standing(&thisProcessStanding)
 {
     connect(&updates, &core::Updates::changed, this, &UpdatesView::changed);
 }
@@ -101,6 +104,11 @@ void UpdatesView::holdWith(std::function<QString()> holds)
     m_holds = std::move(holds);
 }
 
+void UpdatesView::aboveThePersonWith(std::function<Standing()> standing)
+{
+    m_standing = std::move(standing);
+}
+
 QString UpdatesView::problem() const
 {
     if (!m_heldAtPress.isEmpty() && !stillHeld()) {
@@ -189,6 +197,20 @@ void UpdatesView::install()
         // for that before it installs.
         if (!m_handOver) {
             m_problem = tr("This copy of qKVM cannot close itself for qKVM Setup.");
+        } else if (const Standing standing = m_standing ? m_standing() : Standing::AboveByChoice;
+                   standing != Standing::AsThePerson) {
+            // Setup started from a copy that runs above the person would install with that token and then not start
+            // qKVM again (MayStartProgram): refused, saying how (the second security review of 0.3.0, 10-C3). Where
+            // every start of the account runs so (UAC off), no start of qKVM can do it: Setup is run by hand.
+            m_problem =
+                standing == Standing::AboveAtEveryStart
+                    ? tr("qKVM runs as administrator here, so it does not start qKVM Setup: Setup would then "
+                         "not start qKVM again. On this Windows account every program runs as administrator: "
+                         "close qKVM, run qKVM Setup from the release page, and start qKVM again from the Start "
+                         "menu.")
+                    : tr("qKVM runs as administrator here, so it does not start qKVM Setup: Setup would then "
+                         "not start qKVM again. Close qKVM, start it normally (not as administrator), and "
+                         "install the update from there.");
         } else if (!m_idle || !m_idle()) {
             m_heldAtPress = held();
         } else if (m_updates.runSetup()) {

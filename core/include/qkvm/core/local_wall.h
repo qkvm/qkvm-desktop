@@ -372,8 +372,9 @@ public:
     // a wall that is full, and a KVM that is to be known by a certificate that is none
     // ("cert_invalid").
     base::Result<QString> add(OwnKvm kvm, const QString& password);
-    // Takes a KVM off the wall and forgets its password. The KVM itself is not touched. Not
-    // while something is being done to it. Nothing its driver still answers reaches anybody:
+    // Takes a KVM off the wall and forgets its password. Where Windows does not let go of the password's record, the
+    // KVM is off the wall all the same, and that is said ("password_stayed", with the record's name: T41). The KVM
+    // itself is not touched. Not while something is being done to it. Nothing its driver still answers reaches anybody:
     // whoever asked it for a picture, or for the computers it can wake, and has no answer yet is
     // told by the wall that the KVM is not there ("not_found"), once, a turn of the loop later.
     // (The id by value, here and below: whoever names a KVM by the wall's own text for it,
@@ -470,7 +471,8 @@ public:
                                                       const std::optional<KvmProbe::Found>& overHttps = std::nullopt);
     // The mark what answers at a KVM's address is held to by every driver of it, the wall's and every sign-in's
     // (OneSignIn::Where::machine): a JetKVM's, the number it is known by (OwnKvm::number, J5); a server's
-    // controller's, the mark its server is kept by (OwnKvm::machine); a kvmd's, none.
+    // controller's, the mark its server is kept by (OwnKvm::machine); a PC with Intel AMT's, the number of the PC its
+    // card was added for (OwnKvm::machine, which its driver holds to as well); a kvmd's, none.
     static QString markHeldTo(const OwnKvm& kvm);
     // What every sign-in of a JetKVM over plain HTTP holds its own HTTPS to before its password goes in the clear
     // (JetKvmDevice::lookAtItsHttpsBeforeEverySignIn): judgeItsHttps, of the KVM `id` (none: one that is being added).
@@ -561,8 +563,19 @@ public:
     // way (the other direction, and another place, are changes like any other). Whoever changes
     // a KVM asks this before anything is asked of the KVM; change() asks it again. A VNC server
     // likewise from vncs:// to vnc:// at the same host and port (its place is otherwise its whole
-    // address): outside review c9a-2, H1.
+    // address): outside review c9a-2, H1. A PC's Intel AMT engine is said in its family's words:
+    // its password does not go, but whatever is on the way could make it do what its account may
+    // (3-C1).
     static std::optional<base::Error> intoTheClear(const OwnKvm& from, const OwnKvm& to);
+    // T27 for a file (X2), as the Add box holds it (KvmAdding): a PC with Intel AMT over plain HTTP is not taken where
+    // its host has a card over TLS at the engine's TLS port (kvm::EnginePorts), of the wall or of the same file, before
+    // it or after it. The host of an address over TLS at that port, whatever family its card is of (as Add asks it);
+    // nothing for any other address:
+    static std::optional<QString> overTlsAtAnEngine(const QString& address);
+    // ...the host of a PC with Intel AMT's card over plain HTTP; nothing for any other card:
+    static std::optional<QString> engineInTheClear(const OwnKvm& kvm);
+    // ...and why such a card is not taken, in words of its own ("not_in_the_clear").
+    static base::Error notTakenBesideTls();
     // The one of these KVMs that is known by the certificate `kvm` is known by: a KVM makes its
     // certificate itself, so that one is this KVM, by whichever address it is reached. Nothing:
     // none of them is; and a KVM that is known by none (behind somebody's front door, or reached
@@ -600,6 +613,17 @@ public:
     // card never takes a certificate another card is known by, whatever "Keep both" said: that answers "are these two
     // the same device?", and never "may this one's password go to that one's certificate?" (review cx6-1, M1, of 6.5).
     static std::optional<OwnKvm> knownByTheSameCertificate(const QList<OwnKvm>& there, const OwnKvm& kvm);
+    // The ways the cards of a Proxmox's guests know it by (its certificate is every guest's of it): of these KVMs, the
+    // Proxmox guests at the host and port of the guest `kvm`, whichever guest each is, each way once (a certificate, or
+    // Windows' word for one: knownTheSameWay), as the first card known so among them has it: where in `there` that card
+    // stands, in their order. None: no guest of that Proxmox is among them, or `kvm` is no guest. What shows another
+    // than all of these is that Proxmox to none of its guests' cards: its guests are listed and added on these ways
+    // alone (ProxmoxAdding), and a guest comes there known otherwise only by a yes to what shows there, never from a
+    // file (WallExchange, takeFromAFile) nor by a card moved there (KvmEditing). (SPEC.md 6.4; the second security
+    // review of 0.3.0, 7-C1.)
+    static QList<qsizetype> waysOfItsProxmox(const QList<OwnKvm>& there, const OwnKvm& kvm);
+    // Whether two are known the same way over TLS: by one certificate, or both by Windows' word for one.
+    static bool knownTheSameWay(const OwnKvm& one, const OwnKvm& other);
     // Why a KVM is not on the wall beside its twin: "same_device", in the server's sentence, which
     // names the one that is there (calledInASentence), and where it is behind that where it has
     // a name. Whoever adds a KVM, changes one or says yes to a certificate says it in these
@@ -611,11 +635,25 @@ public:
     // What the card of a JetKVM over plain HTTP says that is held back for its twin (its HTTPS showed the certificate
     // `twin` is known by): "same_device", why, and the deliberate acts there are for it: where it is that device, one
     // of the two goes; where it is another, it is removed and added again (the Add box looks anew), or moved onto its
-    // own HTTPS. None sends its password in the clear beside that doubt (from the third reading of the twins).
+    // own HTTPS. None sends its password in the clear beside that doubt (from the third reading of the twins). Held for
+    // a KVM of the settings this version does not show (heldFor's stand-in for it), in words of their own: that one is
+    // not on the wall to be taken off (X1).
     static base::Error heldBackFor(const OwnKvm& twin);
     // Whether a refusal is the twin's said by its number (sameDevice's `saidSo`): one a person may answer by
-    // keeping both (OwnKvm::keptBesideItsTwin), where a certificate's may not be answered at all, nor a server's.
+    // keeping both (OwnKvm::keptBesideItsTwin), where a certificate's may not be answered at all, nor a server's, nor
+    // a PC's over plain HTTP beside its card over TLS (notBothWays).
     static bool saysItIsTheSame(const base::Error& refusal);
+    // A PC with Intel AMT has no card over plain HTTP beside one over TLS (the second security review of 0.3.0, 3-V1:
+    // the plain card's looks would hand a signed question to anything on the way every few seconds, for good, beside
+    // the card that holds the PC to what was signed). Of a PC's card that knows the number its engine gives for it
+    // (OwnKvm::number): whether it is over TLS (true) or over plain HTTP (false); nothing for any other card:
+    static std::optional<bool> overTlsAsAPc(const OwnKvm& kvm);
+    // ...the card of these that is of the same PC by that number the other way, whatever either was kept beside;
+    // nothing: none is (a card twice the same way is twinOf's, and may be kept beside its twin as any)...
+    static std::optional<OwnKvm> otherWayOfTheSamePc(const QList<OwnKvm>& there, const OwnKvm& kvm);
+    // ...and why it is not on the wall beside that one: "same_device", sameDevice's sentence said by its number, and
+    // which way `twin` is, with what there is to do. Never one to answer by keeping both (saysItIsTheSame).
+    static base::Error notBothWays(const OwnKvm& twin);
     // What a KVM is called in a sentence: its name, set off by the one function for that
     // (exchange::nameSetOff: in double quotes, and so that it cannot end its own setting-off);
     // or where it is (hostOf, which is plain signs), where it has no name, or none to show.
@@ -663,6 +701,10 @@ public:
     // very list ("duplicate"); one that is to be known by the certificate a KVM of the wall, or
     // an earlier one of the list, is known by ("same_device"); one that is to be known by a
     // certificate that is none ("cert_invalid"); what a full wall has no room for ("too_many");
+    // a PC with Intel AMT that knows no number for its PC and is not held to its engine's own certificate ("invalid",
+    // in Add's words: T24; one that knows one is known by that number alone, T31);
+    // a Proxmox guest known otherwise than the guests of its Proxmox on the wall, or earlier in this list, know it
+    // ("cert_mismatch": waysOfItsProxmox; the second security review of 0.3.0, 7-C1);
     // and one whose password Windows will not keep ("not_saved"). A password is kept as that of
     // a KVM that was added by hand is, saved for the address and for what the KVM is known by.
     // One without a password is taken without, and its card asks for it once it was asked what
@@ -684,6 +726,9 @@ public:
     // Whoever sits here has seen a KVM's details, where its note said it was followed onto HTTPS: not
     // said again (Remembered::kvmsFollowedOntoHttps; the wall is another from then on: `changed`).
     void sawNote(const QString& machine) override;
+    // A PC with Intel AMT put in another of its three views: kept with its card, and its driver told (AmtDevice).
+    void setView(const QString& machine, const QString& view, const QString& target,
+                 std::function<void(base::Result<QString>)> done) override;
     // Why nothing is sent to a KVM that was not asked yet: "not_asked_yet", a code of the
     // program's own, and one sentence. (It speaks of "a password" and not of "its password":
     // a KVM that was taken from a file without one has none.)
@@ -720,7 +765,8 @@ public:
     // KVM as it is, where `withPasswords`, which is for a file that is sealed: none is read from
     // the store for a plain one. `withoutPassword`: the KVMs, by their place on the wall counted
     // from 0, whose password the store did not hand out or does not hold; they are written
-    // without, and whoever writes the file says so beside it.
+    // without, and whoever writes the file says so beside it. Every KVM of the wall is in it, a PC with Intel AMT too
+    // (with the PC its card is held to and its view, as the web's file has one).
     //
     // The passwords are in what is handed back, which is for the writer of a file and for
     // nobody else: it is shown nowhere and written to no log.
@@ -737,7 +783,8 @@ signals:
     // The wall's KVMs, or their order, are not what they were. (Not said where a KVM was asked
     // what it is, or its certificate itself was kept: the wall is the one it was, and how a KVM
     // is, is asked with askStatus.) Or its saved actions are not what they were
-    // (OwnActions::changed): whoever shows the wall asks for those anew as well.
+    // (OwnActions::changed): whoever shows the wall asks for those anew as well. Or what a KVM's details say
+    // (Machine::note) is not what it was.
     void changed();
     // A KVM of the wall has come to something with nobody having asked how it is just then:
     // an asking did not find it (or it cannot be asked at all, for want of a certificate to
@@ -774,8 +821,10 @@ protected:
     // another KVM there, a kept one, a twin). What is live and what is saved change together; its
     // password goes along, saved anew for that address and what it showed there; it stays asked (that
     // answer is an asking). Where it cannot be saved, nothing is changed, and its driver offers it
-    // again at its next due look. True: it was moved. (Not private, so that a test can ask it by
-    // itself: the turn of the loop between an offer and this is not one a test can step into.)
+    // again at its next due look; where a password kept for there would go along, its card says so,
+    // and it is not tried again until it is elsewhere or its secret another (Held::httpsNeedsItsPassword).
+    // True: it was moved. (Not private, so that a test can ask it by itself: the turn of the loop
+    // between an offer and this is not one a test can step into.)
     // An error where its HTTPS shows the certificate another KVM of the wall is known by (proven: "same_device"):
     // that is the other one, and this one is held back (heldBackForItsTwin).
     base::Result<bool> followOntoHttps(const QString& id, const QUrl& from, const QUrl& at,
@@ -826,6 +875,21 @@ private:
         // there (in doubt, it stays held, for as long as a KVM of the wall is known by that certificate:
         // outside review 2, 4.3). Kept across a start (heldFor).
         bool heldBackByTwin = false;
+        // Its HTTPS was offered and not followed there by itself, as a password kept for that address would be its
+        // password from then on (the eighth re-check of the outside review of 0.2.1, y2.1): from where, to where, its
+        // secretWrites then, and what it would be known by there (ontoHttps). Its card says so, and the follow is not
+        // tried again until the KVM is at another address, its secret is another (N3: it was told nowhere, and tried at
+        // every offer), or its HTTPS shows another certificate, or one Windows trusts or does not trust there by then
+        // (the outside review of 0.3.0, part B, z2.5: a record kept for the certificate before is no password there).
+        struct HttpsNeedsItsPassword {
+            QString from;
+            QString at;
+            quint64 secretWrites = 0;
+            bool knownByCertificate = false;
+            QByteArray certificate;
+            bool operator==(const HttpsNeedsItsPassword&) const = default;
+        };
+        std::optional<HttpsNeedsItsPassword> httpsNeedsItsPassword;
         // A JetKVM's: what outlives each of its drivers (design 3.4: that the program stepped aside for
         // another viewer, and its one connection at a time), handed to every driver it has.
         std::shared_ptr<JetKvmKept> jetkvm;
@@ -861,9 +925,11 @@ private:
     void hold(const OwnKvm& kvm, bool asked, const QString& password);
     // Listens to a KVM's driver for the certificate the KVM is known by (keepCertificate), for the
     // end of the first look it takes (noteThatOneCameToSomething), of a JetKVM's, for its other
-    // way offering HTTPS (followOntoHttps), and of a controller's, for the server it took (knowsItsServer).
+    // way offering HTTPS (followOntoHttps), and of a controller's, a guest's and an engine's, for the server, the guest
+    // or the PC it took (knowsItsServer).
     void listenTo(const Held& one);
-    // A controller's driver (`by`) took the server that answered for its own (`now`; it had `before`): noted
+    // A controller's driver (`by`) took the server that answered for its own (`now`; it had `before`), or a guest's or
+    // an engine's (Intel AMT) the guest or the PC: noted
     // with the KVM by itself, where the KVM is still the one that driver was made for (its driver is that
     // one, and the mark is still `before`), and for no other.
     void knowsItsServer(const QString& id, const OwnDevice* by, const QString& before, const QString& now);
@@ -922,11 +988,17 @@ private:
     // heldBackForItsTwin. Nothing where it is held for that one already.
     void heldBackOnALook(Held& one, const OwnKvm& twin);
     // The KVM of the wall it is held back for, as noted (heldBackForItsTwin): nothing where none is noted, or that one
-    // is not on the wall any more.
+    // is not on the wall any more. Where that one is a KVM of the settings this version does not show (T34), one that
+    // stands for it: its id, no family, and the certificate the hold was made for (Remembered::kvmsHeldForATwinShown),
+    // so that it is held at the start and asked as one held for a KVM of the wall (X1).
     std::optional<OwnKvm> heldFor(const QString& id) const;
+    // That stand-in, where the HTTPS of the one held for it showed the certificate the hold was made for (`shown`, its
+    // SHA-256): what showed it is that one, as anotherKnownBy finds one of the wall. Nothing otherwise.
+    std::optional<OwnKvm> heldForOneKeptAside(const QString& id, const QByteArray& shown) const;
     // What a look at the HTTPS of a KVM of the wall (`id`; none: one that is being added) holds it back for: the KVM
-    // whose certificate it showed; or, where it is held back already and the look shows nothing that lets go of that,
-    // the one it is held for. Nothing: neither. (judgeItsHttps, and the wall's own asking: the one rule for both.)
+    // whose certificate it showed (also one of the settings this version does not show that it is held for:
+    // heldForOneKeptAside); or, where it is held back already and the look shows nothing that lets go of that, the one
+    // it is held for. Nothing: neither. (judgeItsHttps, and the wall's own asking: the one rule for both.)
     std::optional<OwnKvm> twinBehind(const QString& id, const KvmProbe::Found& found) const;
     // Notes that it is held back for that one (`twin`, its id) and the certificate its HTTPS showed (`shown`, that
     // one's then: Remembered::kvmsHeldForATwinShown), or that it is not (empty), where that is another than was noted:
@@ -951,6 +1023,12 @@ private:
                   const std::optional<KvmProbe::Found>& overHttps = std::nullopt);
     // Whether a KVM is one of which the wall keeps that it was asked: one over HTTPS.
     static bool keepsThatItWasAsked(const OwnKvm& kvm);
+    // Whether a KVM is asked what it is by its driver alone, and never by the wall: a Proxmox guest over HTTPS
+    // (keepsThatItWasAsked says how), and a PC with Intel AMT, whose driver asks without the password what answers at
+    // its address, and sends nothing of the password where that does not say it is an engine, by its Server header or
+    // its realm, over TLS or plain (AmtAsker); and which PC answers, before every command (AmtDevice). Such a KVM is
+    // one that was asked, on every road it comes by.
+    static bool askedByItsDriver(const OwnKvm& kvm);
     // Notes these as the wall's KVMs and their certificates, for what the wall records by
     // itself: remembered at once, and written down a short while later (Own), together with
     // whatever else was noted by then.

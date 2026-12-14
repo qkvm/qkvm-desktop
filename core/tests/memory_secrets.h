@@ -31,14 +31,14 @@ public:
     {
         if (onRead)
             onRead(name);
-        return refusesReads ? QByteArray() : all.value(name);
+        return refusesReads || refusesToRead.contains(name) ? QByteArray() : all.value(name);
     }
     base::Result<std::optional<QByteArray>> read(const QString& name) override
     {
         ++reads;
         if (onRead)
             onRead(name);
-        if (refusesReads || reads == refusesTheRead) {
+        if (refusesReads || reads == refusesTheRead || refusesToRead.contains(name)) {
             return base::Error{"secrets", "Reading failed."};
         }
         if (!all.contains(name)) {
@@ -70,9 +70,18 @@ public:
     {
         if (aroundForget)
             aroundForget(name);
-        if (!forgetsNothing) {
+        if (!forgetsNothing && !doesNotLetGoOf.contains(name)) {
             all.remove(name);
         }
+    }
+    // (Windows' word on it: where it took nothing out, that it did not.)
+    base::Result<void> forgetAndSay(const QString& name) override
+    {
+        forget(name);
+        if (forgetsNothing || doesNotLetGoOf.contains(name)) {
+            return base::Error{"secrets", "Windows did not let go of it."};
+        }
+        return {};
     }
 
     QHash<QString, QByteArray> all;
@@ -87,6 +96,8 @@ public:
     int reads = 0;
     int refusesTheRead = 0;
     bool refusesReads = false;
+    // And the names whose every read fails.
+    QStringList refusesToRead;
     std::function<void(const QString&)> onRead;
     // How often something was to be kept, and the one of those times that fails, counted from 1;
     // 0: none of them does. And what happens just before each keeping, and just after one that kept
@@ -97,6 +108,8 @@ public:
     // What is to be forgotten stays where it is: Windows did not take it out. And what happens just before each
     // forgetting (where a test takes what stands then as what the next start would find: the program cut off).
     bool forgetsNothing = false;
+    // And the names Windows does not let go of (the others it does).
+    QStringList doesNotLetGoOf;
     std::function<void(const QString&)> aroundForget;
 };
 

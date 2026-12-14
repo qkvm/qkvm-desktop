@@ -1,5 +1,6 @@
 #include <functional>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include <QCoreApplication>
@@ -86,6 +87,21 @@ private:
         const std::wstring named = mutex.toStdWString();
         const HANDLE made = CreateMutexW(&attributes, FALSE, named.c_str());
         LocalFree(nobody);
+        return made;
+    }
+
+    // A mutex of this name made first by another account's program with a list that lets everybody at it. Its handle.
+    static HANDLE madeForEverybody(const QString& mutex)
+    {
+        PSECURITY_DESCRIPTOR everybody = nullptr;
+        if (ConvertStringSecurityDescriptorToSecurityDescriptorW(L"D:(A;;GA;;;WD)", SDDL_REVISION_1, &everybody,
+                                                                 nullptr) == FALSE) {
+            return nullptr;
+        }
+        SECURITY_ATTRIBUTES attributes{sizeof(attributes), everybody, FALSE};
+        const std::wstring named = mutex.toStdWString();
+        const HANDLE made = CreateMutexW(&attributes, FALSE, named.c_str());
+        LocalFree(everybody);
         return made;
     }
 
@@ -179,6 +195,11 @@ private slots:
         QVERIFY(!startedAgainIsFirst(name));
         QTRY_COMPARE(asked.count(), 2);
         QVERIFY(first.isFirst());
+        // (Told, and so no copy that cannot tell, which would say so in a box: 10-C1.)
+        bool cannotTell = true;
+        QVERIFY(elsewhere([&] { cannotTell = ui::SingleInstance(name).cannotTell(); }));
+        QVERIFY(!cannotTell);
+        QTRY_COMPARE(asked.count(), 3);
     }
 
     void copiesOfAnotherNameHaveNothingToDoWithEachOther()
@@ -351,10 +372,150 @@ private slots:
                 connect(caller, &QLocalSocket::disconnected, caller, &QObject::deleteLater);
             }
         });
-        const bool first = startedAgainIsFirst(name);
+        bool first = true;
+        bool cannotTell = true;
+        const bool ended = elsewhere([&] {
+            const ui::SingleInstance later(name);
+            first = later.isFirst();
+            cannotTell = later.cannotTell();
+        });
         QTRY_COMPARE(heard, QByteArray("show\n"));
         CloseHandle(older);
+        QVERIFY(ended);
         QVERIFY2(!first, "a copy took itself for the first while an older copy of its account ran");
+        // (The older copy answered and was told: nothing to say in a box, 10-C1.)
+        QVERIFY(!cannotTell);
+    }
+
+    // The second security review of 0.3.0, 10-C1: another account's program in this session makes one of the names
+    // first, with a list that lets everybody at it, and perhaps a pipe of the name of its own. A copy started then
+    // finds the name there, and no copy of this account answers at the pipe: it cannot tell whether one runs, is not
+    // the first, and says so (the box of cannotTell), where it ended without a word. Of this account's own name, and of
+    // the name every version makes (a copy before 0.2.0, told at that one's pipe); with no pipe there, and with one
+    // served by somebody who is not this user (here this process, which the check given says is nobody's). Said as
+    // what it is: a pipe that is somebody else's, as that; no pipe, as no copy that answered (which a copy of this
+    // account that does not listen is too: aCopyOfThisAccountThatDoesNotAnswerIsSaidAsOne).
+    //   PASS: cannot tell, said; the pipe heard nothing.  FAIL (0.3.0's candidate): not the first, and nothing said.
+    void aNameMadeFirstForEverybodyByAnotherAccountIsSaid_data()
+    {
+        QTest::addColumn<bool>("own");
+        QTest::addColumn<bool>("pipe");
+        QTest::addColumn<QString>("said");
+        QTest::addColumn<QString>("notSaid");
+        const QString somebodyElses = u"Something else holds the name"_s;
+        const QString noAnswer = u"no copy answered"_s;
+        QTest::newRow("this account's name, no pipe") << true << false << noAnswer << somebodyElses;
+        QTest::newRow("this account's name, a pipe of another user's") << true << true << somebodyElses << noAnswer;
+        QTest::newRow("the name every version makes, no pipe") << false << false << noAnswer << somebodyElses;
+        QTest::newRow("the name every version makes, a pipe of another user's")
+            << false << true << somebodyElses << noAnswer;
+    }
+
+    void aNameMadeFirstForEverybodyByAnotherAccountIsSaid()
+    {
+        QFETCH(const bool, own);
+        QFETCH(const bool, pipe);
+        QFETCH(const QString, said);
+        QFETCH(const QString, notSaid);
+        const QString name = aName();
+        const HANDLE theirs = madeForEverybody(u"Local\\"_s + (own ? ui::SingleInstance::ownName(name) : name));
+        QVERIFY(theirs != nullptr);
+        QLocalServer theirPipe;
+        QByteArray heard;
+        if (pipe) {
+            QVERIFY(theirPipe.listen(own ? pipeOf(name) : olderPipeOf(name)));
+            connect(&theirPipe, &QLocalServer::newConnection, this, [&theirPipe, &heard] {
+                while (QLocalSocket* caller = theirPipe.nextPendingConnection()) {
+                    connect(caller, &QLocalSocket::readyRead, caller, [caller, &heard] { heard += caller->readAll(); });
+                    connect(caller, &QLocalSocket::disconnected, caller, &QObject::deleteLater);
+                }
+            });
+        }
+        bool first = true;
+        bool cannotTell = false;
+        QString why;
+        const bool ended = elsewhere([&] {
+            const ui::SingleInstance later(name, [](void*) { return 0UL; });
+            first = later.isFirst();
+            cannotTell = later.cannotTell();
+            why = later.whyNot();
+        });
+        QTest::qWait(200);
+        CloseHandle(theirs);
+        QVERIFY(ended);
+        QVERIFY2(!first, "a copy took itself for the first beside a name somebody else made");
+        QVERIFY2(cannotTell, "a copy ended without a word where no copy of its account answered");
+        QVERIFY2(why.contains(said) && !why.contains(notSaid), qPrintable(why));
+        QVERIFY2(why.startsWith(u"qKVM cannot start: "_s), qPrintable(why));
+        QCOMPARE(heard, QByteArray());
+    }
+
+    // The second security review of 0.3.0, 10-C1 (its words): a copy of this account holds the name and does not
+    // answer at its pipe within the wait (it could not listen, or it is hung or ending). Said as that, with what to do:
+    // not as a name that somebody else holds, with a sign-out to cure it.
+    //   PASS: no copy answered; its icon, or wait.  FAIL (0.3.0's first fix): "Something else holds the name".
+    void aCopyOfThisAccountThatDoesNotAnswerIsSaidAsOne()
+    {
+        const QString name = aName();
+        // (Its name, as a copy makes it: this account's alone; and no pipe.)
+        PSECURITY_DESCRIPTOR ours = nullptr;
+        const std::wstring rules = L"D:P(A;;GA;;;" + ownSid().toStdWString() + L")";
+        QVERIFY(ConvertStringSecurityDescriptorToSecurityDescriptorW(rules.c_str(), SDDL_REVISION_1, &ours, nullptr) !=
+                FALSE);
+        SECURITY_ATTRIBUTES attributes{sizeof(attributes), ours, FALSE};
+        const std::wstring named = (u"Local\\"_s + ui::SingleInstance::ownName(name)).toStdWString();
+        const HANDLE silent = CreateMutexW(&attributes, FALSE, named.c_str());
+        LocalFree(ours);
+        QVERIFY(silent != nullptr);
+        bool first = true;
+        bool cannotTell = false;
+        QString why;
+        const bool ended = elsewhere([&] {
+            const ui::SingleInstance later(name);
+            first = later.isFirst();
+            cannotTell = later.cannotTell();
+            why = later.whyNot();
+        });
+        CloseHandle(silent);
+        QVERIFY(ended);
+        QVERIFY(!first);
+        QVERIFY(cannotTell);
+        QVERIFY2(why.contains(u"no copy answered"_s), qPrintable(why));
+        QVERIFY2(why.contains(u"icon"_s) && why.contains(u"wait a moment and start qKVM again"_s), qPrintable(why));
+        QVERIFY2(!why.contains(u"Something else holds the name"_s), qPrintable(why));
+    }
+
+    // The second security review of 0.3.0, 10-C1 (its words): a first copy of this account started as administrator,
+    // and a later one started as the person, which Windows may not let read the first one's token. The pipe is this
+    // user's (its owner, as Qt makes it): the first copy is told, and nothing says that somebody else holds the name.
+    // (The token not shown is the check's: this process could read its own.)
+    //   PASS: told.  FAIL (0.3.0's first fix): cannot tell, "Something else holds the name".
+    void aCopyOfThisAccountWhoseTokenIsNotShownIsToldAllTheSame()
+    {
+        const QString sid = ownSid();
+        QVERIFY(!sid.isEmpty());
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(7, sid, std::nullopt, sid), 7UL);
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(7, u"S-1-5-18"_s, std::nullopt, sid), 0UL);
+        const QString name = aName();
+        const auto mine = std::make_unique<ui::SingleInstance>(name);
+        QVERIFY(mine->isFirst());
+        const QSignalSpy asked(mine.get(), &ui::SingleInstance::askedToShow);
+        bool first = true;
+        bool cannotTell = true;
+        QString why;
+        const bool ended = elsewhere([&] {
+            const ui::SingleInstance later(name, [](void* pipe) {
+                return ui::SingleInstance::serverIfThisUsers(GetCurrentProcessId(), ui::SingleInstance::ownerOf(pipe),
+                                                             std::nullopt, ownSid());
+            });
+            first = later.isFirst();
+            cannotTell = later.cannotTell();
+            why = later.whyNot();
+        });
+        QVERIFY(ended);
+        QVERIFY(!first);
+        QVERIFY2(!cannotTell, qPrintable(why));
+        QTRY_COMPARE(asked.count(), 1);
     }
 
     // A later copy tells only a first copy that Windows says runs as this user, and lets only that one come to the
@@ -391,6 +552,53 @@ private slots:
             break;
         }
         QVERIFY2(reached, "none of Windows' own pipes could be opened");
+    }
+
+    // The second security review of 0.3.0, 10-C1: a later copy took a pipe for a copy of this account by its server's
+    // process number alone. Windows gives a number again once its process has ended: another account that keeps
+    // instances of a pipe of the name, made by a program of its own that has ended, could wait until a process of this
+    // user has that number. The pipe's owner is asked too, whoever made it: a copy's own pipe is this user's (as Qt's
+    // UserAccessOption makes it), one of Windows' own is not, whatever number its server has.
+    //   PASS: told only where this user owns the pipe.  FAIL (0.3.0's candidate): told by the number alone.
+    void aPipeIsACopysOnlyWhereThisUserOwnsIt()
+    {
+        const QString sid = ownSid();
+        QVERIFY(!sid.isEmpty());
+        const QString name = aName();
+        const ui::SingleInstance mine(name);
+        QVERIFY(mine.isFirst());
+        QLocalSocket caller;
+        caller.connectToServer(pipeOf(name));
+        QVERIFY(caller.waitForConnected(2000));
+        const auto ours = reinterpret_cast<void*>(caller.socketDescriptor());
+        QCOMPARE(ui::SingleInstance::ownerOf(ours), sid);
+        QCOMPARE(ui::SingleInstance::serverOfThisUser(ours), static_cast<unsigned long>(GetCurrentProcessId()));
+        caller.abort();
+        QCOMPARE(ui::SingleInstance::ownerOf(nullptr), QString());
+        // One of Windows' own, whose server's number Windows had given again to a process of this user (this one).
+        bool reached = false;
+        for (const QString& windows : {u"epmapper"_s, u"InitShutdown"_s, u"ntsvcs"_s}) {
+            QLocalSocket theirs;
+            theirs.connectToServer(windows);
+            if (!theirs.waitForConnected(2000)) {
+                continue;
+            }
+            reached = true;
+            const QString owner = ui::SingleInstance::ownerOf(reinterpret_cast<void*>(theirs.socketDescriptor()));
+            QVERIFY2(!owner.isEmpty() && owner != sid, qPrintable(owner));
+            QCOMPARE(ui::SingleInstance::serverIfThisUsers(GetCurrentProcessId(), owner, sid, sid), 0UL);
+            theirs.abort();
+            break;
+        }
+        QVERIFY2(reached, "none of Windows' own pipes could be opened");
+        // What is made of what Windows says: the owner and the process's user both this user's, or no server.
+        const QString system = u"S-1-5-18"_s;
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(7, sid, sid, sid), 7UL);
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(7, system, sid, sid), 0UL);
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(7, QString(), sid, sid), 0UL);
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(7, sid, system, sid), 0UL);
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(0, sid, sid, sid), 0UL);
+        QCOMPARE(ui::SingleInstance::serverIfThisUsers(7, QString(), QString(), QString()), 0UL);
     }
 
     // The lock of the profile: one copy of this account writes it, from whichever Windows session it runs in (the same

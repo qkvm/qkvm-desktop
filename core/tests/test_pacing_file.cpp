@@ -173,6 +173,107 @@ private slots:
         QCOMPARE(second.pacing.kept(), 1);
     }
 
+    void whatIsWrittenIsHeldBelowWhatIsReadBack()
+    {
+        // (The outside security review of 0.3.0, 1-F3.) Nothing bounded what was written, and a file past what is read
+        // back (16 MiB) was put aside at the next start, every count in it lost. Written now: the newest entries that
+        // fit in PacingFile::mostWrittenBytes, the oldest left out, and the file is read back. Here entries of some
+        // 4 KB each (a long user name), twice as many as fit, more than 16 MiB together.
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.sign-ins"_s);
+        MemorySecrets secrets;
+        qint64 wallMs = 1'750'000'000'000;
+        const QString user(4000, u'u');
+        constexpr qsizetype many = 4200;
+        QList<SignInPacing::Mark> refused;
+        {
+            Run first(file, secrets, wallMs);
+            first.kept.read();
+            for (qsizetype one = 0; one < many; ++one) {
+                refused.append(SignInPacing::what(u"login", kvm, user, u"wrong-%1"_s.arg(one)));
+                first.pacing.saidNo(refused.constLast(), steps);
+            }
+            QVERIFY(first.kept.waitForWritten(60'000));
+        }
+        const qsizetype written = bytesOf(file).size();
+        QVERIFY2(written > 0 && written < qsizetype{16} * 1024 * 1024, qPrintable(QString::number(written)));
+        Run second(file, secrets, wallMs);
+        second.kept.read();
+        QVERIFY(second.kept.putAside().isEmpty());
+        // The newest are read back, as many as fit (some 4.2 KB each as written, no fewer), and none of the oldest.
+        qsizetype back = 0;
+        while (back < many && second.pacing.times(refused.at(many - 1 - back)) == 1) {
+            ++back;
+        }
+        QVERIFY2(back * 4000 < PacingFile::mostWrittenBytes && (back + 1) * 4400 > PacingFile::mostWrittenBytes,
+                 qPrintable(QString::number(back)));
+        QCOMPARE(second.pacing.kept(), back);
+        for (qsizetype one = 0; one < many - back; ++one) {
+            QCOMPARE(second.pacing.times(refused.at(one)), 0);
+        }
+        // In their order still, the oldest first: room is made of the oldest.
+        const QList<SignInPacing::Saved> order = second.pacing.saved();
+        QCOMPARE(order.constFirst().mark.digest, refused.at(many - back).digest);
+        QCOMPARE(order.constLast().mark.digest, refused.constLast().digest);
+    }
+
+    void whatStandsIsWrittenBeforeWhatProtectsNothingAnyMore()
+    {
+        // (1-F3, as its verify found it.) Where not all that is kept fits in PacingFile::mostWrittenBytes, a hold that
+        // has not run out is written first, and a sign-in that is out (which a restart takes as one that came to
+        // nothing), however new the rest: written as the newest that fit, a password refused four times in a row, the
+        // oldest of all, was left out though its hour stood, and offered as soon as the program started again. Here
+        // that one and one that is out, its hold run out, are the oldest; beside them entries of some 40 KB each (a
+        // long user name), twice as many as fit, whose holds have run out.
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.sign-ins"_s);
+        MemorySecrets secrets;
+        qint64 wallMs = 1'750'000'000'000;
+        const SignInPacing::Mark hour = SignInPacing::what(u"login", kvm, u"admin"_s, u"wrong"_s);
+        const SignInPacing::Mark out = SignInPacing::what(u"login", other, u"admin"_s, u"secret"_s);
+        const QString user(40'000, u'u');
+        constexpr qsizetype many = 420;
+        QList<SignInPacing::Mark> refused;
+        {
+            Run first(file, secrets, wallMs);
+            first.kept.read();
+            for (int no = 0; no < 4; ++no) {
+                first.pacing.saidNo(hour, steps);
+            }
+            QCOMPARE(first.pacing.waitLeftMs(hour), 3'600'000);
+            static_cast<void>(first.pacing.sent(out, steps));
+            for (qsizetype one = 0; one < many; ++one) {
+                refused.append(SignInPacing::what(u"login", kvm, user, u"wrong-%1"_s.arg(one)));
+                first.pacing.saidNo(refused.constLast(), steps);
+            }
+            // Two minutes on: their minute has run out, as has the hold of the one that is out; the hour has not.
+            first.steadyMs += 120'000;
+            wallMs += 120'000;
+            const QList<SignInPacing::Saved> kept = first.pacing.saved();
+            QVERIFY(kept.at(1).mark == out && kept.at(1).leftMs == 0);
+            QVERIFY(first.pacing.standing(out).value_or(SignInPacing::Kept{}).out != 0);
+            QVERIFY(first.kept.waitForWritten(60'000));
+        }
+        Run second(file, secrets, wallMs);
+        second.kept.read();
+        QVERIFY(second.kept.putAside().isEmpty());
+        QCOMPARE(second.pacing.times(hour), 4);
+        QCOMPARE(second.pacing.waitLeftMs(hour), 3'480'000);
+        QCOMPARE(second.pacing.silent(out), 1);
+        // Beside them the newest of the rest that fit, and none of the oldest; in their order still, the oldest first.
+        qsizetype back = 0;
+        while (back < many && second.pacing.times(refused.at(many - 1 - back)) == 1) {
+            ++back;
+        }
+        QVERIFY2(back > 0 && back < many / 2, qPrintable(QString::number(back)));
+        QCOMPARE(second.pacing.kept(), back + 2);
+        const QList<SignInPacing::Saved> order = second.pacing.saved();
+        QCOMPARE(order.at(0).mark.digest, hour.digest);
+        QCOMPARE(order.at(1).mark.digest, out.digest);
+        QCOMPARE(order.at(2).mark.digest, refused.at(many - back).digest);
+        QCOMPARE(order.constLast().mark.digest, refused.constLast().digest);
+    }
+
     void aFileThatCannotBeReadIsPutAsideAndNothingIsHeld_data()
     {
         QTest::addColumn<int>("how"); // 0: not JSON; 1: another version; 2: sealed under another key; 3: cut short;

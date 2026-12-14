@@ -145,18 +145,26 @@ void SignInPacing::makeRoom()
     // one, and a JetKVM shuts an address out after five; dropped, it began again at a minute, from the merged
     // review, 6.)
     const qint64 at = now();
-    for (auto place = m_order.begin(); place != m_order.end() && m_known.size() > m_most;) {
-        const auto found = m_known.constFind(*place);
-        if (found == m_known.constEnd() || found->kept.out != 0 || found->kept.untilMs > at || found->kept.noes > 0) {
-            ++place;
-            continue;
+    const auto letGo = [this, at](qsizetype most, bool noesToo) {
+        for (auto place = m_order.begin(); place != m_order.end() && m_known.size() > most;) {
+            const auto found = m_known.constFind(*place);
+            if (found == m_known.constEnd() || found->kept.out != 0 || found->kept.untilMs > at ||
+                (found->kept.noes > 0 && !noesToo)) {
+                ++place;
+                continue;
+            }
+            const Mark gone = *place;
+            place = m_order.erase(place);
+            m_known.erase(found);
+            settled(gone);
+            touched();
         }
-        const Mark gone = *place;
-        place = m_order.erase(place);
-        m_known.erase(found);
-        settled(gone);
-        touched();
-    }
+    };
+    letGo(m_most, false);
+    // And past four times the most, the counts of noes whose hold has run out, the oldest first: nothing bounded them
+    // (the outside security review of 0.3.0, 1-F3). What is kept past that is holds that stand and sign-ins that are
+    // out, never let go of.
+    letGo(m_most * mostAtAllTimes, true);
 }
 
 void SignInPacing::settled(const Mark& what)
@@ -355,7 +363,7 @@ QList<SignInPacing::Saved> SignInPacing::saved() const
     const qint64 at = now();
     for (const Mark& mark : m_order) {
         const Kept& kept = m_known.value(mark).kept;
-        all.append(Saved{mark, kept.noes, kept.silent, std::max<qint64>(0, kept.untilMs - at)});
+        all.append(Saved{mark, kept.noes, kept.silent, std::max<qint64>(0, kept.untilMs - at), kept.out != 0});
     }
     return all;
 }

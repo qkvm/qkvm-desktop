@@ -1,3 +1,4 @@
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
@@ -14,6 +15,7 @@
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/sign_in_pacing.h>
 
+#include "holds_clock.h"
 #include "made_up_kvm.h"
 #include "stand_in.h"
 
@@ -23,6 +25,7 @@ using core::BoardHolds;
 using core::KvmdDevice;
 using core::testing::Answered;
 using core::testing::good;
+using core::testing::HoldsClock;
 using core::testing::MadeUpKvm;
 using core::testing::oneLineAWaking;
 using core::testing::refusal;
@@ -74,6 +77,21 @@ private:
     {
         std::optional<base::Result<core::Done>> answer;
         device.act(core::Action::plain(kind), [&](base::Result<core::Done> came) { answer = std::move(came); });
+        if (!QTest::qWaitFor([&] { return answer.has_value(); }, 20000)) {
+            return base::Error{"never", "The call was never answered."};
+        }
+        return *answer;
+    }
+    // The same, and the holds' clock stopped as the answer comes: in the same breath as the driver takes the hold that
+    // a press with no clear answer leaves (kvmd_fingerbot.cpp's clickTheFingerbot holds the buttons, then answers), so
+    // that the case looks at that hold from the moment it began, as late as it likes.
+    static base::Result<core::Done> doneBy(KvmdDevice& device, const QString& kind, HoldsClock& clock)
+    {
+        std::optional<base::Result<core::Done>> answer;
+        device.act(core::Action::plain(kind), [&](base::Result<core::Done> came) {
+            clock.stop();
+            answer = std::move(came);
+        });
         if (!QTest::qWaitFor([&] { return answer.has_value(); }, 20000)) {
             return base::Error{"never", "The call was never answered."};
         }
@@ -265,7 +283,11 @@ private slots:
         MadeUpKvm kvm;
         paired(kvm);
         kvm.atx = true;
-        const auto boards = std::make_shared<BoardHolds>();
+        // (The holds by a clock of the case's own, stopped before the press: the press's hold of 350 ms, taken at the
+        // Comet's yes, stands until the case lets the clock go on. A poll of a hold that ran out by the program's own
+        // time missed it on the loaded gate, K3.)
+        const auto clock = std::make_shared<HoldsClock>();
+        const auto boards = HoldsClock::holdsBy(clock);
         KvmdDevice device(kvm.where(), u"secret"_s, quick(boards));
         const Waited woken = heardPaired(device, kvm);
         QVERIFY2(woken, qPrintable(woken.why()));
@@ -273,28 +295,36 @@ private slots:
         const int lines = kvm.stand->live.lines;
         const QString one = oneLineAWaking(lines, woken.wakings);
         QVERIFY2(one.isEmpty(), qPrintable(one));
-        QElapsedTimer took;
-        took.start();
+        clock->stop();
+        const qint64 pressedAt = clock->now();
         std::optional<base::Result<core::Done>> first;
-        device.act(core::Action::plain(u"fingerbot_power"_s),
-                   [&](const base::Result<core::Done>& came) { first = came; });
+        qint64 answeredAt = 0;
+        device.act(core::Action::plain(u"fingerbot_power"_s), [&](const base::Result<core::Done>& came) {
+            answeredAt = clock->now();
+            first = came;
+        });
         QTRY_COMPARE_WITH_TIMEOUT(clicks(kvm), 1, 5000);
         // (Once the Comet's yes is in: the press holds the buttons for its time, and that is no doubt.)
         const BoardHolds::Of of{kvm.address(), {}};
         QTRY_VERIFY_WITH_TIMEOUT(boards->heldMs(of) > 0 && !boards->unclear(of), 5000);
-        // Meanwhile: the same driver's second press, and a board's press of a driver made anew.
+        // Meanwhile: the same driver's second press, and a board's press of a driver made anew; and the first is not
+        // answered.
         const base::Result<core::Done> second = doneBy(device, u"fingerbot_power"_s);
         QCOMPARE(code(second), std::string("busy"));
         KvmdDevice anew(kvm.where(), u"secret"_s, quick(boards));
         const base::Result<core::Done> board = doneBy(anew, u"atx_power"_s);
         QVERIFY2(says(board, "Its Fingerbot is still holding the power button"), said(board).c_str());
+        QVERIFY(!first.has_value());
+        clock->go();
         QTRY_VERIFY_WITH_TIMEOUT(first.has_value(), 5000);
         QVERIFY2(first.value_or(base::Error{"never", ""}).ok(), said(first.value_or(base::Error{"never", ""})).c_str());
-        QVERIFY2(took.elapsed() >= 350, std::to_string(took.elapsed()).c_str());
+        // (Answered no sooner than the press's 150 ms and the arm's 200 from the yes, by the holds' clock.)
+        QVERIFY2(answeredAt - pressedAt >= 350, std::to_string(answeredAt - pressedAt).c_str());
         QCOMPARE(kvm.did.count("fingerbot 150 2"_ba), 1);
         QCOMPARE(kvm.asked("/api/atx/click"), 0);
         // Held: eight seconds in life, here 400 ms, and the arm.
-        took.restart();
+        QElapsedTimer took;
+        took.start();
         const base::Result<core::Done> held = doneBy(device, u"fingerbot_power_long"_s);
         QVERIFY2(held.ok(), said(held).c_str());
         QVERIFY2(took.elapsed() >= 600, std::to_string(took.elapsed()).c_str());
@@ -312,14 +342,18 @@ private slots:
         Answered gateway{502, "<html>Bad Gateway</html>"};
         gateway.afterMs = 500;
         kvm.first["/api/fingerbot/click"] = {gateway};
-        const auto boards = std::make_shared<BoardHolds>();
+        // (By the holds' own clock, stopped as the answer came: the looks below, in a window of 350 ms before the
+        // hold's end, measured from after the call returned, were K2's shape.)
+        const auto clock = std::make_shared<HoldsClock>();
+        const auto boards = HoldsClock::holdsBy(clock);
         KvmdDevice device(kvm.where(), u"secret"_s, quick(boards));
         QVERIFY(heardPaired(device, kvm));
-        const base::Result<core::Done> first = doneBy(device, u"fingerbot_power"_s);
+        const base::Result<core::Done> first = doneBy(device, u"fingerbot_power"_s, *clock);
+        const qint64 answeredAt = clock->now();
         QCOMPARE(code(first), std::string("action_unknown"));
         QVERIFY(KvmdDevice::mayHaveBeenDone(first.error()));
         // (Past the hold that began as the click went out, 1250 ms before the answer's own would end.)
-        QTest::qWait(900);
+        clock->stopAt(answeredAt + 900);
         const base::Result<core::Done> again = doneBy(device, u"fingerbot_power"_s);
         QVERIFY2(says(again, "The Fingerbot may still be pressing"), said(again).c_str());
         KvmdDevice anew(kvm.where(), u"secret"_s, quick(boards));
@@ -335,7 +369,8 @@ private slots:
         QTest::qWait(100);
         QCOMPARE(kvm.asked("/api/fingerbot/battery"), 0);
         // Once that time is over (900 + 150 + 200 ms from the answer), a press goes.
-        QTest::qWait(700);
+        clock->stopAt(answeredAt + 1250);
+        clock->go();
         QVERIFY2(doneBy(anew, u"fingerbot_power"_s).ok(), "after the hold");
         QCOMPARE(clicks(kvm), 2);
     }
@@ -481,10 +516,14 @@ private slots:
         // The Comet talks to its Fingerbot one request at a time: a press sent while another was being taken failed.
         MadeUpKvm kvm;
         paired(kvm);
+        // (The battery's answer held by the test until the press has been seen to wait, and waited for long enough:
+        // one 400 ms late left some 200 beside the steps below, less than a stall gate int030m saw.)
         Answered slow = good({{u"battery"_s, 80}});
-        slow.afterMs = 400;
+        slow.held = std::make_shared<std::atomic<bool>>(true);
         kvm.first["/api/fingerbot/battery"] = {slow};
-        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        KvmdDevice::Pace pace = quick();
+        pace.batteryWaitMs = 4000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QVERIFY(heardPaired(device, kvm));
         static_cast<void>(lookedAt(device));
         QTRY_COMPARE_WITH_TIMEOUT(kvm.asked("/api/fingerbot/battery"), 1, 5000);
@@ -495,6 +534,9 @@ private slots:
         QCOMPARE(clicks(kvm), 0);
         const base::Result<core::Done> meanwhile = doneBy(device, u"fingerbot_power"_s);
         QVERIFY2(says(meanwhile, "The Fingerbot is pressing the power button at this moment"), said(meanwhile).c_str());
+        QCOMPARE(clicks(kvm), 0);
+        QVERIFY(!pressed.has_value());
+        slow.held->store(false);
         QTRY_VERIFY_WITH_TIMEOUT(pressed.has_value(), 5000);
         QVERIFY2(pressed.value_or(base::Error{"never", ""}).ok(),
                  said(pressed.value_or(base::Error{"never", ""})).c_str());
@@ -510,11 +552,15 @@ private slots:
         MadeUpKvm kvm;
         paired(kvm);
         kvm.atx = true;
+        // (The battery's answer held by the test until the other driver has been refused, and waited for long enough:
+        // one 500 ms late left some 350 beside the steps below, less than a stall gate int030m saw.)
         Answered slow = good({{u"battery"_s, 80}});
-        slow.afterMs = 500;
+        slow.held = std::make_shared<std::atomic<bool>>(true);
         kvm.first["/api/fingerbot/battery"] = {slow};
         const auto boards = std::make_shared<BoardHolds>();
-        KvmdDevice device(kvm.where(), u"secret"_s, quick(boards));
+        KvmdDevice::Pace pace = quick(boards);
+        pace.batteryWaitMs = 4000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QVERIFY(heardPaired(device, kvm));
         static_cast<void>(lookedAt(device));
         QTRY_COMPARE_WITH_TIMEOUT(kvm.asked("/api/fingerbot/battery"), 1, 5000);
@@ -526,6 +572,8 @@ private slots:
         QVERIFY2(says(board, "Its Fingerbot is pressing the power button at this moment"), said(board).c_str());
         const base::Result<core::Done> bot = doneBy(other, u"fingerbot_power"_s);
         QVERIFY2(says(bot, "The Fingerbot is pressing the power button at this moment"), said(bot).c_str());
+        QCOMPARE(clicks(kvm), 0);
+        slow.held->store(false);
         QTRY_VERIFY_WITH_TIMEOUT(pressed.has_value(), 5000);
         QVERIFY2(pressed.value_or(base::Error{"never", ""}).ok(),
                  said(pressed.value_or(base::Error{"never", ""})).c_str());
@@ -541,16 +589,24 @@ private slots:
         paired(kvm);
         kvm.atx = true;
         const auto boards = std::make_shared<BoardHolds>();
-        KvmdDevice device(kvm.where(), u"secret"_s, quick(boards));
+        // (The board's answer held by the test until the other driver has been refused, and given room past that: one
+        // 500 ms late left some 400 beside the steps below, less than a stall gate int030m saw.)
+        KvmdDevice::Pace pace = quick(boards);
+        pace.quietMs = 4000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QVERIFY(heardPaired(device, kvm));
         Answered slow = good({{u"enabled"_s, true}, {u"busy"_s, false}, {u"power"_s, u"on"_s}});
-        slow.afterMs = 500;
+        slow.held = std::make_shared<std::atomic<bool>>(true);
         kvm.first["/api/atx"] = {slow};
+        const int looks = kvm.asked("/api/atx");
         std::optional<base::Result<core::Done>> pressed;
         device.act(core::Action::plain(u"atx_reset"_s), [&](const base::Result<core::Done>& came) { pressed = came; });
+        QTRY_COMPARE_WITH_TIMEOUT(kvm.asked("/api/atx"), looks + 1, 5000);
         KvmdDevice other(kvm.where(), u"secret"_s, quick(boards));
         const base::Result<core::Done> bot = doneBy(other, u"fingerbot_power"_s);
         QVERIFY2(says(bot, "A power button of this machine is being pressed at this moment"), said(bot).c_str());
+        QCOMPARE(kvm.asked("/api/atx/click"), 0);
+        slow.held->store(false);
         QTRY_VERIFY_WITH_TIMEOUT(pressed.has_value(), 5000);
         QCOMPARE(clicks(kvm), 0);
         QCOMPARE(kvm.asked("/api/atx/click"), 1);
@@ -565,15 +621,21 @@ private slots:
         Answered slow = good({{u"result"_s, u"success"_s}});
         slow.afterMs = 1000; // (within the 900 + 150 ms it is given)
         kvm.first["/api/fingerbot/click"] = {slow};
-        const auto boards = std::make_shared<BoardHolds>();
+        // (By the holds' own clock, stopped once the click is out and set on by hand: a driver let go of 800 ms into
+        // the click, and its hold looked at 500 ms after that, past the click's own 1250, however late a loaded PC
+        // runs the steps between. By the program's time they had some 200 ms beside them.)
+        const auto clock = std::make_shared<HoldsClock>();
+        const auto boards = HoldsClock::holdsBy(clock);
         auto device = std::make_unique<KvmdDevice>(kvm.where(), u"secret"_s, quick(boards));
         QVERIFY(heardPaired(*device, kvm));
+        clock->stop();
+        const qint64 outAt = clock->now();
         device->act(core::Action::plain(u"fingerbot_power"_s), [](const base::Result<core::Done>&) {});
         QTRY_COMPARE_WITH_TIMEOUT(clicks(kvm), 1, 5000);
-        QTest::qWait(800);
+        clock->stopAt(outAt + 800);
         device.reset();
         // (Past the hold that began as the click went out: held from when its driver was let go of.)
-        QTest::qWait(500);
+        clock->stopAt(outAt + 1300);
         KvmdDevice anew(kvm.where(), u"secret"_s, quick(boards));
         const base::Result<core::Done> bot = doneBy(anew, u"fingerbot_power"_s);
         QVERIFY2(says(bot, "The Fingerbot may still be pressing"), said(bot).c_str());

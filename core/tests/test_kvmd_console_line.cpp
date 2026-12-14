@@ -1007,7 +1007,9 @@ private slots:
         QFETCH(const bool, arrived);
         KvmByHand kvm;
         DeviceLine::Limits limits = roomy();
-        limits.goodbyeWithinMs = 700;
+        // (Far past the steps by which the made-up KVM answers in time, where 700 ms left less beside them than a stall
+        // gate int030m saw; under two seconds, timed to the millisecond.)
+        limits.goodbyeWithinMs = 1900;
         DeviceLine line(lineTo(kvm), limits);
         const QSignalSpy gone(&line, &DeviceLine::gone);
         line.open();
@@ -1023,7 +1025,7 @@ private slots:
         } else if (how == u"fell"_s) {
             kvm.fallOver();
         }
-        QTRY_COMPARE_WITH_TIMEOUT(gone.count(), 1, 3000);
+        QTRY_COMPARE_WITH_TIMEOUT(gone.count(), 1, limits.goodbyeWithinMs + 3000);
         QCOMPARE(gone.at(0).at(0).toBool(), arrived);
     }
 
@@ -1035,7 +1037,8 @@ private slots:
         // said to have gone.
         KvmByHand kvm;
         DeviceLine::Limits limits = roomy();
-        limits.goodbyeWithinMs = 900;
+        // (A second past the look below that it stands, where 400 ms were less than a stall gate int030m saw.)
+        limits.goodbyeWithinMs = 1500;
         limits.lateAfterMs = 600'000;
         limits.mostUnsentBytes = qint64{64} * 1024 * 1024;
         DeviceLine line(lineTo(kvm), limits);
@@ -1058,7 +1061,7 @@ private slots:
         QCOMPARE(gone.count(), 0);
         // Not before its time is up: the line stands, and nothing is said of it. (Looked at without taking anything
         // off it: the KVM still reads nothing.)
-        QTest::qWait(limits.goodbyeWithinMs - 400);
+        QTest::qWait(limits.goodbyeWithinMs - 1000);
         QCOMPARE(gone.count(), 0);
         QVERIFY(standsBare(farEnd));
         Bare came;
@@ -1214,6 +1217,17 @@ private slots:
         // Known by none: Windows has to trust it, and has just said that it does not.
         QVERIFY(objectedTo(shown, {itsName}, false, QByteArray()) == Objected::Untrusted);
         QVERIFY(objectedTo(shown, {itsName}, false, knownBy) == Objected::Untrusted);
+        // And where what it objects to is a chain that stops short of a root, for a signer that was not sent and is
+        // fetched from nowhere (the second security review of 0.3.0, 2-C1: certificate_fetches.h): said so, whatever
+        // else it objects to, so that the person is told to have the whole chain sent.
+        QVERIFY(objectedTo(shown, {itsSigner}, false, QByteArray()) == Objected::ChainNotSent);
+        QVERIFY(objectedTo(shown, {itsName, theSigners}, false, QByteArray()) == Objected::ChainNotSent);
+        QVERIFY(objectedTo(shown, {QSslError(QSslError::SelfSignedCertificate, shown)}, false, QByteArray()) ==
+                Objected::Untrusted);
+        QVERIFY(objectedTo(shown, {QSslError(QSslError::CertificateUntrusted, signer)}, false, QByteArray()) ==
+                Objected::Untrusted);
+        // (Known by its certificate, the chain does not count: passed over as before.)
+        QVERIFY(objectedTo(shown, {itsSigner}, true, knownBy) == Objected::PassedOver);
     }
 
     // The line that only keeps a KVM awake.
@@ -1872,7 +1886,9 @@ private slots:
         QFETCH(QString, how);
         KvmByHand kvm;
         KvmdConsoleLine::Pace pace = quick();
-        pace.goodbyeWithinMs = 1200;
+        // (Its time far past the looks below, where 400 ms were less than a stall gate int030m saw; under two seconds,
+        // so that Qt times it to the millisecond, as the bound "not sooner" below needs.)
+        pace.goodbyeWithinMs = 1900;
         if (how == u"letting go"_s) {
             // Room for a key going down, and none for the same key going up (a byte longer): the
             // line takes no more while it is let go of, and ends over that.
@@ -1909,10 +1925,10 @@ private slots:
             QVERIFY2(since.elapsed() < pace.goodbyeWithinMs - 300, QByteArray::number(since.elapsed()).constData());
         } else if (how == u"time"_s) {
             // The KVM keeps the line: so does the program, for the line's time and no longer.
-            QTest::qWait(pace.goodbyeWithinMs - 400);
+            QTest::qWait(pace.goodbyeWithinMs - 1200);
             QVERIFY(!there.isNull());
             QVERIFY(kvm.isOn());
-            QTRY_VERIFY_WITH_TIMEOUT(there.isNull(), 4000);
+            QTRY_VERIFY_WITH_TIMEOUT(there.isNull(), pace.goodbyeWithinMs + 3000);
             QVERIFY2(since.elapsed() >= pace.goodbyeWithinMs - 50, QByteArray::number(since.elapsed()).constData());
             QTRY_VERIFY(!kvm.isOn());
         } else {
@@ -1949,7 +1965,9 @@ private slots:
         QFETCH(const int, times);
         KvmByHand kvm;
         KvmdConsoleLine::Pace pace = quick();
-        pace.goodbyeWithinMs = 700;
+        // (Far past the steps by which the made-up KVM answers in time, where 700 ms left less beside them than a stall
+        // gate int030m saw; under two seconds, timed to the millisecond, as the bound "not sooner" below needs.)
+        pace.goodbyeWithinMs = 1900;
         auto line = std::make_unique<KvmdConsoleLine>(whereOf(kvm), pace);
         const QPointer<KvmdConsoleLine> there(line.get());
         const QSignalSpy opened(line.get(), &KvmdConsoleLine::opened);
@@ -1981,7 +1999,7 @@ private slots:
         } else if (how == u"fell"_s) {
             kvm.fallOver();
         }
-        QTRY_VERIFY_WITH_TIMEOUT(there.isNull(), 4000);
+        QTRY_VERIFY_WITH_TIMEOUT(there.isNull(), pace.goodbyeWithinMs + 3000);
         if (how == u"time"_s) {
             QVERIFY2(since.elapsed() >= pace.goodbyeWithinMs - 50, QByteArray::number(since.elapsed()).constData());
         }
@@ -2109,24 +2127,30 @@ private slots:
         const std::unique_ptr<KvmByHand> kvm = kvmOver(encrypted);
         KvmdConsoleLine::Pace pace = quick();
         pace.askEveryMs = 50;
-        pace.silentAfterMs = 600;
+        // (Two seconds, far past a stall of this program or of the line's own thread on a loaded PC: 600 ms was cut
+        // while the answers came every 50 ms, in gate int030m's first run, K1.)
+        pace.silentAfterMs = 2000;
         Console console(whereOf(*kvm), pace);
         QTRY_COMPARE(console.opened.count(), 1);
         console.line.key(leftShift, true);
         // While it answers, the line stays: for far longer than it may be silent.
         QTimer answering;
-        connect(&answering, &QTimer::timeout, kvm.get(), [&kvm] { kvm->send(text, iAmHere()); });
+        QElapsedTimer answered;
+        connect(&answering, &QTimer::timeout, kvm.get(), [&kvm, &answered] {
+            kvm->send(text, iAmHere());
+            answered.start();
+        });
         answering.start(50);
-        QTest::qWait(1500);
+        QTest::qWait(pace.silentAfterMs * 5 / 2);
         QCOMPARE(console.closed.count(), 0);
         QVERIFY(console.line.isOpen());
         // It falls silent, and goes on taking what it is asked.
         answering.stop();
-        QElapsedTimer silent;
-        silent.start();
-        QTRY_COMPARE_WITH_TIMEOUT(console.closed.count(), 1, 5000);
-        // (Not sooner than it may be silent for: its last answer was at most one asking old.)
-        QVERIFY2(silent.elapsed() >= 450, QByteArray::number(silent.elapsed()).constData());
+        QTRY_COMPARE_WITH_TIMEOUT(console.closed.count(), 1, pace.silentAfterMs + 3000);
+        // (Not sooner than it may be silent for, from its last answer: it was heard no sooner than it was sent. A
+        // tenth less for the timer's own slack.)
+        QVERIFY2(answered.elapsed() >= pace.silentAfterMs - pace.silentAfterMs / 10,
+                 QByteArray::number(answered.elapsed()).constData());
         QCOMPARE(console.code(), u"timeout"_s);
         QCOMPARE(console.sentence(), u"Device did not respond in time"_s);
         // Shift is down on the machine, and cannot be let go from here: said so.
@@ -2170,7 +2194,9 @@ private slots:
         KvmdConsoleLine::Where where = whereOf(kvm);
         where.inTexts = inTexts;
         KvmdConsoleLine::Pace pace = quick();
-        pace.silentAfterMs = 500;
+        // (Far past the steps below and a stall of this program on a loaded PC: 500 ms, less than K1's 600 that gate
+        // int030m's first run cut, left some 300 ms beside them.)
+        pace.silentAfterMs = 1500;
         Console console(where, pace);
         QTRY_COMPARE(console.opened.count(), 1);
         console.line.key(keyA, true);

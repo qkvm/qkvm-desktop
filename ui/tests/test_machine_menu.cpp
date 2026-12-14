@@ -586,6 +586,83 @@ private slots:
         QVERIFY(ui::menuFor(of).row(u"power:bios_setup"_s) == nullptr);
     }
 
+    // Y1: the BIOS setup question says its large view shows the setup only where the machine's screen can be had there.
+    // A PC with Intel AMT in Health only, or whose screen is not shown for a reason its card gives (User Consent, its
+    // KVM switched off), says instead that its screen cannot be shown here; one in Live KVM or Stills says it.
+    void theBiosSetupQuestionPromisesTheSetupOnScreenOnlyWhereItCanBeShown()
+    {
+        const QString watch = u"Its large view opens so you can watch the setup."_s;
+        const QString look = u"Its screen cannot be shown here: look at the machine itself."_s;
+        MenuOf of;
+        of.machine = server();
+        of.machine.kind = u"amt"_s;
+        of.machine.name = u"Front desk"_s;
+        of.machine.amtView = u"live"_s;
+        core::Status said = serverThatIs(true, std::nullopt);
+        said.capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"bios_setup"_s};
+        core::ServerReadings readings = said.server.value_or(core::ServerReadings{});
+        readings.amtView = u"live"_s;
+        // (The readings and the status as they now stand, handed to the menu.)
+        const auto stand = [&of, &said, &readings] {
+            said.server = readings;
+            of.status = said;
+        };
+        stand();
+        const auto questionOf = [](const MenuOf& one) { return ask(ui::menuFor(one), u"power:bios_setup"_s).question; };
+        // Live KVM, and nothing that stops its screen: it is watched.
+        QVERIFY2(questionOf(of).endsWith(watch), qPrintable(questionOf(of)));
+        // Stills, likewise (its large view is live).
+        readings.amtView = u"stills"_s;
+        stand();
+        QVERIFY2(questionOf(of).endsWith(watch), qPrintable(questionOf(of)));
+        // Health only: no KVM session is opened to it.
+        readings.amtView = u"health"_s;
+        readings.noScreen = u"Health only: no KVM session is opened to this PC."_s;
+        stand();
+        QCOMPARE(questionOf(of), u"Front desk will restart now and start straight into its BIOS setup screen, once. "
+                                 "Any unsaved work on it is lost. "_s +
+                                     look);
+        // User Consent, in Stills: what its card says stops its screen stops the setup's too.
+        readings.amtView = u"stills"_s;
+        readings.noScreen = u"User consent is on: someone at the PC must read out a code (KVM: on)"_s;
+        stand();
+        QVERIFY2(questionOf(of).endsWith(look), qPrintable(questionOf(of)));
+        QVERIFY(!questionOf(of).contains(watch));
+        // Its KVM switched off, and the PC off: switched on, and still not watched here.
+        said.power = false;
+        readings.noScreen = u"Its KVM is switched off (KVM: off)"_s;
+        stand();
+        QCOMPARE(questionOf(of),
+                 u"Front desk will be switched on and start straight into its BIOS setup screen, once. "_s + look);
+        // Health only by the status, with no word on its card of why, and another view saved by the wall: the status's
+        // is the one (030c-4-F11).
+        said.power = true;
+        readings.amtView = u"health"_s;
+        readings.noScreen.clear();
+        stand();
+        QCOMPARE(of.machine.amtView, u"live"_s);
+        QVERIFY2(questionOf(of).endsWith(look), qPrintable(questionOf(of)));
+        // Its view by the wall where the status says none: Health only there too.
+        said.power = true;
+        readings.noScreen.clear();
+        readings.amtView.clear();
+        stand();
+        of.machine.amtView = u"health"_s;
+        QVERIFY2(questionOf(of).endsWith(look), qPrintable(questionOf(of)));
+        // A server whose screen somebody else's console holds: the same.
+        MenuOf rack;
+        rack.machine = server();
+        core::Status rackSaid = serverThatIs(true, std::nullopt);
+        rackSaid.capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"bios_setup"_s};
+        rack.status = rackSaid;
+        QVERIFY(questionOf(rack).endsWith(watch));
+        core::ServerReadings held = rackSaid.server.value_or(core::ServerReadings{});
+        held.noScreen = u"Someone else is at its console"_s;
+        rackSaid.server = held;
+        rack.status = rackSaid;
+        QVERIFY2(questionOf(rack).endsWith(look), qPrintable(questionOf(rack)));
+    }
+
     void aServerIsOfferedTheSwitchThatApplies()
     {
         MenuOf of;

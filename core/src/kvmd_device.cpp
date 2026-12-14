@@ -24,6 +24,7 @@
 
 #include <qkvm/core/tls.h>
 
+#include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/kvm_probe.h>
 
@@ -81,6 +82,24 @@ base::Error notSigningIn(const std::string& why)
     return {"no_sign_in", "The device does not sign qKVM in (" + why + "). It is asked again shortly."};
 }
 
+// Over plain HTTP, why no password goes to what answered the question asked before a sign-in with nothing to sign in
+// with: what is not kvmd answering it (200, 401 or 403, in kvmd's own shape, as the probe asks it). A gateway that says
+// that what is behind it does not answer is said as a KVM that is away; anything else as what is no KVM.
+std::optional<base::Error> notKvmd(int status, const QByteArray& body)
+{
+    const bool kvmdSpeaks = kvmd::isKvmd(body);
+    if (kvmdSpeaks && (status == 200 || status == 401 || status == 403)) {
+        return std::nullopt;
+    }
+    if (!kvmdSpeaks && status >= 502 && status <= 504) {
+        return base::Error{"unreachable", "Only a gateway answers at this address, and it says that what is behind it "
+                                          "does not answer just now. No password was sent."};
+    }
+    base::Error other = kvm::whyNotSignedInTo(KvmProbe::Kind::SomethingElse);
+    other.message += ". No password was sent to it.";
+    return other;
+}
+
 // Failures that mean "the KVM is not there, or is not the KVM", and not "it said no".
 bool meansAway(const std::string& code)
 {
@@ -90,6 +109,11 @@ bool meansAway(const std::string& code)
 
 // Pictures that were asked for close together are one picture.
 constexpr qint64 sameLookMs = 200;
+
+// From how many looks in a row, of a KVM kept as one of several inputs whose video is not known, that named no input on
+// screen, a refused short press says that its switch says nothing (KvmdDevice::powerUnknown; B2): before that, a switch
+// that restarts or a computer put on screen a moment ago is what is likely.
+constexpr int looksNamingNoInputToSaySo = 3;
 
 } // namespace
 
@@ -129,6 +153,11 @@ KvmdDevice::KvmdDevice(Where where, QString password, Pace pace, QObject* parent
       m_asker(DeviceAsker::Where{m_where.address, m_where.knownByCertificate, m_where.certificate},
               DeviceAsker::Times{m_pace.connectWithinMs, m_pace.quietMs, m_pace.transferMs}, "auth_token"_ba)
 {
+    // Held to the address of its name where it answered the probe, where it is (Where::at, T30): before anything is
+    // asked, and where it cannot be, nothing of its line goes (DeviceAsker::onlyTo refuses every question then).
+    if (!m_where.at.isNull()) {
+        static_cast<void>(m_asker.onlyTo(m_where.at));
+    }
     // The KVM showed the certificate it is known by: said as every driver says it (own_device.h), once.
     connect(&m_asker, &DeviceAsker::showedItsCertificate, this, &KvmdDevice::showed);
     m_clock.start();
@@ -273,6 +302,21 @@ void KvmdDevice::request(const Ask& question, std::function<void(base::Result<Re
             return;
         }
     }
+    // Its read first, where it has one (Ask::readFirst): it goes only on that, by the time that gives, or not at all.
+    if (question.readFirst && !tries.read) {
+        question.readFirst([this, question, tries, done = std::move(done)](std::optional<base::Error> refused,
+                                                                           QDeadlineTimer by) mutable {
+            if (refused) {
+                done(std::move(*refused));
+                return;
+            }
+            Ask going = question;
+            going.outBy = by;
+            tries.read = true;
+            request(going, std::move(done), tries);
+        });
+        return;
+    }
     // A typing waits among those that a stop answers at once (stopTyping) until it is handed to its line: one answered
     // so is never handed to it. (Again where it is asked a second time, signed in anew.)
     std::shared_ptr<std::function<void(base::Result<Reply>)>> typing;
@@ -330,6 +374,9 @@ void KvmdDevice::request(const Ask& question, std::function<void(base::Result<Re
                 done(*keeps);
                 return;
             }
+            // (Read again first, where it is read first: what that read said may be no longer so. The second security
+            // review of 0.3.0, 4-C2: a mount's connect went again on the read before.)
+            tries.read = false;
             request(question, std::move(done), tries);
         });
     });
@@ -507,10 +554,24 @@ void KvmdDevice::signIn()
     // (And where it says to go: a plain address that sends everybody on to HTTPS is said before the password goes the
     // plain way to be sent on, as the web asks its API with no credentials first, sent_on_to_https of web 0.3.2.)
     up.headersAsSent.append("location"_ba);
+    // Over plain HTTP, where nothing shows who answers, that question is asked before every sign-in, however lately the
+    // KVM was heard, and the password goes only where kvmd answers it (notKvmd), on the very line that answer came on,
+    // or nowhere: as a controller's root and password go (DeviceAsker::keepToOneConnection). The second security review
+    // of 0.3.0, 2-C2: it went, at each later sign-in of a run, to whatever answered there.
+    const bool plain = m_where.address.scheme() == u"http"_s;
+    up.beforeAPassword = plain;
+    login.onItsLine = plain;
     auto* line =
         new DeviceAsker(DeviceAsker::Where{m_where.address, m_where.knownByCertificate, m_where.certificate},
                         DeviceAsker::Times{m_pace.connectWithinMs, m_pace.quietMs, m_pace.transferMs}, "auth_token"_ba,
                         this); // NOLINT(cppcoreguidelines-owning-memory): this driver's, or the program's (~KvmdDevice)
+    if (plain) {
+        line->keepToOneConnection();
+    }
+    // (Held as its own line is: Where::at, T30.)
+    if (!m_where.at.isNull()) {
+        static_cast<void>(line->onlyTo(m_where.at));
+    }
     connect(line, &DeviceAsker::showedItsCertificate, this, &KvmdDevice::showed);
     const auto then = [this, line, login](const std::optional<base::Error>& down, bool heard) {
         heardOn(*line, heard);
@@ -531,19 +592,24 @@ void KvmdDevice::signIn()
         }
         sendSignIn(line, login);
     };
-    // (Heard just now, on this driver's own line or a sign-in's, the KVM is there: as before, nothing is asked first.
-    // But not where what it said last was that its plain address sends everybody on to HTTPS: m_sentOnToHttps.)
-    if (heardJustNow() && !m_sentOnToHttps) {
+    // (Over HTTPS, heard just now, on this driver's own line or a sign-in's, the KVM is there: as before, nothing is
+    // asked first. But not where what it said last was that its plain address sends everybody on to HTTPS.)
+    if (!plain && heardJustNow() && !m_sentOnToHttps) {
         later([then] { then(std::nullopt, true); });
         return;
     }
     // (As DeviceAsker::whenUp asks it, on a line that heard nothing yet, and its answer read.)
-    line->send(up, {}, [this, then](const base::Result<DeviceAsker::Reply>& reply) {
+    line->send(up, {}, [this, then, plain](const base::Result<DeviceAsker::Reply>& reply) {
         if (!reply) {
             then(reply.error(), false);
             return;
         }
-        then(sentOn(reply.value().status, reply.value().headersAsSent.value("location"_ba)), true);
+        std::optional<base::Error> down =
+            sentOn(reply.value().status, reply.value().headersAsSent.value("location"_ba));
+        if (!down && plain) {
+            down = notKvmd(reply.value().status, reply.value().body);
+        }
+        then(down, true);
     });
 }
 
@@ -761,6 +827,13 @@ void KvmdDevice::signInCame(const SignInCame& came)
     const SignInPacing::Mark mark = offered();
     switch (came.kind) {
     case SignInCame::Kind::NotSent:
+        if (came.why.code == DeviceAsker::lineMadeAnewCode) {
+            // (Over plain HTTP its question's line was gone: not sent, signIn. Said as a controller's.)
+            signedIn(base::Error{"no_sign_in", "The KVM closes the connection after every answer, so its password "
+                                               "cannot go on the connection it was asked on: qKVM does not send it. It "
+                                               "is asked again at the next look."});
+            return;
+        }
         signedIn(failed(came.why, false));
         return;
     case SignInCame::Kind::Neither:
@@ -912,9 +985,6 @@ void KvmdDevice::look()
     m_looking = true;
     ++m_look;
     m_boardWordsAtLook = m_boardWords;
-    // Which computer was on screen is not known yet, before any read of its switch: what the streamer says of this look
-    // is then of whichever it was when it said so, and the switch read after it (lookFurther) may show another.
-    m_portUnseenAtLook = !m_portSeen.has_value();
     Ask streamer;
     streamer.path = u"/api/streamer"_s;
     ask(streamer, [this](const base::Result<QJsonObject>& said) {
@@ -939,8 +1009,8 @@ void KvmdDevice::lookFailed(const base::Error& why)
     Status status;
     if (why.code == "auth_failed" || why.code == "no_password") {
         status.state = u"auth"_s;
-    } else if (why.code == "no_sign_in" || why.code == "https_only" || why.code == "cert_mismatch" ||
-               why.code == "cert_invalid" || why.code == tlsDamaged) {
+    } else if (why.code == "no_sign_in" || why.code == "https_only" || why.code == "not_a_kvm" ||
+               why.code == "cert_mismatch" || why.code == "cert_invalid" || why.code == tlsDamaged) {
         // (Something for whoever sits here to look at, and not a KVM that is away: one that is there
         // and does not sign this program in is not "offline", which an alert tells as gone.)
         status.state = u"error"_s;
@@ -1210,6 +1280,15 @@ void KvmdDevice::keepWith(std::shared_ptr<KvmdKept> kept)
             m_noSwitchSince = nowOf(stretch->since);
             m_noSwitchHeardAt = nowOf(stretch->heard);
         }
+        // And which of its inputs is on screen is not known yet: its video is not known either, as at a first sight of
+        // the input (forgetWhatWasSeen), so that a board's "off" is no witness of the power until a look that began
+        // where the input on screen was known has said the video (lookOver). At a start the wall hands this alone, and
+        // a first look whose read of the switch fails gives no first sight (the outside review of 0.3.0, part B, z2.2:
+        // that look's "no picture", of any of its computers, let a short press through).
+        if (!m_portSeen) {
+            m_videoUnknownFrom = m_look + 1;
+            m_looksNamingNoInput = 0;
+        }
     }
     // (Let go of lately by one before it: watched for the rest of that while.)
     if (!m_kept->letGoBy.isEmpty() && m_kept->letGoBy == keptKey() && m_kept->letGoAt) {
@@ -1220,6 +1299,7 @@ void KvmdDevice::keepWith(std::shared_ptr<KvmdKept> kept)
     // board's "off" is no witness of the power. One left of another KVM is of no use here, and goes.
     if (!m_kept->videoUnknownBy.isEmpty() && m_kept->videoUnknownBy == keptKey()) {
         m_videoUnknownFrom = m_look + 1;
+        m_looksNamingNoInput = 0;
     } else {
         m_kept->videoUnknownBy.clear();
     }
@@ -1557,8 +1637,16 @@ void KvmdDevice::lookOver(Status status, bool outdone, bool videoForgotten)
     // Not one that began where no read of its switch had said which computer is on screen, of a KVM that has shown
     // several inputs, and whose own read did not say it either: what its streamer said may be of any of them (the
     // seventh re-check of the outside review of 0.2.1, v2.6: the first look of a driver made in the place of one
-    // whose KVM had another computer come onto its screen cleared the guard that way, and a short press passed).
-    const bool ofNoKnownInput = m_portUnseenAtLook && !m_portSeen && severalShown();
+    // whose KVM had another computer come onto its screen cleared the guard that way, and a short press passed). Nor,
+    // of such a KVM, one whose own read did not say it where one before it had: the input found then may not be on
+    // screen any more (the eighth re-check, of v2.6: a look whose switch went unread after one that found the input
+    // cleared the guard).
+    const bool ofNoKnownInput = severalShown() && status.ports.isEmpty();
+    // (How many in a row of the looks that could have said it named no input: the words of a refused press, B2. A
+    // look that failed says nothing of the switch, and counts neither way.)
+    if (answered && m_videoUnknownFrom && m_look >= *m_videoUnknownFrom) {
+        m_looksNamingNoInput = ofNoKnownInput ? m_looksNamingNoInput + 1 : 0;
+    }
     if (answered && m_videoUnknownFrom && m_look >= *m_videoUnknownFrom && status.signal.has_value() &&
         !ofNoKnownInput) {
         m_videoUnknownFrom.reset();
@@ -1651,6 +1739,8 @@ void KvmdDevice::forgetWhatWasSeen()
 {
     m_frames.clear();
     m_unseen.clear();
+    // (And what failed of the screen as it was, y2.2.)
+    m_frameErrors.clear();
     m_sight.reset();
     // (A picture that is on its way was asked of the screen as it was: neither kept nor handed
     // to anybody, and whoever waits for it asks anew: picture.)
@@ -1666,6 +1756,7 @@ void KvmdDevice::forgetWhatWasSeen()
 void KvmdDevice::noteTheVideoUnknown()
 {
     m_videoUnknownFrom = m_look + 1;
+    m_looksNamingNoInput = 0;
     // (And the next driver of this KVM, where this one is let go of before a look says it: keepWith.)
     if (m_kept) {
         m_kept->videoUnknownBy = keptKey();
@@ -1677,13 +1768,13 @@ bool KvmdDevice::sawItsVideoAwake() const
     return m_sight && now() - m_sight->at <= m_pace.freshMs;
 }
 
-void KvmdDevice::expectUp(const std::function<void(std::optional<base::Error>)>& then)
+void KvmdDevice::expectUp(int firstContactMs, const std::function<void(std::optional<base::Error>)>& then)
 {
     // Cards ask for pictures all the time, and a KVM that is not there takes seconds to fail.
     // Answered at that pace, a few dead KVMs hold up the pictures of all the live ones. So
     // finding out whether a KVM is there is the look's part, and a card is told at once what
     // is known.
-    const auto further = [this, then] {
+    const auto further = [this, then, firstContactMs] {
         if (m_downError && now() >= m_downUntil) {
             // The pause after the failure is over: time to look again.
             look();
@@ -1693,7 +1784,7 @@ void KvmdDevice::expectUp(const std::function<void(std::optional<base::Error>)>&
                 // KVM had closed. A KVM that was there at last sight says so again within moments,
                 // and has its picture taken after all. That is waited for once.
                 m_awaitedLook = m_look;
-                afterLook(m_pace.firstContactMs, [this, then](bool) { then(m_downError); });
+                afterLook(firstContactMs, [this, then](bool) { then(m_downError); });
                 return;
             }
         }
@@ -1705,7 +1796,7 @@ void KvmdDevice::expectUp(const std::function<void(std::optional<base::Error>)>&
             look();
         }
         if (m_looking) {
-            afterLook(m_pace.firstContactMs, [then, further](bool stillLooking) {
+            afterLook(firstContactMs, [then, further](bool stillLooking) {
                 if (stillLooking) {
                     then(slow("Connecting to the KVM"));
                 } else {
@@ -1728,20 +1819,52 @@ void KvmdDevice::askNewSnapshot(int width, std::function<void(base::Result<Snaps
     askPicture(width, true, std::move(done));
 }
 
-void KvmdDevice::askPicture(int width, bool anew, std::function<void(base::Result<Snapshot>)> done)
+void KvmdDevice::askPicture(int width, bool anew, std::function<void(base::Result<Snapshot>)> done, qint64 askedAt)
 {
     m_wantedAt = now();
     const qint64 arrived = m_wantedAt;
-    // Always a turn of the loop later, whichever way it comes about.
-    const auto hand = [this, done = std::move(done)](const base::Result<Snapshot>& result) {
-        later([done, result = base::Result<Snapshot>(result)] { done(result); });
+    const qint64 since = askedAt < 0 ? arrived : askedAt;
+    // Always a turn of the loop later, whichever way it comes about. A picture of the screen as it was when it was
+    // handed out, where another computer came onto the screen in that turn, is handed to nobody either: asked anew,
+    // with the patience of this asking (the eighth re-check of the outside review of 0.2.1, u2.7: it reached the wall,
+    // and its screen watches, after the next computer was shown).
+    const auto hand = [this, width, anew, since, done = std::move(done)](const base::Result<Snapshot>& result) {
+        std::function<void()> handed = [this, width, anew, since, done, result = base::Result<Snapshot>(result),
+                                        screen = m_screen] {
+            if (result && screen != m_screen) {
+                // (Not where that patience is spent by now: answered so, and the KVM asked nothing more for it. The
+                // outside review of 0.3.0, part B, z2.6.)
+                if (since + m_pace.patienceMs <= now()) {
+                    done(slow("The KVM is slow to answer"));
+                    return;
+                }
+                askPicture(width, anew, done, since);
+                return;
+            }
+            done(result);
+        };
+        // (A test holds that turn: Pace::handBy.)
+        if (m_pace.handBy) {
+            m_pace.handBy([self = QPointer<KvmdDevice>(this), handed = std::move(handed)] {
+                if (self) {
+                    handed();
+                }
+            });
+            return;
+        }
+        later(std::move(handed));
     };
-    expectUp([this, width, anew, arrived, hand](const std::optional<base::Error>& away) {
+    // (One asked anew waits for a first contact no longer than its patience has left: z2.6.)
+    const int firstContactMs =
+        since < arrived
+            ? static_cast<int>(std::clamp<qint64>(since + m_pace.patienceMs - arrived, 0, m_pace.firstContactMs))
+            : m_pace.firstContactMs;
+    expectUp(firstContactMs, [this, width, anew, arrived, since, hand](const std::optional<base::Error>& away) {
         if (away) {
             hand(*away);
             return;
         }
-        picture(kvmd::sizeFor(width, m_sourceWidth), arrived, anew, hand);
+        picture(kvmd::sizeFor(width, m_sourceWidth), arrived, anew, hand, since);
     });
 }
 
@@ -1783,6 +1906,12 @@ void KvmdDevice::picture(const QString& size, qint64 arrived, bool anew,
             done(refused->second);
             return;
         }
+    }
+    // (Asked anew, of an asking whose patience is spent by now: answered so before the KVM is asked anything for it,
+    // z2.6.)
+    if (const qint64 from = askedAt < 0 ? arrived : askedAt; from < arrived && from + m_pace.patienceMs <= now()) {
+        done(slow("The KVM is slow to answer"));
+        return;
     }
     const bool mine = !m_fetching.contains(size);
     if (mine) {
@@ -1844,7 +1973,10 @@ void KvmdDevice::fetch(const QString& size, qint64 asked)
     const bool asCaptured = !question.query.hasQueryItem(u"preview"_s);
     request(question, [this, size, asked, asCaptured, screen = m_screen](const base::Result<Reply>& reply) {
         const auto none = [this, &size, screen](const base::Error& why) {
-            if (!meansAway(why.code)) { // those are held back for every question alike
+            // (Those are held back for every question alike. And one of the screen as it was before another computer
+            // came onto it is no word of the computer on screen now, as its picture would be none: the eighth re-check
+            // of the outside review of 0.2.1, y2.2.)
+            if (!meansAway(why.code) && screen == m_screen) {
                 m_frameErrors.insert(size, {now(), why});
             }
             landed(size, why, screen);
@@ -1855,7 +1987,9 @@ void KvmdDevice::fetch(const QString& size, qint64 asked)
         }
         const Reply& said = reply.value();
         if (said.status == 503) {
-            none(resting());
+            // (Only where it is of the screen on now: one of the screen before leaves the line that keeps the video
+            // awake as it is. The outside review of 0.3.0, part B, z2.9.)
+            none(screen == m_screen ? resting() : slow("Video stream is idle - waking it up"));
             return;
         }
         if (said.status != 200) {
@@ -1983,18 +2117,34 @@ bool KvmdDevice::noWitnessOfThePower(std::optional<bool> boardSays) const
     // last look). (The merged review of 0.2.0, A-M1: the second was pressed.) And off while no look has said the video
     // of the computer that came onto the screen since: unknown is never "off" (the third re-check of the outside review
     // of 0.2.1, t2.1: the video said before was let go of, and a press went through on a running machine in that look).
-    return boardSays == std::optional<bool>(false) && m_status &&
-           (m_status->signal == std::optional<bool>(true) || m_videoUnknownFrom.has_value());
+    // And off on a KVM that has shown several inputs whatever its screen shows: no picture there is the computer on
+    // screen's, which may be another than the board's, so a dark screen is no witness of the board's computer either
+    // (the second security review of 0.3.0: a running machine was pressed while another input's dark screen was shown).
+    return boardSays == std::optional<bool>(false) &&
+           (severalShown() ||
+            (m_status && (m_status->signal == std::optional<bool>(true) || m_videoUnknownFrom.has_value())));
 }
 
 base::Error KvmdDevice::powerUnknown() const
 {
+    // Its video not known while its switch, looks in a row, names no input on screen (it fails, or says it has none):
+    // no look clears that until the switch names one, so the words of a moment ago, and of pressing again, would be
+    // untrue however long it lasts (the release review of 0.3.0, part B, B2; ea N4: the logic is the owner's question,
+    // and stays as it is).
+    if (m_videoUnknownFrom && m_looksNamingNoInput >= looksNamingNoInputToSaySo) {
+        return {"power_unknown",
+                "Nothing was pressed: whether this machine is on is not known. Its KVM's switch does not say which of "
+                "its inputs is on screen (it did not answer, or said it has none, at its last looks), so the picture "
+                "there may be another computer's, and a press of the power button could shut a running machine down. "
+                "That stays so for as long as the switch says nothing: check the KVM's switch, or press the power "
+                "button on the KVM's own page."};
+    }
     if (m_videoUnknownFrom && !m_status) {
         return {"power_unknown",
-                "Nothing was pressed: whether this machine is on is not known. Another computer came onto the KVM's "
-                "screen a moment ago and this program has not looked at its picture yet, so a press of the power "
-                "button could shut a running machine down. A hold of the power button still goes; look again in a "
-                "moment and press again."};
+                "Nothing was pressed: whether this machine is on is not known. This program has not looked at the "
+                "picture of the computer on the KVM's screen yet (another came onto it a moment ago, or this program "
+                "has only just started to look at the KVM), so a press of the power button could shut a running "
+                "machine down. A hold of the power button still goes; look again in a moment and press again."};
     }
     if (m_videoUnknownFrom && !(m_status && m_status->signal == std::optional<bool>(true))) {
         return {"power_unknown",
@@ -2005,12 +2155,14 @@ base::Error KvmdDevice::powerUnknown() const
                 "again."};
     }
     if (severalShown()) {
+        // (Beside a picture or none: neither is the board's computer's for sure, and no input shown makes it so. The
+        // second security review of 0.3.0.)
         return {"power_unknown",
                 "Nothing was pressed: whether this machine is on is not known. Its KVM's board says the power light is "
-                "off while the screen shows a picture, and on a KVM with several inputs the board may be wired to "
-                "another computer than the one on screen, so a press of the power button could shut a running machine "
-                "down. A hold of the power button still goes; to switch on the computer the board is wired to, show "
-                "its input first and press again."};
+                "off, and on a KVM with several inputs the board may be wired to another computer than the one on "
+                "screen, and what the screen shows says nothing of that computer's power, so a press of the power "
+                "button could shut a running machine down. A hold of the power button still goes; to switch on the "
+                "computer the board is wired to, press the power button on the KVM's own page."};
     }
     return {"power_unknown",
             "Nothing was pressed: whether this machine is on is not known. Its KVM's board says the power light is off "
@@ -2020,15 +2172,23 @@ base::Error KvmdDevice::powerUnknown() const
 
 void KvmdDevice::act(const Action& what, std::function<void(base::Result<Done>)> done)
 {
+    actAfterARead(what, {}, std::move(done));
+}
+
+void KvmdDevice::actAfterARead(const Action& what, std::function<void(const Ask::ReadThen&)> readFirst,
+                               std::function<void(base::Result<Done>)> done)
+{
     // (The owner's rule of 2026-11-19, stricter than the web.) Where its board is no witness of the power (the board
-    // says off beside a picture: noWitnessOfThePower), a short press of the power button, its board's or its
-    // Fingerbot's, may shut a running machine down where it was to switch it on: refused, with nothing sent. A hold of
-    // the power button cuts the power, and a reset resets, whatever the machine is doing: those go as before. (kvmd's
-    // own /api/atx/power, on, off, off_hard and reset_hard, is never asked: kvmd_answers.cpp.)
+    // says off beside a picture, or on a KVM that has shown several inputs: noWitnessOfThePower), a short press of the
+    // power button, its board's or its Fingerbot's, may shut a running machine down where it was to switch it on:
+    // refused, with nothing sent. A hold of the power button cuts the power, and a reset resets, whatever the machine
+    // is doing: those go as before. (kvmd's own /api/atx/power, on, off, off_hard and reset_hard, is never asked:
+    // kvmd_answers.cpp.)
     // And before the first look of a driver made anew in the place of one whose KVM had another computer come onto its
     // screen with no look to say its video since: it goes on without the word of it (KvmdKept::videoUnknownBy), and
     // nothing of its board says anything yet (the sixth re-check of the outside review of 0.2.1, v2.6: a confirmation
-    // opened before a password edit still reached the board in that window).
+    // opened before a password edit still reached the board in that window); so, too, before the first look of a
+    // driver of a KVM kept as one of several inputs, which knows of none on screen (keepWith, z2.2).
     if ((what.kind == "atx_power"_L1 || what.kind == "fingerbot_power"_L1) &&
         ((m_status && m_status->powerIsKnown && noWitnessOfThePower(m_status->power)) ||
          (!m_status && m_videoUnknownFrom))) {
@@ -2054,6 +2214,7 @@ void KvmdDevice::act(const Action& what, std::function<void(base::Result<Done>)>
     question.urgent = true;
     question.doesSomething = true;
     question.types = what.kind == "text"_L1 || what.kind == "keys"_L1 || what.kind == "ctrl_alt_del"_L1;
+    question.readFirst = std::move(readFirst);
     // (The web's ONE_INPUT.) Keys that name no input, of a KVM that has shown several inputs: they would go to
     // whichever computer is on screen. Refused at once, nothing asked or sent.
     if (question.types && !what.input && severalShown()) {
@@ -2110,6 +2271,10 @@ void KvmdDevice::act(const Action& what, std::function<void(base::Result<Done>)>
                 m_portNameSeen = m_status->ports.at(port).name;
                 m_portNameSeenOf = port;
                 m_usbUnsure = true;
+                // (And as a read of its switch asked now would show it: a look under way whose own read was asked
+                // before this does not put the computer before back. The outside review of 0.3.0, part B, z2.3.)
+                m_switchShownBy = ++m_switchAsked;
+                m_switchShown = kvmd::Ports{m_status->ports, port};
             }
             m_statusAt = now() - m_pace.freshMs - 1;
             emit statusChanged();
@@ -2249,6 +2414,12 @@ void KvmdDevice::keysFor(std::optional<int> input, const QString& inputName, con
                 const std::optional<kvmd::Ports> ports =
                     switchSays && !switchSays->none ? kvmd::portsFrom(switchSays->state) : std::nullopt;
                 switchReadBeforeKeys(readNumber, ports);
+                if (!*typing) {
+                    // (Stopped as that read was told: answered "stopped" already, and nothing of it goes. The outside
+                    // review of 0.3.0, part B, z2.4.)
+                    letGoOf(line);
+                    return;
+                }
                 const QString unread = u"its switch did not answer: /api/switch failed (HTTP %1)"_s.arg(reply.status);
                 if (!input && (severalShown() || !switchSays || !switchSays->none)) {
                     // As for a KVM of one input: only on kvmd's own word that it has none. Where the read listed
@@ -2272,6 +2443,15 @@ void KvmdDevice::keysFor(std::optional<int> input, const QString& inputName, con
                         why = u"it says it has no inputs to choose from"_s;
                     }
                     finish(inputRefused(input, ports ? std::optional<int>(ports->shown) : std::nullopt, why));
+                    return;
+                }
+                if (readNumber < m_switchShownBy && input && !m_switchShown) {
+                    // A read of its switch asked after this one, and shown already, said nothing of which computer is
+                    // on screen (it failed, or did not say): this answer is no word of it now either (the outside
+                    // review of 0.3.0, part B, z2.1).
+                    letGoOf(line);
+                    finish(inputRefused(input, std::nullopt,
+                                        u"a newer read of its switch does not say which input is on screen"_s));
                     return;
                 }
                 if (readNumber < m_switchShownBy && input && m_switchShown) {

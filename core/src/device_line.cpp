@@ -246,7 +246,8 @@ struct DeviceLine::Shared {
 class DeviceLine::Wire : public QObject {
 public:
     struct Setup {
-        QString host;
+        QString host; // gone to
+        QString name; // its address's name: what its TLS says (SNI) and the certificate is judged by
         quint16 port = 0;
         bool encrypted = false;
         bool known = false;              // over TLS, known by a certificate whose SHA-256 the line holds
@@ -453,6 +454,9 @@ void DeviceLine::Wire::begin()
         case kvm::Objected::Untrusted:
             objection = End::CertificateUntrusted;
             break;
+        case kvm::Objected::ChainNotSent:
+            objection = End::CertificateChainNotSent;
+            break;
         }
         const QMutexLocker locked(&m_shared->mutex);
         m_shared->objection = objection;
@@ -465,7 +469,10 @@ void DeviceLine::Wire::begin()
         const bool changed = m_setup.known && digest != m_setup.certificate;
         const QByteArray der = changed ? QByteArray() : shown.toDer();
         look();
-        tell([der, changed](DeviceLine& line) { line.wireEncrypted(der, changed); });
+        tell([der, changed, peer = m_socket->peerAddress()](DeviceLine& line) {
+            line.m_reached = peer;
+            line.wireEncrypted(der, changed);
+        });
     });
     connect(socket, &QSslSocket::connected, this, [this] {
         // Each message goes out when it is said. Left to itself, Windows holds a short one back
@@ -478,7 +485,10 @@ void DeviceLine::Wire::begin()
         m_socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, roomWithWindowsBytes);
         look();
         if (!m_setup.encrypted) {
-            tell([](DeviceLine& line) { line.wireConnected(); });
+            tell([peer = m_socket->peerAddress()](DeviceLine& line) {
+                line.m_reached = peer;
+                line.wireConnected();
+            });
         }
     });
     connect(socket, &QSslSocket::readyRead, this, [this] { take(); });
@@ -508,7 +518,7 @@ void DeviceLine::Wire::begin()
         }
     }
     if (m_setup.encrypted) {
-        socket->connectToHostEncrypted(m_setup.host, m_setup.port);
+        socket->connectToHostEncrypted(m_setup.host, m_setup.port, m_setup.name);
     } else {
         socket->connectToHost(m_setup.host, m_setup.port);
     }
@@ -1146,7 +1156,9 @@ void DeviceLine::open()
     }
     m_opened = true;
     // (A raw line asks nothing and carries no pass: its address alone is taken.)
-    if (m_raw ? m_where.address.host().isEmpty() : !fitToSend(m_where, m_live)) {
+    // (And not where the one address it is held to is one with a zone: Where::at.)
+    if ((m_raw ? m_where.address.host().isEmpty() : !fitToSend(m_where, m_live)) ||
+        (!m_where.at.isNull() && !m_where.at.scopeId().isEmpty())) {
         QTimer::singleShot(0, this, [this] { end(End::NotAsked); });
         return;
     }
@@ -1164,8 +1176,9 @@ void DeviceLine::open()
     }
     // The socket on a thread of its own, for the line's whole life (the class's own words say why).
     const quint16 port = static_cast<quint16>(m_where.address.port(encrypted ? 443 : 80));
-    QThread* const thread =
-        lines::aThreadOfItsOwn(u"qKVM device line"_s, m_where.address.host() + u':' + QString::number(port));
+    // Gone to: the one address it is held to where it has one, its name otherwise (Where::at).
+    const QString goneTo = m_where.at.isNull() ? m_where.address.host() : m_where.at.toString();
+    QThread* const thread = lines::aThreadOfItsOwn(u"qKVM device line"_s, goneTo + u':' + QString::number(port));
     if (thread == nullptr) {
         // (No application, or one that is ending; or Windows holds so many earlier lines' threads to this place:
         // nothing more is asked for, lines::aThreadOfItsOwn.)
@@ -1178,7 +1191,8 @@ void DeviceLine::open()
     m_shared->room = readBufferFor(m_limits);
     m_shared->clock.start();
     Wire::Setup setup;
-    setup.host = m_where.address.host();
+    setup.host = goneTo;
+    setup.name = m_where.address.host();
     setup.port = port;
     setup.encrypted = encrypted;
     setup.known = encrypted && known;

@@ -245,11 +245,15 @@ private slots:
                 ++ofTheOneAway;
             }
         });
-        // Why a picture could not be had, each time, as "machine: code: sentence".
+        // Why a picture could not be had, each time, as "machine: code: sentence". The one that is there may be
+        // asked before its line is up, and then says it is connecting (local_wall.cpp, connecting()): under a
+        // loaded machine that comes before its first picture, and only then; kept apart (gate int030k).
         QStringList refused;
+        QStringList beforeItsFirst;
         connect(&feed, &core::WallFeed::pictureFailed, &feed,
                 [&](const QString& machine, const QString& code, const QString& message) {
-                    refused.append(machine + u": "_s + code + u": "_s + message);
+                    const QString said = machine + u": "_s + code + u": "_s + message;
+                    (machine == up && ofTheOneThere == 0 ? beforeItsFirst : refused).append(said);
                 });
         // Both are on the screen, and a picture of each is wanted five times a second.
         feed.setPictureEvery(200);
@@ -271,6 +275,9 @@ private slots:
         QCOMPARE(ofTheOneAway, 0);
         for (const QString& one : std::as_const(refused)) {
             QVERIFY2(one.startsWith(down + u": "_s), qPrintable(one));
+        }
+        for (const QString& one : std::as_const(beforeItsFirst)) {
+            QCOMPARE(one, up + u": no_stream: Connecting to the KVM"_s);
         }
     }
 
@@ -478,7 +485,11 @@ private slots:
         core::Settings settings(left.file());
         QCOMPARE(settings.remembered().kvms.size(), 30);
         CountedWall wall(settings, left.secrets);
-        core::WallFeed feed(wall, 4000);
+        // (The feed's own turn out of reach of the case, a minute: whatever a tile is told after the start's asking, it
+        // is told at the wall's word, and not at a turn of the feed, by construction and not by a time the machine is
+        // to keep. 0.2.1's Arm leg, the twenty quick ones' sign-ins in this one thread on a loaded PC: they came at
+        // 3.18 s, at the wall's word, and the case, which took a turn at 4 s for that and allowed them 3, failed.)
+        core::WallFeed feed(wall, 60'000);
         connect(&wall, &LocalWall::cameToSomething, &feed, &core::WallFeed::lookNow);
 
         // What the thirty tiles say, each time that is another than before: how many of the
@@ -488,14 +499,15 @@ private slots:
             qint64 at = 0;
             int offConnecting = 0;
             int offOffline = 0;
+            int switchedOffOffline = 0; // (of the ten, the five that are switched off)
             int quickConnecting = 0;
             int quickOnline = 0;
             QStringList otherwise;
             bool sameAs(const Said& other) const
             {
                 return offConnecting == other.offConnecting && offOffline == other.offOffline &&
-                       quickConnecting == other.quickConnecting && quickOnline == other.quickOnline &&
-                       otherwise == other.otherwise;
+                       switchedOffOffline == other.switchedOffOffline && quickConnecting == other.quickConnecting &&
+                       quickOnline == other.quickOnline && otherwise == other.otherwise;
             }
         };
         const QString nothingAnswers =
@@ -513,6 +525,9 @@ private slots:
                 } else if (index < 10 && status.state == u"offline"_s && status.errorCode == u"unreachable"_s &&
                            status.errorMessage == nothingAnswers) {
                     ++now.offOffline;
+                    if (index >= 5) {
+                        ++now.switchedOffOffline;
+                    }
                 } else if (index >= 10 && status.state == u"online"_s && plain) {
                     ++now.quickOnline;
                 } else {
@@ -544,16 +559,21 @@ private slots:
         for (const Said& one : std::as_const(said)) {
             QVERIFY2(one.otherwise.isEmpty(), qPrintable(one.otherwise.join(u" | "_s)));
         }
-        // The twenty were online long before the feed's next turn, and before one of those
-        // that are switched off was given up on: no tile of a KVM that is well waited for
-        // either.
+        // The twenty were online at the wall's word, and before one of the five that are switched
+        // off was given up on, which is as long as a line may take to be let in: no tile of a KVM
+        // that is well waited for behind the ten that stand first either (it would have come once
+        // they were given up on). (Judged by those five, and not by the five at which nothing
+        // listens, which are given up on a little sooner, at a time of their own: the review of
+        // the eighth re-check's fixes, N3.)
         const auto twenty = std::ranges::find_if(said, [](const Said& one) { return one.quickOnline == 20; });
         QVERIFY(twenty != said.end());
-        QVERIFY2(twenty->at < 3000, qPrintable(QString::number(twenty->at)));
-        QCOMPARE(twenty->offConnecting + twenty->offOffline, 10);
+        QVERIFY2(twenty->switchedOffOffline == 0,
+                 qPrintable(u"at %1 ms, %2 of the five that are switched off were given up on before the twenty"_s
+                                .arg(twenty->at)
+                                .arg(twenty->switchedOffOffline)));
         // And each of those that are off within a moment of when it was given up on: the five
         // that are switched off after as long as a line may take to be let in, and no tile of
-        // them waited for the feed's turn after that, which is at eight seconds.
+        // them waited for a turn of the feed (none comes in the case).
         const core::KvmdDevice::Pace pace;
         const auto ten = std::ranges::find_if(said, [](const Said& one) { return one.offOffline == 10; });
         QVERIFY(ten != said.end());

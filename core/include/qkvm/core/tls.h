@@ -26,6 +26,11 @@ namespace qkvm::core {
 // nothing over HTTPS (refusedForItsTls): each speaker asks, and refuses such an address before
 // anything goes out. Plain HTTP is none of this.
 //
+// And the first call has Windows fetch nothing a certificate names from inside this process
+// (refuseCertificateFetches, certificate_fetches.h: the second security review of 0.3.0, 2-C1).
+// False where that could not be had as well: what this program speaks over TLS then has Windows
+// fetch where a device says, and the program speaks to nothing over HTTPS (refusedForItsTls).
+//
 // From any thread.
 bool useWindowsOwnTls();
 

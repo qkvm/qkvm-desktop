@@ -644,6 +644,71 @@ private slots:
         wall.console.readAgain();
     }
 
+    void keyboardAndMouseHeldByWhoeverMadeItGoNowhere_data()
+    {
+        // (Which goes first once they are held: each by itself, the others go nowhere after it either way.)
+        QTest::addColumn<QString>("first");
+        QTest::newRow("a key") << u"key"_s;
+        QTest::newRow("a move to a place") << u"at"_s;
+        QTest::newRow("a move by a step") << u"by"_s;
+        QTest::newRow("a button") << u"button"_s;
+        QTest::newRow("the wheel") << u"wheel"_s;
+        QTest::newRow("a letting go of what is down") << u"release"_s;
+    }
+
+    void keyboardAndMouseHeldByWhoeverMadeItGoNowhere()
+    {
+        // (The outside security review of 0.3.0, 6-F2.) Whoever made the live holds its keyboard and mouse (another
+        // server found at its address, say): from then on no key, pointer, button or wheel goes, nor a letting go of
+        // what is down (given back or closed); the turn is over at the first of them, in those words, and asked for
+        // again it is not given. Held no more, it is given and they go again.
+        QFETCH(QString, first);
+        Wall wall;
+        auto why = std::make_shared<std::optional<qkvm::base::Error>>();
+        wall.live->holdInputWhile([why] { return *why; });
+        QTRY_VERIFY_WITH_TIMEOUT(wall.pictures.size() >= 2, 10000);
+        QTRY_VERIFY(wall.screen->holdsTheConsole());
+        wall.live->askControl(true);
+        QTRY_COMPARE(wall.words, (std::vector<std::string>{"on"}));
+        wall.live->key(0xE1, true);
+        wall.live->button(1, true);
+        QTRY_COMPARE(wall.console.hid.size(), std::size_t{2});
+        *why = qkvm::base::Error{"another_machine", "Another server answers at this address"};
+        if (first == "key"_L1) {
+            wall.live->key(0x04, true);
+        } else if (first == "at"_L1) {
+            wall.live->pointerAt(100, 100);
+        } else if (first == "by"_L1) {
+            wall.live->pointerBy(5, 5);
+        } else if (first == "button"_L1) {
+            wall.live->button(2, true);
+        } else if (first == "wheel"_L1) {
+            wall.live->wheel(0, 3);
+        } else {
+            wall.live->releaseAll();
+        }
+        QTest::qWait(300);
+        QCOMPARE(wall.console.hid.size(), std::size_t{2});
+        // (A letting go says nothing of the turn: the next that would go ends it.)
+        wall.live->key(0x04, true);
+        wall.live->pointerAt(100, 100);
+        wall.live->releaseAll();
+        QTRY_COMPARE(wall.words, (std::vector<std::string>{"on", "off:another_machine"}));
+        QVERIFY(!wall.live->hasControl());
+        wall.live->askControl(true);
+        QTRY_COMPARE(wall.words, (std::vector<std::string>{"on", "off:another_machine", "off:another_machine"}));
+        QVERIFY(!wall.live->hasControl());
+        wall.live->key(0x05, true);
+        QTest::qWait(300);
+        QCOMPARE(wall.console.hid.size(), std::size_t{2});
+        why->reset();
+        wall.live->askControl(true);
+        QTRY_COMPARE(wall.words, (std::vector<std::string>{"on", "off:another_machine", "off:another_machine", "on"}));
+        wall.live->key(0x06, true);
+        QTRY_VERIFY(wall.console.hid.size() > std::size_t{2});
+        QVERIFY(wall.console.hid.back().keyboard && wall.console.hid.back().keys == std::vector<int>{0x06});
+    }
+
     void closedOrThrownAwayItLetsGoOfWhatIsDown_data()
     {
         QTest::addColumn<bool>("thrownAway");

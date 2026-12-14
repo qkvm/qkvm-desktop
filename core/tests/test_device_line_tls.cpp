@@ -1,8 +1,9 @@
-// Every kind of device line, over TLS, while Windows judges the certificate its device shows and fetches the signer
-// that certificate names from an address that does not answer (outside review 2.2): the interface thread goes on, and
-// every line ends in its time, closed, cut or thrown away at once. And the program's end, while Windows still holds a
-// line's thread, or a certificate's asking: under a second. (signer_far_away.h: the far signer, the certificates and
-// their ports; each case its own, as Windows asks a place once in a program.)
+// Every kind of device line, over TLS, while Windows judges the certificate its device shows and is held where it asks
+// for the signer that certificate names (outside review 2.2; held at the program's own fetcher, which fetches nothing,
+// 2-C1): the interface thread goes on, and every line ends in its time, closed, cut or thrown away at once. And the
+// program's end, while Windows still holds a line's thread, or a certificate's asking: under a second. And what is
+// fetched for a line's certificate: nothing (2-C1). (signer_far_away.h: the far signer, the certificates and their
+// ports; each case its own, as Windows asks a place once in a program.)
 #include "signer_far_away.h"
 
 #include <QCoreApplication>
@@ -40,19 +41,27 @@ using namespace Qt::StringLiterals;
 
 namespace {
 
-Tls tlsOf(const Stalls& stalls)
+Tls tlsOf(const char* named)
 {
-    const QString name = QString::fromLatin1(stalls.name);
+    const QString name = QString::fromLatin1(named);
     return {QStringLiteral(QKVM_TESTDATA "/tls/") + name + u".crt"_s,
             QStringLiteral(QKVM_TESTDATA "/tls/") + name + u".key"_s};
+}
+Tls tlsOf(const Stalls& stalls)
+{
+    return tlsOf(stalls.name);
 }
 
 // The SHA-256 of the certificate a stall case's server shows: what its lines know their device by, as a KVM, a
 // server's controller or a Proxmox is known by its certificate on the wall.
+QByteArray sha256Of(const char* name)
+{
+    const QList<QSslCertificate> chain = QSslCertificate::fromPath(tlsOf(name).certificateFile, QSsl::Pem);
+    return chain.isEmpty() ? QByteArray() : chain.first().digest(QCryptographicHash::Sha256);
+}
 QByteArray sha256Of(const Stalls& stalls)
 {
-    const QList<QSslCertificate> chain = QSslCertificate::fromPath(tlsOf(stalls).certificateFile, QSsl::Pem);
-    return chain.isEmpty() ? QByteArray() : chain.first().digest(QCryptographicHash::Sha256);
+    return sha256Of(stalls.name);
 }
 
 // Every kind of line the program speaks over TLS, each set up as its user sets it up (core/src).
@@ -388,6 +397,55 @@ private slots:
                  qPrintable(u"%1 lines' threads were left"_s.arg(lines::running() - threadsBefore)));
     }
 
+    void aLineHasNothingFetchedForTheCertificateItIsShown()
+    {
+        // (The second security review of 0.3.0, 2-C1.) A device whose certificate's signer is not sent and is named at
+        // an http and an ldap place (signer_far_away.h: Fetches). Windows fetched it from inside the program, on a line
+        // known by its certificate too, and signed on at an http place that asked who fetches. Nothing of this
+        // program's reaches either place now: the program's fetcher is asked, and refuses (certificate_fetches.h).
+        // Known by its certificate, the line is let in as before; known by Windows' word, it ends for a chain the
+        // device does not send whole (End::CertificateChainNotSent), and nothing goes on it.
+        const auto& fetches = fetchesOfALine;
+        const SignerFarAway far(fetches);
+        QVERIFY2(far.isListening(), qPrintable(far.said()));
+        const TlsDoorElsewhere door(tlsOf(fetches.name));
+        QVERIFY(door.speaksWindowsOwnTls());
+        DeviceLine::Limits limits;
+        limits.letInWithinMs = 10'000;
+        limits.goodbyeWithinMs = 1000;
+        DeviceLine::Where known;
+        known.address = QUrl(door.address());
+        known.knownByCertificate = true;
+        known.certificate = sha256Of(fetches.name);
+        DeviceLine pinned(known, limits);
+        pinned.receiveRaw();
+        QSignalSpy pinnedIn(&pinned, &DeviceLine::letIn);
+        QSignalSpy pinnedEnded(&pinned, &DeviceLine::ended);
+        DeviceLine::Where byWord;
+        byWord.address = QUrl(door.address());
+        DeviceLine byWindows(byWord, limits);
+        byWindows.receiveRaw();
+        QSignalSpy byWindowsIn(&byWindows, &DeviceLine::letIn);
+        QSignalSpy byWindowsEnded(&byWindows, &DeviceLine::ended);
+        pinned.open();
+        byWindows.open();
+        QVERIFY(QTest::qWaitFor(
+            [&] { return pinnedIn.count() + pinnedEnded.count() > 0 && byWindowsEnded.count() > 0; }, 30'000));
+        QTest::qWait(500);
+        qInfo("%s; the server let in %d and heard %lld bytes", qPrintable(far.said()), door.letIn(),
+              static_cast<long long>(door.heard()));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
+        QVERIFY2(far.asked() > 0, qPrintable(far.said())); // (Windows asked the program's fetcher, which refused)
+        QCOMPARE(pinnedIn.count(), 1);
+        QCOMPARE(pinnedEnded.count(), 0);
+        QCOMPARE(byWindowsIn.count(), 0);
+        QCOMPARE(byWindowsEnded.count(), 1);
+        QCOMPARE(byWindowsEnded.constFirst().constFirst().value<DeviceLine::End>(),
+                 DeviceLine::End::CertificateChainNotSent);
+        QCOMPARE(door.heard(), qint64{0});
+        pinned.cut();
+    }
+
     void everyLinesThreadEndsWithItsLine()
     {
         // Lines in the clear, let in and not, ended every way there is: the thread each had is gone with it.
@@ -564,14 +622,14 @@ private slots:
     void aLineWhoseCertificateIsJudgedAgainWhileWindowsFetchesEndsInItsTimeAndSaysNothingAfter()
     {
         // After the handshake Qt has Windows judge the certificate again: at the session ticket of TLS 1.3 that a
-        // server of Windows' own sends right after it (measured: on every line). Where that judgement fetches the
-        // signer anew and waits (here the first fetch is told at once that there is nothing, as by a place that
-        // answers, and the next one waits), the line's socket's thread is held while the line is asked for, with a
+        // server of Windows' own sends right after it (measured: on every line). Where that judgement asks for the
+        // signer anew and waits (here the program's fetcher refuses the first asking at once, and the next one is
+        // held), the line's socket's thread is held while the line is asked for, with a
         // secret: the interface thread goes on, the line ends in its time, and what it said and had not handed to
         // Windows by then never goes, then or once Windows lets that thread go. Nor is any of its threads left.
         //
         // It never runs on the build box, nor on any PC tried (outside review of tls, L4): Windows marks a place whose
-        // first fetch was answered with nothing as answering nothing, and its judgement after the handshake fetches
+        // first fetch was answered with nothing as answering nothing, and its judgement after the handshake asks
         // nothing then (the skip below). Kept for a Windows that fetches again. What stands for it where the gate
         // runs: the line's own thread held past the limits in test_device_line (lines::askEach, lines::afterALook),
         // and the judgements after the handshake of an OpenSSL server, below.

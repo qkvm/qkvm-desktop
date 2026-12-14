@@ -465,8 +465,9 @@ private slots:
         };
         QCOMPARE(described(),
                  u"A KVM or VNC server of this wall is spoken to unencrypted: what is seen and typed there "
-                 "can be read on the way, and its password read or worked out from what goes. Its card "
-                 "says which, with http:// or vnc:// before its address."_s);
+                 "can be read on the way, and its password read or worked out from what goes. Anything on the way "
+                 "can make a PC's Intel AMT engine over http:// do whatever its account may, and work out a weak "
+                 "password from what it sees. Its card says which, with http:// or vnc:// before its address."_s);
         own.encrypted = true;
         session.show(own);
         QTRY_VERIFY(!notEncrypted->isVisible());

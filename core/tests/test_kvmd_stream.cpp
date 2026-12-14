@@ -276,7 +276,9 @@ private:
                 return;
             }
         }
-        {
+        // (The line of the question asked before a sign-in is kept, as kvmd's web server keeps it: over plain HTTP the
+        // password goes only on that line, 2-C2. Any other answer closes its line.)
+        for (bool keeps = true; keeps;) {
             // The question, and what a sign-in carries behind it.
             QByteArray asked;
             const auto whole = [&asked] {
@@ -321,16 +323,22 @@ private:
                 }
                 return;
             }
+            keeps = asked.startsWith("GET /api/auth/check ");
             const QByteArray answer = asked.startsWith("POST /api/auth/login ")
                                           ? "{\"ok\": true, \"result\": {\"token\": \"pass1\"}}"_ba
-                                          : QByteArray();
-            pushed(line, "HTTP/1.1 " + (answer.isEmpty() ? "404"_ba : "200"_ba) +
-                             " X\r\nContent-Type: application/json\r\nContent-Length: " +
-                             QByteArray::number(answer.size()) + "\r\nConnection: close\r\n\r\n" + answer);
-            line->disconnectFromHost();
-            if (line->state() != QAbstractSocket::UnconnectedState) {
-                line->waitForDisconnected(2000);
-            }
+                                      : keeps ? "{\"ok\": false, \"result\": {\"error\": \"UnauthorizedError\"}}"_ba
+                                              : QByteArray();
+            pushed(line,
+                   "HTTP/1.1 " +
+                       (keeps              ? "401"_ba
+                        : answer.isEmpty() ? "404"_ba
+                                           : "200"_ba) +
+                       " X\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(answer.size()) +
+                       (keeps ? "\r\nConnection: keep-alive\r\n\r\n"_ba : "\r\nConnection: close\r\n\r\n"_ba) + answer);
+        }
+        line->disconnectFromHost();
+        if (line->state() != QAbstractSocket::UnconnectedState) {
+            line->waitForDisconnected(2000);
         }
     }
 

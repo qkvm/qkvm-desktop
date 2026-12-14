@@ -2,6 +2,7 @@
 
 #include <qkvm/core/screen_watch.h>
 
+#include <qkvm/core/amt_answers.h>
 #include <qkvm/core/exchange.h>
 #include <qkvm/core/kvm_probe.h>
 #include <qkvm/core/own_actions.h>
@@ -232,7 +233,8 @@ constexpr qsizetype longestKvmUser = 64;
 // 0.2.0: a later version's kinds, a PC with Intel AMT's, have addresses of their own), or of a family it
 // speaks to in a form it cannot read as one of that family (an address that is none of the family's, a
 // mark of its machine of no driver's shape; of a Proxmox guest also a node, a number, an address in the
-// clear or a boot order from before that is none as the program writes it). Written by another build of
+// clear or a boot order from before that is none as the program writes it; of a PC with Intel AMT a mark that is
+// none of that family's, or a view it does not know). Written by another build of
 // the program, which this one keeps as it stands (Remembered::kvmsItDoesNotRead), never dropped, where
 // it is of the size an entry is (mostKeptEntryBytes): a later version may write a family of today in a
 // form of its own (the coordinator's rule of 2026-11-16; the profiles of 0.1.0 and 0.1.1 lost their
@@ -286,6 +288,12 @@ ServerPlace serverPlaceFrom(const QJsonValue& said)
     return ServerPlace{place.toString(), several.toBool()};
 }
 
+// Whether an entry this build does not read, kept as it stands (Remembered::kvmsItDoesNotRead), has the id `id`.
+bool amongTheKept(const QJsonArray& kept, const QString& id)
+{
+    return std::ranges::any_of(kept, [&id](const QJsonValue& one) { return one.toObject()["id"_L1].toString() == id; });
+}
+
 KvmEntry kvmFrom(const QJsonValue& said)
 {
     static const QRegularExpression idShape(u"\\A[0-9a-f]{8}\\z"_s);
@@ -297,7 +305,8 @@ KvmEntry kvmFrom(const QJsonValue& said)
     }
     // Kept as it stands, where it is of the size an entry is: whatever it is kept for, by the one rule for every entry
     // of the program's shape this build does not read (KvmEntry): of a family it does not speak to, or of one it speaks
-    // to, kept for its address, its machine field (outside review), or a Proxmox guest's node, number or boot order.
+    // to, kept for its address, its machine field (outside review), a Proxmox guest's node, number or boot order, or a
+    // PC's view (Intel AMT).
     const auto keptAsItStands = [&is]() -> KvmEntry {
         if (QJsonDocument(is).toJson(QJsonDocument::Compact).size() > mostKeptEntryBytes) {
             return {};
@@ -347,19 +356,42 @@ KvmEntry kvmFrom(const QJsonValue& said)
     // that says who asks. (Read as Qt reads a flag, "asked": "no" would be a KVM that was asked.)
     const QJsonValue asked = is["asked"_L1];
     kvm.askedWhatItIs = asked.isBool() && asked.toBool();
-    // The number it gives for itself, where it is one a driver gives; anything else there is none.
-    if (const QString number = is["number"_L1].toString(); exchange::isADevicesOwnNumber(number)) {
+    // The number it gives for itself, where it is one a driver gives; anything else there is none. (Of a PC with Intel
+    // AMT, one as its driver makes it, amt::isOwnNumber, and no other family's.)
+    const bool ofAPc = kvm.kind == "amt"_L1;
+    const auto isItsNumber = [ofAPc](const QString& said) {
+        return ofAPc ? amt::isOwnNumber(said) : exchange::isADevicesOwnNumber(said);
+    };
+    if (const QString number = is["number"_L1].toString(); isItsNumber(number)) {
         kvm.number = number;
     }
     // The mark its server is kept by (a server's controller), as a driver gives one, or none. One that stands there
     // and is of no such shape is no "none" (its driver would take whatever server answers first): an entry this
-    // build does not read, kept as it stands.
+    // build does not read, kept as it stands. (Of a PC with Intel AMT, the PC its card is held to, H1 of the outside
+    // review of docs/amt-design.md: so of its own shape alone.)
     if (const QJsonValue machine = is["machine"_L1]; !machine.isUndefined()) {
         const QString mark = machine.toString();
-        if (!machine.isString() || (!mark.isEmpty() && !exchange::isADevicesOwnNumber(mark))) {
+        if (!machine.isString() || (!mark.isEmpty() && !isItsNumber(mark))) {
             return keptAsItStands();
         }
         kvm.machine = mark;
+    }
+    // A PC with Intel AMT is known by one number, the PC its card is held to: one of the two alone stands for both, and
+    // two that name different PCs are none this program writes, kept as it stands (T31).
+    if (ofAPc) {
+        if (!kvm.number.isEmpty() && !kvm.machine.isEmpty() && kvm.number != kvm.machine) {
+            return keptAsItStands();
+        }
+        kvm.machine = kvm.machine.isEmpty() ? kvm.number : kvm.machine;
+        kvm.number = kvm.machine;
+    }
+    // How a PC with Intel AMT is shown, where it is not "stills"; a view this build does not know is no "stills" (the
+    // PC would show what the person turned off, a session whose border shows on its monitor): kept as it stands.
+    if (const QJsonValue view = is["amt_view"_L1]; ofAPc && !view.isUndefined()) {
+        if (!view.isString() || !OwnKvm::namesAnAmtView(view.toString())) {
+            return keptAsItStands();
+        }
+        kvm.amtView = view.toString();
     }
     // ...and where its controller keeps that server's computer, of a server's controller (from 0.2.0).
     if (const QJsonValue at = is["server_place"_L1]; kvm.kind == "redfish"_L1 && !at.isUndefined()) {
@@ -443,6 +475,9 @@ QJsonObject written(const OwnKvm& kvm)
     if (kvm.kind == "redfish"_L1 && kvm.serverPlace != ServerPlace{}) {
         said.insert(u"server_place"_s, QJsonObject{{u"place"_s, kvm.serverPlace.place},
                                                    {u"among_several"_s, kvm.serverPlace.amongSeveral}});
+    }
+    if (kvm.kind == "amt"_L1 && kvm.amtView != "stills"_L1) {
+        said.insert(u"amt_view"_s, kvm.amtView);
     }
     if (kvm.kind == "proxmox"_L1) {
         said.insert(u"node"_s, kvm.node);
@@ -544,6 +579,21 @@ std::optional<Remembered> readFrom(const QString& file, Settings::Patience patie
             const QString canonical = address.value().toString();
             if (!remembered.servers.contains(canonical))
                 remembered.servers.append(canonical);
+        }
+    }
+    // (Each the name of a server's session or display link, of an address as its client writes it, and none other. The
+    // second security review of 0.3.0, 1-C3.)
+    const QJsonArray left = said["secrets_left"_L1].toArray();
+    for (qsizetype at = 0; at < left.size() && at < Remembered::mostSecretsLeft; ++at) {
+        const QString name = left.at(at).toString();
+        for (const QString& kind : {u"session at "_s, u"display link at "_s}) {
+            if (!name.startsWith(kind) || name.size() > kind.size() + longestAddress) {
+                continue;
+            }
+            const auto address = ServerClient::addressFrom(name.mid(kind.size()));
+            if (address && kind + address.value().toString() == name && !remembered.secretsLeft.contains(name)) {
+                remembered.secretsLeft.append(name);
+            }
         }
     }
     // Of each list, as many entries are looked at as this program writes into it at the most,
@@ -652,6 +702,12 @@ std::optional<Remembered> readFrom(const QString& file, Settings::Patience patie
             held.key() == twin
                 ? listedKvms.cend()
                 : std::ranges::find_if(listedKvms, [&twin](const OwnKvm& kvm) { return kvm.id == twin; });
+        // (Held for a KVM of the list this build does not read, kept as it stands: as it stands, the certificate it
+        // was made for with it, or none. T34.)
+        if (other == listedKvms.cend() && held.key() != twin && amongTheKept(remembered.kvmsItDoesNotRead, twin)) {
+            ++held;
+            continue;
+        }
         if (other == listedKvms.cend()) {
             remembered.kvmsHeldForATwinShown.remove(held.key());
             held = remembered.kvmsHeldForATwin.erase(held);
@@ -694,7 +750,13 @@ std::optional<Remembered> readFrom(const QString& file, Settings::Patience patie
 
 bool OwnKvm::namesAFamily(const QString& kind)
 {
-    return kind == "kvmd"_L1 || kind == "jetkvm"_L1 || kind == "redfish"_L1 || kind == "vnc"_L1 || kind == "proxmox"_L1;
+    return kind == "kvmd"_L1 || kind == "jetkvm"_L1 || kind == "redfish"_L1 || kind == "vnc"_L1 ||
+           kind == "proxmox"_L1 || kind == "amt"_L1;
+}
+
+bool OwnKvm::namesAnAmtView(const QString& view)
+{
+    return view == "stills"_L1 || view == "health"_L1 || view == "live"_L1;
 }
 
 bool OwnKvm::isInTheClear() const
@@ -794,6 +856,11 @@ QJsonObject Settings::documentOf(const Remembered& what)
         {u"settings_section"_s,
          Remembered::namesASettingsSection(what.settingsSection) ? what.settingsSection : QString()},
     };
+    // (Only where there is one: a profile with none is written as before 0.3.0. 1-C3.)
+    if (!what.secretsLeft.isEmpty()) {
+        said.insert(u"secrets_left"_s, QJsonArray::fromStringList(what.secretsLeft.first(
+                                           std::min(what.secretsLeft.size(), Remembered::mostSecretsLeft))));
+    }
     QJsonArray windows;
     for (const WallWindow& window : what.windows.first(std::min(what.windows.size(), Remembered::mostWindows))) {
         windows.append(written(window));
@@ -818,6 +885,11 @@ QJsonObject Settings::documentOf(const Remembered& what)
     for (const OwnKvm& kvm : those) {
         writtenIds.insert(kvm.id);
     }
+    // (And those kept as they stand that are written after them: a KVM of the list too, for the build that reads it, a
+    // hold for one of them among the rest, T34.)
+    for (qsizetype at = 0; at < what.kvmsItDoesNotRead.size() && those.size() + at < Remembered::mostKvms; ++at) {
+        writtenIds.insert(what.kvmsItDoesNotRead.at(at).toObject()["id"_L1].toString());
+    }
     for (const OwnKvm& kvm : those) {
         QJsonObject one = written(kvm);
         // (The certificate itself stands with its KVM, where one is kept for it; and so does the
@@ -836,7 +908,7 @@ QJsonObject Settings::documentOf(const Remembered& what)
             one.insert(u"followed_onto_https"_s, followed);
         }
         // (And that the wall holds it back for a twin, and which: only of a JetKVM over plain HTTP, and only for
-        // another KVM that is written too.)
+        // another KVM that is written too, one kept as it stands among them.)
         if (const QString twin = what.kvmsHeldForATwin.value(kvm.id);
             !twin.isEmpty() && twin != kvm.id && writtenIds.contains(twin) && kvm.kind == "jetkvm"_L1 &&
             kvm.address.startsWith("http://"_L1)) {

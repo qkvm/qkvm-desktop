@@ -458,6 +458,13 @@ void Updates::check()
 
 void Updates::request(const QUrl& url, bool package, int limitMs)
 {
+    // Not over TLS that is not Windows' own, or where Windows would fetch what a certificate names from inside the
+    // program (tls.h; the second security review of 0.3.0, 2-C1): nothing goes out, and the person is told in the
+    // program's one sentence for that, as every speaker of the program's tells it.
+    if (refusedForItsTls(m_windowsOwnTls, url)) {
+        fail(QString::fromLatin1(tlsDamagedSentence));
+        return;
+    }
     m_package = package;
     m_received = 0;
     m_redirectAnswer = 0;

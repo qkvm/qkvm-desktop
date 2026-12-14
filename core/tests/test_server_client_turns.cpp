@@ -1,5 +1,7 @@
 #include <algorithm>
+#include <atomic>
 #include <functional>
+#include <memory>
 
 #include <QElapsedTimer>
 #include <QJsonDocument>
@@ -63,7 +65,10 @@ private slots:
             if (asked.path == "/healthz") {
                 return Answered{200, aQkvm};
             }
-            return refuses ? refusal(429, "rate_limited", "Too many attempts. Try again in 2 s.", "2")
+            // (The refusal slow to come: what is held is counted from its coming, and not from the asking, z3.3.)
+            Answered refused = refusal(429, "rate_limited", "Too many attempts. Try again in 2 s.", "2");
+            refused.afterMs = 900;
+            return refuses ? refused
                            : Answered{200, signedInAs, "application/json", {"Set-Cookie: qkvm_session=s1; Path=/"}};
         });
         core::ServerClient client;
@@ -75,6 +80,7 @@ private slots:
         QElapsedTimer since;
         since.start();
         base::Result<core::Account> account = signIn();
+        const qint64 refused = since.elapsed(); // (when the refusal came, as this clock has it)
         QVERIFY(!account.ok());
         QCOMPARE(account.error().code, std::string("rate_limited"));
         QCOMPARE(server.count("/api/v1/login"), 1);
@@ -87,10 +93,26 @@ private slots:
         QVERIFY2(QString::fromStdString(account.error().message).startsWith(u"Too many attempts. Try again in "_s),
                  account.error().message.c_str());
         QCOMPARE(server.count("/api/v1/login"), 1);
-        // Once that time is over, it goes.
-        QTest::qWait(static_cast<int>(std::max<qint64>(0, 2100 - since.elapsed())));
-        account = signIn();
+        // Once that time is over, it goes, and not before: asked until it does, each time before that refused here
+        // and not sent. (The time counts from the refusal's coming, which a loaded machine makes later than this
+        // test's clock began: 0.2.1's Arm leg asked once at that clock's 2.1 s, and was told "Try again in 1 s".)
+        QElapsedTimer waited;
+        waited.start();
+        qint64 askedAt = 0;
+        do {
+            QTest::qWait(50);
+            askedAt = since.elapsed();
+            account = signIn();
+        } while (!account.ok() && account.error().code == "rate_limited" && waited.elapsed() < 20'000);
         QVERIFY2(account.ok(), account.ok() ? "" : account.error().message.c_str());
+        // (The asking that went, the server's 2 s after its refusal came, give or take this test's own reading of that:
+        // z3.3, where the time the refusal took to come was counted as held.)
+        QVERIFY2(askedAt >= refused + 2000 - 100,
+                 qPrintable(u"asked at %1 ms, refused at %2"_s.arg(askedAt).arg(refused)));
+        // And not much after: the asking that went is the first once the server's 2 s are over, give or take a loaded
+        // machine's 3 s, and not one of a hold longer than was said (the review of the eighth re-check's fixes, N4).
+        QVERIFY2(askedAt <= refused + 2000 + 3000,
+                 qPrintable(u"asked at %1 ms, refused at %2"_s.arg(askedAt).arg(refused)));
         QCOMPARE(server.count("/api/v1/login"), 2);
     }
 
@@ -142,8 +164,10 @@ private slots:
             if (asked.path == "/healthz") {
                 return Answered{200, aQkvm};
             }
-            return refuses ? refusal(429, "busy", "This account has as many live pictures open as it may.", "2")
-                           : Answered{200, R"({"v": 2, "ticket": "abcdefghijklmnopqrstuvwxyz012345"})"};
+            // (The refusal slow to come, as above: z3.3.)
+            Answered refused = refusal(429, "busy", "This account has as many live pictures open as it may.", "2");
+            refused.afterMs = 900;
+            return refuses ? refused : Answered{200, R"({"v": 2, "ticket": "abcdefghijklmnopqrstuvwxyz012345"})"};
         });
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
@@ -154,6 +178,7 @@ private slots:
             return answerTo<QByteArray>([&](const auto& done) { client.askLive(machine, {}, done); });
         };
         base::Result<QByteArray> given = pass(u"nas"_s);
+        const qint64 refused = since.elapsed();
         QVERIFY(!given.ok());
         QCOMPARE(given.error().code, std::string("busy"));
         QCOMPARE(server.count("/api/v1/devices/"), 1);
@@ -164,9 +189,72 @@ private slots:
         QCOMPARE(given.error().code, std::string("busy"));
         QCOMPARE(given.error().message, std::string("This account has as many live pictures open as it may."));
         QCOMPARE(server.count("/api/v1/devices/"), 1);
-        QTest::qWait(static_cast<int>(std::max<qint64>(0, 2100 - since.elapsed())));
-        QVERIFY(pass(u"rack"_s).ok());
+        // Once the server's time is over, it goes, and not before (asked until it does, as a sign-in above).
+        QElapsedTimer waited;
+        waited.start();
+        qint64 askedAt = 0;
+        do {
+            QTest::qWait(50);
+            askedAt = since.elapsed();
+            given = pass(u"rack"_s);
+        } while (!given.ok() && given.error().code == "busy" && waited.elapsed() < 20'000);
+        QVERIFY2(given.ok(), given.ok() ? "" : given.error().message.c_str());
+        QVERIFY2(askedAt >= refused + 2000 - 100,
+                 qPrintable(u"asked at %1 ms, refused at %2"_s.arg(askedAt).arg(refused)));
+        QVERIFY2(askedAt <= refused + 2000 + 3000,
+                 qPrintable(u"asked at %1 ms, refused at %2"_s.arg(askedAt).arg(refused)));
         QCOMPARE(server.count("/api/v1/devices/"), 2);
+    }
+
+    void aLivePassWaitingForAWordIsHeldByARefusalThatCameMeanwhile()
+    {
+        // z3.2: a pass for a machine named waits for a word of what answers, asked after it (ServerClient::ask). A
+        // refusal for too many lines that came meanwhile holds it as well, right before it would go: it is answered in
+        // the server's words, and not sent.
+        const QByteArray mark = "9f86d081884c7d659a2feaa0c55ad015";
+        bool healthHeld = false;
+        // (The refusal held until the second pass waits for its word: by the stand-in's gate, not by 300 ms that a
+        // loaded PC could hold the test's thread past: L6.)
+        const auto refusalHeld = std::make_shared<std::atomic<bool>>(true);
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                Answered answer{200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"};
+                answer.streams = std::exchange(healthHeld, false);
+                return answer;
+            }
+            Answered refused = refusal(429, "busy", "This account has as many live pictures open as it may.", "2");
+            refused.held = refusalHeld;
+            return refused;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        // (A word of what answers heard once: from here a pass waits for one asked after it.)
+        QVERIFY(answerTo<core::Health>([&](const auto& done) { client.askHealth(done); }).ok());
+        QList<base::Result<QByteArray>> first;
+        client.askLive(u"nas"_s, QString::fromLatin1(mark),
+                       [&first](base::Result<QByteArray> said) { first.append(std::move(said)); });
+        // The first is out; the second, asked now, waits for its word, which is held until the first was refused.
+        QTRY_COMPARE(server.count("/api/v1/devices/"), 1);
+        healthHeld = true;
+        QList<base::Result<QByteArray>> second;
+        client.askLive(u"rack"_s, QString::fromLatin1(mark),
+                       [&second](base::Result<QByteArray> said) { second.append(std::move(said)); });
+        QTRY_VERIFY(server.isStreaming());
+        QVERIFY(first.isEmpty());
+        refusalHeld->store(false);
+        QTRY_COMPARE(first.size(), 1);
+        QVERIFY(!first.constFirst().ok());
+        QCOMPARE(first.constFirst().error().code, std::string("busy"));
+        QVERIFY(second.isEmpty());
+        server.endStream();
+        QTRY_COMPARE(second.size(), 1);
+        QVERIFY(!second.constFirst().ok());
+        QCOMPARE(second.constFirst().error().code, std::string("busy"));
+        QCOMPARE(second.constFirst().error().message,
+                 std::string("This account has as many live pictures open as it may."));
+        QTest::qWait(400);
+        QCOMPARE(server.count("/api/v1/devices/"), 1);
     }
 
     void theHistoryIsReadOneAtATimeWhoeverAsks()

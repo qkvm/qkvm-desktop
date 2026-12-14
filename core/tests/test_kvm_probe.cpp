@@ -257,10 +257,10 @@ private slots:
         QVERIFY(door.speaksWindowsOwnTls());
         auto probe = std::make_unique<KvmProbe>(overTls());
         probe->ask(QUrl(door.address()), [](const KvmProbe::Found& /*found*/) {});
-        // Its line's certificate judged: Windows fetches the signer from where the certificate says, for this program
-        // here, and waits on it as the probe ends.
+        // Its line's certificate judged: Windows asks for the signer from where the certificate says, for this program
+        // here, and is held there as the probe ends.
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() > 0; }, 60'000),
-                 qPrintable(u"Windows did not fetch the signer here for this program: "_s + far.said()));
+                 qPrintable(u"Windows did not ask for the signer here for this program: "_s + far.said()));
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
         const core::testing::Stillness still;
         probe.reset();
@@ -270,7 +270,54 @@ private slots:
                      u"The interface thread was held still for %1 ms (%2)."_s.arg(still.longestMs()).arg(far.said())));
         // (And Windows still waited on that fetch all through: what was measured is an end while its thread was held.)
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
+        // Nothing of this program's reached the place itself (2-C1).
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
         qInfo("%s", qPrintable(far.said()));
+    }
+
+    void aProbeHasNothingFetchedForTheCertificateItIsShown()
+    {
+        // (The second security review of 0.3.0, 2-C1.) A certificate whose signer is not sent and is named at an http
+        // and an ldap place (signer_far_away.h: Fetches). Windows fetched it from inside the program, at the first look
+        // at an address (Find devices, a KVM's adding) and on a probe held to a certificate alike, and signed on at an
+        // http place that asked who fetches. Nothing of this program's reaches either place now: the program's fetcher
+        // is asked, and refuses (certificate_fetches.h). The first look passes over what Windows objects to, as before;
+        // a probe held to the certificate shown is let through by that; one held to Windows' word is refused for a
+        // chain that stops short (kvm::Objected::ChainNotSent). (The server lets each in and answers nothing.)
+        const auto& fetches = core::testing::fetchesOfTheProbe;
+        const core::testing::SignerFarAway far(fetches);
+        QVERIFY2(far.isListening(), qPrintable(far.said()));
+        const core::testing::TlsDoorElsewhere door(tls(fetches.name));
+        QVERIFY(door.speaksWindowsOwnTls());
+        const QByteArray sha256 = sha256Of(fetches.name);
+        QVERIFY(!sha256.isEmpty());
+        KvmProbe::Pace pace = overTls();
+        pace.quietMs = 1500;
+        pace.withinMs = 5000;
+        QList<KvmProbe::Found> first;
+        QList<KvmProbe::Found> byItsCertificate;
+        QList<KvmProbe::Found> byWindowsWord;
+        KvmProbe looking(pace);
+        looking.ask(QUrl(door.address()), [&first](const KvmProbe::Found& found) { first.append(found); });
+        KvmProbe heldToIt(pace);
+        heldToIt.askAsKnown(QUrl(door.address()), {true, sha256},
+                            [&byItsCertificate](const KvmProbe::Found& found) { byItsCertificate.append(found); });
+        KvmProbe heldToWindows(pace);
+        heldToWindows.askAsKnown(QUrl(door.address()), {false, {}},
+                                 [&byWindowsWord](const KvmProbe::Found& found) { byWindowsWord.append(found); });
+        QVERIFY(QTest::qWaitFor(
+            [&] { return !first.isEmpty() && !byItsCertificate.isEmpty() && !byWindowsWord.isEmpty(); }, 30'000));
+        QTest::qWait(500);
+        qInfo("%s; the server let in %d", qPrintable(far.said()), door.letIn());
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
+        QVERIFY2(far.asked() > 0, qPrintable(far.said())); // (Windows asked the program's fetcher, which refused)
+        QCOMPARE(first.constFirst().shown, sha256);
+        QVERIFY(!first.constFirst().trustedByWindows);
+        QVERIFY(!first.constFirst().refused.has_value());
+        QCOMPARE(byItsCertificate.constFirst().shown, sha256);
+        QVERIFY(!byItsCertificate.constFirst().refused.has_value());
+        QVERIFY(byWindowsWord.constFirst().refused == core::kvm::Objected::ChainNotSent);
+        QVERIFY2(door.letIn() >= 2, QByteArray::number(door.letIn()).constData());
     }
 
     void anAddressIsWrittenTheOneWay_data()
@@ -1252,10 +1299,11 @@ private slots:
         MadeUp kvm(tls("signed"));
         kvm.says.insert(kvmdsQuestion, asKvmd(401));
         // Nobody vouches for what it shows: where ask() passes that over, this does not, and
-        // nothing is said to it.
+        // nothing is said to it. (It sends its certificate and the one in between, not their maker, which is on no
+        // store of this PC's either: its chain stops short, and it is told so, 2-C1.)
         KvmProbe::Found found = foundAsKnown(kvm.address(), {false, {}});
         QCOMPARE(found.kind, KvmProbe::Kind::Nothing);
-        QVERIFY(found.refused == core::kvm::Objected::Untrusted);
+        QVERIFY(found.refused == core::kvm::Objected::ChainNotSent);
         QCOMPARE(found.shown, sha256Of("signed"));
         QVERIFY(!found.trustedByWindows);
         QVERIFY(kvm.stand->asked.isEmpty());

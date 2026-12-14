@@ -128,12 +128,20 @@ public:
     // stand-in closes its other lines after each answer (stand->keepsLines false): the driver's keys then go at once on
     // the line their read of its switch came on (KvmdDevice::keysFor). False: as the stand-in keeps its lines.
     bool keepsItsSwitchsLine = true;
-    // A KVM that closes every line after each answer, its switch's too: saying so (Connection: close), or without a
-    // word (`silently`). The driver's keys go on a line made for them after their read (KvmdDevice::keysFor, within
-    // Pace::keysAfterReadMs; the outside review of 0.2.1).
+    // The same of the line its "who is signed in?" (/api/auth/check) answered on, where that question was asked on a
+    // line of the program's own that is kept in HTTP/1.1's own way, saying nothing of its connection: a sign-in's over
+    // plain HTTP, whose password goes only on that line (KvmdDevice::signIn; the second security review of 0.3.0,
+    // 2-C2). Qt's lines say "Keep-Alive" and are taken up again for the next question: those close after it as the
+    // stand-in's others do, so that the probe's three questions go on three lines, as tests count them.
+    bool keepsItsChecksLine = true;
+    // A KVM that closes every line after each answer, its switch's and its check's too: saying so (Connection: close),
+    // or without a word (`silently`). The driver's keys go on a line made for them after their read
+    // (KvmdDevice::keysFor, within Pace::keysAfterReadMs; the outside review of 0.2.1). Over plain HTTP no password
+    // goes to it: a test signs in before it says this.
     void closesAfterEachAnswer(bool silently)
     {
         keepsItsSwitchsLine = false;
+        keepsItsChecksLine = false;
         stand->keepsLines = false;
         stand->closesSilently = silently;
     }
@@ -180,6 +188,10 @@ public:
         // this program chose, right after its set_params. And a disconnect answered that does nothing, and one refused
         // as busy.
         QString othersChoiceAfterParams;
+        // Somebody at the KVM puts this input on its screen (its switch's active port), once: right after a set_params
+        // of this program's is taken, or right after a connect is (each then forgotten); none: -1.
+        int showsAfterParams = -1;
+        int showsAfterConnect = -1;
         QString othersChoiceAtConnect;
         QString othersMountAtConnect;
         bool othersConnectAfterParams = false;
@@ -327,6 +339,10 @@ private:
         Answered said = answeredAsIs(asked);
         if (keepsItsSwitchsLine && !said.keepsItsLine &&
             (asked.path == "/api/switch" || asked.path.startsWith("/api/switch?"))) {
+            said.keepsItsLine = true;
+        }
+        if (keepsItsChecksLine && !said.keepsItsLine && asked.path == "/api/auth/check" &&
+            !asked.headers.contains("connection")) {
             said.keepsItsLine = true;
         }
         return said;
@@ -550,6 +566,9 @@ private:
             if (std::exchange(drive.othersConnectAfterParams, false)) {
                 drive.connected = true;
             }
+            if (drive.showsAfterParams >= 0) {
+                shown = std::exchange(drive.showsAfterParams, -1);
+            }
             return good();
         }
         if (path == "/api/msd/set_connected") {
@@ -576,6 +595,9 @@ private:
                 drive.connected = in;
             }
             did.append("msd connected " + asKvmdReadsIt(asked.path, "connected").toUtf8());
+            if (in && drive.showsAfterConnect >= 0) {
+                shown = std::exchange(drive.showsAfterConnect, -1);
+            }
             if (std::optional<Answered>& readBack = in ? drive.stateAfterConnect : drive.stateAfterDisconnect;
                 readBack) {
                 first["/api/msd"_ba].prepend(*std::exchange(readBack, std::nullopt));

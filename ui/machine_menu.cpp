@@ -193,8 +193,9 @@ void fingerbotOf(MenuSection& section, const QString& who)
 
 // Start into the BIOS setup, once, then on (where it is off) or restart (where it is on): one machine at a time, asked
 // first with the page's question (app.js, bootIntoSetup). Its large view opens to show the setup screen from the
-// start (MachineActions::send).
-MenuRow setupOf(const QString& who, bool on)
+// start (MachineActions::send). That is said only where its screen can be had there (`watched`); else that it cannot
+// (Y1).
+MenuRow setupOf(const QString& who, bool on, bool watched)
 {
     Ask ask = asking(words("Start into BIOS setup"), core::Action::plain(u"bios_setup"_s),
                      words("starting into BIOS setup"), who);
@@ -204,12 +205,13 @@ MenuRow setupOf(const QString& who, bool on)
     ask.action.askedOn = on;
     ask.confirm = true;
     ask.danger = on;
-    ask.question = on ? words("%1 will restart now and start straight into its BIOS setup screen, once. Any unsaved "
-                              "work on it is lost. Its large view opens so you can watch the setup.")
-                            .arg(who)
-                      : words("%1 will be switched on and start straight into its BIOS setup screen, once. Its large "
-                              "view opens so you can watch the setup.")
-                            .arg(who);
+    ask.question = (on ? words("%1 will restart now and start straight into its BIOS setup screen, once. Any unsaved "
+                               "work on it is lost.")
+                       : words("%1 will be switched on and start straight into its BIOS setup screen, once."))
+                       .arg(who) +
+                   u' ' +
+                   (watched ? words("Its large view opens so you can watch the setup.")
+                            : words("Its screen cannot be shown here: look at the machine itself."));
     ask.yes = on ? words("Restart into setup") : words("Switch on into setup");
     MenuRow made = row(u"power:bios_setup"_s, "sliders", ask, on ? words("restart") : words("power on"));
     // (Shown as one that can lose work either way, as the page's button is.)
@@ -267,7 +269,11 @@ MenuSection powerOf(const MenuOf& of, const core::Status& status)
         // Where the server says the machine offers it (a PC with Intel AMT, a server over Redfish). Never in a menu for
         // several (menuForSeveral): one machine at a time.
         if (lists(of.machine, of.status, u"bios_setup"_s)) {
-            section.rows.append(setupOf(who, status.power != std::optional<bool>(false)));
+            // Its screen can be had here where nothing its card says stops it (Health only, User Consent, its KVM
+            // switched off, somebody else at its console: ServerReadings::noScreen), nor its view (Y1).
+            const bool watched = (!status.server || status.server->noScreen.isEmpty()) &&
+                                 core::amtViewOf(of.machine, &status) != "health"_L1;
+            section.rows.append(setupOf(who, status.power != std::optional<bool>(false), watched));
         }
     }
     if (bot) {
@@ -329,6 +335,43 @@ std::optional<MenuSection> viewsOf(const core::Machine& machine, const core::Sta
                          "for a few seconds); the large view is live. Live KVM holds a session while the tile is "
                          "shown: the border stays on the PC's monitor.");
     return section;
+}
+
+// A PC with Intel AMT: its KVM switched on where it is off, and off where it is on, where its driver says its engine
+// can be asked (the page's switch, in its Actions box's top rows after Edit..., in its words: switchKvmOn,
+// switchKvmOff). A setting of the PC's that its engine keeps, asked about first either way. Nothing for any other
+// machine.
+std::optional<MenuRow> kvmSwitchOf(const core::Machine& machine, const core::Status* status)
+{
+    const QStringList can = status != nullptr && status->capabilities ? *status->capabilities : QStringList{};
+    if (!can.contains(u"kvm_on"_s) && !can.contains(u"kvm_off"_s)) {
+        return std::nullopt;
+    }
+    const bool on = can.contains(u"kvm_on"_s);
+    // (Not that its screen comes with the next look: where a session needs the code shown on the PC (User Consent on,
+    // or client control mode) none opens, which this menu does not know, and its card says why. In Health only the next
+    // look opens no session at all: 030c-2-F13, L4.)
+    const QString done = !on ? words("its KVM is off")
+                         : core::amtViewOf(machine, status) == "health"_L1
+                             ? words("its KVM is on. Health only opens no KVM session: choose Stills or Live KVM, "
+                                     "under View, for its screen.")
+                             : words("its KVM is on. Its card shows its screen when it comes, or says why it does "
+                                     "not.");
+    Ask ask = asking(on ? words("Switch on its KVM") : words("Switch off its KVM"),
+                     core::Action::plain(on ? u"kvm_on"_s : u"kvm_off"_s), done, machine.name);
+    ask.confirm = true;
+    ask.question =
+        on ? words("This changes a setting of the PC: its management engine will let whoever has its password see its "
+                   "screen and use its keyboard and mouse, from the network. Its redirection listener is switched on "
+                   "with it, which the engine's serial console and remote storage use as well. The KVM stays on until "
+                   "it is switched off again: under Actions here (the listener is then left on), or in the PC's MEBx. "
+                   "Intel AMT draws a red and yellow border on the PC's own screen while somebody looks.")
+           : words("This changes a setting of the PC: its management engine will no longer show its screen or take "
+                   "keys and the mouse from the network, from qKVM or anybody else, until its KVM is switched on "
+                   "again. %1 stays on the wall with its power buttons and how it is.")
+                 .arg(machine.name);
+    ask.yes = on ? words("Switch on") : words("Switch off");
+    return row(on ? u"kvm:on"_s : u"kvm:off"_s, "power", std::move(ask));
 }
 
 MenuSection itselfOf(bool isServer, const QString& who)
@@ -615,7 +658,7 @@ Menu menuFor(const MenuOf& of)
     }
 
     // The rows at the top lead elsewhere: into the machine's own console, in a browser, to the
-    // machine shown large, and to the box that changes it.
+    // machine shown large, to the box that changes it, and to its media; and a PC's KVM switch.
     MenuSection ways;
     if (!machine.page.isEmpty()) {
         MenuRow console;
@@ -651,6 +694,9 @@ Menu menuFor(const MenuOf& of)
         media.icon = u"disc"_s;
         media.label = words("Media…");
         ways.rows.append(media);
+    }
+    if (std::optional<MenuRow> kvmSwitch = kvmSwitchOf(machine, of.status ? &*of.status : nullptr)) {
+        ways.rows.append(std::move(*kvmSwitch));
     }
     if (!ways.rows.isEmpty()) {
         menu.sections.append(ways);

@@ -52,7 +52,8 @@ add_library(qkvm_engine STATIC
 )
 set_target_properties(qkvm_engine PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 target_include_directories(qkvm_engine PUBLIC include PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/shaders")
-target_link_libraries(qkvm_engine PUBLIC qkvm_base PRIVATE qkvm_build qkvm_ffmpeg d3d11 dxgi dxguid)
+# (qkvm_still_shape: what a still is held to before FFmpeg is handed it, base/still_shape.h.)
+target_link_libraries(qkvm_engine PUBLIC qkvm_base PRIVATE qkvm_build qkvm_ffmpeg qkvm_still_shape d3d11 dxgi dxguid)
 
 qkvm_add_test(test_engine_about SOURCES tests/test_about.cpp LIBRARIES qkvm_engine)
 # The pool of decoding threads by itself, with work that blocks (it is the engine's own, in src).
@@ -61,6 +62,17 @@ target_include_directories(test_engine_decode_pool PRIVATE src)
 # A card's still made smaller, by itself, with FFmpeg's headers (it is the engine's own, in src).
 qkvm_add_test(test_engine_shrink SOURCES tests/test_shrink.cpp LIBRARIES qkvm_engine qkvm_ffmpeg)
 target_include_directories(test_engine_shrink PRIVATE src)
+# How many units of H.264 one picture is read as having at the most (base/h264.h), and a picture of more refused by the
+# decoders on the processor as every picture the gate refuses (it is the engine's own, in src). A program of its own:
+# test_engine_scene, where the gate's other refusals are tried, needs the build box's graphics card.
+qkvm_add_test(test_engine_units SOURCES tests/test_units.cpp LIBRARIES qkvm_engine qkvm_ffmpeg)
+target_include_directories(test_engine_units PRIVATE src)
+# What a still is held to before FFmpeg is handed it (base/still_shape.h, 9-C1): each crafted still refused, unread, and
+# the stills of every producer decoded as before (Qt's own writers, and the made pictures of tools/make_testdata.ps1).
+qkvm_add_test(test_engine_stills SOURCES tests/test_stills.cpp tests/crafted_stills.h
+    LIBRARIES qkvm_engine qkvm_ffmpeg qkvm_still_shape Qt6::Gui psapi)
+target_include_directories(test_engine_stills PRIVATE src)
+target_compile_definitions(test_engine_stills PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # The watcher a test program of the engine that waits on Windows or on the engine's own ending begins (tests/stand_still.h:
 # test_engine_realtime does), so that one that stands still is ended inside CTest's limit with its threads' places said.
 # Tried by this one, on a child of its own that stands still and one that goes on.
@@ -77,8 +89,11 @@ set_tests_properties(test_engine_scene PROPERTIES TIMEOUT "$<IF:$<CONFIG:RelWith
 # Whether the engine does in time what test_engine_scene and test_engine_decode_pool show it does: judged by the clock,
 # so run alone (RUN_SERIAL), never beside other test programs, where a busy PC's holding of a thread would be taken for
 # a slow engine. (The pool is the engine's own, in src. tools/test_review_guards.ps1 holds it to RUN_SERIAL in every
-# preset, from CTest's own list.)
-qkvm_add_test(test_engine_realtime SOURCES tests/test_engine_realtime.cpp LIBRARIES qkvm_engine qkvm_clips)
+# preset, from CTest's own list.) Its limit, 180 s, is above what its own watch gives it (mostFor, 100 s), the watch's
+# report (10 s) and the loader's minute that the watch does not count where the system's clock was stepped back before
+# its first initializer (stand_still.h, loaderMostUs): the watch ends a program that stands still first, and says where
+# it stood (v5.4).
+qkvm_add_test(test_engine_realtime SOURCES tests/test_engine_realtime.cpp LIBRARIES qkvm_engine qkvm_clips TIMEOUT 180)
 target_include_directories(test_engine_realtime PRIVATE src)
 target_compile_definitions(test_engine_realtime PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 set_tests_properties(test_engine_realtime PROPERTIES RUN_SERIAL TRUE)

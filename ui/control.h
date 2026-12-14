@@ -324,6 +324,13 @@ public:
     // 0.2.1, 4.6), asked about every second while they are held (useInputLook). The keys between that switch and that
     // word go where the switch is: no KVM says more.
     void setShownInput(int port);
+    // Whether the KVM of the machine had here has several inputs (core::Status::severalInputs), at every word of the
+    // wall, also where it does not say which one it shows (setShownInput(-1): a read of its switch that failed).
+    // Keyboard and mouse held on such a KVM are looked at as on one that says its input (looksAtInput): taken by
+    // whoever sits here on an input not known, they are given back where no look brings a word that names one within
+    // Pace::inputWordOldAfterMs of that taking (the outside review of 0.3.0, z4.1). Said after have(), which forgets it
+    // with the machine.
+    void setSeveralInputs(bool several);
     // A word of the machine's KVM came from its place: a look at the machine's place was answered and taken, and its
     // row says which input the KVM shows, read for that answer (the wall's status observed; not every telling of the
     // wall's words, which a changed card or a window's focus also makes; nor a row that says no input, or one of this
@@ -334,6 +341,10 @@ public:
     // Whether the word is old now, by the controller's own clock (inputWordIsOld): what a decision made by it is
     // bracketed by, where a test samples the time itself (the fifth re-check of the outside review of 0.2.1, u4.3).
     bool wordOfTheInputIsOld() const { return inputWordIsOld(); }
+    // When the word grows old, by the controller's own clock: what a test measures an asking against, and not a clock
+    // of its own started after the word came, which a pause in between let a late one past (the eighth re-check of the
+    // outside review of 0.2.1, u4.3).
+    QDeadlineTimer whenTheWordOfTheInputIsOld() const { return m_inputWordDue; }
     // The timer of the wait for the KVM's word, which keyboard and mouse that are to be had again make (takeAgain),
     // came. Public for the tests, which say it by hand where a timer comes early, as one may: it ends the wait only
     // where its time is over, and waits the rest of it where it is not (the seventh re-check of the outside review of
@@ -425,7 +436,8 @@ public:
     void tapKeys(const QList<int>& usages);
     // Whoever sits here went on to something else while keyboard and mouse were asked for, or waited to be had again
     // once the KVM says which input it shows (takeAgain), or for the turn of the loop in which they are taken again
-    // (postTakingAgain): they pressed a key in the window, or opened something in it.
+    // (postTakingAgain), or after a text, keys or a saved action that goes, or as its end or the refusal of its giving
+    // back is told (the outside review of 0.3.0, z4.3): they pressed a key in the window, or opened something in it.
     void wentOn(bool byAKey);
     // Where in the picture the pointer is: each 0.0 to 1.0 over it. Any other place is beside
     // it: nothing is said of the pointer there, and no button is pressed and no wheel turned.
@@ -674,6 +686,8 @@ private:
     // here, until when.
     int m_shownInput = -1;
     int m_inputTaken = -1;
+    // Its KVM has several inputs (setSeveralInputs).
+    bool m_severalInputs = false;
     std::optional<int> m_inputAsked;
     QDeadlineTimer m_inputAskedDue;
     // Which asking that was (expectInput), and the one before it: the answers that name an earlier one are none of
@@ -705,6 +719,9 @@ private:
     bool m_textAllowed = true;
     bool m_inFront = false;
     bool m_asking = false;
+    // The asking is told and not sent to the line yet (requestControl): one that ends meanwhile was never made, and
+    // nothing is let go of nor owed for it (the eighth re-check of the outside review of 0.2.1, y4.2).
+    bool m_askUnsent = false;
     bool m_takingOver = false;
     bool m_on = false;
     // They were asked for and are waited for no longer: a yes that still comes is given back.
@@ -773,15 +790,18 @@ private:
     // The turn (m_textTurn) that a taking again posted for a turn of the loop waits for: none (0) once it was made or
     // dropped, and none that a later turn has overtaken.
     quint64 m_retakeTurn = 0;
-    // The number of the last switch asked for from this window (m_inputAskedNumber) when that taking again was decided:
-    // a later number is a switch asked for since (by what a refusal began), which that taking again does not clear, nor
-    // is made beside (the sixth re-check of the outside review of 0.2.1, v4.4, w4.6).
+    // The number of the last switch asked for from this window (m_inputAskedNumber) when that taking again was decided,
+    // or, for one after a text, as the text had keyboard and mouse given back (textAfterRelease): a later number is a
+    // switch asked for since (by what a refusal began, or while the text ran), which that taking again does not clear,
+    // nor is made beside (the sixth re-check of the outside review of 0.2.1, v4.4, w4.6; R21).
     quint64 m_retakeKeptNumber = 0;
     // How many times keyboard and mouse that are held followed a switch of the KVM's input that was asked for from this
     // window (setShownInput): Shown::aim.
     quint64 m_inputMoves = 0;
-    // Inside the refusal that is called as a taking again is decided (textReleaseAnswered): a take that comes there
-    // drops the switch kept for it, as one does while the taking again is posted (u4.1).
+    // Inside the refusal that is called as a taking again is decided (textReleaseAnswered), or the telling of a text's
+    // end that decides one (startText): a take that comes there drops the switch kept for it, as one does while the
+    // taking again is posted (u4.1). Something that went on in the window there (wentOn) sets it false, and the taking
+    // again is not made (the outside review of 0.3.0, z4.3).
     bool m_retakeDeciding = false;
     // How many times what looks at what is under way was given up (dropUnderWayLook): a taking again decided before
     // one is not made after it (w4.4).
@@ -809,6 +829,10 @@ private:
     QTimer m_alive;
     QTimer m_moves;
     QTimer m_answer;
+    // ...and when the time the machine is given to answer an asking is over, by the clock: a yes heard after it, before
+    // the timer's own turn (this thread held up across it), is late as where the timer came first (the outside review
+    // of 0.3.0, z4.5).
+    QDeadlineTimer m_answerDue;
     // Until the first of what the machine owes runs out.
     QTimer m_owing;
     // Until the machine has owed a word, without a break, for long enough to be said; and that

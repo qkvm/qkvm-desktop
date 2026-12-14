@@ -8,6 +8,8 @@
 
 #include <qkvm/core/updates.h>
 
+#include "win/setup_wait.h"
+
 namespace qkvm::ui {
 
 class UpdatesView : public QObject {
@@ -66,6 +68,10 @@ public:
     // Supplied by the application: once Setup has started, closes every window and ends the program within 10 s
     // (Setup waits for that). Absent, Setup is never started.
     void handOverWith(std::function<void()> handOver);
+    // Whether this copy runs above the person (elevated, or at an integrity above medium), and whether by a choice of
+    // its start or at every start of the account (UAC off): by its own token (win/setup_wait.h, thisProcessStanding)
+    // unless a test says otherwise; absent, above it by choice.
+    void aboveThePersonWith(std::function<Standing()> standing);
     void recoverWith(std::function<bool(bool)> recover);
     // Supplied by the application: shows a file in its folder, never opening or running it.
     void showWith(std::function<bool(const QString&)> show);
@@ -90,6 +96,7 @@ private:
     std::function<bool(const QString&)> m_show;
     std::function<void()> m_handOver;
     std::function<QString()> m_holds;
+    std::function<Standing()> m_standing;
     // What keeps it from installing, where something does: what `holds` says, or what is always said.
     QString held() const;
     // Whether Install is still held, read anew: what `idle` says, and an open handler where an installer is opened.

@@ -9,11 +9,14 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QHostAddress>
+#include <QHostInfo>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSslConfiguration>
 #include <QSslSocket>
+#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
 
@@ -1651,6 +1654,85 @@ private slots:
         QCOMPARE(kvmOf(own.wall, id).kind, u"jetkvm"_s);
         QCOMPARE(own.secrets.all.value(LocalWall::secretOf(id)), savedAs(own.wall, id, "newer"));
         QCOMPARE(before.signIns, 0);
+    }
+
+    // X5: a change to a name with its password typed is signed in to at the address of that name where its asking
+    // was answered, and at no other, as an addition is (T30). "localhost" is ::1 and 127.0.0.1. At the first of them a
+    // device of the family answers the questions, and lets nobody in after them (its address became another's, or it
+    // went away); at the other, another. The sign-in goes to the first, and is refused there: the other hears nothing,
+    // and the card stays where it was.
+    void aChangesSignInGoesToTheAddressOfItsNameThatAnswered_data()
+    {
+        QTest::addColumn<QString>("family");
+        QTest::newRow("a kvmd") << u"kvmd"_s;
+        QTest::newRow("a JetKVM") << u"jetkvm"_s;
+        QTest::newRow("a server's controller") << u"redfish"_s;
+    }
+
+    void aChangesSignInGoesToTheAddressOfItsNameThatAnswered()
+    {
+        QFETCH(QString, family);
+        // As each family answers anyone, and lets nobody in.
+        const std::function<Answered(const Asked&)> answer = [family](const Asked& asked) -> Answered {
+            if (family == u"kvmd"_s && (asked.path == kvmdsQuestion || asked.path == signInQuestion)) {
+                return refusal(401, u"UnauthorizedError"_s);
+            }
+            if (family == u"jetkvm"_s && asked.path == jetKvmsQuestion) {
+                return {200, written({{u"isSetup"_s, true}})};
+            }
+            if (family == u"redfish"_s && asked.path == redfishsQuestion) {
+                return {200, written({{u"@odata.id"_s, u"/redfish/v1/"_s}, {u"RedfishVersion"_s, u"1.8.0"_s}})};
+            }
+            return {401, written({{u"error"_s, u"unauthorized"_s}})};
+        };
+        const QList<QHostAddress> found = QHostInfo::fromName(u"localhost"_s).addresses();
+        const QHostAddress v4(QHostAddress::LocalHost);
+        const QHostAddress v6(QHostAddress::LocalHostIPv6);
+        QVERIFY2(found.contains(v4) && found.contains(v6), "localhost is found at ::1 and at 127.0.0.1");
+        const QHostAddress& first = found.constFirst();
+        const QHostAddress other = first == v4 ? v6 : v4;
+        std::unique_ptr<StandIn> atFirst;
+        std::unique_ptr<StandIn> atOther;
+        for (int tries = 0; tries < 50 && atOther == nullptr; ++tries) {
+            auto one = std::make_unique<QTcpServer>();
+            auto two = std::make_unique<QTcpServer>();
+            if (one->listen(first, 0) && two->listen(other, one->serverPort())) {
+                atFirst = std::make_unique<StandIn>(answer, std::move(one));
+                atOther = std::make_unique<StandIn>(answer, std::move(two));
+            }
+        }
+        QVERIFY(atOther != nullptr);
+        const quint16 port = atFirst->serverPort();
+        // (Nobody new is let in at the first once the three questions have come there: each is answered.)
+        StandIn& there = *atFirst;
+        there.beforeAnswer = [&there] {
+            if (there.count(kvmdsQuestion) > 0 && there.count(jetKvmsQuestion) > 0 &&
+                there.count(redfishsQuestion) > 0) {
+                there.takeNoMore();
+            }
+        };
+        // On the wall where nothing answers now.
+        QTcpServer once;
+        QVERIFY(once.listen(QHostAddress::LocalHost, 0));
+        const quint16 away = once.serverPort();
+        once.close();
+        OwnWall own;
+        OwnKvm kvm = at(u"http://127.0.0.1:%1"_s.arg(away), u"Build server"_s);
+        kvm.kind = family;
+        const QString id = put(own, kvm);
+        QVERIFY(!id.isEmpty());
+        // (With room for Windows to say that nothing listens at the first any more, which it says of a line to this
+        // PC's own address only after trying again for some two seconds: a line that goes by the name would then go on
+        // to its other address, as it does to one that answers no more.)
+        KvmEditing editing(own.wall, roomForTls());
+        KvmEditing::Typed typed = asItIs(own.wall, id);
+        typed.address = u"http://localhost:%1"_s.arg(port);
+        typed.password = u"secret"_s;
+        const auto changed = changedBy(editing, id, typed);
+        QVERIFY2(atOther->asked.isEmpty(), "the name's other address heard nothing");
+        QVERIFY(heardOnlyTheQuestions(*atFirst));
+        QVERIFY(!changed.ok());
+        QCOMPARE(kvmOf(own.wall, id).address, kvm.address);
     }
 
     void aKvmMovedWithItsKeptPasswordWhereOneOfTheOtherFamilyAnswersIsNotMoved()

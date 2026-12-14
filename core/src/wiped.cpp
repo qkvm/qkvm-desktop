@@ -5,6 +5,7 @@
 #include <utility>
 
 #include <QChar>
+#include <QJsonDocument>
 
 // Windows' own header.
 #include <windows.h>
@@ -350,7 +351,15 @@ QByteArray secretForm(std::initializer_list<std::pair<QByteArrayView, QStringVie
 
 QByteArray secretJson(std::initializer_list<std::pair<QByteArrayView, QStringView>> members)
 {
-    return madeOnce([&members](auto&& put) {
+    return secretJson(members, QJsonObject());
+}
+
+QByteArray secretJson(std::initializer_list<std::pair<QByteArrayView, QStringView>> members, const QJsonObject& plain)
+{
+    // (What is no secret as QJsonDocument writes it, but for its braces: "{}" where there is none.)
+    const QByteArray written = QJsonDocument(plain).toJson(QJsonDocument::Compact);
+    const QByteArrayView rest = QByteArrayView(written).sliced(1, written.size() - 2);
+    return madeOnce([&members, rest](auto&& put) {
         put('{');
         bool first = true;
         for (const auto& [key, value] : members) {
@@ -375,6 +384,14 @@ QByteArray secretJson(std::initializer_list<std::pair<QByteArrayView, QStringVie
                     }
                 });
             put('"');
+        }
+        if (!rest.isEmpty()) {
+            if (!first) {
+                put(',');
+            }
+            for (const char byte : rest) {
+                put(byte);
+            }
         }
         put('}');
     });

@@ -86,6 +86,9 @@ public:
         // write has taken the content it is to write, so that what is held there is a write in hand, and the next
         // content waits behind it (the seventh re-check of the outside review of 0.2.1, x5.9).
         std::function<void()> whileSaving;
+        // And once that write is done, whether the file was put in place or not (a test's: what is read of the file
+        // from then until the next write begins is what it wrote).
+        std::function<void()> whenSaved;
         // What is to be written "soon" (the state of alerts said, pictures that were not kept) waits this long for what
         // else is found, so that the whole history is put together once for many pictures kept one by one, and not once
         // for each (the seventh re-check, v5.2).
@@ -181,7 +184,8 @@ public:
 signals:
     // A watch went off, or is over. (`told` has it from then on.)
     void alerted(const qkvm::core::ScreenWatch::Event& event);
-    // What stands in its folder was read back (keepIn): `standing` and `told` have it from now on.
+    // What stands in its folder was read back (keepIn), or a file there that was left as it is was read later
+    // (readAgain): `standing` and `told` have it from now on.
     void readBack();
 
 private:
@@ -207,7 +211,16 @@ private:
         // of them, and after each of them said (the sixth re-check of the outside review of 0.2.1, w5.2: the file holds
         // what was said, so that what was found and not said is told again at the next start; the seventh, w5.2, u5.1).
         QHash<QString, std::pair<int, bool>> unsaid;
+        // The newest entry of a watch that the run before found and did not say, kept in the history with its time and
+        // picture, by watch: whether it is a recovery. Found again, it is that entry and not a second one; seen to be
+        // over (the screen back where it was an outage, dark or still for its minutes again where it was a recovery),
+        // it stays as it is, and what is found after that is an entry of its own (the eighth re-check of the outside
+        // review of 0.2.1, y5.3: it was taken out at the start, and one that was over by then, a screen that came back
+        // while the program was closed, was lost).
+        QHash<QString, bool> fromBefore;
     };
+    // The entry `fromBefore` keeps of `watch`, where it is of `back`, seen to be over: it stays as it is.
+    static void overBefore(Machine& machine, const QString& watch, bool back);
     // The state file's next content, one for the folder at a time: what is written is the newest at the moment its
     // thread gets to it (w5.5).
     struct Snapshot {
@@ -216,6 +229,9 @@ private:
         QString path;
         QString folder;
         bool queued = false;
+        // The last write of it failed (another program held the file, the disk): written again at the next round, or
+        // as the watch ends (the outside review of 0.3.0, part B, z5.1).
+        bool unwritten = false;
     };
 
     void round();
@@ -246,18 +262,36 @@ private:
     bool isTellingOf(const QString& machine) const;
     // `events` found for `machine` and kept, said now or held back while an alert of its own is being said (t5.3).
     void deliver(const QString& machine, quint64 epoch, const QList<Event>& events, const QStringList& notKept);
-    // One KVM's alerts being said are over: what was found for it meanwhile is said now, in the order found (t5.3).
-    QList<std::function<void()>> stopSaying(const QString& machine);
-    static void runHeld(const QPointer<ScreenWatch>& self, const QList<std::function<void()>>& held);
+    // One KVM's alerts being said are over (`key`: the KVM and how often it had left the wall): where none of its own
+    // is said any more, what was found for it meanwhile is said now, in the order found (t5.3). Each is taken off the
+    // watch's own list as it is said, so that what comes while one of them is said waits behind the rest of the list
+    // (the eighth re-check of the outside review of 0.2.1, t5.3: the list was taken whole, and what came while the
+    // first of it was said went before the second).
+    void stopSaying(const std::pair<QString, quint64>& key);
     void write();
     // The same, once the event loop is next at hand: one writing for many callers (v5.2).
     void writeSoon();
     // The file's content: the history of each KVM but its oldest `dropOldest` entries, of all KVMs together, and what
     // stands as it was said (the seventh re-check of the outside review of 0.2.1, x5.1).
     QByteArray snapshotBytes(qsizetype dropOldest) const;
-    // What stands in `folder`, read in its thread; and taken in on this one.
-    static QHash<QString, Machine> stateIn(const QString& folder, qint64 mostBytes);
-    void takeIn(const QString& folder, QHash<QString, Machine> machines);
+    // What stands in `folder`, read in its thread; and taken in on this one. `machines` none: a file is there that
+    // could not be read, nor put aside, and it is not written over (the eighth re-check of the outside review of 0.2.1,
+    // w5.1's rest); `tryAgain`: where it was not read at all (held, or too big), so that a look again costs an opening
+    // and no reading. A look again says nothing where it comes to the same (`quietly`).
+    struct Read {
+        std::optional<QHash<QString, Machine>> machines;
+        bool tryAgain = false;
+        bool putAside = false; // (what stood there was put aside by this read: nothing stands there now)
+    };
+    static Read stateIn(const QString& folder, qint64 mostBytes, bool quietly);
+    // The reading of the folder's file in its thread: at the start (`again` false), or again where it was left as it is
+    // and that costs an opening (readAgain).
+    void readIn(bool again);
+    void takeIn(const QString& folder, Read read, bool again);
+    // A file left as it is that a look again could read (Read::tryAgain) is looked at again at each round, until it is
+    // read or this run has something of its own to write, after which it stays as it is this run (the review of the
+    // eighth re-check's fixes, w5.1 and N1: it was never read again).
+    void readAgain();
     // The newest picture a KVM's history names is kept in its folder: where the folder is looked into and it is not
     // there, the history names none (looked at after the start's reading, and not before it: x5.6).
     void dropMissing(const QString& folder, const QList<std::pair<QString, QString>>& missing);
@@ -273,8 +307,11 @@ private:
     QThreadPool* laneOf(const QString& machine);
     // That thread where there is one, none where there is not.
     QThreadPool* laneIfAny(const QString& machine) const;
-    // A KVM's thread is let go of once it has nothing more to keep (it is made again where it has).
+    // A KVM's thread is let go of once it has nothing more to keep (it is made again where it has): deleted once what
+    // it was given is done (a picture's read that stalls on its disk is not waited for on this thread; the eighth
+    // re-check of the outside review of 0.2.1, y5.1), looked at again as threads are let go of and at each round.
     void dropLane(const QString& machine, quint64 epoch);
+    void deleteRetiredLanes();
     qint64 now() const;
     QDateTime wallNow() const;
 
@@ -296,12 +333,22 @@ private:
     QHash<QString, quint64> m_epoch;
     std::optional<qint64> m_sweptAt; // none: not yet in this run (the first round sweeps)
     qint64 m_stamped = 0;
-    // Alerts being said that were found together, by KVM (how many): what is found for such a KVM meanwhile is said
-    // after them, in the order it was found (t5.3).
-    QHash<QString, int> m_sayingNow;
-    QHash<QString, QList<std::function<void()>>> m_held;
+    // Alerts being said that were found together, by KVM and by how often it had left the wall (how many): what is
+    // found for such a KVM meanwhile is said after them, in the order it was found (t5.3), and what is found for one
+    // put back under its id is not held back by them (the eighth re-check of the outside review of 0.2.1, u5.2).
+    QHash<std::pair<QString, quint64>, int> m_sayingNow;
+    QHash<std::pair<QString, quint64>, QList<std::function<void()>>> m_held;
+    // Those whose held alerts are being said, one after another, by stopSaying: what one of them leaves held is said by
+    // that same loop, and not one call deeper (the outside review of 0.3.0, part B, z5.7).
+    QSet<std::pair<QString, quint64>> m_draining;
     bool m_writeSoon = false;
     bool m_tooBigSaid = false;
+    bool m_unwrittenSaid = false;
+    // The file in the folder could not be read, nor put aside: nothing is written over it, nor is a picture that it
+    // may name taken away for a newer one (stateIn). Whether it is looked at again, and is being (readAgain).
+    bool m_leftAsItIs = false;
+    bool m_readAgain = false;
+    bool m_readingAgain = false;
     quint64 m_made = 0;
     // While what stands is read: what is to be written once it is in, and the KVMs that left the wall meanwhile.
     bool m_reading = false;
@@ -313,6 +360,7 @@ private:
     // The state file's own thread and each KVM's picture thread (u5.1, u5.2), and what is left to do in all three.
     std::unique_ptr<QThreadPool> m_state = std::make_unique<QThreadPool>();
     QHash<std::pair<QString, quint64>, QThreadPool*> m_lanes; // (this watch's children: ended with it, or handed over)
+    QList<QThreadPool*> m_retired; // (the same, let go of, until what they were given is done: dropLane)
     std::shared_ptr<Snapshot> m_snapshot = std::make_shared<Snapshot>();
     std::shared_ptr<std::atomic<int>> m_outstanding = std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<std::atomic<bool>> m_stop = std::make_shared<std::atomic<bool>>(false);

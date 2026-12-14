@@ -31,6 +31,9 @@ class SessionView : public QObject {
     // known by before, where that is another. For the stage "trust".
     Q_PROPERTY(QString certificate READ certificate NOTIFY changed)
     Q_PROPERTY(QString certificateBefore READ certificateBefore NOTIFY changed)
+    // Whether the server is known by Windows' word and its certificate chain, as it sends it, stops short: Windows
+    // fetches no part of it from elsewhere (certificate_fetches.h, 2-C1). For the stage "trust".
+    Q_PROPERTY(bool chainNotSent READ chainNotSent NOTIFY changed)
     // Whether what goes to that server is encrypted on the way.
     Q_PROPERTY(bool encrypted READ encrypted NOTIFY changed)
     // Whether the server wants a name beside the password, and a code from an authenticator app.
@@ -71,6 +74,7 @@ public:
         QString suggested;
         QString certificate;
         QString certificateBefore;
+        bool chainNotSent = false;
         bool encrypted = false;
         bool asksName = false;
         bool asksCode = false;
@@ -106,6 +110,7 @@ public:
     QString suggested() const { return m_shown.suggested; }
     QString certificate() const { return m_shown.certificate; }
     QString certificateBefore() const { return m_shown.certificateBefore; }
+    bool chainNotSent() const { return m_shown.chainNotSent; }
     bool encrypted() const { return m_shown.encrypted; }
     bool asksName() const { return m_shown.asksName; }
     bool asksCode() const { return m_shown.asksCode; }

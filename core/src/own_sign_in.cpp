@@ -9,27 +9,36 @@ namespace qkvm::core {
 
 namespace {
 
-KvmdDevice::Where asAKvmdHasIt(const OneSignIn::Where& where)
+// (Each held to `at`, the address of its name where it answered the probe, where one is given (an addition, T30);
+// null: what answers at its address.)
+KvmdDevice::Where asAKvmdHasIt(const OneSignIn::Where& where, const QHostAddress& at = QHostAddress())
 {
-    return KvmdDevice::Where{where.address, where.user, where.knownByCertificate, where.certificate};
+    return KvmdDevice::Where{where.address, where.user, where.knownByCertificate, where.certificate, QString(), at};
 }
 
 // (A JetKVM has a password and no user name.)
-JetKvmDevice::Where asAJetKvmHasIt(const OneSignIn::Where& where)
+JetKvmDevice::Where asAJetKvmHasIt(const OneSignIn::Where& where, const QHostAddress& at = QHostAddress())
 {
-    return JetKvmDevice::Where{where.address, where.knownByCertificate, where.certificate, where.machine};
+    return JetKvmDevice::Where{where.address, where.knownByCertificate, where.certificate, where.machine, at};
 }
 
-RedfishDevice::Where asAControllerHasIt(const OneSignIn::Where& where)
+RedfishDevice::Where asAControllerHasIt(const OneSignIn::Where& where, const QHostAddress& at = QHostAddress())
 {
-    return RedfishDevice::Where{where.address,     where.user,    where.knownByCertificate,
-                                where.certificate, where.machine, where.serverPlace};
+    return RedfishDevice::Where{
+        where.address, where.user, where.knownByCertificate, where.certificate, where.machine, where.serverPlace, at};
 }
 
 // (A VNC server's address as vnc::addressFrom writes it, which the QUrl holds as it is; no user, no mark.)
 VncDevice::Where asAVncServerHasIt(const OneSignIn::Where& where)
 {
     return VncDevice::Where{where.address.toString(QUrl::FullyEncoded), where.knownByCertificate, where.certificate};
+}
+
+// (Both of the engine's ports: one mark. Held to `at`, the address of its name its engine answered at, where one is
+// given (an addition, T30); null: what answers at the card's.)
+AmtAsker::Where asAnEngineHasIt(const OneSignIn::Where& where, const QHostAddress& at = QHostAddress())
+{
+    return AmtAsker::Where{where.address, where.user, where.knownByCertificate, where.certificate, at};
 }
 
 ProxmoxDevice::Where asAGuestHasIt(const OneSignIn::Where& where)
@@ -74,6 +83,18 @@ DriverPaces DriverPaces::alike(KvmdDevice::Pace kvmd)
     server.faultHoldMs = server.freshMs * 30;
     // A guest's sign-ins counted where the kvmd's are, and its times its own (the web's for a guest).
     paces.proxmox.pacing = kvmd.pacing;
+    // An engine's, by the web's ratios (the header says which), its sign-ins counted where the kvmd's are.
+    AmtAsker::Pace& engine = paces.amt;
+    engine.connectWithinMs = kvmd.connectWithinMs;
+    engine.quietMs = kvmd.quietMs * 15 / 4;
+    engine.signInQuietMs = kvmd.quietMs * 5 / 2;
+    engine.transferMs = kvmd.transferMs;
+    engine.refusedHoldMs = kvmd.refusedHoldMs;
+    engine.signInRetryMs = kvmd.signInRetryMs;
+    engine.pacing = kvmd.pacing;
+    paces.amtTimes.freshMs = kvmd.freshMs * 4;
+    paces.amtTimes.retryLookMs = paces.amtTimes.freshMs * 2 / 5;
+    paces.amtTimes.hiccupMs = paces.amtTimes.freshMs * 9 / 2;
     paces.kvmd = std::move(kvmd);
     return paces;
 }
@@ -84,23 +105,23 @@ OneSignIn::~OneSignIn() = default;
 
 base::Result<std::unique_ptr<OneSignIn>> OneSignIn::of(const QString& family, const Where& where,
                                                        const QString& password, const DriverPaces& paces,
-                                                       const JetKvmDevice::TwinCheck& twins)
+                                                       const JetKvmDevice::TwinCheck& twins, const QHostAddress& at)
 {
     // (Made here, where its constructor may be called: there is no sign-in of a family it does not read.)
     std::unique_ptr<OneSignIn> made(new OneSignIn(family, where));
     OwnDevice* driver = nullptr;
     if (family == "kvmd"_L1) {
-        made->m_kvmd = std::make_unique<KvmdDevice>(asAKvmdHasIt(where), password, paces.kvmd);
+        made->m_kvmd = std::make_unique<KvmdDevice>(asAKvmdHasIt(where, at), password, paces.kvmd);
         driver = made->m_kvmd.get();
     } else if (family == "jetkvm"_L1) {
-        made->m_jetKvm = std::make_unique<JetKvmDevice>(asAJetKvmHasIt(where), password, paces.jetkvm);
+        made->m_jetKvm = std::make_unique<JetKvmDevice>(asAJetKvmHasIt(where, at), password, paces.jetkvm);
         driver = made->m_jetKvm.get();
         // (Its HTTPS looked at before its password goes in the clear, as the wall's own driver's is.)
         made->m_jetKvm->lookAtItsHttpsBeforeEverySignIn(twins);
     } else if (family == "redfish"_L1) {
         // (No twin check: a server's controller is never one device by its certificate. Which server answers is its
         // driver's own question, by the mark in `where`.)
-        made->m_redfish = std::make_unique<RedfishDevice>(asAControllerHasIt(where), password, paces.redfish);
+        made->m_redfish = std::make_unique<RedfishDevice>(asAControllerHasIt(where, at), password, paces.redfish);
         driver = made->m_redfish.get();
     } else if (family == "vnc"_L1) {
         // (A VNC server's: its own connection, held to the certificate in `where` over vncs://.)
@@ -111,10 +132,17 @@ base::Result<std::unique_ptr<OneSignIn>> OneSignIn::of(const QString& family, co
         // is its driver's own question, by the number in `where`: rule 30.)
         made->m_proxmox = std::make_unique<ProxmoxDevice>(asAGuestHasIt(where), password, paces.proxmox);
         driver = made->m_proxmox.get();
+    } else if (family == "amt"_L1) {
+        // (No twin check: what an engine shows over TLS is its own, held to by its asker. Which PC answers is its
+        // identity's own question, by the number in `where`. No driver of the wall's: its sign-ins wait for another's
+        // without a word, AmtAsker.)
+        made->m_amt = std::make_unique<AmtIdentity>(asAnEngineHasIt(where, at), where.machine, password, paces.amt);
     } else {
         return base::Error{"invalid", "This program does not speak to that family of device itself."};
     }
-    connect(driver, &OwnDevice::waitsForAnotherSignIn, made.get(), &OneSignIn::waitsForAnotherSignIn);
+    if (driver != nullptr) {
+        connect(driver, &OwnDevice::waitsForAnotherSignIn, made.get(), &OneSignIn::waitsForAnotherSignIn);
+    }
     return made;
 }
 
@@ -130,6 +158,8 @@ void OneSignIn::tryAfresh(const QString& family, const Where& where, const QStri
         VncDevice::tryAfresh(asAVncServerHasIt(where), password, paces.vnc);
     } else if (family == "proxmox"_L1) {
         ProxmoxDevice::tryAfresh(asAGuestHasIt(where), password, paces.proxmox);
+    } else if (family == "amt"_L1) {
+        AmtAsker::tryAfresh(asAnEngineHasIt(where), password, paces.amt);
     }
 }
 
@@ -182,6 +212,18 @@ void OneSignIn::identify(std::function<void(base::Result<Said>)> done)
             }
             done(Said{who.value().model, who.value().version, who.value().hostname, std::nullopt, QString(),
                       ServerPlace{}});
+        });
+        return;
+    }
+    if (m_amt != nullptr) {
+        // (Its number is the mark it is known by from now on: OwnKvm::number and OwnKvm::machine alike.)
+        m_amt->identify([done = std::move(done)](const base::Result<AmtIdentity::Identity>& who) {
+            if (!who) {
+                done(askedOnce(who.error()));
+                return;
+            }
+            done(Said{who.value().model, who.value().version, who.value().hostname, who.value().number,
+                      who.value().number.value_or(QString()), ServerPlace{}});
         });
         return;
     }

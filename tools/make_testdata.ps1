@@ -311,8 +311,9 @@ if (-not ((Test-Path -LiteralPath $certificate) -and (Test-Path -LiteralPath $ke
 # ports of this PC's own address that are that case's alone, where it listens and never answers this program
 # (core/tests/signer_far_away.h, whose table of names and ports is this one: why each case has its own is said there).
 # The file holds the signer after it, for the server, which does not send a root. Windows, judging a line that shows
-# it, fetches the signer there and waits, on the thread that judges the line, as it waits for a real signer's address
-# on a PC without internet. The signer's key is thrown away: nothing is signed by it again.
+# it, would fetch the signer there and wait, on the thread that judges the line, as it waits for a real signer's address
+# on a PC without internet; it asks the program's own fetcher now, which refuses, and the tests hold that asking there
+# instead (certificate_fetches.h, 2-C1). The signer's key is thrown away: nothing is signed by it again.
 # (The asker's case had 47391-47393 until 2026-11-21, which the profile fixtures' stand-in servers take too: it has ports
 # of its own now, and a certificate of a new name, so that every PC makes it anew.)
 $stalls = [ordered] @{ 'asker-own' = 47448, 47449, 47450; 'probe' = 47394, 47395, 47396; 'client' = 47397, 47398, 47399
@@ -322,13 +323,9 @@ $stalls = [ordered] @{ 'asker-own' = 47448, 47449, 47450; 'probe' = 47394, 47395
     'line-jetkvm' = 47421, 47422, 47423; 'line-live' = 47424, 47425, 47426; 'line-openbmc' = 47427, 47428, 47429
     'line-proxmox' = 47430, 47431, 47432; 'line-ami' = 47433, 47434, 47435; 'line-rfb' = 47436, 47437, 47438
     'line-quit' = 47439, 47440, 47441; 'vnc-quit' = 47442, 47443, 47444; 'line-again' = 47445, 47446, 47447 }
-$serial = 0
-foreach ($of in $stalls.Keys) {
-    $serial += 1
-    $certificate = Join-Path $folder "stalls-$of.crt"
-    $key = Join-Path $folder "stalls-$of.key"
-    if ((Test-Path -LiteralPath $certificate) -and (Test-Path -LiteralPath $key) -and -not $Again) { continue }
-    Write-Host "  tls\stalls-$of.crt, tls\stalls-$of.key"
+# A leaf for 127.0.0.1 and localhost signed by a maker of its own that is in no store, whose AIA names its signer's
+# places ($where), each with its key: the file holds the signer after it, for the server, which does not send a root.
+function New-SignedFarAway([string] $certificate, [string] $key, [string] $subject, [string[]] $where, [byte] $serial) {
     $sha256 = [System.Security.Cryptography.HashAlgorithmName]::SHA256
     $padding = [System.Security.Cryptography.RSASignaturePadding]::Pkcs1
     $from = [DateTimeOffset]::UtcNow.AddDays(-1)
@@ -345,14 +342,13 @@ foreach ($of in $stalls.Keys) {
         $request.CertificateExtensions.Add(
             [System.Security.Cryptography.X509Certificates.X509SubjectKeyIdentifierExtension]::new($request.PublicKey, $false))
         $maker = $request.CreateSelfSigned($from, [DateTimeOffset]::UtcNow.AddYears(20))
-        $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new("CN=QKVM test stalls ($of)", $rsa, $sha256, $padding)
+        $request = [System.Security.Cryptography.X509Certificates.CertificateRequest]::new($subject, $rsa, $sha256, $padding)
         $names = [System.Security.Cryptography.X509Certificates.SubjectAlternativeNameBuilder]::new()
         $names.AddIpAddress([System.Net.IPAddress]::Loopback)
         $names.AddDnsName('localhost')
         $request.CertificateExtensions.Add($names.Build())
         $request.CertificateExtensions.Add(
             [System.Security.Cryptography.X509Certificates.X509AuthorityKeyIdentifierExtension]::CreateFromCertificate($maker, $true, $false))
-        $where = [string[]] @($stalls[$of] | ForEach-Object { "http://127.0.0.1:$_/stalls-$of/signer.crt" })
         $request.CertificateExtensions.Add(
             [System.Security.Cryptography.X509Certificates.X509AuthorityInformationAccessExtension]::new($null, $where, $false))
         $made = $request.Create($maker, $from.AddMinutes(2), [DateTimeOffset]::UtcNow.AddYears(19), [byte[]](0, 0, 0, 0, 0, 0, 9, $serial))
@@ -365,6 +361,36 @@ foreach ($of in $stalls.Keys) {
         $rsa.Dispose()
         $makerKey.Dispose()
     }
+}
+
+$serial = 0
+foreach ($of in $stalls.Keys) {
+    $serial += 1
+    $certificate = Join-Path $folder "stalls-$of.crt"
+    $key = Join-Path $folder "stalls-$of.key"
+    if ((Test-Path -LiteralPath $certificate) -and (Test-Path -LiteralPath $key) -and -not $Again) { continue }
+    Write-Host "  tls\stalls-$of.crt, tls\stalls-$of.key"
+    $where = [string[]] @($stalls[$of] | ForEach-Object { "http://127.0.0.1:$_/stalls-$of/signer.crt" })
+    New-SignedFarAway $certificate $key "CN=QKVM test stalls ($of)" $where $serial
+}
+
+# And, for each case of the tests of what is fetched for a certificate (the second security review of 0.3.0, 2-C1:
+# Windows fetched a signer an AIA names from inside the program, and signed on at an http place that asked for it), one
+# like a stall case's whose AIA names two places, an http one and an ldap one, each at a port of this PC's own address
+# that is that case's alone (core/tests/signer_far_away.h, whose table of names and ports this is: Fetches). Nothing of
+# the program's is to reach either.
+$fetches = [ordered] @{ 'line' = 47480, 47481; 'asker' = 47482, 47483; 'probe' = 47484, 47485; 'vnc' = 47486, 47487
+    'client' = 47488, 47489 }
+foreach ($of in $fetches.Keys) {
+    $serial += 1
+    $certificate = Join-Path $folder "fetches-$of.crt"
+    $key = Join-Path $folder "fetches-$of.key"
+    if ((Test-Path -LiteralPath $certificate) -and (Test-Path -LiteralPath $key) -and -not $Again) { continue }
+    Write-Host "  tls\fetches-$of.crt, tls\fetches-$of.key"
+    $http, $ldap = $fetches[$of]
+    $where = [string[]] @("http://127.0.0.1:$http/fetches-$of/signer.crt",
+        "ldap://127.0.0.1:$ldap/CN=signer,DC=qkvm,DC=test?cACertificate?base?objectClass=certificationAuthority")
+    New-SignedFarAway $certificate $key "CN=QKVM test fetches ($of)" $where $serial
 }
 
 $files = Get-ChildItem -LiteralPath $Out -Recurse -File

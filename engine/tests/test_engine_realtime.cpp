@@ -40,15 +40,17 @@ using engine_tests::StandStill;
 namespace {
 // How long a wait may take before it is taken to hang (never a verdict: a case that comes to it says it hung).
 constexpr std::int64_t hangUs = 30'000'000;
-// How long nothing may move before the program ends itself and says where it stood (stand_still.h): inside CTest's two
-// minutes with room for its words, and above every wait of its own, which says "hung" at 30 s. What it waits for
+// How long nothing may move before the program ends itself and says where it stood (stand_still.h): inside two minutes
+// with room for its words, and above every wait of its own, which says "hung" at 30 s. What it waits for
 // beyond them is what it asks Windows for (the device, the clips) and the engine's ending of a scene.
 constexpr std::chrono::seconds standsStillFor{75};
-// How long it may take whole, moving or not: CTest's two minutes less what the watcher's report is given (ten seconds)
+// How long it may take whole, moving or not: two minutes less what the watcher's report is given (ten seconds)
 // and the time a program that moved late and then stood still is given to stand still (the fifth re-check of the
 // outside review of 0.2.1, v5.4: one that moved at second 50 was cut at 120 by CTest, and not at 125 by the watcher).
 // Counted from the program's launch, as CTest counts it, and not from where the watch begins (the sixth re-check of the
-// outside review of 0.2.1, v5.4: a launch that took 23 s before initTestCase left 23 s less than this said).
+// outside review of 0.2.1, v5.4: a launch that took 23 s before initTestCase left 23 s less than this said). CTest's
+// own limit for this program is above this, the report's ten seconds and the loader's minute that the watch does not
+// count where the system's clock was stepped back before initTestCase (engine/CMakeLists.txt, 180 s; v5.4).
 constexpr std::chrono::seconds mostFor{100};
 
 // The second longest of five times: all but one of them are within it. (The fastest alone let four slow ones through:

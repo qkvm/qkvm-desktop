@@ -1,4 +1,6 @@
 #include <initializer_list>
+#include <limits>
+#include <optional>
 #include <string>
 
 #include <QJsonArray>
@@ -503,6 +505,27 @@ private slots:
         QCOMPARE(rows.value().value(longest).state, u"online"_s);
     }
 
+    // (The outside security review of 0.3.0, 8-F3.) A tile's id goes into the address of all that is asked of its
+    // machine (api/v1/devices/<id>/...), where "." and ".." are no machine's but a step to another of the server's own
+    // addresses: a wall that names one is not understood, as one that names an id of nothing is. Ids with dots in them
+    // that are no such step are taken.
+    void aTileWhoseIdIsAStepInTheAddressIsRefused()
+    {
+        const auto codeOf = [](const QStringList& ids) {
+            QJsonArray devices;
+            for (const QString& id : ids) {
+                devices.append(QJsonObject{{u"id"_s, id}});
+            }
+            const base::Result<core::Wall> wall =
+                core::wallFrom(QJsonDocument(QJsonObject{{u"devices"_s, devices}}).toJson(QJsonDocument::Compact));
+            return wall.ok() ? std::string("taken") : wall.error().code;
+        };
+        QCOMPARE(codeOf({u"a"_s, u"."_s}), std::string("bad_answer"));
+        QCOMPARE(codeOf({u".."_s, u"a"_s}), std::string("bad_answer"));
+        QCOMPARE(codeOf({u"a"_s, QString()}), std::string("bad_answer"));
+        QCOMPARE(codeOf({u"..."_s, u".a"_s, u"a."_s, u"a.b"_s, u"%2e"_s}), std::string("taken"));
+    }
+
     void aNameIsNeverLongerThanACardCanShow()
     {
         const QJsonObject machine{{u"id"_s, u"a"_s}, {u"name"_s, QString(5000, u'x')}};
@@ -547,6 +570,30 @@ private slots:
         QCOMPARE(b.errorCode, u"unreachable"_s);
         QCOMPARE(b.errorMessage, u"Device is unreachable"_s);
         QCOMPARE(b.lastSeenSecondsAgo, std::optional<int>(7200));
+    }
+
+    void howLongAgoAKvmWasSeenIsNeverMoreThanAnIntHolds_data()
+    {
+        QTest::addColumn<QByteArray>("said");
+        QTest::addColumn<int>("read"); // (-1: none read)
+        constexpr int most = std::numeric_limits<int>::max();
+        QTest::newRow("the most an int holds") << "2147483647"_ba << most;
+        QTest::newRow("one past it") << "2147483648"_ba << most;
+        QTest::newRow("far past it") << "3999999999.5"_ba << most;
+        QTest::newRow("4e9: not taken") << "4e9"_ba << -1;
+        QTest::newRow("below none") << "-1"_ba << -1;
+    }
+
+    void howLongAgoAKvmWasSeenIsNeverMoreThanAnIntHolds()
+    {
+        // (The outside security review of 0.3.0, 8-F5.) Up to 4e9 seconds are taken, past what an int holds: no more
+        // than its most is read (cast as it was, out of range: a negative age on this compiler).
+        QFETCH(QByteArray, said);
+        QFETCH(int, read);
+        const base::Result<QHash<QString, core::Status>> all =
+            core::statusFrom(R"({"a": {"state": "offline", "last_seen_ago": )" + said + "}}");
+        QVERIFY(all.ok());
+        QCOMPARE(all.value().value(u"a"_s).lastSeenSecondsAgo, read < 0 ? std::optional<int>() : std::optional(read));
     }
 
     void whyAKvmsPowerIsUnknownIsRead()

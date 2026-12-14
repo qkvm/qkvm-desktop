@@ -10,6 +10,7 @@
 #include <QElapsedTimer>
 #include <QEvent>
 #include <QHash>
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkAccessManager>
@@ -1174,12 +1175,29 @@ private slots:
         QCOMPARE(kvm.last("/api/streamer")->headers.value("cookie"), "auth_token=pass2"_ba);
     }
 
-    void aKvmHeardJustNowIsAskedNothingFirst()
+    void aKvmHeardJustNowIsAskedNothingFirstOverHttpsAlone_data()
+    {
+        QTest::addColumn<bool>("https");
+        QTest::newRow("HTTPS") << true;
+        QTest::newRow("plain HTTP") << false;
+    }
+
+    void aKvmHeardJustNowIsAskedNothingFirstOverHttpsAlone()
     {
         // The question asked first where nothing of the KVM's was heard just now (aPasswordGoesOnlyOnALineShownToBeUp)
-        // is not asked where something was: a pass it forgot is signed in for on the line its no came on.
-        MadeUpKvm kvm;
-        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // is not asked over HTTPS where something was: a pass it forgot is signed in for on the line its no came on,
+        // held to what the KVM is known by. Over plain HTTP, where nothing shows who answers, it is asked before every
+        // sign-in, however lately the KVM was heard (the second security review of 0.3.0, 2-C2).
+        //   PASS: asked again over plain HTTP.  FAIL (0.3.0's candidate): the password went unasked.
+        QFETCH(const bool, https);
+        const auto made = https ? std::make_unique<MadeUpKvm>(tls("first")) : std::make_unique<MadeUpKvm>();
+        MadeUpKvm& kvm = *made;
+        KvmdDevice::Where where = kvm.where();
+        where.knownByCertificate = https;
+        where.certificate = https ? sha256Of("first") : QByteArray();
+        KvmdDevice::Pace pace = quick();
+        pace.connectWithinMs = 4000; // (a TLS handshake under the address sanitizer on a busy PC; heard "just now")
+        KvmdDevice device(where, u"secret"_s, pace);
         const auto askedFirst = [&kvm] {
             int found = 0;
             for (const core::testing::Asked& one : std::as_const(kvm.stand->asked)) {
@@ -1192,7 +1210,107 @@ private slots:
         kvm.passes.clear(); // kvmd was started anew
         QCOMPARE(lookedAt(device).state, u"online"_s);
         QCOMPARE(kvm.signIns, 2);
-        QCOMPARE(askedFirst(), 1);
+        QCOMPARE(askedFirst(), https ? 1 : 2);
+    }
+
+    // The second security review of 0.3.0, 2-C2: over plain HTTP the kept password went, at each later sign-in of a
+    // run, to whatever answered at the KVM's address. Before every sign-in there, what answers is asked whether it
+    // signs this program in, with nothing to sign in with, and has to answer as kvmd does: 200, 401 or 403, in kvmd's
+    // own shape (as the probe asks it). Otherwise no password goes, and the card says what answers there: something
+    // that is no KVM, or a gateway alone that says that what is behind it does not answer (as a KVM that is away). At
+    // the first sign-in, and at one after the KVM was heard a moment ago.
+    //   PASS: no sign-in; said.  FAIL (0.3.0's candidate): the password posted to it.
+    void overPlainHttpThePasswordGoesOnlyToWhatAnswersAsKvmd_data()
+    {
+        QTest::addColumn<bool>("later");
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        QTest::addColumn<QString>("state");
+        QTest::addColumn<QString>("said");
+        const QString notKvmd = u"Something answers at this address, but it is not a KVM that this program speaks to. "
+                                "No password was sent to it."_s;
+        const QByteArray page = "<html><body>401 Authorization Required</body></html>"_ba;
+        QTest::newRow("401 and a page, at the first sign-in") << false << 401 << page << u"error"_s << notKvmd;
+        QTest::newRow("401 and a page, at a later one") << true << 401 << page << u"error"_s << notKvmd;
+        QTest::newRow("401 and JSON of another shape")
+            << true << 401 << R"({"error":"Unauthorized","ok":"no"})"_ba << u"error"_s << notKvmd;
+        QTest::newRow("200 and a page") << true << 200 << "<html><body>Welcome</body></html>"_ba << u"error"_s
+                                        << notKvmd;
+        QTest::newRow("404 in kvmd's own shape")
+            << true << 404 << refusal(404, u"NotFoundError"_s).body << u"error"_s << notKvmd;
+        QTest::newRow("a gateway's 502")
+            << true << 502 << "<html><body>502 Bad Gateway</body></html>"_ba << u"offline"_s
+            << u"Only a gateway answers at this address, and it says that what is behind it "
+               "does not answer just now. No password was sent."_s;
+    }
+
+    void overPlainHttpThePasswordGoesOnlyToWhatAnswersAsKvmd()
+    {
+        QFETCH(const bool, later);
+        QFETCH(const int, status);
+        QFETCH(const QByteArray, body);
+        QFETCH(const QString, state);
+        QFETCH(const QString, said);
+        MadeUpKvm kvm;
+        KvmdDevice::Pace pace = quick();
+        pace.pacing = std::make_shared<core::SignInPacing>();
+        pace.connectWithinMs = 4000; // (heard "just now" at the later sign-in)
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        if (later) {
+            QCOMPARE(lookedAt(device).state, u"online"_s);
+            kvm.passes.clear(); // (its pass refused from here on: signed in for again)
+        }
+        const int signIns = kvm.signIns;
+        kvm.instead.insert("/api/auth/check"_ba,
+                           Answered{status, body, body.startsWith('<') ? "text/html"_ba : "application/json"_ba});
+        const core::Status seen = lookedAt(device);
+        QCOMPARE(kvm.signIns, signIns);
+        QCOMPARE(kvm.asked("/api/auth/login"_ba), signIns);
+        QCOMPARE(seen.state, state);
+        QCOMPARE(seen.errorMessage, said);
+        // (Asked again at the next look, and nothing goes then either.)
+        QCOMPARE(lookedAt(device).state, state);
+        QCOMPARE(kvm.signIns, signIns);
+        // What answers as kvmd again is signed in to.
+        kvm.instead.remove("/api/auth/check"_ba);
+        QTest::qWait(pace.longestHoldMs + 100);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QCOMPARE(kvm.signIns, signIns + 1);
+    }
+
+    // Over plain HTTP the password goes on the very line the question asked first was answered on, as a controller's
+    // root and password go (2-C2): where what answered closes that line, it goes nowhere, and that is said.
+    //   PASS: on its line, or not at all.  FAIL (0.3.0's candidate): on a line made for it, on which nobody was asked.
+    void overPlainHttpThePasswordGoesOnlyOnTheLineItsQuestionWasAnsweredOn_data()
+    {
+        QTest::addColumn<bool>("kept");
+        QTest::newRow("its line kept") << true;
+        QTest::newRow("its line closed, saying so") << false;
+    }
+
+    void overPlainHttpThePasswordGoesOnlyOnTheLineItsQuestionWasAnsweredOn()
+    {
+        QFETCH(const bool, kept);
+        MadeUpKvm kvm;
+        kvm.keepsItsChecksLine = kept;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        const auto who = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); });
+        const QList<Asked>& asked = kvm.stand->asked;
+        QVERIFY(!asked.isEmpty());
+        QCOMPARE(asked.at(0).path, "/api/auth/check"_ba);
+        if (kept) {
+            QVERIFY2(who.ok(), who.ok() ? "" : who.error().message.c_str());
+            QVERIFY(asked.size() >= 2);
+            QCOMPARE(asked.at(1).path, "/api/auth/login"_ba);
+            QCOMPARE(asked.at(1).line, asked.at(0).line);
+            return;
+        }
+        QVERIFY(!who.ok());
+        QCOMPARE(who.error().code, std::string("no_sign_in"));
+        QVERIFY2(QString::fromStdString(who.error().message).contains(u"closes the connection after every answer"_s),
+                 who.error().message.c_str());
+        QCOMPARE(kvm.signIns, 0);
+        QCOMPARE(kvm.asked("/api/auth/login"_ba), 0);
     }
 
     void aKvmThatRefusesTheSessionItGaveIsNotHammered()
@@ -2043,7 +2161,14 @@ private slots:
     {
         MadeUpKvm kvm;
         kvm.restsUntilWatched = true;
-        KvmdDevice device(kvm.where(), u"secret"_s, waitingForTheFirstLook());
+        // (Let rest 3000 ms after the last picture asked, not quick()'s 900. Counted from the first picture, asked
+        // before the first look and before the line that wakes it was made, 900 left about 650 ms for those and the
+        // wait below: less than a loaded PC took under the sanitizer once, K4.)
+        KvmdDevice::Pace pace = waitingForTheFirstLook();
+        pace.restAfterMs = 3000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QElapsedTimer sinceAsked;
+        sinceAsked.start();
         const FirstPicture resting = firstPictureOf(device);
         QVERIFY(!resting.said().ok());
         QCOMPARE(resting.said().error().code, std::string("no_stream"));
@@ -2055,25 +2180,45 @@ private slots:
         // line's first try was not let in, until the line is the driver's own, as a card asks: made_up_kvm.h's
         // theDriversOwnLine. One line for the waking: oneLineAWaking.)
         const Waited woken = theDriversOwnLine(
-            kvm.stand->live, [&device] { return device.isKeptAwake(); }, aPictureOf(device),
-            waitingForTheFirstLook().connectWithinMs, true);
+            kvm.stand->live, [&device] { return device.isKeptAwake(); }, aPictureOf(device), pace.connectWithinMs,
+            true);
         QVERIFY2(woken, qPrintable(woken.why()));
+        const qint64 inAfterMs = sinceAsked.elapsed();
+        const auto saidOf = [&sinceAsked, inAfterMs](const base::Result<core::Snapshot>& picture) {
+            return u"%1 (the line in at %2 ms after the first picture was asked, this answered at %3 ms)"_s
+                .arg(QString::fromStdString(picture.ok() ? std::string() : picture.error().message))
+                .arg(inAfterMs)
+                .arg(sinceAsked.elapsed());
+        };
         const int first = kvm.stand->live.lines;
         const QString one = oneLineAWaking(first, woken.wakings);
         QVERIFY2(one.isEmpty(), qPrintable(one));
         QCOMPARE(kvm.stand->live.path, "/api/ws?stream=1&auth_token=pass1"_ba);
         QCOMPARE(kvm.stand->live.headers.value("cookie"), "auth_token=pass1"_ba);
+        // Within its rest, a picture is one of the line kept: once the refusal kept for holdMs / 2 is past (it came
+        // before the line)...
         QTest::qWait(quick().holdMs / 2 + 50);
-        QVERIFY(pictureOf(device).ok());
+        const auto kept = pictureOf(device);
+        QVERIFY2(kept.ok(), qPrintable(saidOf(kept)));
+        // ...and so once the driver has looked at its rest (every sixth of it): half the rest after the first picture
+        // was asked, measured from before it (an earlier bound), so half of it is left however late this runs.
+        QTest::qWait(static_cast<int>(std::max<qint64>(0, pace.restAfterMs / 2 - sinceAsked.elapsed())));
+        const auto keptStill = pictureOf(device);
+        QVERIFY2(keptStill.ok(), qPrintable(saidOf(keptStill)));
         QCOMPARE(kvm.stand->live.lines, first);
         // Nobody asks for a picture any more: it is not kept awake for nobody.
-        QTRY_VERIFY_WITH_TIMEOUT(!kvm.stand->live.isConnected(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!kvm.stand->live.isConnected(), pace.restAfterMs + 5000);
     }
 
     void aSlowKvmDoesNotHoldACardUp()
     {
         MadeUpKvm kvm;
-        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // (Its questions' own limits far off: what is looked at is a card's patience, and not a question cut off by its
+        // quiet before an answer written in time was read, as a stall of a second on a loaded PC does with quick()'s.)
+        KvmdDevice::Pace pace = quick();
+        pace.quietMs = 20'000;
+        pace.transferMs = 20'000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         kvm.pictureAfterMs = quick().patienceMs + 300;
         QElapsedTimer watch;
@@ -2084,14 +2229,18 @@ private slots:
         QCOMPARE(slow.error().message, std::string("The KVM is slow to answer"));
         QVERIFY(watch.elapsed() < quick().patienceMs + 250);
         // The question to the KVM carried on by itself, and what it brought goes to whoever asks
-        // next: the KVM is not asked a second time for it.
-        QTest::qWait(500);
+        // next: the KVM is not asked a second time for it. Asked until it is taken: whoever asks before it has come in
+        // finds the question under way with its patience spent, and is told the KVM is slow, as the first was, with
+        // nothing asked of the KVM. (A fixed 500 ms before one asking left some 200 ms between the KVM's answer and
+        // that asking, which a stall of about a second on a loaded PC took before 0.3.0.)
         kvm.pictureAfterMs = 0;
-        QVERIFY(pictureOf(device).ok());
+        QVERIFY2(QTest::qWaitFor([&device] { return pictureOf(device).ok(); }, 10'000),
+                 "what the slow question brought was never taken: hung");
         QCOMPARE(kvm.pictureAsks.size(), 1);
-        // And is new only once.
+        // And is new only once: whoever asks next is not handed it again, and the KVM is asked. (Asked until a picture
+        // is taken, as above: one that a loaded PC makes slow carries on in the same way.)
         QTest::qWait(250);
-        QVERIFY(pictureOf(device).ok());
+        QVERIFY2(QTest::qWaitFor([&device] { return pictureOf(device).ok(); }, 10'000), "no picture was taken: hung");
         QCOMPARE(kvm.pictureAsks.size(), 2);
     }
 
@@ -3764,7 +3913,9 @@ private slots:
         QTest::addColumn<int>("line");
         // A line never let in: said not there within the guess, and nothing sent. The sign-in's own line let in only
         // after the guess, the question before it answered: sent once, and waited for. The line closed without a word
-        // after that question: sent once, on a line of its own, and never "not there".
+        // after that question, over plain HTTP: not sent, as the password goes there only on the line that question was
+        // answered on (the second security review of 0.3.0, 2-C2; it went on a line of its own before), and never "not
+        // there".
         QTest::newRow("never let in") << 0;
         QTest::newRow("its sign-in's line let in late") << 1;
         QTest::newRow("closed without a word") << 2;
@@ -3809,6 +3960,13 @@ private slots:
             QCOMPARE(kvm.signIns, 0);
             QVERIFY(!core::SignInPacing::program().standing(
                 core::SignInPacing::what(u"login", where.address, where.user, u"secret"_s)));
+            return;
+        }
+        if (line == 2) {
+            QVERIFY(!who.ok());
+            QCOMPARE(who.error().code, std::string("no_sign_in"));
+            QCOMPARE(kvm.signIns, 0);
+            QCOMPARE(kvm.stand->count("/api/auth/login"), 0);
             return;
         }
         QVERIFY2(who.ok(), who.ok() ? "" : who.error().message.c_str());
@@ -3913,6 +4071,32 @@ private slots:
         for (qsizetype after = 2; after < asked.size(); ++after) {
             QVERIFY(asked.at(after).line != asked.at(0).line);
         }
+    }
+
+    void aDriverHeldToOneAddressOfItsNameAsksEverythingThere()
+    {
+        // T30: a driver made for an addition's one sign-in is held to the address of its name where the KVM answered
+        // the probe (Where::at): the question before its sign-in, its sign-in, and every question after it go there,
+        // and to no other address of the name, as to the name in every other way. "localhost" here (::1 and 127.0.0.1),
+        // held to 127.0.0.2, where the KVM answers as well.
+        MadeUpKvm kvm;
+        const QHostAddress held(u"127.0.0.2"_s);
+        QVERIFY(kvm.stand->alsoAt(held));
+        const quint16 port = kvm.stand->serverPort();
+        KvmdDevice::Where where = kvm.where();
+        where.address.setHost(u"localhost"_s);
+        where.at = held;
+        KvmdDevice device(where, u"secret"_s, quick());
+        QVERIFY(answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); }).ok());
+        QCOMPARE(kvm.signIns, 1);
+        QCOMPARE(kvm.asked("/api/system/get_hostname"), 1);
+        QStringList elsewhere;
+        for (const Asked& one : std::as_const(kvm.stand->asked)) {
+            if (one.at != held || one.headers.value("host") != "localhost:" + QByteArray::number(port)) {
+                elsewhere.append(QString::fromLatin1(one.method + ' ' + one.path + " at ") + one.at.toString());
+            }
+        }
+        QVERIFY2(elsewhere.isEmpty(), qPrintable(elsewhere.join(u", "_s)));
     }
 };
 

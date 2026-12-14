@@ -70,6 +70,10 @@ namespace qkvm::core {
 // * What it is called, who signs in, its group and its password are held to the rules a box
 //   that adds a KVM has for what is typed (kvm_adding.h): what this PC's wall could not keep,
 //   or read back at the next start, is not taken ("invalid").
+// * A PC with Intel AMT is taken by the rule Add holds (T24): held to the PC whose number the file names (its
+//   machine, or what it gives for itself where the file names no machine), and known by that number alone (T31); or,
+//   where it names none, over HTTPS held to its engine's own certificate. One that would be held to neither is not
+//   taken ("invalid", in Add's words). Nothing is sent to it here either.
 // * What a KVM from a file is known by here, once it is on the wall:
 //   - Over HTTPS, where the file says "pinned" and names the certificate: by that
 //     certificate's fingerprint and by nothing else. The wall keeps the certificate itself too.
@@ -176,8 +180,14 @@ public:
         // Its address is a name with a part in its "xn--" form.
         bool nameInXnForm = false;
         Where where = Where::Elsewhere;
-        // It is spoken to over plain HTTP: its password goes in the clear.
+        // It is spoken to in the clear: over plain HTTP, or a VNC server's vnc://. What is seen and typed there goes
+        // unencrypted. A KVM's password goes in the clear with it; a VNC server is sent none; and a PC's Intel AMT
+        // engine is signed in to by Digest, which does not send the password itself (see `ofAPcWithIntelAmt`).
         bool passwordInTheClear = false;
+        // It is a PC's Intel AMT engine. Signed in to by HTTP Digest, it is not sent its password itself, over plain
+        // HTTP either, though what goes there is enough to work the password out: one in the clear is said so in its
+        // family's words, as its card and its row in the settings say it ("Unencrypted (plain HTTP)").
+        bool ofAPcWithIntelAmt = false;
         // What the file says of how its certificate is checked, over HTTPS: "pinned", "system"
         // or "insecure"; and whether the file names a certificate for it. Over plain HTTP
         // there is nothing to say: empty, and none.

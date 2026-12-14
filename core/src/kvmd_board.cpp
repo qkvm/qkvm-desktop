@@ -131,10 +131,10 @@ void KvmdDevice::pressBoard(const QString& kind, Ask click, std::function<void(b
                            boards().heldBy(board)));
             return;
         }
-        // A board that says "off" just now beside a picture is no witness of the power, its light unwired or, on a KVM
-        // of several inputs, its board perhaps another computer's (noWitnessOfThePower), and its short press is
-        // refused, with nothing pressed (the owner's rule of 2026-11-19; act refuses it at once where the last look
-        // found it so).
+        // A board that says "off" just now beside a picture is no witness of the power, its light unwired; nor, on a
+        // KVM of several inputs, beside a picture or none, its board perhaps another computer's (noWitnessOfThePower;
+        // the second security review of 0.3.0); and its short press is refused, with nothing pressed (the owner's rule
+        // of 2026-11-19; act refuses it at once where the last look found it so).
         if (kind == "atx_power"_L1 && noWitnessOfThePower(on)) {
             over(powerUnknown());
             return;

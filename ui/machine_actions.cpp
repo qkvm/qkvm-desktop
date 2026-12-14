@@ -66,6 +66,16 @@ MachineActions::MachineActions(ActionsView& view, WallView& wall, WallMachines& 
     });
     // What the media box did may show on the machine's card: it is asked again soon.
     connect(m_view.media(), &MediaView::done, this, [this](const QString& key) { m_machines.lookAgainSoon(key); });
+    // And what the wall says now of a KVM of this PC's own, which the box reads as a mount is asked, to name the input
+    // on screen (the second security review of 0.3.0, 4-C2): nothing of a server's machine, whose mount names none.
+    m_view.media()->setStatusOf([this](const QString& key) -> std::optional<core::Status> {
+        const core::Machine* machine = machineOf(key);
+        const auto status = m_machines.status().constFind(key);
+        if (machine == nullptr || !machine->own || status == m_machines.status().constEnd()) {
+            return std::nullopt;
+        }
+        return *status;
+    });
 }
 
 MachineActions::~MachineActions()
@@ -74,6 +84,7 @@ MachineActions::~MachineActions()
     // where it still stands, since a view may end before this does, as tests have it: an ASAN run found the view's
     // keys reached so, as it once found the media box.)
     if (m_media != nullptr) {
+        m_media->setStatusOf({});
         m_media->letGo();
     }
     if (m_keysOf != nullptr) {

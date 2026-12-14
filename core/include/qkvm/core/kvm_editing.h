@@ -5,6 +5,7 @@
 #include <optional>
 
 #include <QByteArray>
+#include <QHostAddress>
 #include <QObject>
 #include <QString>
 #include <QUrl>
@@ -44,10 +45,14 @@ QString fingerprint(const QByteArray& sha256);
 // 2. What was typed, by the rules of adding (kvm_adding.h; "invalid"). No name typed keeps the
 //    name. No group typed clears the group. No user name typed is "admin". No password typed
 //    keeps the one that is kept.
-// 3. The address (kvm::addressFrom, "invalid"). Another KVM of the wall at it: "duplicate", and
+// 3. The address (kvm::addressFrom, "invalid"); a PC with Intel AMT's typed without a port at its engine's own port of
+//    its way (kvm::atItsPort, the web's at_its_port), and asked its engine's question alone where it is moved with its
+//    password typed (KvmProbe::askForAnEngine). Another KVM of the wall at it: "duplicate", and
 //    nothing is asked there. Plain HTTP at the place where the KVM is on the wall over HTTPS:
 //    "not_in_the_clear" (LocalWall::intoTheClear), with its password typed or without, and
-//    nothing is asked there either. The other direction goes on as a new address does.
+//    nothing is asked there either. The other direction goes on as a new address does. A PC with Intel AMT moved to
+//    plain HTTP at a host where another card of the wall is over TLS at its engine's TLS port: "not_in_the_clear" in
+//    Add's words (T27), its password typed or kept, the plain-HTTP yes said or not, and nothing is asked there.
 // 4. What is asked of the KVM before anything is saved, by what was changed:
 //    * The name or the group, and nothing else: nothing.
 //    * A JetKVM spoken to over plain HTTP that is to be signed in to anew (as the web has it: with
@@ -140,7 +145,10 @@ QString fingerprint(const QByteArray& sha256);
 //        Whoever asked is handed what the KVM is known by now and that address
 //        (Outcome::remembered, presentedAt), and shows the first beside what is given up:
 //        nothing shows who answers there, and its password, and what is seen and typed, can
-//        be read on the way. Somebody says yes to that or does not.
+//        be read on the way; of a PC's Intel AMT engine, whose password does not travel, that
+//        anything on the way could make it do whatever its account may, type into its
+//        screen, and work out a weak password from what it sees (3-C1). Somebody says yes
+//        to that or does not.
 //      - With the yes to that very address (Typed::saidYesToPlainHttpAt), and to no other:
 //        asked what answers there, as above, signed in to once, and saved as spoken to in
 //        the clear and known by nothing. Changed::overPlainHttp says so for whoever shows
@@ -414,6 +422,9 @@ private:
     OwnKvm m_before;
     OwnKvm m_after;
     QUrl m_address;
+    // At a name, the address of it where this change's asking of `m_address` was answered (KvmProbe::Found::at): a
+    // sign-in with the password typed goes there alone (T30; X5). Null where nothing was asked there, or at an address.
+    QHostAddress m_answeredAt;
     // (Written over when it goes, or is given another: from the merged review, 3.)
     SecretText m_password;
     // What was said yes to for this change (Typed::saidYesTo); empty: nothing.

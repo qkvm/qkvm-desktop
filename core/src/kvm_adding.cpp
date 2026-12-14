@@ -6,11 +6,13 @@
 #include <string>
 #include <utility>
 
+#include <QHostAddress>
 #include <QList>
 #include <QPointer>
 #include <QStringView>
 #include <QTimer>
 
+#include <qkvm/core/amt_device.h>
 #include <qkvm/core/tls.h>
 
 using namespace Qt::StringLiterals;
@@ -239,12 +241,107 @@ QString calledInASentence(KvmProbe::Kind kind)
     if (kind == KvmProbe::Kind::Redfish) {
         return u"server's management controller (BMC)"_s;
     }
+    if (kind == KvmProbe::Kind::Amt) {
+        return u"PC with Intel AMT"_s;
+    }
     return kind == KvmProbe::Kind::JetKvm ? u"JetKVM"_s : u"GL.iNet Comet / PiKVM"_s;
 }
 
 base::Error underWay()
 {
     return {"busy", "Another KVM is being added at this moment. Wait for it to finish."};
+}
+
+// Where the address typed was answered as more than one family this program speaks to (a KVM at its HTTPS or plain way
+// and a PC's Intel AMT engine at its own ports of that host, or two families at its two ways), which was meant is not
+// known: neither is signed in to, and nothing of the password goes (T28). Each is named with the place it answered at,
+// and with what to type to add it alone: an engine's place, which has its port; another's with its port too where an
+// engine answered (a port typed asks no engine), and with its way (a way typed takes what answers as a family at the
+// address typed over the way beside it). What answered at the way beside the address typed, where a way of speaking
+// was typed and the address typed was taken, is not counted: that was asked for that JetKVM's other way alone.
+std::optional<base::Error> twoFamilies(const kvm::Ways& ways, const QList<QUrl>& enginePlaces,
+                                       const QList<KvmProbe::Found>& atEngines, const kvm::Way& chosen)
+{
+    if (kvm::familyOf(chosen.found.kind).isEmpty()) {
+        return std::nullopt;
+    }
+    QList<std::pair<QUrl, KvmProbe::Kind>> families{{chosen.address, chosen.found.kind}};
+    const auto note = [&families](const QUrl& place, const KvmProbe::Found& found) {
+        const bool known =
+            std::ranges::any_of(families, [&found](const auto& one) { return one.second == found.kind; });
+        if (!known && !found.refused && !kvm::familyOf(found.kind).isEmpty()) {
+            families.append({place, found.kind});
+        }
+    };
+    note(ways.address, ways.atAddress);
+    if (ways.twin && !(ways.schemeTyped && chosen.address == ways.address)) {
+        note(*ways.twin, ways.atTwin);
+    }
+    for (qsizetype at = 0; at < enginePlaces.size() && at < atEngines.size(); ++at) {
+        note(enginePlaces.at(at), atEngines.at(at));
+    }
+    if (families.size() < 2) {
+        return std::nullopt;
+    }
+    const bool anEngine =
+        std::ranges::any_of(families, [](const auto& one) { return one.second == KvmProbe::Kind::Amt; });
+    QStringList answered;
+    QStringList toAdd;
+    for (const auto& [place, kind] : families) {
+        QUrl typed = place;
+        if (anEngine && kind != KvmProbe::Kind::Amt) {
+            typed.setPort(place.port(place.scheme() == "https"_L1 ? 443 : 80));
+        }
+        answered.append(u"a %1 at %2"_s.arg(calledInASentence(kind), place.toString(QUrl::FullyEncoded)));
+        toAdd.append(u"%1 add the %2, type %3"_s.arg(toAdd.isEmpty() ? u"To"_s : u"to"_s, calledInASentence(kind),
+                                                     typed.toString(QUrl::FullyEncoded)));
+    }
+    const QString last = answered.takeLast();
+    const bool two = families.size() == 2;
+    return base::Error{"two_families", u"%1 answer at this address: %2 and %3. No password went to %4. %5."_s
+                                           .arg(two ? u"Two devices"_s : u"Several devices"_s, answered.join(u", "_s),
+                                                last, two ? u"either"_s : u"any of them"_s, toAdd.join(u"; "_s))
+                                           .toStdString()};
+}
+
+// A KVM of the settings that this version does not show, kept as it stands at the place of this one
+// (LocalWall::keptAt): no other is put there, so nothing is asked there for one, and no password goes there (T33). In
+// the wall's own words (LocalWall::add's, which refuses it too).
+std::optional<base::Error> keptThere(const LocalWall& wall, const OwnKvm& kvm)
+{
+    if (!wall.keptAt(kvm)) {
+        return std::nullopt;
+    }
+    return base::Error{"duplicate", "A KVM in the settings that this version does not show is kept at this address. "
+                                    "This version puts no other there."};
+}
+
+// Which of an engine's places is its TLS port to be asked once more (P5): the one where nothing answered, nothing
+// listening was said and no certificate was shown (its line was neither let in nor refused within the let-in; or it
+// was, and failed its TLS handshake), beside a plain port where an engine answered. -1: none.
+qsizetype tlsPortToAskAgain(const QList<QUrl>& places, const QList<KvmProbe::Found>& found)
+{
+    const auto placeOf = [&places](QLatin1StringView way) {
+        return std::ranges::find_if(places, [way](const QUrl& one) { return one.scheme() == way; }) - places.begin();
+    };
+    const qsizetype secure = placeOf("https"_L1);
+    const qsizetype plain = placeOf("http"_L1);
+    if (secure >= places.size() || plain >= places.size() || secure >= found.size() || plain >= found.size()) {
+        return -1;
+    }
+    const KvmProbe::Found& overTls = found.at(secure);
+    const bool notHeard = overTls.kind == KvmProbe::Kind::Nothing && !overTls.nothingListens && overTls.shown.isEmpty();
+    return notHeard && found.at(plain).kind == KvmProbe::Kind::Amt ? secure : -1;
+}
+
+// A PC's engine the plain way, at a host whose PC is on the wall over TLS (T27). (Its password itself would not go,
+// its engine signing in by Digest: what would is what its account may do there, and a weak one worked out, 3-C1.)
+base::Error plainBesideTls()
+{
+    return {"not_in_the_clear",
+            "A PC at this address is on the wall over TLS. It is not signed in to over plain HTTP at the same "
+            "address, where anything on the way could make its engine do whatever its account may and work out a "
+            "weak password from what it sees. To use it that way, remove it from the wall and add it again."};
 }
 
 } // namespace
@@ -270,6 +367,11 @@ std::optional<base::Error> inTheWay(const QList<OwnKvm>& there, const OwnKvm& kv
         if (twin != there.end()) {
             return LocalWall::sameDevice(*twin);
         }
+    }
+    // A PC with Intel AMT whose card of the other way is on the wall, over TLS beside over plain HTTP: whatever
+    // either was kept beside, and Keep both is not offered for it (the second security review of 0.3.0, 3-V1).
+    if (const std::optional<OwnKvm> twin = LocalWall::otherWayOfTheSamePc(there, kvm)) {
+        return LocalWall::notBothWays(*twin);
     }
     // Under another address: a KVM makes its certificate itself, so the one it is known by is its
     // own, by whichever address it is reached. (The wall's own rule and sentence, which it keeps
@@ -345,6 +447,9 @@ std::optional<KvmProbe::Kind> foundAs(const QString& family)
     if (family == "redfish"_L1) {
         return KvmProbe::Kind::Redfish;
     }
+    if (family == "amt"_L1) {
+        return KvmProbe::Kind::Amt;
+    }
     return std::nullopt;
 }
 
@@ -357,6 +462,8 @@ QString familyOf(KvmProbe::Kind kind)
         return u"jetkvm"_s;
     case KvmProbe::Kind::Redfish:
         return u"redfish"_s;
+    case KvmProbe::Kind::Amt:
+        return u"amt"_s;
     case KvmProbe::Kind::SomethingElse:
     case KvmProbe::Kind::Nothing:
     case KvmProbe::Kind::NotAsked:
@@ -377,6 +484,7 @@ base::Error whyNotSignedInTo(KvmProbe::Kind kind)
     case KvmProbe::Kind::Kvmd:
     case KvmProbe::Kind::JetKvm:
     case KvmProbe::Kind::Redfish:
+    case KvmProbe::Kind::Amt:
     case KvmProbe::Kind::Nothing:
         break;
     }
@@ -440,11 +548,14 @@ base::Result<Way> wayOf(const Ways& ways, const std::optional<QUrl>& changing)
     const auto isAJetKvm = [](const KvmProbe::Found& found) { return found.kind == Kind::JetKvm && !found.refused; };
     const bool beside = ways.twin.has_value() && *ways.twin != address;
     const bool besideEncrypted = beside && ways.twin->scheme() == "https"_L1;
-    // 1. A JetKVM over HTTPS, at the address or beside it: there, known by what was shown on that line.
+    // 1. A JetKVM over HTTPS, at the address or beside it: there, known by what was shown on that line. (Beside it, not
+    // where the address typed answered as another family: what answers as a family at the address typed is what was
+    // meant, and the JetKVM beside it is no other way of it. T28.)
     if (encrypted && isAJetKvm(there)) {
         return Way{address, there};
     }
-    if (besideEncrypted && isAJetKvm(ways.atTwin)) {
+    const bool anotherFamilyThere = there.kind != Kind::JetKvm && !there.refused && !familyOf(there.kind).isEmpty();
+    if (besideEncrypted && isAJetKvm(ways.atTwin) && !anotherFamilyThere) {
         return Way{*ways.twin, ways.atTwin};
     }
     // 2. A JetKVM the plain way: where the plain way was typed, there.
@@ -473,6 +584,68 @@ base::Result<Way> wayOf(const Ways& ways, const std::optional<QUrl>& changing)
     }
     // 3. What answers at the address, as it was typed.
     return Way{address, there};
+}
+
+base::Result<std::optional<Way>> engineWayOf(const QList<QUrl>& places, const QList<KvmProbe::Found>& found,
+                                             SchemeTyped typed)
+{
+    const auto engine = std::ranges::find_if(
+        found, [](const KvmProbe::Found& one) { return one.kind == KvmProbe::Kind::Amt && !one.refused; });
+    const qsizetype at = engine - found.begin();
+    if (engine == found.end() || at >= places.size()) {
+        return std::optional<Way>();
+    }
+    const QUrl& chosen = places.at(at);
+    // Over TLS: there. The plain way beside the TLS port: only where "http://" was typed and nothing listens on the TLS
+    // port (the web's two sentences, and P1's own, which say what to type).
+    const qsizetype secure =
+        std::ranges::find_if(places, [](const QUrl& one) { return one.scheme() == "https"_L1; }) - places.begin();
+    if (chosen.scheme() == "http"_L1 && secure < places.size() && secure < found.size()) {
+        const KvmProbe::Found& overTls = found.at(secure);
+        // (Not asked there, TLS not being Windows' own: said as that, as of every HTTPS address.)
+        if (overTls.kind == KvmProbe::Kind::NotAsked) {
+            return std::optional<Way>(Way{places.at(secure), overTls});
+        }
+        const QString plain = chosen.toString(QUrl::FullyEncoded);
+        // (What answers over TLS there and is no engine, a gateway's page say, is said as that: neither nothing, nor
+        // late or a failed handshake, 030c-3-F5. Each of these says what the plain way gives away, as P1's own words
+        // do: 2-N5; in the words of the second security review of 0.3.0, 3-C1: not its screen and keys alone, but
+        // whatever its account may do there, and a weak password worked out from what it sees.)
+        const QString givenAway = u' ' + AmtDevice::givenAwayOverPlainHttp() + u' ';
+        const bool noEngine = overTls.kind == KvmProbe::Kind::SomethingElse;
+        if (typed == SchemeTyped::Https) {
+            return base::Error{"plain_only", ((noEngine ? u"What answers over TLS at this address is not an Intel AMT "
+                                                          "engine"_s
+                                                        : u"Nothing answers over TLS at this address"_s) +
+                                              u", but an Intel AMT machine answers over plain HTTP."_s + givenAway +
+                                              u"To add it that way, type "_s + plain)
+                                                 .toStdString()};
+        }
+        if (noEngine) {
+            return base::Error{"plain_only", (u"An Intel AMT machine answers over plain HTTP at this address, and what "
+                                              "answers on its TLS port is not an Intel AMT engine."_s +
+                                              givenAway + u"To add it the plain way, type "_s + plain)
+                                                 .toStdString()};
+        }
+        if (!overTls.nothingListens) {
+            return base::Error{"plain_only", (u"An Intel AMT machine answers over plain HTTP at this address, and "
+                                              "something on its TLS port did not answer in time or did not finish a "
+                                              "TLS handshake."_s +
+                                              givenAway + u"To add it the plain way, type %1; for TLS, try again."_s)
+                                                 .arg(plain)
+                                                 .toStdString()};
+        }
+        // Nothing listens on its TLS port, and "http://" was not typed: the plain way is the person's to type, never
+        // the program's to choose (P1, the owner's decision of 2026-12-11; the web takes it here). Its card would say
+        // so, but what the plain way gives away would go all the same.
+        if (typed != SchemeTyped::Http) {
+            return base::Error{"plain_only", (u"Nothing answers over TLS at this address, but an Intel AMT machine "
+                                              "answers over plain HTTP."_s +
+                                              givenAway + u"To add it that way, type "_s + plain)
+                                                 .toStdString()};
+        }
+    }
+    return std::optional<Way>(Way{chosen, *engine});
 }
 
 void knowByWhatItShowed(OwnKvm& kvm, const QUrl& address, const KvmProbe::Found& found)
@@ -512,8 +685,16 @@ DriverPaces KvmAdding::Pace::drivers() const
 KvmAdding::KvmAdding(LocalWall& wall, QObject* parent) : KvmAdding(wall, Pace{}, parent) {}
 
 KvmAdding::KvmAdding(LocalWall& wall, Pace pace, QObject* parent)
-    : QObject(parent), m_wall(wall), m_pace(std::move(pace)), m_probe(m_pace.probe)
-{}
+    : QObject(parent), m_wall(wall), m_pace(std::move(pace)), m_probe(m_pace.probe), m_tlsAgain([this] {
+          KvmProbe::Pace withRoom = m_pace.probe;
+          withRoom.connectWithinMs = m_pace.tlsRefusedWithinMs;
+          return withRoom;
+      }())
+{
+    // At a name, each of its addresses asked, and the one where something answered told: the sign-in goes there
+    // alone (T30).
+    m_probe.askAtEachAddress();
+}
 
 KvmAdding::~KvmAdding() = default;
 
@@ -575,6 +756,11 @@ void KvmAdding::add(Typed typed, std::function<void(base::Result<Added>)> done)
             finish(*refusal);
             return;
         }
+        // (Nor where the settings keep a KVM this version does not show: T33.)
+        if (const std::optional<base::Error> refusal = keptThere(m_wall, m_kvm)) {
+            finish(*refusal);
+            return;
+        }
         if (!vnc::placeOf(m_kvm.address).tls) {
             signIn();
             return;
@@ -600,15 +786,29 @@ void KvmAdding::add(Typed typed, std::function<void(base::Result<Added>)> done)
     m_kvm.group = group.value();
     m_password = SecretText::takenFrom(typed.password);
     m_keepBoth = typed.keepBoth;
-    // One that is on the wall is not asked what it is: that is known.
+    // One that is on the wall is not asked what it is: that is known. Nor is what stands where the settings keep a KVM
+    // this version does not show: none is put there (T33).
     if (const std::optional<base::Error> refusal = kvm::inTheWay(m_wall.kvms(), m_kvm)) {
+        finish(*refusal);
+        return;
+    }
+    if (const std::optional<base::Error> refusal = keptThere(m_wall, m_kvm)) {
         finish(*refusal);
         return;
     }
     // Asked both ways at once (an address where nothing answers costs one wait, and not two): the
     // three questions at the address, and the JetKVM's alone beside it, where there is a way beside it.
+    // And where no port was typed, a PC's Intel AMT engine's question alone at its own two ports of that host (the
+    // web's amt.detect): an engine answers there, and at no port a KVM is asked at.
     m_ways = kvm::waysFor(typed.address, m_address, m_pace.otherWay);
-    m_waysOut = m_ways.twin ? 2 : 1;
+    m_portTyped = kvm::portWasTyped(typed.address);
+    m_schemeTyped = !m_ways.schemeTyped                ? kvm::SchemeTyped::Neither
+                    : m_address.scheme() == "https"_L1 ? kvm::SchemeTyped::Https
+                                                       : kvm::SchemeTyped::Http;
+    m_enginePlaces = m_portTyped ? QList<QUrl>() : kvm::enginePlacesOf(m_address, false, m_pace.enginePorts);
+    m_atEngines = QList<KvmProbe::Found>(m_enginePlaces.size());
+    m_tlsAskedAgain = false;
+    m_waysOut = (m_ways.twin ? 2 : 1) + static_cast<int>(m_enginePlaces.size());
     m_probe.ask(m_address, [this, turn = m_turn](const KvmProbe::Found& found) {
         if (turn == m_turn) {
             m_ways.atAddress = found;
@@ -623,6 +823,19 @@ void KvmAdding::add(Typed typed, std::function<void(base::Result<Added>)> done)
             }
         });
     }
+    askTheEngines();
+}
+
+void KvmAdding::askTheEngines()
+{
+    for (qsizetype at = 0; at < m_enginePlaces.size(); ++at) {
+        m_probe.askForAnEngine(m_enginePlaces.at(at), [this, turn = m_turn, at](const KvmProbe::Found& found) {
+            if (turn == m_turn) {
+                m_atEngines[at] = found;
+                askedOneWay();
+            }
+        });
+    }
 }
 
 void KvmAdding::askedOneWay()
@@ -632,9 +845,14 @@ void KvmAdding::askedOneWay()
     }
     // What each HTTPS that was asked showed is judged first, whatever it answered and as whatever family, before a way
     // is chosen (the wall's one judgement, LocalWall::judgeItsHttps; from the outside review, F1): what shows the
-    // certificate a KVM of the wall is known by is that one, and nothing goes, whatever a later look does not see.
-    for (const auto& [at, found] :
-         {std::pair{m_ways.address, m_ways.atAddress}, std::pair{m_ways.twin.value_or(QUrl()), m_ways.atTwin}}) {
+    // certificate a KVM of the wall is known by is that one, and nothing goes, whatever a later look does not see. (An
+    // engine's TLS port too.)
+    QList<std::pair<QUrl, KvmProbe::Found>> asked{{m_ways.address, m_ways.atAddress},
+                                                  {m_ways.twin.value_or(QUrl()), m_ways.atTwin}};
+    for (qsizetype at = 0; at < m_enginePlaces.size() && at < m_atEngines.size(); ++at) {
+        asked.append({m_enginePlaces.at(at), m_atEngines.at(at)});
+    }
+    for (const auto& [at, found] : asked) {
         if (at.scheme() != "https"_L1) {
             continue;
         }
@@ -648,10 +866,68 @@ void KvmAdding::askedOneWay()
         finish(way.error());
         return;
     }
+    kvm::Way chosen = way.value();
+    // What answers as a KVM of a family this program speaks to, at an address typed for it, is what was meant. Where
+    // nothing there did: a PC's Intel AMT engine, where one answered. (A port typed: asked at the way chosen alone,
+    // once no KVM answered there; the web asks an engine at that port and nowhere else.)
+    if (kvm::familyOf(chosen.found.kind).isEmpty()) {
+        // (Whatever answered the families' questions there, as a search asks it: a gateway's word alone, a line that
+        // closed, a question sent on, T37. Not where nothing listens there at all, nor where nothing goes over HTTPS.)
+        const KvmProbe::Found& there = chosen.found;
+        if (m_portTyped && m_enginePlaces.isEmpty() && !there.nothingListens &&
+            there.kind != KvmProbe::Kind::NotAsked) {
+            m_enginePlaces = {chosen.address};
+            m_atEngines = QList<KvmProbe::Found>(1);
+            m_waysOut = 1;
+            askTheEngines();
+            return;
+        }
+        // An engine that answers the plain way, beside a TLS port that was not heard within the let-in: that port is
+        // asked once more, given longer to be let in, so that a refusal Windows says late is "nothing listens" there
+        // (P1's words, and http:// typed taken), and not "try again" (P5).
+        if (const qsizetype again = tlsPortToAskAgain(m_enginePlaces, m_atEngines); again >= 0 && !m_tlsAskedAgain) {
+            m_tlsAskedAgain = true;
+            m_waysOut = 1;
+            m_tlsAgain.askForAnEngine(m_enginePlaces.at(again),
+                                      [this, turn = m_turn, again](const KvmProbe::Found& found) {
+                                          if (turn == m_turn) {
+                                              m_atEngines[again] = found;
+                                              askedOneWay();
+                                          }
+                                      });
+            return;
+        }
+        const base::Result<std::optional<kvm::Way>> engine =
+            kvm::engineWayOf(m_enginePlaces, m_atEngines, m_schemeTyped);
+        if (!engine) {
+            finish(engine.error());
+            return;
+        }
+        if (engine.value()) {
+            chosen = *engine.value();
+        }
+    }
+    // Where two families answered at the address typed, neither is signed in to (T28).
+    if (const std::optional<base::Error> refusal = twoFamilies(m_ways, m_enginePlaces, m_atEngines, chosen)) {
+        finish(*refusal);
+        return;
+    }
+    // A PC's engine the plain way at a host where a card of the wall is over TLS at the engine's TLS port: that PC is
+    // on the wall over TLS, and its password does not go in the clear to the plain port beside it (T27; an edit that
+    // moves a card there refuses it alike, KvmEditing::goOn, A1).
+    if (chosen.found.kind == KvmProbe::Kind::Amt && chosen.address.scheme() == "http"_L1 &&
+        std::ranges::any_of(m_wall.kvms(), [this, &chosen](const OwnKvm& known) {
+            const QUrl at(known.address);
+            return at.scheme() == "https"_L1 && at.host() == chosen.address.host() &&
+                   at.port() == m_pace.enginePorts.tls;
+        })) {
+        finish(plainBesideTls());
+        return;
+    }
     // The way chosen is where it is added, and where it is held to every rule from here on.
-    m_address = way.value().address;
+    m_address = chosen.address;
     m_kvm.address = m_address.toString(QUrl::FullyEncoded);
-    probed(way.value().found);
+    probed(chosen.found);
 }
 
 void KvmAdding::probed(const KvmProbe::Found& found)
@@ -663,8 +939,16 @@ void KvmAdding::probed(const KvmProbe::Found& found)
         finish(kvm::whyNotSignedInTo(found));
         return;
     }
+    // Nor at the way chosen, where that is not the address typed, where the settings keep a KVM this version does not
+    // show (T33).
+    if (const std::optional<base::Error> refusal = keptThere(m_wall, m_kvm)) {
+        finish(*refusal);
+        return;
+    }
     // (Of the family it said it is of: the one it is kept as, and signed in to as.)
     m_kvm.kind = family;
+    // (And at the address of its name where it said so: KvmProbe::Found::at, null at an address typed as a number.)
+    m_answeredAt = found.at;
     // What it is known by from now on: the certificate it has just shown, or Windows' word.
     kvm::knowByWhatItShowed(m_kvm, m_address, found);
     // The same KVM under another address is said before its password goes out a second way: by what it showed,
@@ -713,6 +997,9 @@ void KvmAdding::signIn()
     // (Nothing is known of which JetKVM it is, nor of which server a controller serves: what answers is taken, J5.)
     const OneSignIn::Where where{m_address, m_kvm.user,   m_kvm.knownByCertificate, m_kvm.certificate, QString(), {},
                                  0,         ServerPlace{}};
+    // What is added at a name is signed in to at the address of that name where it answered the probe, and at no other
+    // that the name may be found at by then (T30): a kvmd, a JetKVM, a server's controller, a PC's engine. (A VNC
+    // server is asked nothing first, and has none.)
     const DriverPaces paces = m_pace.drivers();
     // (A text of it for the driver's making, which takes a copy of its own: written over here once it has.)
     QString typed = m_password.view().toString();
@@ -720,7 +1007,7 @@ void KvmAdding::signIn()
     // (Typed just now: tried as for the first time, whatever was refused before.)
     OneSignIn::tryAfresh(m_kvm.kind, where, typed, paces);
     base::Result<std::unique_ptr<OneSignIn>> made =
-        OneSignIn::of(m_kvm.kind, where, typed, paces, m_wall.twinCheckFor(QString()));
+        OneSignIn::of(m_kvm.kind, where, typed, paces, m_wall.twinCheckFor(QString()), m_answeredAt);
     if (!made) {
         finish(made.error());
         return;
@@ -748,12 +1035,21 @@ void KvmAdding::identified(const base::Result<OneSignIn::Said>& who)
     m_kvm.number = who.value().number.value_or(QString());
     // A server's: the mark it is known by from now on, as its driver asked it (the server that answered, taken).
     m_kvm.machine = who.value().machine;
+    // A PC with Intel AMT whose engine gives this account no number for it, where its card would not be held to the
+    // engine's own certificate: nothing would tell its PC from another that answers there later, and its driver would
+    // send it nothing (AmtDevice::judge). Not added, and nothing of it kept (T24).
+    if (m_kvm.kind == "amt"_L1 && m_kvm.machine.isEmpty() &&
+        !AmtDevice::heldToItsOwnCertificate(m_address, m_kvm.knownByCertificate, m_kvm.certificate)) {
+        finish(base::Error{"invalid", AmtDevice::notAddedUnheld().toStdString()});
+        return;
+    }
     // ...and where its controller keeps that server's computer, as its driver found it (outside review of 0.2.0's
     // Redfish fixes, M1).
     m_kvm.serverPlace = who.value().serverPlace;
     // Where it says by its number that it is a KVM of the wall, and the person said to keep both: kept beside it (the
     // web's keep_both). A certificate's twin is not answered so (inTheWay goes by that first, whatever is kept); nor
-    // is a server's (a server has one card on this PC's wall: the owner's word, M7 Q2).
+    // is a server's (a server has one card on this PC's wall: the owner's word, M7 Q2); nor a PC's with Intel AMT the
+    // other way, over plain HTTP beside over TLS (inTheWay refuses it whatever is kept: 3-V1).
     if (m_keepBoth && m_kvm.kind != "redfish"_L1) {
         if (const std::optional<OwnKvm> twin = LocalWall::twinOfOneComing(m_wall.kvms(), m_kvm);
             twin && !LocalWall::sameCertificate(*twin, m_kvm)) {
@@ -822,8 +1118,13 @@ void KvmAdding::finish(base::Result<Added> result)
     m_keepBoth = false;
     m_kvm = OwnKvm{};
     m_address.clear();
+    m_answeredAt.clear();
     m_ways = kvm::Ways{};
     m_waysOut = 0;
+    m_enginePlaces.clear();
+    m_atEngines.clear();
+    m_portTyped = false;
+    m_schemeTyped = kvm::SchemeTyped::Neither;
     m_shown.clear();
     // Always a turn of the loop later, whichever way it came about, and not at all once this
     // is gone.

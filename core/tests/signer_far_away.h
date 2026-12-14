@@ -1,12 +1,15 @@
 #pragma once
 
 // A place where a certificate's signer is said to be (its AIA, "where to fetch the one who signed me"), at this PC's
-// own address, that takes Windows' asking for it and never answers. Windows, judging a line whose certificate names it
-// (tls\stalls-<program>, which tools/make_testdata.ps1 makes: signed by a maker that is in no store, and that a TLS
-// server does not send, being a root), fetches the signer from there while it builds the certificate's chain, and
-// waits for the answer on the thread that judges the line, as on a PC without internet a fetch from a real signer's
-// address waits. Qt speaks HTTP on a thread of its own for each manager of it (QNetworkAccessManager): that thread is
-// held meanwhile, and a manager that ends then waits up to five seconds for it (seen: 5000 ms, every time).
+// own address. Windows, judging a line whose certificate names it (tls\stalls-<program>, which tools/make_testdata.ps1
+// makes: signed by a maker that is in no store, and that a TLS server does not send, being a root), would fetch the
+// signer from there while it builds the certificate's chain, and wait for the answer on the thread that judges the
+// line, as on a PC without internet a fetch from a real signer's address waits. It fetches nothing for this program
+// now (certificate_fetches.h, the second security review of 0.3.0, 2-C1): it asks the program's own fetcher, which
+// refuses. So the place holds that asking instead (fetches::whileRefusing), on that thread, for as long as Windows held
+// its fetch: Qt speaks HTTP on a thread of its own for each manager of it (QNetworkAccessManager), that thread is held
+// meanwhile, and a manager that ends then waits up to five seconds for it (seen: 5000 ms, every time). And it listens
+// at its address as well, where nothing of this program's is to come (reached).
 //
 // And a server that shows that certificate, and a watch on the thread that runs a test: the longest it was held still.
 
@@ -31,7 +34,9 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
 
 #include <qkvm/core/tls.h>
 
@@ -77,43 +82,216 @@ inline constexpr Stalls stallsOfAQuitLine{"stalls-line-quit", {47439, 47440, 474
 inline constexpr Stalls stallsOfAQuitAsking{"stalls-vnc-quit", {47442, 47443, 47444}};
 inline constexpr Stalls stallsOfAJudgementAgain{"stalls-line-again", {47445, 47446, 47447}};
 
+// The certificate of one case of what is fetched for it (tls\<name>, tools/make_testdata.ps1, whose table of names and
+// ports this is too): like a stall case's, it names two places for its signer, an http one and an ldap one, each at a
+// port of its own (2-C1: Windows fetched both kinds from inside the program, and signed on at an http one that asked).
+// Nothing of this program's is to reach either; the program's fetcher is asked, and refuses at once.
+struct Fetches {
+    const char* name;
+    quint16 http;
+    quint16 ldap;
+};
+inline constexpr Fetches fetchesOfALine{"fetches-line", 47480, 47481};
+inline constexpr Fetches fetchesOfTheAsker{"fetches-asker", 47482, 47483};
+inline constexpr Fetches fetchesOfTheProbe{"fetches-probe", 47484, 47485};
+inline constexpr Fetches fetchesOfAVncServer{"fetches-vnc", 47486, 47487};
+inline constexpr Fetches fetchesOfTheClient{"fetches-client", 47488, 47489};
+
 // The program a line on this PC's own address comes from, by Windows' table of lines and their programs: the one whose
 // end of it is at theirPort and calls ourPort. 0 where there is none (it has gone meanwhile). (signer_far_away.cpp:
 // Windows' headers, which make "far" a word of their own, stay there.)
 qint64 programOfALine(quint16 theirPort, quint16 ourPort);
 
+// What the program's fetcher was asked for at a place of the tests (any of its ports), from whichever thread Windows
+// asks on: shared by the place and the asking it holds, which may outlive it.
+struct AskedAtAPlace {
+    std::array<quint16, 3> ports{};
+    int toldFirst = 0; // so many are refused at once before one is held
+    bool holds = true; // whether one is held at all
+    std::mutex mutex;
+    std::condition_variable gone;
+    bool over = false; // the place is gone: nothing is held any more
+    int asked = 0;
+    int held = 0;
+    QStringList addresses;
+};
+// (signer_far_away.cpp: one hook of the fetcher's for all places, which finds the place by the port asked for.)
+void keepAskedAt(const std::shared_ptr<AskedAtAPlace>& place);
+void forgetAskedAt(const std::shared_ptr<AskedAtAPlace>& place);
+
 class SignerFarAway : public QObject {
 public:
     // At the first of the stalls' ports that is free (one is taken where a second run of the same program listens).
-    // `toldFirst`: this program's first so many fetches are told at once that there is nothing here, as another
-    // program's are, and only the ones after them wait (a judgement after the handshake's, which fetches anew).
-    explicit SignerFarAway(const Stalls& stalls, int toldFirst = 0) : m_stalls(stalls), m_toldFirst(toldFirst)
+    // `toldFirst`: this program's first so many askings are refused at once, and only the ones after them are held (a
+    // judgement after the handshake's, which asks anew).
+    explicit SignerFarAway(const Stalls& stalls, int toldFirst = 0)
+        : m_name(stalls.name), m_place(std::make_shared<AskedAtAPlace>())
     {
+        m_place->ports = stalls.ports;
+        m_place->toldFirst = toldFirst;
         m_clock.start();
         for (const quint16 port : stalls.ports) {
             if (m_server.listen(QHostAddress::LocalHost, port)) {
                 break;
             }
         }
-        connect(&m_server, &QTcpServer::newConnection, this, [this] {
-            while (QTcpSocket* one = m_server.nextPendingConnection()) {
+        listen(m_server, false);
+        keepAskedAt(m_place);
+    }
+    // A case of what is fetched (Fetches): its http place and its ldap place, each listened at. Nothing is held: the
+    // fetcher refuses each asking at once, and whatever reaches either place is told at once that nothing is there.
+    // On a thread of its own: a test's server on the test's own thread (a StandIn) is held there while Windows' side of
+    // it fetches here, as it shows its certificate, and the place has to answer that meanwhile (seen: a question to a
+    // StandIn never answered in 20 s, with the place on the test's thread).
+    explicit SignerFarAway(const Fetches& fetches)
+        : m_name(fetches.name), m_place(std::make_shared<AskedAtAPlace>()), m_answersAll(true)
+    {
+        m_place->ports = {fetches.http, fetches.ldap, 0};
+        m_place->holds = false;
+        m_clock.start();
+        m_here.moveToThread(&m_thread);
+        m_server.moveToThread(&m_thread);
+        m_ldap.moveToThread(&m_thread);
+        m_thread.start();
+        QMetaObject::invokeMethod(
+            &m_here,
+            [this, &fetches] {
+                static_cast<void>(m_server.listen(QHostAddress::LocalHost, fetches.http));
+                static_cast<void>(m_ldap.listen(QHostAddress::LocalHost, fetches.ldap));
+                listen(m_server, false);
+                listen(m_ldap, true);
+            },
+            Qt::BlockingQueuedConnection);
+        keepAskedAt(m_place);
+    }
+    // What it held is let go of: the fetcher refuses it, as Windows gave up on a place that did not answer.
+    ~SignerFarAway() override
+    {
+        forgetAskedAt(m_place);
+        {
+            const std::lock_guard<std::mutex> locked(m_place->mutex);
+            m_place->over = true;
+        }
+        m_place->gone.notify_all();
+        if (m_thread.isRunning()) {
+            // (Its lines end there, and what listened comes back here to end with the place.)
+            QThread* const here = thread();
+            QMetaObject::invokeMethod(
+                &m_here,
+                [this, here] {
+                    for (QTcpServer* const server : {&m_server, &m_ldap}) {
+                        server->close();
+                        qDeleteAll(server->findChildren<QTcpSocket*>());
+                        server->moveToThread(here);
+                    }
+                    m_here.moveToThread(here);
+                },
+                Qt::BlockingQueuedConnection);
+            m_thread.quit();
+            m_thread.wait();
+        }
+    }
+    SignerFarAway(const SignerFarAway&) = delete;
+    SignerFarAway& operator=(const SignerFarAway&) = delete;
+    SignerFarAway(SignerFarAway&&) = delete;
+    SignerFarAway& operator=(SignerFarAway&&) = delete;
+
+    // tls\<this>: the certificate that names this place.
+    QString certificate() const { return QString::fromLatin1(m_name); }
+    bool isListening() const { return m_server.isListening() && (!m_answersAll || m_ldap.isListening()); }
+    quint16 port() const { return m_server.serverPort(); }
+    // How often Windows asked the program's fetcher for the signer here, judging one of this program's lines: for this
+    // program's certificate (whose ports no other program's names).
+    int asked() const
+    {
+        const std::lock_guard<std::mutex> locked(m_place->mutex);
+        return m_place->asked;
+    }
+    // And how many of those askings it holds still.
+    int waitedOn() const
+    {
+        const std::lock_guard<std::mutex> locked(m_place->mutex);
+        return m_place->held;
+    }
+    // How many lines of this program's reached the place itself: a fetch Windows made for it. None is to.
+    int reached() const
+    {
+        const std::lock_guard<std::mutex> locked(m_seen);
+        return static_cast<int>(std::count_if(m_fetches.begin(), m_fetches.end(), own));
+    }
+    // What a case says of it: what the fetcher was asked, and each line that reached the place, by which program,
+    // when, and when it ended.
+    QString said() const
+    {
+        QStringList fetches;
+        std::unique_lock<std::mutex> seen(m_seen);
+        for (const auto& fetch : m_fetches) {
+            const QString who = own(fetch) ? QStringLiteral("this program")
+                                           : QStringLiteral("program %1 (told: none here)").arg(fetch->program);
+            fetches.append(QStringLiteral("%1%2 at %3 ms, %4")
+                               .arg(who, fetch->ldap ? QStringLiteral(" (ldap)") : QString())
+                               .arg(fetch->atMs)
+                               .arg(fetch->endedAtMs < 0
+                                        ? QStringLiteral("still open")
+                                        : QStringLiteral("ended after %1 ms").arg(fetch->endedAtMs - fetch->atMs)));
+        }
+        const int ownLines = static_cast<int>(std::count_if(m_fetches.begin(), m_fetches.end(), own));
+        seen.unlock();
+        QStringList addresses;
+        {
+            const std::lock_guard<std::mutex> locked(m_place->mutex);
+            addresses = m_place->addresses;
+        }
+        // (In one pass: an address may hold a % of its own.)
+        return QStringLiteral(
+                   "%1 at port %2: the fetcher asked %3 times, %4 still held [%5]; lines that reached it from "
+                   "this program %6: [%7]")
+            .arg(certificate(), QString::number(m_server.serverPort()), QString::number(asked()),
+                 QString::number(waitedOn()), addresses.join(u", "), QString::number(ownLines), fetches.join(u"; "));
+    }
+
+private:
+    struct Fetch {
+        QPointer<QTcpSocket> line;
+        qint64 program = 0;
+        qint64 atMs = 0;
+        qint64 endedAtMs = -1;
+        QByteArray asking;
+        bool answered = false;
+        bool ldap = false;
+    };
+
+    // (On the thread the server is on: the place's own, or the test's.)
+    void listen(QTcpServer& server, bool ldap)
+    {
+        connect(&server, &QTcpServer::newConnection, &server, [this, &server, ldap] {
+            while (QTcpSocket* one = server.nextPendingConnection()) {
                 auto fetch = std::make_shared<Fetch>();
                 fetch->line = one;
-                fetch->program = programOfALine(one->peerPort(), m_server.serverPort());
+                fetch->program = programOfALine(one->peerPort(), server.serverPort());
                 fetch->atMs = m_clock.elapsed();
-                connect(one, &QTcpSocket::disconnected, this, [this, fetch] { fetch->endedAtMs = m_clock.elapsed(); });
-                m_fetches.append(fetch);
-                if (fetch->program == QCoreApplication::applicationPid() && m_toldFirst-- <= 0) {
-                    continue; // this program's own: taken, answered never
+                fetch->ldap = ldap;
+                connect(one, &QTcpSocket::disconnected, one, [this, fetch] {
+                    const std::lock_guard<std::mutex> locked(m_seen);
+                    fetch->endedAtMs = m_clock.elapsed();
+                });
+                {
+                    const std::lock_guard<std::mutex> locked(m_seen);
+                    m_fetches.append(fetch);
+                }
+                if (fetch->program == QCoreApplication::applicationPid() && !m_answersAll) {
+                    continue; // this program's own: taken, answered never (none is to come: reached)
                 }
                 // Another program's: Windows' own side of the test's server (LSASS, which does a server's TLS for it)
                 // builds the chain of the certificate the server shows as well, and fetches its signer too: the signer
                 // the server was given stays in this program. Held, it held the server's handshake (17 s, seen), and
-                // the line being judged never came to be judged here; the client's thread was held in Windows' TLS
-                // meanwhile, not by its own fetch. So it hears at once that there is nothing here, and the server shows
-                // its certificate: what is held is this program's own fetch, on the line being judged, as on a PC
-                // without internet. (And a second run of the same program at once, whose fetch may come here, goes on
-                // to its own ports.)
+                // the line being judged never came to be judged here. So it hears at once that there is nothing here
+                // (an ldap place closes the line at once), and the server shows its certificate. (And a second run of
+                // the same program at once, whose fetch may come here, goes on to its own ports.)
+                if (ldap) {
+                    one->disconnectFromHost();
+                    continue;
+                }
                 connect(one, &QTcpSocket::readyRead, one, [one, fetch] {
                     fetch->asking += one->readAll();
                     if (fetch->asking.contains("\r\n\r\n") && !fetch->answered) {
@@ -126,62 +304,23 @@ public:
         });
     }
 
-    // tls\<this>: the certificate that names this place.
-    QString certificate() const { return QString::fromLatin1(m_stalls.name); }
-    bool isListening() const { return m_server.isListening(); }
-    quint16 port() const { return m_server.serverPort(); }
-    // How often Windows came to fetch the signer here for this program, judging one of its lines: for this program's
-    // certificate (whose ports no other program's names), from this program.
-    int asked() const { return static_cast<int>(std::count_if(m_fetches.begin(), m_fetches.end(), own)); }
-    // And how many of those it still waits on (its end of the line is open).
-    int waitedOn() const
-    {
-        return static_cast<int>(std::count_if(m_fetches.begin(), m_fetches.end(), [](const auto& fetch) {
-            return own(fetch) && fetch->line != nullptr && fetch->line->state() == QAbstractSocket::ConnectedState;
-        }));
-    }
-    // What a case says of it: each fetch, by which program, when, and when its line ended.
-    QString said() const
-    {
-        QStringList fetches;
-        for (const auto& fetch : m_fetches) {
-            const QString who = own(fetch) ? QStringLiteral("this program")
-                                           : QStringLiteral("program %1 (told: none here)").arg(fetch->program);
-            fetches.append(QStringLiteral("%1 at %2 ms, %3")
-                               .arg(who)
-                               .arg(fetch->atMs)
-                               .arg(fetch->endedAtMs < 0
-                                        ? QStringLiteral("still waiting")
-                                        : QStringLiteral("ended after %1 ms").arg(fetch->endedAtMs - fetch->atMs)));
-        }
-        return QStringLiteral("%1 at port %2, this program's fetches %3, %4 still waited on: [%5]")
-            .arg(certificate())
-            .arg(m_server.serverPort())
-            .arg(asked())
-            .arg(waitedOn())
-            .arg(fetches.join(u"; "));
-    }
-
-private:
-    struct Fetch {
-        QPointer<QTcpSocket> line;
-        qint64 program = 0;
-        qint64 atMs = 0;
-        qint64 endedAtMs = -1;
-        QByteArray asking;
-        bool answered = false;
-    };
-
     static bool own(const std::shared_ptr<Fetch>& fetch)
     {
         return fetch->program == QCoreApplication::applicationPid();
     }
 
-    Stalls m_stalls;
-    int m_toldFirst = 0;
+    const char* m_name;
+    std::shared_ptr<AskedAtAPlace> m_place;
+    bool m_answersAll = false;
     QElapsedTimer m_clock;
     QTcpServer m_server;
+    QTcpServer m_ldap;
+    // What reached it, read here and written on the place's thread.
+    mutable std::mutex m_seen;
     QList<std::shared_ptr<Fetch>> m_fetches;
+    // A case of what is fetched: the place's thread, and its things' there.
+    QThread m_thread;
+    QObject m_here;
 };
 
 // A server over TLS, showing a certificate (a tls\stalls-<program>, with its signer, which Windows' own side of the

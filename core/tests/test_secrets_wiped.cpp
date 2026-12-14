@@ -13,6 +13,8 @@
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QHostAddress>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QNetworkCookie>
@@ -23,6 +25,10 @@
 #include <QTimer>
 #include <QUrl>
 
+#include <qkvm/core/amt_answers.h>
+#include <qkvm/core/amt_asker.h>
+#include <qkvm/core/amt_device.h>
+#include <qkvm/core/amt_identity.h>
 #include <qkvm/core/device_asker.h>
 #include <qkvm/core/jetkvm_device.h>
 #include <qkvm/core/kvm_adding.h>
@@ -32,6 +38,7 @@
 #include <qkvm/core/pacing_file.h>
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/rfb_screen.h>
+#include <qkvm/core/server_client.h>
 #include <qkvm/core/settings.h>
 #include <qkvm/core/sign_in_pacing.h>
 #include <qkvm/core/tls.h>
@@ -627,6 +634,34 @@ core::RfbScreen::WayIn wayInto(const QUrl& address)
     return way;
 }
 
+// A qKVM server by hand, on a thread of its own (OnItsOwnThread): a sign-in's yes with its session, a file of the wall
+// for an export, what a file holds for its reading, and what was taken of it for its taking in.
+struct AQkvm {
+    QUrl address() const { return QUrl(server.address()); }
+
+    core::testing::StandIn server{[](const core::testing::Asked& asked) {
+        if (asked.path == "/api/v1/login") {
+            return core::testing::Answered{
+                200,
+                R"({"ok": true, "user": {"id": "u1", "name": "anna", "role": "admin", "token": false}})",
+                "application/json",
+                {"Set-Cookie: qkvm_session=abc123; Path=/; HttpOnly"}};
+        }
+        if (asked.path == "/api/v1/export") {
+            return core::testing::Answered{200, R"({"format": "qkvm-export", "sealed": {}})"};
+        }
+        if (asked.path == "/api/v1/devices/m1/actions") {
+            return core::testing::Answered{200, R"({"ok": true})"};
+        }
+        if (asked.path == "/api/v1/import/read") {
+            return core::testing::Answered{
+                200,
+                R"({"encrypted": true, "devices": null, "actions": null, "alerts": null, "wall": null, "left_out": []})"};
+        }
+        return core::testing::Answered{200, R"({"devices": 0, "actions": 0, "alerts": false, "wall": false})"};
+    }};
+};
+
 core::RfbScreen::Limits consoleQuick()
 {
     core::RfbScreen::Limits limits;
@@ -834,7 +869,53 @@ private slots:
             where.address = nowhere;
             const core::RedfishDevice device(where, std::move(password), core::RedfishDevice::Pace{});
         });
+        // (T18: a PC with Intel AMT, its driver with its screen's copy, and what reads what a PC is for its card.)
+        lookAt(u"an Intel AMT PC's driver"_s, "amt one 4Tq 7e", [](QString password) {
+            core::AmtDevice::Where where;
+            where.address = nowhere;
+            where.user = u"admin"_s;
+            const core::AmtDevice device(where, std::move(password), core::AmtAsker::Pace{}, core::AmtDevice::Times{});
+        });
+        lookAt(u"what reads an Intel AMT PC"_s, "amt two 5Uw 8f", [](QString password) {
+            const core::AmtIdentity identity(core::AmtAsker::Where{nowhere, u"admin"_s, false, {}, QHostAddress()},
+                                             QString(), std::move(password), core::AmtAsker::Pace{});
+        });
         QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u"; "_s)));
+#endif
+    }
+
+    // T18: an Intel AMT engine's Digest answer: the password's UTF-8 and what stands for it, H(user:realm:password) and
+    // of a "-sess" one H(that:nonce:cnonce), stand in room that is written over before it is given back. (The response
+    // and the header made of them cross the wire, and are not.)
+    void theAnswerToADigestChallengeLeavesNothingOfItsPasswordBehind()
+    {
+#ifndef _DEBUG
+        QSKIP("Only a program built for debugging can look at what it gives back (the debug heap's hook).");
+#else
+        const QString password = aPassword("digest 6Vx 3n and the rest of it");
+        for (const QByteArray& algorithm : {"MD5"_ba, "MD5-SESS"_ba, "SHA-256"_ba, "SHA-256-SESS"_ba}) {
+            const core::amt::Challenge challenge{"Digest:A3F7C2E1A3F7C2E1A3F7C2E1A3F7C2E1",
+                                                 "0123456789abcdef0123456789abcdef", std::nullopt, algorithm, false};
+            const bool sha256 = algorithm.startsWith("SHA-256");
+            const auto hashOf = [sha256](const QByteArray& bytes) {
+                return QCryptographicHash::hash(bytes, sha256 ? QCryptographicHash::Sha256 : QCryptographicHash::Md5)
+                    .toHex();
+            };
+            const QByteArray first = hashOf("admin:" + challenge.realm + ":" + password.toUtf8());
+            const QByteArray session = hashOf(first + ":" + challenge.nonce + ":0a4f113b");
+            {
+                const WhatIsGivenBack watching(password);
+                QVERIFY(!core::amt::answerTo(challenge, 1, u"admin", password, "POST", "/wsman", "0a4f113b").isEmpty());
+                QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
+                QCOMPARE(WhatIsGivenBack::heldStill(), 0);
+            }
+            for (const QByteArray& standsForIt : {first, session}) {
+                const WhatIsGivenBack watching{QByteArrayView(standsForIt)};
+                QVERIFY(!core::amt::answerTo(challenge, 1, u"admin", password, "POST", "/wsman", "0a4f113b").isEmpty());
+                QVERIFY2(WhatIsGivenBack::holdingIt() == 0, algorithm.constData());
+                QVERIFY2(WhatIsGivenBack::heldStill() == 0, algorithm.constData());
+            }
+        }
 #endif
     }
 
@@ -1019,6 +1100,74 @@ private slots:
 #endif
     }
 
+    void aQkvmServersPasswordAndAFilesPassphraseAreWrittenOverOnceTheirAnswerCame()
+    {
+#ifndef _DEBUG
+        QSKIP("Only a program built for debugging can look at what it gives back (the debug heap's hook).");
+#else
+        // The second security review of 0.3.0, 1-C4: a qKVM server's password (its sign-in's, an export's) and the
+        // passphrase of a file of the wall went in JSON that Qt's documents made of them, held by the call and handed
+        // to Qt, and nobody wrote it over. Each road really sent to a stand-in on a thread of its own; all that this
+        // thread gives back is looked at, from the client's making to its going and to the letting go of its lines
+        // and their replies that follows. (The caller's own copy, the test's, is written over by the test.)
+        QStringList wrong;
+        // `call` asks the client with the secret, and says whether its answer came as it was to.
+        const auto road = [&wrong](const QString& name, const char* secret,
+                                   const std::function<bool(core::ServerClient&, const QString&)>& call) {
+            lookAtWhatIsGivenBack(wrong, name, secret, [&call](QString typed) {
+                const OnItsOwnThread<AQkvm> qkvm;
+                bool came = false;
+                {
+                    core::ServerClient client;
+                    came = client.setAddress(qkvm.address().toString()).ok() && call(client, typed);
+                }
+                core::wipeInPlace(typed);
+                return came;
+            });
+        };
+        road(u"a sign-in to a qKVM server"_s, "qkvmOne3Hw7k", [](core::ServerClient& client, const QString& password) {
+            return answerTo<core::Account>(
+                       [&](auto done) { client.signIn(u"anna"_s, password, u"123456"_s, true, std::move(done)); })
+                .ok();
+        });
+        road(u"an export's password"_s, "qkvmTwo4Jx8m", [](core::ServerClient& client, const QString& password) {
+            return answerTo<core::WallFile>([&](auto done) {
+                       client.exportWall(password, u"not this one"_s, {u"devices"_s}, std::move(done));
+                   })
+                .ok();
+        });
+        road(u"an export's passphrase"_s, "qkvmThree5Ky9n", [](core::ServerClient& client, const QString& passphrase) {
+            return answerTo<core::WallFile>([&](auto done) {
+                       client.exportWall(u"not this one"_s, passphrase, {u"devices"_s}, std::move(done));
+                   })
+                .ok();
+        });
+        road(u"a file read with its passphrase"_s, "qkvmFour6Lz2p",
+             [](core::ServerClient& client, const QString& passphrase) {
+                 return answerTo<core::FileContents>([&](auto done) {
+                            client.readFile(R"({"format": "qkvm-export", "sealed": {}})", passphrase, std::move(done));
+                        })
+                     .ok();
+             });
+        road(u"a file taken in with its passphrase"_s, "qkvmFive7Ma3q",
+             [](core::ServerClient& client, const QString& passphrase) {
+                 return answerTo<core::Taken>([&](auto done) {
+                            client.takeFile(R"({"format": "qkvm-export", "sealed": {}})", passphrase, {u"devices"_s},
+                                            std::move(done));
+                        })
+                     .ok();
+             });
+        // (And a text typed on a machine through the server, which may be a password: the second security review of
+        // 0.3.0, as 1-C4 was checked.)
+        road(u"a text typed on a machine"_s, "qkvmSix8Nb4r", [](core::ServerClient& client, const QString& text) {
+            return answerTo<core::Done>(
+                       [&](auto done) { client.act(u"m1"_s, core::Action::type(text, true), std::move(done)); })
+                .ok();
+        });
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u"; "_s)));
+#endif
+    }
+
     void thePasswordTypedIntoABoxIsWrittenOverWhenItEnds()
     {
 #ifndef _DEBUG
@@ -1174,6 +1323,19 @@ private slots:
                      .toJson(QJsonDocument::Compact));
         QCOMPARE(core::secretJson({{"password", text}}),
                  QJsonDocument(QJsonObject{{u"password"_s, text}}).toJson(QJsonDocument::Compact));
+        // (And with members that are no secret after them, as a qKVM server's sign-in, export and import send them: the
+        // second security review of 0.3.0, 1-C4. The keys in Qt's order, so that the two are the same bytes.)
+        QCOMPARE(
+            core::secretJson({{"code", u"123456"}, {"name", text}, {"password", text}},
+                             QJsonObject{{u"remember"_s, true}}),
+            QJsonDocument(
+                QJsonObject{{u"code"_s, u"123456"_s}, {u"name"_s, text}, {u"password"_s, text}, {u"remember"_s, true}})
+                .toJson(QJsonDocument::Compact));
+        QCOMPARE(core::secretJson({{"passphrase", text}}, QJsonObject{{u"take"_s, QJsonArray{u"wall"_s}}}),
+                 QJsonDocument(QJsonObject{{u"passphrase"_s, text}, {u"take"_s, QJsonArray{u"wall"_s}}})
+                     .toJson(QJsonDocument::Compact));
+        QCOMPARE(core::secretJson({}, QJsonObject{{u"file"_s, text}}),
+                 QJsonDocument(QJsonObject{{u"file"_s, text}}).toJson(QJsonDocument::Compact));
         QCOMPARE(core::secretUtf8({u"a", text}).view().toByteArray(), "a"_ba + '\0' + text.toUtf8());
     }
 

@@ -485,6 +485,10 @@ void OwnWall::serve(EditKvmView& view)
         }
         if (taken) {
             box->removed(called);
+        } else if (taken.error().code == "password_stayed") {
+            // (Off the wall all the same, and Windows kept its password's record: the box closes, and the wall's words
+            // say where that record stands, T41.)
+            box->removedSaying(sentenceOf(taken.error()));
         } else {
             box->refused(sentenceOf(taken.error()));
         }
@@ -725,6 +729,12 @@ EditKvmView::Shown OwnWall::shownOf(const core::OwnKvm& kvm)
     // (proxmox::addressOf), where an address without a port is one at 8006 (review cx3-3, M1).
     if (kvm.kind == "proxmox"_L1 && shown.https && address.port() < 0) {
         shown.address += u":443"_s;
+    }
+    // ...and a PC with Intel AMT's, 443 or 80: what is typed for one without a port is read at its engine's own port
+    // (KvmEditing, kvm::atItsPort), 16993 or 16992, so that a new name alone would move the card there (the outside
+    // review of 0.3.0, T38).
+    if (kvm.kind == "amt"_L1 && address.port() < 0) {
+        shown.address += shown.https ? u":443"_s : u":80"_s;
     }
     shown.user = kvm.user;
     shown.group = kvm.group;

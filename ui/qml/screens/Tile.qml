@@ -21,6 +21,9 @@ Item {
     required property string text
     required property string action
     required property string meta
+    // A start into BIOS setup that did not end may have left its next boot landing in the BIOS setup: what its panel
+    // says of it (WallTile::setupLeft); empty: nothing.
+    required property string setupLeft
     required property var ports
     required property var server
     required property bool openable
@@ -209,7 +212,7 @@ Item {
 
         // As on the page: what else is known keeps its place at the right, and the name and the
         // address share what is left of the line, each giving way by its own share.
-        readonly property real room: metaText.x - nameText.x - 8 - 14
+        readonly property real room: (setupMark.visible ? setupMark.x : metaText.x) - nameText.x - 8 - 14
         readonly property real squeeze: Math.max(0, Math.min(1, room / Math.max(1, nameText.implicitWidth + hostText.implicitWidth)))
 
         x: 1
@@ -240,9 +243,41 @@ Item {
             anchors.right: parent.right
             anchors.rightMargin: 10
             anchors.verticalCenter: parent.verticalCenter
+            visible: !setupMark.visible
             text: card.meta
             color: Theme.muted
             font.pixelSize: Theme.smallSize
+        }
+        // Where its next boot may land in the BIOS setup, its line says so in the place of what else is known,
+        // whatever the card shows (its panel says it whole; a picture says nothing of it), until a look reads it off.
+        // A small card has the sign alone, and the words for whoever cannot see it.
+        Row {
+            id: setupMark
+
+            objectName: "cardSetupLeft"
+            anchors.right: parent.right
+            anchors.rightMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            visible: card.setupLeft !== ""
+            spacing: 5
+            Accessible.role: Accessible.StaticText
+            Accessible.name: Words.nextBootMayLandInSetup
+
+            Icon {
+                anchors.verticalCenter: parent.verticalCenter
+                name: "alert"
+                size: 13
+                color: Theme.warn
+            }
+            Text {
+                anchors.verticalCenter: parent.verticalCenter
+                visible: !screen.small
+                textFormat: Text.PlainText
+                text: Words.nextBootMayLandInSetup
+                color: Theme.warn
+                font.pixelSize: Theme.smallSize
+                font.weight: Font.DemiBold
+            }
         }
         Text {
             id: nameText

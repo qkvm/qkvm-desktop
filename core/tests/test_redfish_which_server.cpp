@@ -8,6 +8,7 @@
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QElapsedTimer>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
@@ -1001,6 +1002,58 @@ private slots:
         QTRY_COMPARE(found.size(), 1);
         QCOMPARE(found.first().at(0).toString(), kept);
         QCOMPARE(found.first().at(2).toBool(), true);
+    }
+
+    void p3AnUnreadableCountOnceDoesNotMarkItsControllerAsListingSeveral()
+    {
+        // z1.2: a card known by its controller alone, whose controller once writes the count of its one computer as no
+        // number: that judgement is refused (it says nothing of whether its computer is alone), and nothing kept says
+        // its controller lists several. The next list, of its one computer, passes.
+        const QString kept = QString(qkvm::core::redfish::saidNone) + digestOf(aRoot);
+        RedfishByHand bmc;
+        bmc.beServer(zero, aRoot);
+        const ServerPlace takenAt{bmc.system(), false};
+        const auto listOfOne = [&bmc](const QJsonValue& count) {
+            const QJsonObject said{{u"Members"_s, QJsonArray{QJsonObject{{u"@odata.id"_s, bmc.system()}}}},
+                                   {u"Members@odata.count"_s, count}};
+            return Answered{200, QJsonDocument(said).toJson(QJsonDocument::Compact)};
+        };
+        bmc.tasks.insert(u"/redfish/v1/Systems"_s, {listOfOne(u"1"_s), listOfOne(1)});
+        RedfishDevice device(keptAs(bmc, kept, takenAt), u"secret"_s, quick());
+        QSignalSpy found(&device, &RedfishDevice::foundAt);
+        const auto refused = identified(device);
+        QCOMPARE(codeOf(refused), std::string("another_machine"));
+        // (N1: in words of its own, not that its controller lists several computers.)
+        const QString told = QString::fromStdString(refused.error().message);
+        QVERIFY2(told.contains(u"could not be read as one or several"_s), qPrintable(told));
+        QVERIFY2(!told.contains(u"lists several"_s), qPrintable(told));
+        QVERIFY2(!device.serverPlace().amongSeveral, placeSaid(device.serverPlace()));
+        const auto again = identified(device);
+        QVERIFY2(again.ok(), again.ok() ? "" : again.error().message.c_str());
+        QTest::qWait(100);
+        QVERIFY2(device.serverPlace() == takenAt, placeSaid(device.serverPlace()));
+        for (const QList<QVariant>& said : found) {
+            QVERIFY(!said.at(2).toBool());
+        }
+    }
+
+    void p4NothingKeptAnUnreadableCountIsNotSaidAsSeveralComputers()
+    {
+        // N1: nothing kept, and its controller writes the count of its one computer, which gives no number, as no
+        // number: nothing is taken, in words that say its list could not be read as one or several (before: that it
+        // lists several computers, which the list did not say).
+        RedfishByHand bmc;
+        bmc.beServer(zero, aRoot);
+        const QJsonObject said{{u"Members"_s, QJsonArray{QJsonObject{{u"@odata.id"_s, bmc.system()}}}},
+                               {u"Members@odata.count"_s, u"1"_s}};
+        bmc.tasks.insert(u"/redfish/v1/Systems"_s, {Answered{200, QJsonDocument(said).toJson(QJsonDocument::Compact)}});
+        RedfishDevice device(keptAs(bmc, QString()), u"secret"_s, quick());
+        const auto what = identified(device);
+        QCOMPARE(codeOf(what), std::string("bad_response"));
+        const QString told = QString::fromStdString(what.error().message);
+        QVERIFY2(told.contains(u"could not be read as one or several"_s), qPrintable(told));
+        QVERIFY2(!told.contains(u"lists several"_s), qPrintable(told));
+        QCOMPARE(device.machine(), QString());
     }
 
     void w6ANodeOfNoNumberIsNotTheCardsByADriverMadeAnew_data()

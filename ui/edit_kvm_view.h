@@ -45,8 +45,8 @@ class EditKvmView : public QObject {
     Q_PROPERTY(bool watchable READ watchable NOTIFY changed)
     Q_PROPERTY(int noSignalMinutes READ noSignalMinutes NOTIFY changed)
     Q_PROPERTY(int unchangedMinutes READ unchangedMinutes NOTIFY changed)
-    // Its family (core::OwnKvm::kind): "kvmd", or "jetkvm", which has no user name. Empty while the
-    // box is open for none.
+    // Its family (core::OwnKvm::kind): "kvmd", "jetkvm" (which has no user name), "redfish", "vnc", "proxmox" or
+    // "amt". Empty while the box is open for none.
     Q_PROPERTY(QString family READ family NOTIFY changed)
     // The certificate it is known by: its SHA-256 as the page writes one. Empty where it is known
     // by none (plain HTTP, or a certificate Windows trusts).
@@ -333,6 +333,9 @@ public:
     void saved(const QString& name);
     void removed(const QString& name);
     void trusted(const QString& name);
+    // It is off the wall, and Windows kept its password's record: `said`, the wall's sentence, which names the record
+    // (T41). The box closes, and the window says it.
+    void removedSaying(const QString& said);
     // It was changed, and what it is known by, or how it is spoken to, is another than the box
     // showed: the box does not close. It shows the KVM as it is now, its lines filled anew, and
     // says that it was saved (`savedAs`); and, `ontoHttps`, that it answers over HTTPS now.
@@ -385,7 +388,8 @@ signals:
     void filledAnew();
     // The box is to be closed, with nothing kept of what was typed.
     void closeAsked();
-    // And it is over: "saved", "removed" or "trusted", and what the KVM is called. The box closes.
+    // And it is over: "saved", "removed" or "trusted", and what the KVM is called; or "removedSaying", and the wall's
+    // sentence (removedSaying). The box closes.
     void done(const QString& what, const QString& name);
     // It was over as the box closed: "saved" or "trusted", what the KVM is called, and (`known`)
     // what it is known by now where that is to be seen. The window says it as a notice.

@@ -129,6 +129,13 @@ private slots:
         QCOMPARE(secrets->kept(u"one"_s), QByteArray());
         // Forgetting what was never kept is nothing.
         secrets->forget(u"never kept"_s);
+        // T41: and Windows' word on it, where that is asked: what it let go of is gone, and so is what was never kept.
+        // (That Windows keeps a record it was told to delete cannot be brought about on a PC that is well; the stores
+        // of the tests stand in for it.)
+        QVERIFY(secrets->keep(name(u"two"_s), "a secret").ok());
+        QVERIFY(secrets->forgetAndSay(u"two"_s).ok());
+        QCOMPARE(secrets->kept(u"two"_s), QByteArray());
+        QVERIFY(secrets->forgetAndSay(u"never kept"_s).ok());
     }
 
     // M-D1: read() tells "nothing kept under the name" (an empty optional) from what is kept. (That

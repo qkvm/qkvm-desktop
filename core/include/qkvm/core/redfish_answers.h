@@ -41,10 +41,14 @@ inline constexpr QLatin1StringView saidNone{"server:0000000000000000000000000000
 // may claim: an address somewhere else would be handed the session.
 QString link(const QJsonValue& value);
 // The one member of a collection (a controller's list of its computers) that has no other: its place, where the list
-// has exactly one member, says of itself no more than that (no next page, no count above one); empty where it has none,
-// several, or more than it says. What a computer that gives no number passes for the card's on (the driver's judgement
-// and the goodbyes' clearing hold to the same rule).
+// has exactly one member, says of itself no more than that (no next page, and a count, where it gives one, that is the
+// number one); empty where it has none, several, or says anything else of its count. What a computer that gives no
+// number passes for the card's on (the driver's judgement and the goodbyes' clearing hold to the same rule).
 QString soleMember(const QJsonObject& collection);
+// Whether such a list says it has several members: two or more listed, a next page (N2), or a count that is a number
+// above one. A list that says neither this nor soleMember says nothing clear of how many it has: what rests on it is
+// refused for that once, in words of its own (N1), and nothing is kept of it as several (z1.2).
+bool listsSeveral(const QJsonObject& collection);
 // The first of `values` that is a real name, cut to 60 signs, and not what a board says where nobody
 // filled it in ("To Be Filled By O.E.M.", "Default string", "N/A"...); empty where none is.
 QString named(std::initializer_list<QJsonValue> values);

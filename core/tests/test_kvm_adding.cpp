@@ -6,17 +6,26 @@
 #include <utility>
 
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QHostAddress>
+#include <QHostInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QSslConfiguration>
+#include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 
 #include <qkvm/core/kvm_adding.h>
+#include <qkvm/core/kvm_times.h>
 
+#include "held_in_the_clear.h"
 #include "jetkvm_by_hand.h"
 #include "made_up_kvm.h"
 #include "memory_secrets.h"
@@ -46,6 +55,7 @@ constexpr const char* signInQuestion = "/api/auth/login";
 constexpr const char* kvmdsQuestion = "/api/auth/check";
 constexpr const char* jetKvmsQuestion = "/device/status";
 constexpr const char* redfishsQuestion = "/redfish/v1/";
+constexpr const char* enginesQuestion = "/wsman";
 
 // The server's two rules for a line that is typed, as its page shows them behind the field's name.
 constexpr const char* notOneLine = "this has to be one line: no line breaks or control characters, and nothing that "
@@ -111,6 +121,24 @@ Answered asAController(const Asked& asked)
         return {200, written({{u"@odata.id"_s, u"/redfish/v1/"_s}, {u"RedfishVersion"_s, u"1.8.0"_s}})};
     }
     return {401, written({{u"error"_s, u"unauthorized"_s}})};
+}
+// And a KVM that runs kvmd, as far as a sign-in goes: it says in kvmd's own shape that nobody is signed in, and lets
+// nobody in.
+Answered asAKvmd(const Asked& asked)
+{
+    if (asked.path == kvmdsQuestion || asked.path == signInQuestion) {
+        return refusal(401, u"UnauthorizedError"_s);
+    }
+    return {404, written({{u"error"_s, u"not found"_s}})};
+}
+// And a JetKVM that is set up, as far as a sign-in goes: it says so to anyone, and lets nobody in, with its own 401
+// (the one over plain HTTP that lets its password go: JetKvmDevice::signInNow).
+Answered asAJetKvm(const Asked& asked)
+{
+    if (asked.path == jetKvmsQuestion) {
+        return {200, written({{u"isSetup"_s, true}})};
+    }
+    return {401, written({{u"error"_s, u"Unauthorized"_s}})};
 }
 
 // What the program says aloud while a test listens: Qt's own messages and the program's.
@@ -226,15 +254,18 @@ private:
     }
 
     // Whether all that was asked at an address is what a probe asks: its three questions, each
-    // once, with nothing in them that says who asks, and nothing of a password.
-    static bool heardOnlyTheQuestions(const StandIn& stand)
+    // once, with nothing in them that says who asks, and nothing of a password. (And where what answered there is no
+    // KVM, at a port that was typed: an Intel AMT engine's question too, once, KvmProbe::askForAnEngine.)
+    static bool heardOnlyTheQuestions(const StandIn& stand, bool andAnEngines = false)
     {
         const bool nothingSaid = std::ranges::all_of(stand.asked, [](const Asked& one) {
             return one.method == "GET" && one.body.isEmpty() && !one.headers.contains("cookie") &&
                    !one.headers.contains("authorization") && !one.path.contains("secret");
         });
-        return nothingSaid && stand.asked.size() == 3 && stand.count(kvmdsQuestion) == 1 &&
-               stand.count(jetKvmsQuestion) == 1 && stand.count(redfishsQuestion) == 1;
+        const int engines = andAnEngines ? 1 : 0;
+        return nothingSaid && stand.asked.size() == 3 + engines && stand.count(kvmdsQuestion) == 1 &&
+               stand.count(jetKvmsQuestion) == 1 && stand.count(redfishsQuestion) == 1 &&
+               stand.count(enginesQuestion) == engines;
     }
 
     template <typename Answer>
@@ -268,8 +299,10 @@ private slots:
         // The two lists go together: a family a saved KVM may be of is one the asking can find it to
         // be, and a word that is no such family is none it finds. But a VNC server's (desktop 0.2.0), which is
         // asked nothing beside its own connection, as the web asks none: its RFB greeting is its asking
-        // (LocalWall::ask).
-        for (const QString& family : {u"kvmd"_s, u"jetkvm"_s, u"redfish"_s, u"amt"_s, u"KVMD"_s, u""_s}) {
+        // (LocalWall::ask). A PC with Intel AMT's (desktop 0.3.0) is found by its engine's question alone
+        // (KvmProbe::askForAnEngine).
+        for (const QString& family :
+             {u"kvmd"_s, u"jetkvm"_s, u"redfish"_s, u"amt"_s, u"a-later-family"_s, u"KVMD"_s, u""_s}) {
             QCOMPARE(core::kvm::foundAs(family).has_value(), core::OwnKvm::namesAFamily(family));
         }
         QVERIFY(core::OwnKvm::namesAFamily(u"vnc"_s));
@@ -277,9 +310,10 @@ private slots:
         QCOMPARE(core::kvm::foundAs(u"kvmd"_s), std::optional<core::KvmProbe::Kind>(core::KvmProbe::Kind::Kvmd));
         QCOMPARE(core::kvm::foundAs(u"jetkvm"_s), std::optional<core::KvmProbe::Kind>(core::KvmProbe::Kind::JetKvm));
         QCOMPARE(core::kvm::foundAs(u"redfish"_s), std::optional<core::KvmProbe::Kind>(core::KvmProbe::Kind::Redfish));
+        QCOMPARE(core::kvm::foundAs(u"amt"_s), std::optional<core::KvmProbe::Kind>(core::KvmProbe::Kind::Amt));
         // And back: what is found of a family is kept as that family, and what is of none is kept as
         // nothing (it is not added).
-        for (const QString& family : {u"kvmd"_s, u"jetkvm"_s, u"redfish"_s}) {
+        for (const QString& family : {u"kvmd"_s, u"jetkvm"_s, u"redfish"_s, u"amt"_s}) {
             QCOMPARE(core::kvm::familyOf(*core::kvm::foundAs(family)), family);
         }
         for (const core::KvmProbe::Kind kind :
@@ -959,9 +993,10 @@ private slots:
         QVERIFY(!refused.ok());
         QCOMPARE(QByteArray::fromStdString(refused.error().code), code);
         QCOMPARE(QString::fromStdString(refused.error().message), sentence);
-        // Asked what it is, and nothing after that.
+        // Asked what it is (an Intel AMT engine's question too: it is no KVM, at the port typed), and nothing after
+        // that.
         QTest::qWait(150);
-        QVERIFY(heardOnlyTheQuestions(*stand));
+        QVERIFY(heardOnlyTheQuestions(*stand, true));
         QVERIFY(own.wall.kvms().isEmpty());
         QVERIFY(own.secrets.all.isEmpty());
     }
@@ -987,6 +1022,59 @@ private slots:
         QCOMPARE(kvm.signIns, 1);
         QCOMPARE(own.wall.kvms().size(), 1);
         QCOMPARE(own.secrets.all.size(), 1);
+    }
+
+    // T33: where the settings keep an entry this build does not read (a later build's family) at the address typed, or
+    // at the way chosen beside it (a JetKVM's HTTPS), nothing is added there and nothing of a password goes: refused
+    // before anything is asked at the address typed, and before a sign-in at the way chosen, in the wall's own words.
+    void anAddressKeptAsideIsNotAskedOrSignedInTo_data()
+    {
+        QTest::addColumn<bool>("beside"); // the entry kept at the JetKVM's HTTPS beside the plain address typed
+        QTest::newRow("a kvmd at the address typed") << false;
+        QTest::newRow("a JetKVM at the way chosen beside it") << true;
+    }
+    void anAddressKeptAsideIsNotAskedOrSignedInTo()
+    {
+        QFETCH(bool, beside);
+        const MadeUpKvm kvm;
+        JetKvmByHand plain;
+        JetKvmByHand secure(tls("first"));
+        const QString keptAt = beside ? secure.address().toString() : kvm.stand->address();
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        {
+            QFile settingsFile(file);
+            QVERIFY(settingsFile.open(QIODevice::WriteOnly));
+            const QJsonObject later{{u"id"_s, u"0d0a0009"_s}, {u"kind"_s, u"a-later-family"_s}, {u"address"_s, keptAt}};
+            QVERIFY(settingsFile.write(QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{later}}}).toJson()) > 0);
+        }
+        core::Settings settings(file);
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quickDriver());
+        QCOMPARE(wall.keptAside().size(), 1);
+        KvmAdding::Pace pace = roomForTls();
+        pace.otherWay = twoWays(plain.address(), secure.address());
+        KvmAdding adding(wall, pace);
+        const auto refused =
+            addedBy(adding, typedAt(beside ? plain.address().toString() : kvm.stand->address(), u"One"_s));
+        QCOMPARE(codeOf(refused), std::string("duplicate"));
+        OwnKvm there;
+        there.kind = beside ? u"jetkvm"_s : u"kvmd"_s;
+        there.address = keptAt;
+        QCOMPARE(refused.error().message, wall.add(there, u"secret"_s).error().message);
+        QTest::qWait(150);
+        if (beside) {
+            // (Asked what answers each way, and nothing of a password either way.)
+            QVERIFY(heardOnlyTheQuestions(*plain.stand));
+            QCOMPARE(plain.signIns, 0);
+            QCOMPARE(secure.signIns, 0);
+            QCOMPARE(secure.asked(jetKvmsQuestion), 1);
+        } else {
+            QVERIFY(kvm.stand->asked.isEmpty());
+            QCOMPARE(kvm.signIns, 0);
+        }
+        QVERIFY(wall.kvms().isEmpty());
+        QVERIFY(secrets.all.isEmpty());
     }
 
     void aKvmThatIsOnTheWallIsNotAddedASecondTimeTheOtherWay()
@@ -1211,6 +1299,208 @@ private slots:
         }
         QVERIFY(own.wall.kvms().isEmpty());
         QVERIFY(own.secrets.all.isEmpty());
+    }
+
+    // T30: what is added at a name is signed in to at the address of that name where something answered the probe, and
+    // at no other the name may be found at by then. "localhost" is ::1 and 127.0.0.1. At the first of them, something
+    // answers the probe's three questions as a device of the family, and lets nobody in after them (its address became
+    // another's, or it went away); at the other, at the same port, another of the family. The sign-in goes to the
+    // first, and is refused there: the other hears no password, nor anything else.
+    void aSignInGoesToTheAddressOfItsNameThatAnswered_data()
+    {
+        QTest::addColumn<QString>("family");
+        QTest::newRow("a kvmd") << u"kvmd"_s;
+        QTest::newRow("a JetKVM") << u"jetkvm"_s;
+        QTest::newRow("a server's controller") << u"redfish"_s;
+    }
+
+    void aSignInGoesToTheAddressOfItsNameThatAnswered()
+    {
+        QFETCH(QString, family);
+        const std::function<Answered(const Asked&)> answer = family == u"kvmd"_s     ? asAKvmd
+                                                             : family == u"jetkvm"_s ? asAJetKvm
+                                                                                     : asAController;
+        const QList<QHostAddress> found = QHostInfo::fromName(u"localhost"_s).addresses();
+        const QHostAddress v4(QHostAddress::LocalHost);
+        const QHostAddress v6(QHostAddress::LocalHostIPv6);
+        QVERIFY2(found.contains(v4) && found.contains(v6), "localhost is found at ::1 and at 127.0.0.1");
+        const QHostAddress& first = found.constFirst();
+        const QHostAddress other = first == v4 ? v6 : v4;
+        std::unique_ptr<StandIn> atFirst;
+        std::unique_ptr<StandIn> atOther;
+        for (int tries = 0; tries < 50 && atOther == nullptr; ++tries) {
+            auto one = std::make_unique<QTcpServer>();
+            auto two = std::make_unique<QTcpServer>();
+            if (one->listen(first, 0) && two->listen(other, one->serverPort())) {
+                atFirst = std::make_unique<StandIn>(answer, std::move(one));
+                atOther = std::make_unique<StandIn>(answer, std::move(two));
+            }
+        }
+        QVERIFY(atOther != nullptr);
+        const quint16 port = atFirst->serverPort();
+        // (Nobody new is let in at the first once the probe's three questions have come there: each is answered.)
+        StandIn& there = *atFirst;
+        there.beforeAnswer = [&there] {
+            if (there.count(kvmdsQuestion) > 0 && there.count(jetKvmsQuestion) > 0 &&
+                there.count(redfishsQuestion) > 0) {
+                there.takeNoMore();
+            }
+        };
+        OwnWall own;
+        // (With room for Windows to say that nothing listens at the first any more, which it says of a line to this
+        // PC's own address only after trying again for some two seconds: a line that goes by the name would then go on
+        // to its other address, as it does to one that answers no more.)
+        KvmAdding adding(own.wall, roomForTls());
+        const auto added = addedBy(adding, typedAt(u"http://localhost:%1"_s.arg(port)));
+        QVERIFY2(atOther->asked.isEmpty(), "the name's other address heard nothing");
+        QVERIFY(heardOnlyTheQuestions(*atFirst));
+        QVERIFY(!added.ok());
+        QVERIFY(own.wall.kvms().isEmpty());
+        QVERIFY(own.secrets.all.isEmpty());
+    }
+
+    // Y3: an address of a name that stays silent keeps none after it from being asked. "localhost" is found (the
+    // probe's lookUp) at 127.0.0.2 first, where nothing answers, and at 127.0.0.1, where a device of the family answers
+    // at the same port: Add asks it there, and signs in there alone (and is refused). Silent two ways: no line let in
+    // at all (the call goes unanswered, as at an address whose packets are dropped), asked beside it within a moment,
+    // and not after the probe's time to be let in; and lines let in on which nothing is said for the whole time a
+    // question has, asked after it.
+    void aSilentAddressOfANameKeepsNoneAfterItFromBeingAsked_data()
+    {
+        QTest::addColumn<QString>("family");
+        QTest::addColumn<bool>("letIn");
+        for (const QString& family : {u"kvmd"_s, u"jetkvm"_s, u"redfish"_s}) {
+            QTest::addRow("%s, no line let in", qPrintable(family)) << family << false;
+            QTest::addRow("%s, nothing said", qPrintable(family)) << family << true;
+        }
+    }
+
+    void aSilentAddressOfANameKeepsNoneAfterItFromBeingAsked()
+    {
+        QFETCH(QString, family);
+        QFETCH(bool, letIn);
+        const std::function<Answered(const Asked&)> answer = family == u"kvmd"_s     ? asAKvmd
+                                                             : family == u"jetkvm"_s ? asAJetKvm
+                                                                                     : asAController;
+        const QHostAddress silentAt(u"127.0.0.2"_s);
+        std::unique_ptr<StandIn> device;
+        std::unique_ptr<QTcpServer> held; // lets no line in
+        std::unique_ptr<StandIn> silent;  // lets lines in, and says nothing on them
+        for (int tries = 0; tries < 50 && device == nullptr; ++tries) {
+            auto one = std::make_unique<StandIn>(answer);
+            if (letIn) {
+                auto server = std::make_unique<QTcpServer>();
+                if (server->listen(silentAt, one->serverPort())) {
+                    silent = std::make_unique<StandIn>(
+                        [](const Asked&) {
+                            Answered nothing;
+                            nothing.never = true;
+                            return nothing;
+                        },
+                        std::move(server));
+                    device = std::move(one);
+                }
+            } else {
+                held = core::testing::heldInTheClear(silentAt, one->serverPort());
+                if (held != nullptr) {
+                    held->pauseAccepting();
+                    device = std::move(one);
+                }
+            }
+        }
+        QVERIFY(device != nullptr);
+        // (A controller's sign-in goes only on the line its root was read on, a JetKVM's over plain HTTP only on the
+        // line its number was asked on, 5-C1, and a kvmd's over plain HTTP on the line its question before was
+        // answered on, 2-C2: each of these rows keeps its lines.)
+        device->keepsLines = true;
+        const quint16 port = device->serverPort();
+        // The program's probe, for one that lets no line in: its quiet, which Qt counts from the asking on, longer than
+        // its time to be let in. For one that says nothing, a question's whole time made short, and its quiet as long.
+        KvmAdding::Pace pace = quick();
+        if (letIn) {
+            pace.probe = core::KvmProbe::Pace{core::kvm::letInWithinMs, 6000, 6000};
+        }
+        pace.probe.lookUp = [silentAt](const QString&, QObject* context,
+                                       const std::function<void(QList<QHostAddress>)>& found) {
+            QTimer::singleShot(0, context,
+                               [found, silentAt] { found({silentAt, QHostAddress(QHostAddress::LocalHost)}); });
+        };
+        QElapsedTimer clock;
+        qint64 firstAskedAfterMs = -1;
+        device->beforeAnswer = [&clock, &firstAskedAfterMs] {
+            if (firstAskedAfterMs < 0) {
+                firstAskedAfterMs = clock.elapsed();
+            }
+        };
+        OwnWall own;
+        KvmAdding adding(own.wall, pace);
+        clock.start();
+        const auto added = addedBy(adding, typedAt(u"http://localhost:%1"_s.arg(port)));
+        // Asked where it answers, and signed in to there (it lets nobody in): no "nothing answers".
+        QVERIFY2(firstAskedAfterMs >= 0, "the name's address that answers was asked nothing");
+        QVERIFY2(std::ranges::any_of(device->asked, [](const Asked& one) { return one.method == "POST"; }),
+                 "the device was not signed in to");
+        QCOMPARE(codeOf(added), std::string("auth_failed"));
+        if (!letIn) {
+            // Within a moment: before the silent one's time to let a line in was out.
+            QVERIFY2(firstAskedAfterMs < core::kvm::letInWithinMs,
+                     qPrintable(u"asked after %1 ms"_s.arg(firstAskedAfterMs)));
+        } else {
+            // The silent one heard the questions alone, and no password.
+            QVERIFY(!silent->asked.isEmpty());
+            QVERIFY(std::ranges::all_of(silent->asked, [](const Asked& one) { return one.method == "GET"; }));
+        }
+        QVERIFY(own.wall.kvms().isEmpty());
+        QVERIFY(own.secrets.all.isEmpty());
+    }
+
+    // Y3: a name found only at addresses no line can be held to (each an IPv6 address with a zone) is asked where Qt
+    // finds it, as before T30, and signed in to there: "localhost" found (the probe's lookUp) at fe80::1%1 alone, and
+    // the device at ::1 and at 127.0.0.1, at one port, where Qt finds the name.
+    void aNameFoundOnlyAtAddressesWithAZoneIsAskedWhereQtFindsIt_data()
+    {
+        QTest::addColumn<QString>("family");
+        QTest::newRow("a kvmd") << u"kvmd"_s;
+        QTest::newRow("a JetKVM") << u"jetkvm"_s;
+        QTest::newRow("a server's controller") << u"redfish"_s;
+    }
+
+    void aNameFoundOnlyAtAddressesWithAZoneIsAskedWhereQtFindsIt()
+    {
+        QFETCH(QString, family);
+        const std::function<Answered(const Asked&)> answer = family == u"kvmd"_s     ? asAKvmd
+                                                             : family == u"jetkvm"_s ? asAJetKvm
+                                                                                     : asAController;
+        const QHostAddress zoned(u"fe80::1%1"_s);
+        QVERIFY(!zoned.scopeId().isEmpty());
+        std::unique_ptr<StandIn> overIpv4;
+        std::unique_ptr<StandIn> overIpv6;
+        for (int tries = 0; tries < 50 && overIpv6 == nullptr; ++tries) {
+            auto one = std::make_unique<QTcpServer>();
+            auto two = std::make_unique<QTcpServer>();
+            if (one->listen(QHostAddress::LocalHost, 0) &&
+                two->listen(QHostAddress::LocalHostIPv6, one->serverPort())) {
+                overIpv4 = std::make_unique<StandIn>(answer, std::move(one));
+                overIpv6 = std::make_unique<StandIn>(answer, std::move(two));
+            }
+        }
+        QVERIFY(overIpv6 != nullptr);
+        overIpv4->keepsLines = true; // (as above: 5-C1, 2-C2)
+        overIpv6->keepsLines = overIpv4->keepsLines;
+        KvmAdding::Pace pace = roomForTls();
+        pace.probe.lookUp = [zoned](const QString&, QObject* context,
+                                    const std::function<void(QList<QHostAddress>)>& found) {
+            QTimer::singleShot(0, context, [found, zoned] { found({zoned}); });
+        };
+        OwnWall own;
+        KvmAdding adding(own.wall, pace);
+        const auto added = addedBy(adding, typedAt(u"http://localhost:%1"_s.arg(overIpv4->serverPort())));
+        const auto signedIn = [](const StandIn& stand) {
+            return std::ranges::any_of(stand.asked, [](const Asked& one) { return one.method == "POST"; });
+        };
+        QVERIFY2(signedIn(*overIpv4) || signedIn(*overIpv6), "the device was not signed in to");
+        QCOMPARE(codeOf(added), std::string("auth_failed"));
+        QVERIFY(own.wall.kvms().isEmpty());
     }
 
     void whatCannotBeWrittenDownIsNotAdded()
@@ -2023,6 +2313,13 @@ private slots:
             << u"http://192.0.2.7:443"_s;
         QTest::newRow("http typed, a JetKVM there alone") << u"http://192.0.2.7"_s << kind(Kind::JetKvm) << false
                                                           << kind(Kind::Nothing) << u"ok"_s << u"http://192.0.2.7"_s;
+        // (Not beside another family at the address typed, T28.)
+        QTest::newRow("http typed, a kvmd there, a JetKVM over https beside it")
+            << u"http://192.0.2.7"_s << kind(Kind::Kvmd) << false << kind(Kind::JetKvm) << u"ok"_s
+            << u"http://192.0.2.7"_s;
+        QTest::newRow("http typed, a controller there, a JetKVM over https beside it")
+            << u"http://192.0.2.7"_s << kind(Kind::Redfish) << false << kind(Kind::JetKvm) << u"ok"_s
+            << u"http://192.0.2.7"_s;
         // 3. No JetKVM: what answers at the address, as typed.
         QTest::newRow("nothing anywhere") << u"192.0.2.7"_s << kind(Kind::Nothing) << true << kind(Kind::Nothing)
                                           << u"ok"_s << u"https://192.0.2.7"_s;
@@ -2225,6 +2522,26 @@ private slots:
         QCOMPARE(own.wall.kvms().constFirst().address, kvmd.stand->address());
         QCOMPARE(kvmd.signIns, 1);
         QCOMPARE(jet.stand->asked.size(), 1);
+        QCOMPARE(jet.asked(jetKvmsQuestion), 1);
+        QCOMPARE(jet.signIns, 0);
+    }
+
+    void aKvmdTypedPlainIsAddedThoughAJetKvmAnswersOverHttpsBesideIt()
+    {
+        // T28: what answers as a family at the address typed is what was meant, typed the plain way too: a JetKVM over
+        // HTTPS beside it is no other way of it, and hears no password.
+        OwnWall own;
+        const MadeUpKvm kvmd;
+        JetKvmByHand jet(tls("first"));
+        KvmAdding::Pace pace = roomForTls();
+        pace.otherWay = twoWays(QUrl(kvmd.stand->address()), jet.address());
+        KvmAdding adding(own.wall, pace);
+        const auto added = addedBy(adding, typedAt(kvmd.stand->address()));
+        QVERIFY2(added.ok(), added.ok() ? "" : added.error().message.c_str());
+        QCOMPARE(own.wall.kvms().constFirst().kind, u"kvmd"_s);
+        QCOMPARE(own.wall.kvms().constFirst().address, kvmd.stand->address());
+        QVERIFY(added.value().overPlainHttp);
+        QCOMPARE(kvmd.signIns, 1);
         QCOMPARE(jet.asked(jetKvmsQuestion), 1);
         QCOMPARE(jet.signIns, 0);
     }

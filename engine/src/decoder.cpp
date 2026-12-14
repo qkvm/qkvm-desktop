@@ -2,6 +2,7 @@
 
 #include <qkvm/base/h264.h>
 #include <qkvm/base/screen_changes.h>
+#include <qkvm/base/still_shape.h>
 
 #include <algorithm>
 #include <array>
@@ -11,6 +12,7 @@
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "d3d.h"
@@ -21,6 +23,9 @@ extern "C" {
 }
 
 namespace qkvm::engine {
+
+// A still is held to the largest picture shown (base/still_shape.h).
+static_assert(base::mostStillWidth == maxPictureWidth && base::mostStillHeight == maxPictureHeight);
 
 namespace {
 
@@ -58,17 +63,27 @@ bool spsSaysAShownSize(std::span<const std::byte> unit)
 // id comes twice and differs (the same twice is what core's assembler hands over where a device sends
 // them in the picture too; two of different ids are lawful, 2d and the SPS gate, after their reading),
 // where one cannot be read, or, where `onePicture`, where a second picture begins (a slice whose first
-// macroblock is the first) (2c, the second reading: one was judged by its first SPS alone).
+// macroblock is the first) (2c, the second reading: one was judged by its first SPS alone); nor where it has more units
+// than any picture has (base::h264::mostUnits: the outside security review of 0.3.0, 9-F4).
 struct Units {
     bool sound = true;
     std::vector<std::pair<std::uint32_t, std::span<const std::byte>>> sps;
 };
+// (A slice is one macroblock at the least: the most units a packet is read as having are more than the macroblocks of
+// the largest picture shown and every parameter set beside them.)
+static_assert(base::h264::mostUnits >
+              std::size_t{maxPictureWidth / 16} * std::size_t{maxPictureHeight / 16} + 32 + 256);
 Units unitsOf(std::span<const std::byte> packet, bool onePicture)
 {
     Units units;
+    const std::optional<std::vector<std::span<const std::byte>>> all = base::h264::units(packet);
+    if (!all) {
+        units.sound = false;
+        return units;
+    }
     std::vector<std::pair<std::uint32_t, std::span<const std::byte>>> pps;
     int pictures = 0;
-    for (const std::span<const std::byte> unit : base::h264::units(packet)) {
+    for (const std::span<const std::byte> unit : *all) {
         const int type = static_cast<std::uint8_t>(unit[0]) & 0x1F;
         const auto same = [](std::span<const std::byte> one, std::span<const std::byte> other) {
             return one.size() == other.size() && std::equal(one.begin(), one.end(), other.begin());
@@ -147,7 +162,8 @@ public:
             // reading: some 95 MB). The same SPS again, at every key frame, is not read again.
             const Units units = unitsOf(std::span<const std::byte>(padded).first(bytes), false);
             if (!units.sound) {
-                return base::Error{std::string(refusedByTheGate), "A picture carries parameters that differ."};
+                return base::Error{std::string(refusedByTheGate),
+                                   "A picture carries parameters that differ, or more units than any picture has."};
             }
             for (const auto& [id, sps] : units.sps) {
                 std::vector<std::byte>& known = m_knownSps[id];
@@ -385,7 +401,8 @@ base::Result<Picture> keyFrameByItself(std::span<std::byte> padded, std::size_t 
         !units.sound || units.sps.empty() ||
         !std::ranges::all_of(units.sps, [](const auto& sps) { return spsSaysAShownSize(sps.second); })) {
         return base::Error{std::string(refusedByTheGate),
-                           "A key frame carries more than one picture, parameters that differ, or too large a size."};
+                           "A key frame carries more than one picture, parameters that differ, more units than any "
+                           "picture has, or too large a size."};
     }
     if (!saysAShownSize(padded, bytes)) {
         return base::Error{"too_large", "A key frame says no picture of a size this program shows."};
@@ -450,6 +467,12 @@ public:
             return base::Error{"decoder", m_keyFrames ? "What came is neither a JPEG, a PNG nor a key frame of H.264."
                                                       : "What came is neither a JPEG nor a PNG."};
         }
+        // Held to the shape a KVM or a server sends before FFmpeg sees a byte of it, which cannot be stopped once it
+        // decodes (the second security review of 0.3.0, 9-C1: still_shape.h). Refused as the gate refuses.
+        const base::JpegShape jpeg = png ? base::JpegShape{} : base::jpegShape(packet);
+        if (const std::string_view refused = png ? base::pngRefused(packet) : jpeg.refused; !refused.empty()) {
+            return base::Error{std::string(refusedByTheGate), std::string(refused)};
+        }
         std::unique_ptr<FfmpegDecoder>& decoder = png ? m_png : m_jpeg;
         if (decoder == nullptr) {
             base::Result<CodecContextPtr> context = openContext(png ? AV_CODEC_ID_PNG : AV_CODEC_ID_MJPEG, nullptr);
@@ -460,6 +483,12 @@ public:
                                                       EachPacket::IsAWholePicture);
         }
         base::Result<Picture> picture = decoder->decode(padded, bytes, arrivedUs);
+        if (jpeg.progressive) {
+            // FFmpeg's decoder keeps the coefficients of every block of a progressive picture until its next one (some
+            // 57 MB at the largest size, in three components): let go of with it, and made anew for the next JPEG
+            // (9-C1). No KVM or server this program meets sends a progressive JPEG (still_shape.h).
+            m_jpeg.reset();
+        }
         if (!png || !picture || !picture.value()) {
             return picture;
         }

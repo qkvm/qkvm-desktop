@@ -182,6 +182,10 @@ base::Error DeviceAsker::certificateOfAnUnknownSigner()
     return {"cert_invalid", "The device's certificate was signed by a maker of certificates that Windows does not "
                             "know. Have Windows trust that maker, and the device is let in by that."};
 }
+base::Error DeviceAsker::certificateChainNotSent()
+{
+    return {"cert_invalid", kvm::chainNotSentSentence};
+}
 base::Error DeviceAsker::certificateNotRead()
 {
     return {"cert_invalid",
@@ -224,25 +228,39 @@ DeviceAsker::DeviceAsker(Where where, Times times, Carried session, QObject* par
 // (Its manager of HTTP ends off the interface thread, its questions with it here: network_end.h.)
 DeviceAsker::~DeviceAsker() = default;
 
-bool DeviceAsker::onlyTo(const QHostAddress& at)
+base::Error DeviceAsker::heldToNone()
 {
-    if (m_asked) {
-        return false; // (the outside review of 0.2.1, 1.4: a line kept to the address before would carry what follows)
+    return {heldToNoneCode, "This was to go to one address of the device's alone, and could not be held to it, so "
+                            "nothing was sent"};
+}
+
+base::Result<void> DeviceAsker::onlyTo(const QHostAddress& at)
+{
+    // (Refused, and every question after refused too: a driver that goes on asking asks nothing, rather than its
+    // question going to whatever its address's name is found at. H1 of docs/amt-design.md section 9.)
+    const auto refused = [this] {
+        m_heldToNone = true;
+        m_onlyTo.clear();
+        return heldToNone();
+    };
+    if (m_asked || m_heldToNone) {
+        // (The outside review of 0.2.1, 1.4: a line kept to the address before would carry what follows.)
+        return refused();
     }
     // Only where an address of the web can be written with it, and reads back as that very one (an IPv6 address with
     // a zone, fe80::1%12, cannot: QUrl drops or refuses the zone).
     if (at.isNull() || !at.scopeId().isEmpty()) {
-        return false;
+        return refused();
     }
     const QString written =
         at.protocol() == QAbstractSocket::IPv6Protocol ? QStringLiteral("[%1]").arg(at.toString()) : at.toString();
     QUrl url = m_where.address;
     url.setHost(written, QUrl::StrictMode);
     if (!url.isValid() || QHostAddress(url.host()) != at) {
-        return false;
+        return refused();
     }
     m_onlyTo = written;
-    return true;
+    return {};
 }
 
 void DeviceAsker::later(std::function<void()> what)
@@ -257,6 +275,12 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     // without a bound.)
     Q_ASSERT(question.largest > 0);
     m_asked = true;
+    // (Where the last answer came from is for the question asked right behind it alone, whatever that asks and whether
+    // or not it goes: Ask::anewToItsPeer.)
+    const QHostAddress answeredFrom = std::exchange(m_answeredFrom, QHostAddress());
+    if (m_heldToNone) {
+        return heldToNone(); // (onlyTo was refused: nothing of this asker goes anywhere)
+    }
     // (Whatever is asked but what goes only on its line ends what the root before it armed, whether it goes or is
     // refused below: a root that is refused leaves no line behind it that a password may go on, the old one least of
     // all. The sixth re-check of the outside review of 0.2.1, 1.3.)
@@ -381,6 +405,12 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
             }
             request.setRawHeader("Cookie"_ba, cookies);
             request.setRawHeader(m_session.name, beside);
+        } else if (m_session.in == Carried::In::Digest) {
+            // (An engine's sign-in, made by its driver for this one question: a Digest answer on one line alone.)
+            if (!token.startsWith("Digest "_ba) || !isOneLine(token)) {
+                return notFitToBeSent();
+            }
+            request.setRawHeader("Authorization"_ba, token);
         } else {
             request.setRawHeader("Cookie"_ba, m_session.name + "="_ba + token);
         }
@@ -410,7 +440,7 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
             request.setRawHeader("Content-Type"_ba,
                                  question.body.isEmpty() ? "application/octet-stream"_ba : question.bodyIs);
         }
-        const base::Result<QNetworkReply*> own = onTheKeptLine(question, url, request, quietMs);
+        const base::Result<QNetworkReply*> own = onTheKeptLine(question, url, request, quietMs, answeredFrom);
         if (!own) {
             return own.error();
         }
@@ -581,6 +611,8 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
         m_shownCertificate = shownBy(reply->sslConfiguration());
         if (objected == kvm::Objected::BySigner) {
             reply->setProperty("certificate", "cert_signer"_ba);
+        } else if (objected == kvm::Objected::ChainNotSent) {
+            reply->setProperty("certificate", "cert_chain"_ba);
         } else {
             reply->setProperty("certificate", m_where.knownByCertificate ? "cert_mismatch"_ba : "cert_invalid"_ba);
         }
@@ -741,7 +773,8 @@ base::Result<QNetworkReply*> DeviceAsker::onALineOfItsOwn(const QUrl& url, const
 }
 
 base::Result<QNetworkReply*> DeviceAsker::onTheKeptLine(const Ask& question, const QUrl& url,
-                                                        const QNetworkRequest& request, int quietMs)
+                                                        const QNetworkRequest& request, int quietMs,
+                                                        const QHostAddress& answeredFrom)
 {
     // Fit to go at all, before anything is done with the line kept (which one that is not leaves as it is): its body in
     // hand (no question of such an asker reads one as it goes), and nothing in it that could split it.
@@ -774,7 +807,12 @@ base::Result<QNetworkReply*> DeviceAsker::onTheKeptLine(const Ask& question, con
     } else if (const auto* ahead = qobject_cast<const OwnLineReply*>(m_onTheLine.data()); ahead != nullptr) {
         behindNumber = ahead->lineNumber();
     }
-    if (!behind && question.onItsLine && line == nullptr) {
+    // Right behind an answer, a question that answers it (Ask::anewToItsPeer) may go once on a line made anew to where
+    // that answer came from, where its line is gone or ends before it goes: held to the very address that line reached
+    // (DeviceLine::Where::at), never to its name looked up again. One asked behind another question goes on its line
+    // or nowhere (nextOnTheLine), and is held to no address.
+    const bool anew = !behind && question.onItsLine && question.anewToItsPeer && !answeredFrom.isNull();
+    if (!behind && question.onItsLine && line == nullptr && !anew) {
         // The line its root was read on is gone, or there was none: nothing goes, on a new line least of all.
         wipeInPlace(*asking);
         return lineMadeAnew();
@@ -795,6 +833,10 @@ base::Result<QNetworkReply*> DeviceAsker::onTheKeptLine(const Ask& question, con
     asked.quietMs = quietMs;
     asked.againOnce = question.method == "GET"_ba && !question.onItsLine;
     asked.onlyOnThisLine = question.onItsLine;
+    if (anew) {
+        // (Handed the line that answer came on, which may end before it goes: then there, once.)
+        asked.at = answeredFrom;
+    }
     // (By its time, where it goes by one: looked at where its bytes go out.)
     asked.outBy = question.outBy;
     // NOLINTBEGIN(cppcoreguidelines-owning-memory): this asker's child, and its caller's to end, as Qt's replies are
@@ -810,6 +852,7 @@ base::Result<QNetworkReply*> DeviceAsker::onTheKeptLine(const Ask& question, con
             return; // (let go of, or refused, while it waited: the line is another question's)
         }
         m_onTheLine = nullptr;
+        m_answeredFrom = reply->answeredFrom();
         keep(reply->takeLine(), reply->lineNumber());
         later([this] { nextOnTheLine(); });
     });
@@ -857,7 +900,12 @@ void DeviceAsker::nextOnTheLine()
             // (let go of, or given up, while it waited)
             if (next.root) {
                 rootGone = true;
-                m_afterTheRoot = false; // (nothing was read before a password: none goes on what is kept)
+                // (Nothing was read before a password: none goes on what is kept. Unless another question that goes on
+                // any line was asked after it: what that one armed, or not, when it was asked stands. The eighth
+                // re-check of the outside review of 0.2.1, y1.6: a root asked behind the one let go of was disarmed.)
+                if (std::ranges::none_of(m_waiting, [](const Waiting& later) { return !later.onItsLine; })) {
+                    m_afterTheRoot = false;
+                }
             } else if (!next.onItsLine) {
                 rootGone = false;
             }
@@ -920,6 +968,9 @@ std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
     }
     if (certificate == "cert_signer"_ba) {
         return certificateOfAnUnknownSigner();
+    }
+    if (certificate == "cert_chain"_ba) {
+        return certificateChainNotSent();
     }
     if (!certificate.isEmpty()) {
         return certificateNotTrusted();

@@ -15,6 +15,7 @@
 #include <QSaveFile>
 #include <QThread>
 
+#include <qkvm/core/amt_answers.h>
 #include <qkvm/core/redfish_answers.h>
 
 using namespace Qt::StringLiterals;
@@ -28,9 +29,13 @@ constexpr int fileVersion = 1;
 // cannot be read has another trouble, and is not filled with them).
 constexpr int mostPutAside = 10;
 
-// The computer's mark of what is kept, where it is a number (and not the mark of one that gave none).
+// The computer's mark of what is kept, where it is a number (and not the mark of one that gave none): a server's, or a
+// PC's with Intel AMT (from 0.3.0 on: 0.2.1 finds one of those by its address, design section 9, item 3).
 QString numberIn(const QString& machine)
 {
+    if (amt::isOwnNumber(machine)) {
+        return machine;
+    }
     const QString server = redfish::marksOf(machine).server;
     return server.startsWith(u"server:"_s) && server != redfish::saidNone ? server : QString();
 }
@@ -179,7 +184,8 @@ bool SetupOverrides::pruneBy(const QList<OwnKvm>& kvms)
             return false;
         }
         const bool onACard = std::ranges::any_of(kvms, [&kept](const OwnKvm& kvm) {
-            return kvm.kind == "redfish"_L1 && isOf(kept.left, QUrl(kvm.address), kvm.machine);
+            const bool noted = kvm.kind == "redfish"_L1 || kvm.kind == "amt"_L1;
+            return noted && isOf(kept.left, QUrl(kvm.address), kvm.machine);
         });
         return !onACard && !mayStillCome(kept, now, steady);
     });
@@ -363,16 +369,48 @@ QString SetupOverrides::onTheCard(bool queued)
            u"setup did not end. Look at its boot override, or start into BIOS setup again."_s;
 }
 
+QString SetupOverrides::onAPcsCard(std::optional<bool> taken)
+{
+    // (What to look at, as a server's card says it, and what ends it in plain words: no start into BIOS setup offered
+    // as the way to end it, C7. What ends it is a look that reads the boot no longer the next one, BIOSSetup off or the
+    // boot configuration's role not next, as a real engine leaves BIOSSetup on after the boot that used it: W3.)
+    if (!taken) {
+        // (A press its driver did not see: neither "did not end" nor "until the PC has started", which the note does
+        // not know, as the start's notice: L5.)
+        return u"Its BIOS setup boot may still be armed from a start into BIOS setup, so its next boot may land in the "
+               u"BIOS setup. Look at the PC when it next starts. Shown until qKVM reads that its next boot no longer "
+               u"goes into the BIOS setup."_s;
+    }
+    if (*taken) {
+        return u"Its BIOS setup boot may still be armed until the PC has started, so its next boot may land in the "
+               u"BIOS setup. Look at the PC when it next starts. Shown until qKVM reads that its next boot no longer "
+               u"goes into the BIOS setup."_s;
+    }
+    return u"Its BIOS setup boot may be armed, so its next boot may land in the BIOS setup: a start into BIOS setup "
+           u"did not end. Look at the PC when it next starts. Shown until qKVM reads that its next boot no longer goes "
+           u"into the BIOS setup."_s;
+}
+
 QStringList SetupOverrides::toldAtStart(const QList<OwnKvm>& kvms) const
 {
     QStringList told;
     for (const OwnKvm& kvm : kvms) {
+        const bool aPc = kvm.kind == "amt"_L1;
         const std::optional<Left> left =
-            kvm.kind == "redfish"_L1 ? standing(QUrl(kvm.address), kvm.machine) : std::nullopt;
+            kvm.kind == "redfish"_L1 || aPc ? standing(QUrl(kvm.address), kvm.machine) : std::nullopt;
         if (!left) {
             continue;
         }
         const QString name = kvm.name.isEmpty() ? kvm.address : kvm.name;
+        if (aPc) {
+            // (A PC with Intel AMT: its engine arms a boot, and none of its changes is queued. What its card says
+            // (onAPcsCard): what to look at, and what ends it (W3), never another start into BIOS setup; and not "did
+            // not end", which the note does not know of a press that was taken: C7, 030c-2-F4.)
+            told.append(u"%1: its BIOS setup boot may still be armed from a start into BIOS setup, so the PC's next "
+                        u"boot may land in the BIOS setup. Look at the PC when it next starts. Its card says so until "
+                        u"qKVM reads that its next boot no longer goes into the BIOS setup."_s.arg(name));
+            continue;
+        }
         if (left->queued) {
             told.append(u"%1: the controller queued a change of its BIOS setup boot override that qKVM could not "
                         u"follow, so the server's next boot may land in the BIOS setup. Check the boot override in its "

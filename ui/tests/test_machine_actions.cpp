@@ -3238,6 +3238,102 @@ private slots:
                  qPrintable(desk.told.join(u'\n')));
     }
 
+    // The second security review of 0.3.0, 4-C2: a KVM's drive goes to whichever of its computers is on screen. The
+    // media box of a KVM of this PC's own wall that has several inputs names the input on screen in its question, and
+    // says that while the image is mounted it goes to whichever is on screen; and the mount carries that input, which
+    // the KVM's driver holds the connect to (input 2 is on screen here, and the image is connected only where the mount
+    // names it). Of a restart, that the KVM's reset and power buttons may be wired to another of its computers (4-C1).
+    // Where which input is on screen is not known, nothing is asked. (Red before: the question named the card alone.)
+    void aMountOfAKvmOfSeveralInputsNamesTheInputOnScreen()
+    {
+        MadeUpKvm kvm;
+        kvm.hasDrive = true;
+        kvm.msd.images = {{u"debian.iso"_s, QJsonObject{{u"size"_s, 700'000'000}, {u"complete"_s, true}}}};
+        kvm.atx = true;
+        kvm.ports = {true, true};
+        kvm.portNames = {u"Build"_s, u"Web"_s};
+        kvm.shown = 1;
+        OwnDesk desk;
+        const QString id = desk.add(kvm, u"NAS"_s);
+        desk.actions.useMedia([&desk](const QString&) { return &desk.own; });
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        QTRY_VERIFY(desk.feed.status().value(id).offersMedia);
+        QTRY_COMPARE(desk.feed.status().value(id).shownPort, 1);
+        desk.view.open(id);
+        desk.view.choose(u"media"_s);
+        ui::MediaView& box = *desk.view.media();
+        QVERIFY(box.opened());
+        QTRY_VERIFY(!box.images().isEmpty());
+        box.pick(u"debian.iso"_s);
+        const QString onScreen = u" The KVM's drive goes to the computer on screen: input 2 (Web) now, and while the "
+                                 "image is mounted whichever of its computers is on screen."_s;
+        QVERIFY(box.restartEnabled());
+        box.chooseRestart(true);
+        box.mount();
+        const QString restarted = box.question().value(u"text"_s).toString();
+        QVERIFY2(restarted.endsWith(onScreen + u" The KVM's reset and power buttons may be wired to another of its "
+                                               "computers than the one on screen: that one is restarted then."_s),
+                 qPrintable(restarted));
+        // (4-V1: its board's "off" is no witness on a KVM of several inputs, and its power button is not pressed for
+        // the restart then.)
+        QVERIFY2(restarted.contains(u", and is restarted now with its reset button (nothing is pressed where its board "
+                                    "says it is off): unsaved work on it is lost. Pick the KVM's drive in its boot "
+                                    "menu."_s),
+                 qPrintable(restarted));
+        QVERIFY2(!restarted.contains(u"its power button"_s), qPrintable(restarted));
+        box.answer(false);
+        box.chooseRestart(false);
+        box.mount();
+        const QString text = box.question().value(u"text"_s).toString();
+        QVERIFY2(text.endsWith(onScreen), qPrintable(text));
+        box.answer(true);
+        QTRY_VERIFY_WITH_TIMEOUT(kvm.msd.connected, 20'000);
+        QTRY_VERIFY_WITH_TIMEOUT(!box.busy(), 20'000);
+        QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        // Its switch does not answer from here: which input is on screen is not known, and nothing is asked.
+        kvm.instead.insert("/api/switch"_ba, Answered{502, "<html>502 Bad Gateway</html>"_ba, "text/html"_ba});
+        QTRY_VERIFY_WITH_TIMEOUT(desk.feed.status().value(id).shownPort < 0, 20'000);
+        QVERIFY(desk.feed.status().value(id).severalInputs);
+        box.mount();
+        QVERIFY(box.question().isEmpty());
+        QCOMPARE(box.said(),
+                 u"qKVM could not tell which of its computers the KVM shows now (its switch did not answer, "
+                 "or there was no word from it yet), and an image mounted goes to the one on screen. "
+                 "Nothing was asked: look at it again."_s);
+        QVERIFY(box.saidBad());
+    }
+
+    // 4-C2 holds on this PC's own wall: the media box of a KVM of several inputs on a qKVM server's wall (three listed,
+    // the first on screen) asks as before, naming no input (the server's mount takes none: the web's client shape gives
+    // `input` to keys, a text and saved actions only).
+    void aMountOfAServersKvmOfSeveralInputsAsksAsBefore()
+    {
+        Pretended pretended;
+        pretended.capabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s};
+        pretended.mediaImages = QJsonArray{QJsonObject{{u"id"_s, u"debian-13.iso"_s},
+                                                       {u"name"_s, u"debian-13.iso"_s},
+                                                       {u"size"_s, 700'000'000},
+                                                       {u"partial"_s, false},
+                                                       {u"sha256"_s, QJsonValue()}}};
+        Desk desk(pretended, u"admin"_s);
+        desk.actions.useMedia([&desk](const QString&) { return &desk.client; });
+        QTRY_VERIFY(desk.isReady());
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).shownPort, 0);
+        QCOMPARE(desk.feed.status().value(u"kvm"_s).ports.size(), 3);
+        desk.view.open(u"kvm"_s);
+        desk.view.choose(u"media"_s);
+        ui::MediaView& box = *desk.view.media();
+        QVERIFY(box.opened());
+        QTRY_VERIFY(!box.images().isEmpty());
+        box.pick(u"debian-13.iso"_s);
+        box.mount();
+        const QString text = box.question().value(u"text"_s).toString();
+        QVERIFY2(!text.isEmpty() && !text.contains(u"on screen"_s), qPrintable(text));
+        box.answer(true);
+        QTRY_COMPARE(pretended.mediaChanged, 1);
+    }
+
     void aQuestionOfAKvmOfThisPcsOwnWallGoesWhenItsAddressIsEdited()
     {
         const MadeUpKvm first;

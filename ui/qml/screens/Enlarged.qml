@@ -28,6 +28,9 @@ Item {
     readonly property var video: view.liveDiagnostics
     readonly property string videoDecoder: video.decoding === "gpu" ? Words.videoDecoderGpu : video.decoding === "software" ? Words.videoDecoderSoftware : Words.videoUnknown
     readonly property string videoSize: video.width > 0 && video.height > 0 ? Words.videoResolution.arg(video.width).arg(video.height) : Words.videoUnknown
+    // What its pictures are as they come: H.264, JPEGs, or RFB's screens as what changed of them (a VNC server's, a
+    // server console's and a PC's with Intel AMT, the codec "rgb": C6, they were called JPEG).
+    readonly property string videoCodec: video.codec === "h264" ? "H.264" : video.codec === "rgb" ? "RFB" : "JPEG"
     readonly property var card: view.enlargedCard
     readonly property string status: card.status ?? ""
     // How large the picture is (b10): the scale chosen for this machine (0: fitted), the machine's own
@@ -669,12 +672,17 @@ Item {
                 textFormat: Text.PlainText
                 text: {
                     const v = enlarged.video;
-                    // (A PC with Intel AMT in health only has neither: no KVM session is opened.)
-                    if (!enlarged.view.live)
-                        return enlarged.card.amtView === "health" ? qsTr("No live picture: health only") : qsTr("No live picture: stills");
+                    // (A PC with Intel AMT in health only has neither: no KVM session is opened. Where its card says why
+                    // its screen is not shown, User Consent or its KVM switched off, that is the reason: Y2.)
+                    if (!enlarged.view.live) {
+                        if (enlarged.card.amtView === "health")
+                            return qsTr("No live picture: health only");
+                        const why = enlarged.card.server?.why ?? "";
+                        return why !== "" ? why : qsTr("No live picture: stills");
+                    }
                     if (!v.hasPicture)
                         return v.connected ? qsTr("Live · waiting for the first picture") : qsTr("Live · connecting...");
-                    let said = qsTr("Live · %1 %2").arg(v.codec === "h264" ? "H.264" : "JPEG").arg(enlarged.videoSize);
+                    let said = qsTr("Live · %1 %2").arg(enlarged.videoCodec).arg(enlarged.videoSize);
                     // What reaches the screen, where that is known; otherwise what arrives.
                     if (v.engineKnown && v.shownRateKnown)
                         said += qsTr(" · %1/s").arg(Number(v.shownFps).toFixed(1));
@@ -1052,7 +1060,7 @@ Item {
             if (video.fallbackReason)
                 lines.push(video.fallbackReason);
             if (video.hasPicture === true) {
-                lines.push(Words.videoFormat.arg(video.codec === "h264" ? "H.264" : "JPEG").arg(enlarged.videoSize));
+                lines.push(Words.videoFormat.arg(enlarged.videoCodec).arg(enlarged.videoSize));
                 if (video.rateKnown === true)
                     lines.push(Words.videoReceiveRate.arg(Number(video.receivedFps).toFixed(1)).arg(Number(video.receivedMbps).toFixed(2)));
                 if (video.engineKnown === true && video.shownRateKnown === true)

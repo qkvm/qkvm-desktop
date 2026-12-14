@@ -129,6 +129,10 @@ public:
     {
         m_source = std::move(source);
     }
+    // What the wall says now of the machine of this key on it (its `key`), where that is a KVM of this PC's own wall;
+    // nothing of a server's machine, whose mount names no input. Read as a mount is asked (mount: the second security
+    // review of 0.3.0, 4-C2). Unset: nothing.
+    void setStatusOf(std::function<std::optional<core::Status>(const QString& key)> of) { m_statusOf = std::move(of); }
     // The key on the wall of the machine the box is open for; empty: it is closed.
     QString key() const { return m_opened ? m_key : QString(); }
     // The place it is open for; none: it is closed, or the place went.
@@ -285,6 +289,7 @@ private:
     QString m_uploading;
     std::function<base::Result<QString>()> m_whichImage;
     std::function<core::ReadAhead::Source(const QString& path)> m_source;
+    std::function<std::optional<core::Status>(const QString& key)> m_statusOf;
     // The file of the upload that is asked, from its being open until its answer; the opening under way (by its
     // number: another choice, or the box closed, makes it nobody's), what it is called, and when that is said.
     std::unique_ptr<core::ReadAhead> m_file;

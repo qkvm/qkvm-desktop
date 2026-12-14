@@ -10,6 +10,8 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
+#include <QSslCertificate>
+#include <QSslConfiguration>
 #include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
@@ -178,6 +180,79 @@ bool keptAsItStandsBy012(const QJsonObject& entry)
     return idShape.match(entry.value("id"_L1).toString()).hasMatch() && url.isValid() && !url.host().isEmpty() &&
            url.userInfo().isEmpty() && (url.scheme() == "https"_L1 || url.scheme() == "http"_L1) && asWritten &&
            asWritten.value().toString(QUrl::FullyEncoded) == address;
+}
+
+// While one of these is there, the program's lines trust what these makers of certificates signed, as they trust what
+// the makers that Windows knows signed.
+class VouchedFor {
+public:
+    explicit VouchedFor(const QString& makersFile) : m_before(QSslConfiguration::defaultConfiguration())
+    {
+        QSslConfiguration with = m_before;
+        with.addCaCertificates(QSslCertificate::fromPath(makersFile, QSsl::Pem));
+        QSslConfiguration::setDefaultConfiguration(with);
+    }
+    ~VouchedFor() { QSslConfiguration::setDefaultConfiguration(m_before); }
+    VouchedFor(const VouchedFor&) = delete;
+    VouchedFor& operator=(const VouchedFor&) = delete;
+    VouchedFor(VouchedFor&&) = delete;
+    VouchedFor& operator=(VouchedFor&&) = delete;
+
+private:
+    QSslConfiguration m_before;
+};
+
+// A test certificate as a wall's file names it: its text as qKVM keeps one, and its SHA-256.
+core::exchange::KeptCertificate keptCertificate(const char* name)
+{
+    QFile file(proxmoxTls(name).certificateFile);
+    const QString pem = file.open(QIODevice::ReadOnly) ? QString::fromLatin1(file.readAll()) : QString();
+    return core::exchange::certificateFrom(pem).value_or(core::exchange::KeptCertificate{});
+}
+
+// A plain wall's file of guests of the Proxmox at `pve`'s address, by their numbers there, in this order: each known by
+// the test certificate named ("pinned", with that certificate in the file), or by Windows' word where none is named
+// ("system").
+QByteArray fileOfGuests(const ProxmoxByHand& pve, const QList<std::pair<qint64, const char*>>& guests)
+{
+    QList<core::exchange::Device> devices;
+    for (const auto& [vmid, pinnedTo] : guests) {
+        core::exchange::Device guest;
+        guest.name = u"guest %1"_s.arg(vmid);
+        guest.address = pve.address().toString();
+        guest.user = pve.tokenId;
+        guest.kind = u"proxmox"_s;
+        guest.group = u"lab"_s;
+        guest.node = u"pve1"_s;
+        guest.vmid = vmid;
+        guest.tls = pinnedTo != nullptr ? u"pinned"_s : u"system"_s;
+        if (pinnedTo != nullptr) {
+            const core::exchange::KeptCertificate kept = keptCertificate(pinnedTo);
+            guest.certificatePem = kept.pem;
+            guest.certificate = kept.sha256;
+        }
+        devices.append(guest);
+    }
+    core::exchange::Content content;
+    content.devices = devices;
+    const auto written = core::exchange::write(content, QString());
+    return written ? written.value().file(core::exchange::NotInIt::wasLookedAt) : QByteArray();
+}
+
+// A plain file laid out against a wall, by the Import box's road.
+base::Result<core::WallExchange::LaidOut> laidOutOn(core::WallExchange& exchange, const QByteArray& file)
+{
+    return answerOf<core::WallExchange::LaidOut>(
+        [&](std::function<void(base::Result<core::WallExchange::LaidOut>)> done) {
+            exchange.layOut(file, QString(), &exchange, std::move(done));
+        });
+}
+
+// Whether a Proxmox by hand heard nothing at all below its API: no question with the token, none refused, and none
+// without it (what asks whether a Proxmox answers, before the token goes).
+bool heardNothing(const ProxmoxByHand& pve)
+{
+    return pve.requests.isEmpty() && pve.refused == 0 && pve.unsignedAsked.isEmpty();
 }
 
 } // namespace
@@ -515,6 +590,228 @@ private slots:
         QCOMPARE(wall.kvms().size(), 1);
         // Listed again, it is known by what the card is known by: refused there too, until a yes on the card.
         QCOMPARE(codeOf(listed(first, typed)), std::string("cert_mismatch"));
+    }
+
+    // The second security review of 0.3.0, 7-C1: the one rule for the ways a Proxmox is known by its guests' cards
+    // (LocalWall::waysOfItsProxmox), to which a listing of its guests is held: of the guests at its host and port,
+    // whichever guest each is, each way once (a certificate, or Windows' word for one), as the first card known so has
+    // it; and no guest at another port or host, nor what is no guest at that host and port.
+    void theWaysOfAProxmoxAreThoseItsGuestsKnowItBy()
+    {
+        const auto card = [](const char* address, qint64 vmid, const QByteArray& certificate,
+                             const char* kind = "proxmox") {
+            OwnKvm kvm;
+            kvm.kind = QLatin1StringView(kind);
+            kvm.address = QLatin1StringView(address);
+            kvm.vmid = vmid;
+            kvm.knownByCertificate = !certificate.isEmpty();
+            kvm.certificate = certificate;
+            return kvm;
+        };
+        const QList<OwnKvm> wall{card("https://192.0.2.50:8006", 100, certificateOf()),
+                                 card("https://192.0.2.50:8007", 100, certificateOf("second")),
+                                 card("https://192.0.2.51:8006", 100, certificateOf("second")),
+                                 card("https://192.0.2.50:8006", 0, certificateOf("second"), "kvmd"),
+                                 card("https://192.0.2.50:8006", 101, certificateOf()),
+                                 card("https://192.0.2.50:8006", 102, {}),
+                                 card("https://192.0.2.50:8006", 103, certificateOf("second")),
+                                 card("https://192.0.2.50:8006", 104, {})};
+        QCOMPARE(LocalWall::waysOfItsProxmox(wall, card("https://192.0.2.50:8006", 200, {})),
+                 (QList<qsizetype>{0, 5, 6}));
+        QCOMPARE(LocalWall::waysOfItsProxmox(wall, card("https://192.0.2.50:8007", 200, {})), (QList<qsizetype>{1}));
+        QVERIFY(LocalWall::waysOfItsProxmox(wall, card("https://192.0.2.50:8008", 200, {})).isEmpty());
+        QVERIFY(LocalWall::waysOfItsProxmox(wall, card("https://192.0.2.50:8006", 0, {}, "kvmd")).isEmpty());
+        // (Windows' word, whatever stands where a certificate would.)
+        OwnKvm stale = card("https://192.0.2.50:8006", 105, {});
+        stale.certificate = certificateOf("second");
+        QVERIFY(LocalWall::knownTheSameWay(stale, wall.at(5)));
+        QVERIFY(!LocalWall::knownTheSameWay(stale, wall.at(6)));
+        QVERIFY(!LocalWall::knownTheSameWay(wall.at(0), wall.at(6)));
+    }
+
+    // The second security review of 0.3.0, 7-C1: a guest from a file of a Proxmox the wall knows (a guest of it is on
+    // the wall, at that host and port) is taken only known as the wall's guests know that Proxmox. One the file has
+    // known by another certificate, or by Windows' word, would be one more way in to that Proxmox: every listing of its
+    // guests would try it, and the token typed there would go to whatever shows that certificate there. Laid out, it
+    // cannot be taken ("cert_mismatch", in words that name the wall's guest); one known as the wall's guest is can.
+    void aGuestFromAFileIsKnownAsItsProxmoxsGuestsOnTheWallAre()
+    {
+        ProxmoxByHand pve(proxmoxTls());
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quickPaces());
+        QVERIFY(!cardOf(wall, pve).isEmpty());
+        core::WallExchange exchange(wall);
+        const auto laidOut = laidOutOn(exchange, fileOfGuests(pve, {{101, "second"}, {102, nullptr}, {103, "first"}}));
+        QVERIFY2(laidOut, laidOut ? "" : laidOut.error().message.c_str());
+        const auto& rows = laidOut.value().devices(core::WallExchange::BesideTheList::wasLookedAt);
+        QCOMPARE(rows.size(), 3);
+        const QString wallsGuest = u"(\"web\" at "_s + pve.address().toString() + u')';
+        for (const qsizetype refused : {0, 1}) {
+            QVERIFY2(!rows.at(refused).canBeTaken, qPrintable(rows.at(refused).verdict));
+            QCOMPARE(rows.at(refused).whyNot, u"cert_mismatch"_s);
+            QVERIFY2(rows.at(refused).verdict.contains(wallsGuest), qPrintable(rows.at(refused).verdict));
+        }
+        QVERIFY2(rows.at(2).canBeTaken, qPrintable(rows.at(2).verdict));
+        const QList<core::WallExchange::Took> took =
+            exchange.take(laidOut.value().number(), {rows.at(0).place, rows.at(1).place, rows.at(2).place});
+        QCOMPARE(took.size(), 3);
+        QCOMPARE(codeOf(took.at(0).came), std::string("cert_mismatch"));
+        QCOMPARE(codeOf(took.at(1).came), std::string("cert_mismatch"));
+        QVERIFY2(took.at(2).came, took.at(2).came ? "" : took.at(2).came.error().message.c_str());
+        QCOMPARE(wall.kvms().size(), 2);
+        QCOMPARE(wall.kvms().value(1).vmid, qint64{103});
+    }
+
+    // ...and handed to the wall as from a file (LocalWall::takeFromAFile), which holds each against the wall as it is
+    // then and as it grows (the wall may have changed since the file was laid out). Guests of a Proxmox the wall does
+    // not know are taken where they agree with the first of them; one after them known otherwise is not.
+    void aGuestHandedToTheWallIsKnownAsItsProxmoxsGuestsAre()
+    {
+        ProxmoxByHand pve(proxmoxTls());
+        ProxmoxByHand other(proxmoxTls("second"));
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quickPaces());
+        QVERIFY(!cardOf(wall, pve).isEmpty());
+        const auto guestOf = [](const ProxmoxByHand& at, qint64 vmid, const QByteArray& certificate) {
+            LocalWall::FromAFile one;
+            one.kvm.kind = u"proxmox"_s;
+            one.kvm.address = at.address().toString();
+            one.kvm.user = at.tokenId;
+            one.kvm.node = u"pve1"_s;
+            one.kvm.vmid = vmid;
+            one.kvm.knownByCertificate = !certificate.isEmpty();
+            one.kvm.certificate = certificate;
+            one.kvm.name = u"guest %1"_s.arg(vmid);
+            return one;
+        };
+        QList<base::Result<QString>> took =
+            wall.takeFromAFile({guestOf(pve, 101, certificateOf("second")), guestOf(pve, 102, {})});
+        QCOMPARE(took.size(), 2);
+        QCOMPARE(codeOf(took.at(0)), std::string("cert_mismatch"));
+        QCOMPARE(codeOf(took.at(1)), std::string("cert_mismatch"));
+        QVERIFY2(QString::fromStdString(took.at(0).error().message).contains(u"(\"web\")"_s),
+                 took.at(0).error().message.c_str());
+        QCOMPARE(wall.kvms().size(), 1);
+        took = wall.takeFromAFile({guestOf(other, 101, certificateOf("second")),
+                                   guestOf(other, 102, certificateOf("second")), guestOf(other, 103, certificateOf()),
+                                   guestOf(pve, 101, certificateOf())});
+        QCOMPARE(took.size(), 4);
+        QVERIFY2(took.at(0), took.at(0) ? "" : took.at(0).error().message.c_str());
+        QVERIFY2(took.at(1), took.at(1) ? "" : took.at(1).error().message.c_str());
+        QCOMPARE(codeOf(took.at(2)), std::string("cert_mismatch"));
+        QVERIFY2(took.at(3), took.at(3) ? "" : took.at(3).error().message.c_str());
+        QCOMPARE(wall.kvms().size(), 4);
+    }
+
+    // ...end to end: a file's guest taken as far as the wall takes it beside a guest of its Proxmox on the wall, the
+    // file having that Proxmox known by what it never showed ("pinned" to another certificate, or "system": Windows'
+    // word). Then somebody else answers at its address with that certificate (one Windows trusts, for "system"): its
+    // guests are listed only by what the wall's guest knows it by, and what answers there hears nothing at all.
+    void aProxmoxIsListedByWhatItsGuestsKnowItByAndNotByAFile_data()
+    {
+        QTest::addColumn<bool>("pinned");
+        QTest::newRow("pinned to another certificate") << true;
+        QTest::newRow("on Windows' word") << false;
+    }
+
+    void aProxmoxIsListedByWhatItsGuestsKnowItByAndNotByAFile()
+    {
+        QFETCH(bool, pinned);
+        auto pve = std::make_unique<ProxmoxByHand>(proxmoxTls());
+        const auto port = static_cast<quint16>(pve->address().port());
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quickPaces());
+        QVERIFY(!cardOf(wall, *pve).isEmpty());
+        core::WallExchange exchange(wall);
+        const auto laidOut = laidOutOn(exchange, fileOfGuests(*pve, {{101, pinned ? "second" : nullptr}}));
+        QVERIFY2(laidOut, laidOut ? "" : laidOut.error().message.c_str());
+        const auto& rows = laidOut.value().devices(core::WallExchange::BesideTheList::wasLookedAt);
+        QCOMPARE(rows.size(), 1);
+        // (As far as the wall takes it, whatever the row said.)
+        static_cast<void>(exchange.take(laidOut.value().number(), {rows.at(0).place}));
+        std::optional<VouchedFor> vouched;
+        if (!pinned) {
+            vouched.emplace(QStringLiteral(QKVM_TESTDATA "/tls/makers.crt"));
+        }
+        pve.reset();
+        ProxmoxByHand middle(proxmoxTls(pinned ? "second" : "signed"), port);
+        ProxmoxAdding adding(wall, quickPaces());
+        const auto refused = listed(adding, typedFor(middle));
+        QCOMPARE(codeOf(refused), std::string("cert_mismatch"));
+        QVERIFY(heardNothing(middle));
+        QVERIFY(middle.stand->asked.isEmpty());
+        QCOMPARE(wall.kvms().size(), 1);
+    }
+
+    // The second security review of 0.3.0, 7-C1, at an edit: a guest's card moved to the address of a Proxmox whose
+    // guests are on the wall is held to what their cards know that Proxmox by, and not to its own certificate alone. A
+    // card known by another certificate elsewhere, moved there while somebody else shows that one there, sends nothing
+    // there: with its token kept, the token is to be typed; typed, what shows there is put before somebody first,
+    // beside what the guests there know it by, as any other certificate is, and it goes there once said yes to.
+    void aGuestMovedToAProxmoxOfTheWallIsHeldToWhatItsGuestsKnowItBy()
+    {
+        auto pve = std::make_unique<ProxmoxByHand>(proxmoxTls());
+        const auto port = static_cast<quint16>(pve->address().port());
+        ProxmoxByHand elsewhere(proxmoxTls("second"));
+        Guest db;
+        db.name = u"db"_s;
+        elsewhere.guests.insert(101, db);
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quickPaces());
+        QVERIFY(!cardOf(wall, *pve).isEmpty());
+        ProxmoxAdding adding(wall, quickPaces());
+        const auto offered = listed(adding, typedFor(elsewhere));
+        QVERIFY2(offered, offered ? "" : offered.error().message.c_str());
+        const auto made = added(adding, typedFor(elsewhere), offered.value(), 101);
+        QVERIFY2(made, made ? "" : made.error().message.c_str());
+        const QString id = made.value().id;
+        QCOMPARE(wall.kvms().value(1).certificate, certificateOf("second"));
+        pve.reset();
+        // (The same guest, by the number it gives for itself.)
+        ProxmoxByHand middle(proxmoxTls("second"), port);
+        middle.guests.insert(101, db);
+        core::KvmEditing::Typed typed;
+        typed.name = u"db"_s;
+        typed.address = middle.address().toString();
+        typed.user = elsewhere.tokenId;
+        typed.group = u"lab"_s;
+        // With its token kept: by the box, and by the wall's own rule, whoever asks.
+        core::KvmEditing::Outcome outcome = edited(wall, id, typed);
+        QCOMPARE(codeOfTheChange(outcome), std::string("password_needed"));
+        QVERIFY(heardNothing(middle));
+        QCOMPARE(wall.kvms().value(1).address, elsewhere.address().toString());
+        const base::Error staysBehind =
+            wall.keptPasswordStaysBehind(id, middle.address()).value_or(base::Error{"goes", "It goes."});
+        QCOMPARE(staysBehind.code, std::string("password_needed"));
+        QVERIFY2(QString::fromStdString(staysBehind.message).contains(u"(\"web\")"_s), staysBehind.message.c_str());
+        OwnKvm moved = wall.kvms().value(1);
+        moved.address = middle.address().toString();
+        QCOMPARE(codeOf(wall.change(id, moved, std::nullopt)), std::string("password_needed"));
+        QVERIFY(heardNothing(middle));
+        QCOMPARE(wall.kvms().value(1).address, elsewhere.address().toString());
+        // With it typed:
+        typed.password = elsewhere.secret;
+        outcome = edited(wall, id, typed);
+        QCOMPARE(codeOfTheChange(outcome), std::string("certificate_differs"));
+        QCOMPARE(outcome.remembered, certificateOf());
+        QCOMPARE(outcome.presented, certificateOf("second"));
+        QVERIFY(!outcome.onWindowsWord);
+        QVERIFY(heardNothing(middle));
+        QCOMPARE(wall.kvms().value(1).address, elsewhere.address().toString());
+        // Said yes to:
+        typed.saidYesTo = outcome.presented;
+        outcome = edited(wall, id, typed);
+        QVERIFY2(outcome.result, outcome.result ? "" : outcome.result.error().message.c_str());
+        QCOMPARE(wall.kvms().value(1).address, middle.address().toString());
+        QVERIFY(!middle.requests.isEmpty());
     }
 
     // Outside review of 0.2.0, 3.2, on every road the token takes (review cx3-1, H1): it goes only where what answers
@@ -1022,7 +1319,7 @@ private slots:
             const auto again = added(adding, typedFor(pve), offered.value(), 100);
             QVERIFY(!again);
             QCOMPARE(again.error().code, std::string("duplicate"));
-            QVERIFY2(again.error().message.starts_with("A KVM that another version of qKVM added is kept at this"),
+            QVERIFY2(again.error().message.starts_with("A KVM in the settings that this version does not show is kept"),
                      again.error().message.c_str());
             const QList<base::Result<QString>> taken =
                 wall.takeFromAFile({LocalWall::FromAFile{guest, pve.secret, {}}});

@@ -124,6 +124,33 @@ bool runsAboveThePerson()
     return above;
 }
 
+Standing standingOf(bool elevated, unsigned long integrity, int elevationType)
+{
+    if (!aboveThePerson(elevated, integrity)) {
+        return Standing::AsThePerson;
+    }
+    return elevationType == TokenElevationTypeDefault ? Standing::AboveAtEveryStart : Standing::AboveByChoice;
+}
+
+Standing thisProcessStanding()
+{
+    HANDLE token = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
+        return Standing::AboveByChoice;
+    }
+    TOKEN_ELEVATION elevation{};
+    TOKEN_ELEVATION_TYPE kind = TokenElevationTypeFull;
+    DWORD size = 0;
+    const bool read = GetTokenInformation(token, TokenElevation, &elevation, sizeof(elevation), &size) != FALSE &&
+                      GetTokenInformation(token, TokenElevationType, &kind, sizeof(kind), &size) != FALSE;
+    const unsigned long integrity = integrityOf(token);
+    CloseHandle(token);
+    if (!read || integrity == 0) {
+        return Standing::AboveByChoice;
+    }
+    return standingOf(elevation.TokenIsElevated != 0, integrity, kind);
+}
+
 WhileSetupWorks whileSetupWorks(const QString& name, bool afterUpdate, std::chrono::milliseconds most,
                                 const std::function<bool()>& startAnew, const std::function<bool()>& aboveThePersonNow,
                                 void* setup)

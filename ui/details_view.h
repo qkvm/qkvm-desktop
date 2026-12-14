@@ -70,7 +70,8 @@ public:
     Q_INVOKABLE void closePicture();
     // What a picture's answer is taken from: a JPEG or a PNG of no more than a monitor's worth of
     // pixels (`mostPixels`, and no side longer than 16384), judged by what it says of itself before
-    // any of it is decoded; nothing for anything else.
+    // any of it is decoded, and of the shape a KVM or a server sends (base/still_shape.h: no larger
+    // than the largest picture shown, 9-C1) before Qt sees a byte of it; nothing for anything else.
     static constexpr qint64 mostPicturePixels = 40'000'000;
     // A machine's state in a word, as the page's LABELS (words.json, "states") say it, where an alert says what it
     // went from and to (held to words.json by test_ui_words); one added since as it came.

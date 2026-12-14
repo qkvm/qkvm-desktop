@@ -4,11 +4,15 @@
 #include <memory>
 
 #include <QByteArray>
+#include <QHostAddress>
 #include <QObject>
 #include <QString>
 #include <QUrl>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/amt_asker.h>
+#include <qkvm/core/amt_device.h>
+#include <qkvm/core/amt_identity.h>
 #include <qkvm/core/jetkvm_device.h>
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/proxmox_device.h>
@@ -28,6 +32,11 @@ struct DriverPaces {
     VncDevice::Pace vnc;
     // A Proxmox guest's (wave 2): its own, the web's (proxmox.py), its sign-ins counted where the kvmd's are.
     ProxmoxDevice::Pace proxmox;
+    // A PC's Intel AMT engine's (desktop 0.3.0): the web's own times, its sign-ins counted where the kvmd's are, and
+    // what its engines took kept in memory beside that (AmtSignIns).
+    AmtAsker::Pace amt;
+    // ...and the times of its looks and its commands (AmtDevice): the web's, a look as often as a controller's.
+    AmtDevice::Times amtTimes;
 
     // A JetKVM's alike a kvmd's wherever the two keep the same time (to be let in, to answer, to be left
     // alone after a failure, the waits after a sign-in, how long a look counts), and its sign-ins counted
@@ -39,7 +48,11 @@ struct DriverPaces {
     // what is timed against a look in the web's ratio to it (RETRY_LOOK, HICCUP, FAULT_HOLD); to be let in, the
     // rest of an answer, the waits after a failure and after a sign-in, and where sign-ins are counted, as a
     // kvmd's. So the program's are the web's, and a test's short kvmd is short for it too. The rest (a command's
-    // confirmation, the goodbye, how often where it keeps things is asked anew) stays its own.
+    // confirmation, the goodbye, how often where it keeps things is asked anew) stays its own. An engine's (Intel AMT)
+    // by the web's ratios too: a question's answer waited for its OperationTimeout, 30 s (WAITS three and three quarter
+    // times), a sign-in's as a controller's, and its looks as often as a controller's, with what is timed against a
+    // look in the same ratios (LOOK_EVERY, RETRY_LOOK, HICCUP); the rest (a command's confirmation, its follow-up
+    // looks, a shutdown's times, the waits of an engine refusing this PC) as its own.
     static DriverPaces alike(KvmdDevice::Pace kvmd);
 };
 
@@ -69,7 +82,8 @@ public:
         // password typed). A JetKVM's: of the number it is known by (OwnKvm::number, JetKvmDevice::Where). A server's
         // controller's: the mark its server is kept by (OwnKvm::machine, RedfishDevice::Where), which its driver asks
         // which server answers by before anything goes. A Proxmox guest's: the number it gives for itself
-        // (OwnKvm::machine, rule 30). Of a kvmd, nothing.
+        // (OwnKvm::machine, rule 30). A PC with Intel AMT's: the number of its PC (OwnKvm::machine), which its identity
+        // holds what answers to. Of a kvmd, nothing.
         QString machine;
         // Of a Proxmox guest: its node and its number (OwnKvm::node, vmid); `address` its Proxmox, `user` the token's
         // ID.
@@ -86,10 +100,12 @@ public:
         QString version;
         QString hostname; // what it calls itself; a JetKVM calls itself nothing
         // A JetKVM's own number as a digest (JetKvmDevice::Identity: empty where it gives none; one it could not read
-        // is no identity, J5); a server's, its computer's (RedfishDevice::Identity, as optional); a kvmd's: none.
+        // is no identity, J5); a server's, its computer's (RedfishDevice::Identity, as optional); a PC with Intel
+        // AMT's, its PC's (AmtIdentity::Identity: none where it gives none); a kvmd's: none.
         std::optional<QString> number;
         // A server's controller: the mark its server is known by after this sign-in (RedfishDevice::machine): the
-        // one it was asked by, or the one it took where it was asked by none. Of a KVM, empty.
+        // one it was asked by, or the one it took where it was asked by none. A PC with Intel AMT's: its number, as
+        // above (none: empty). Of a KVM, empty.
         QString machine;
         // ...and where its controller keeps that server's computer after this sign-in (RedfishDevice::serverPlace).
         ServerPlace serverPlace;
@@ -100,9 +116,15 @@ public:
     // holds its own HTTPS to before its password goes in the clear (JetKvmDevice::lookAtItsHttpsBeforeEverySignIn):
     // the wall's (LocalWall::twinCheckFor), handed in by whoever makes one, so that no box sends a password where the
     // wall's own driver would send none (from the third reading of the twins, MEDIUM 1). A kvmd's sign-in has none.
+    // `at`: of a kvmd, a JetKVM, a server's controller and a PC with Intel AMT as it is added, or changed with its
+    // password typed once what answers was asked (KvmEditing; X5), the address of its name where it answered the probe
+    // (KvmProbe::Found::at), where the sign-in goes and nowhere else, as to the name in every other way (each driver's
+    // Where::at: AmtAsker's, H1; T30). Null: what answers at `where`. Of a VNC server and a Proxmox guest, nothing
+    // (none is handed one).
     static base::Result<std::unique_ptr<OneSignIn>> of(const QString& family, const Where& where,
                                                        const QString& password, const DriverPaces& paces,
-                                                       const JetKvmDevice::TwinCheck& twins);
+                                                       const JetKvmDevice::TwinCheck& twins,
+                                                       const QHostAddress& at = QHostAddress());
     // A person has typed this password for a KVM of this family at `where` just now: it is tried as for
     // the first time, whatever was refused before, as its family's driver has it (SignInPacing::forget).
     static void tryAfresh(const QString& family, const Where& where, const QString& password, const DriverPaces& paces);
@@ -135,6 +157,7 @@ private:
     std::unique_ptr<RedfishDevice> m_redfish;
     std::unique_ptr<VncDevice> m_vnc; // (a VNC server's, desktop 0.2.0)
     std::unique_ptr<ProxmoxDevice> m_proxmox;
+    std::unique_ptr<AmtIdentity> m_amt; // (a PC's Intel AMT engine's, desktop 0.3.0: what it is, asked once)
 };
 
 } // namespace qkvm::core

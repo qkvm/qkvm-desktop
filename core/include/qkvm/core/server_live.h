@@ -42,10 +42,11 @@ namespace qkvm::core {
 // there), the wheel a report a notch up to sixteen. Where the turn ends (the console was given to somebody at the
 // controller's own page, switched to another session, or ended), `controlChanged(false)` says why, as soon as it is
 // seen (every Limits::lookEveryMs at the latest, or at the next key). Given back, closed or thrown away: what is down
-// is let go of first. Where the screen says that what was let go of may have stayed down (ServerScreen::leftDown),
-// whoever holds this is told (`leftDown`): while it holds keyboard and mouse, just before the `controlChanged(false)`
-// for that end; and after they went (given back, taken away, closed from here), where it had something down then,
-// until the console's session ends (the controller lets go of what a session had down as it ends).
+// is let go of first (not while whoever made this holds them: holdInputWhile, where nothing goes). Where the screen
+// says that what was let go of may have stayed down (ServerScreen::leftDown), whoever holds this is told (`leftDown`):
+// while it holds keyboard and mouse, just before the `controlChanged(false)` for that end; and after they went (given
+// back, taken away, closed from here), where it had something down then, until the console's session ends (the
+// controller lets go of what a session had down as it ends).
 //
 // `closed` is said once, where the screen is thrown away ("no_picture"): the screen opens its console again by
 // itself, and a live of a server otherwise ends when whoever shows it closes it. A screen that is closed (not thrown
@@ -74,6 +75,11 @@ public:
     // moment before they would be this one's: a no for the asking, in those words. None: given whenever the screen
     // gives them.
     void refuseControlWhile(std::function<std::optional<base::Error>()> why) { m_refused = std::move(why); }
+    // Nothing of keyboard and mouse goes while this says why (whoever made this knows: another server found at its
+    // address, a computer its card asks about; nothing but reads goes to those, the owner's rule of 2026-11-22), not a
+    // letting go either: asked before each key, pointer, button and wheel would go, and as the screen gives a turn.
+    // Where it says why, the turn is over in those words (`controlChanged(false)`), or not given. None: they go.
+    void holdInputWhile(std::function<std::optional<base::Error>()> why) { m_held = std::move(why); }
 
     Pointer pointerMode() const override { return Pointer::Absolute; }
     bool isOpen() const override;
@@ -98,6 +104,11 @@ private:
     void sayMouse(int wheel);
     // What a key or the mouse came to: where the turn is over, keyboard and mouse are no longer this one's.
     void keep(const base::Result<void>& said);
+    // Why keyboard and mouse are held now (holdInputWhile); none where they are not.
+    std::optional<base::Error> held() const;
+    // Whether a key or the mouse may go now: the turn is this one's and nothing holds them. Where something holds
+    // them, the turn is over in its words.
+    bool mayGo();
     // Keyboard and mouse are no longer this one's, for this reason (an empty code: given back).
     void lose(const QString& code, const QString& message);
     // One word for an asking or a giving back, a turn of the loop later.
@@ -117,6 +128,7 @@ private:
     bool m_asking = false;
     bool m_givenBackWhileAsking = false;
     std::function<std::optional<base::Error>()> m_refused;
+    std::function<std::optional<base::Error>()> m_held;
     // Something this one had down was let go of, and the session it was let go of in has not ended: what the screen
     // says may have stayed down is this one's to pass on.
     bool m_lettingGo = false;

@@ -1,15 +1,31 @@
 #include <memory>
 #include <optional>
+#include <string>
+#include <utility>
 
 #include <QCryptographicHash>
+#include <QFile>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSignalSpy>
+#include <QSslCertificate>
 #include <QSslSocket>
+#include <QStringList>
+#include <QTcpServer>
+#include <QTemporaryDir>
 #include <QTest>
 #include <QUrl>
 
+#include <qkvm/core/certificate_fetches.h>
 #include <qkvm/core/kvmd_console_line.h>
 #include <qkvm/core/tls.h>
+
+#include <windows.h>
+// (After windows.h.)
+#include <wincrypt.h>
+#pragma comment(lib, "cryptnet.lib")
 
 #include "kvm_by_hand.h"
 #include "stand_in.h"
@@ -27,6 +43,24 @@ Tls tlsOf(const char* name)
 {
     const QString folder = QStringLiteral(QKVM_TESTDATA "/tls/");
     return {folder + QLatin1StringView(name) + u".crt"_s, folder + QLatin1StringView(name) + u".key"_s};
+}
+
+// Whether the fetcher Windows asks first for an address of this kind (certificate_fetches.h) is this program's own.
+bool fetcherInFrontIsThisProgramsFor(const char* kind)
+{
+    const HCRYPTOIDFUNCSET fetchers = CryptInitOIDFunctionSet(SCHEME_OID_RETRIEVE_ENCODED_OBJECTW_FUNC, 0);
+    void* first = nullptr;
+    HCRYPTOIDFUNCADDR handle = nullptr;
+    if (fetchers == nullptr ||
+        CryptGetOIDFunctionAddress(fetchers, X509_ASN_ENCODING, kind, 0, &first, &handle) == FALSE) {
+        return false;
+    }
+    HMODULE itsProgram = nullptr;
+    const BOOL found =
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           static_cast<LPCWSTR>(first), &itsProgram);
+    CryptFreeOIDFunctionAddress(handle, 0);
+    return found != FALSE && itsProgram == GetModuleHandleW(nullptr);
 }
 
 } // namespace
@@ -106,6 +140,234 @@ private slots:
         QFETCH(QString, address);
         QFETCH(bool, refused);
         QCOMPARE(core::refusedForItsTls(windowsOwn, QUrl(address)), refused);
+    }
+
+    void whatACertificateNamesIsFetchedFromNowhere_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("revocationList");
+        QTest::newRow("http") << u"http"_s << false;
+        QTest::newRow("https") << u"https"_s << false;
+        QTest::newRow("ldap") << u"ldap"_s << false;
+        QTest::newRow("file") << u"file"_s << false;
+        // (Measured: Windows asks the program's fetcher for a chain's revocation list and OCSP answer too.)
+        QTest::newRow("http, a revocation list") << u"http"_s << true;
+        // The kind of an address, as a certificate writes it, in other letters than Windows' fetchers are put under.
+        QTest::newRow("HTTP") << u"HTTP"_s << false;
+        QTest::newRow("hTtP") << u"hTtP"_s << false;
+        QTest::newRow("HTTPS") << u"HTTPS"_s << false;
+        QTest::newRow("Https") << u"Https"_s << false;
+        QTest::newRow("LDAP") << u"LDAP"_s << false;
+        QTest::newRow("File") << u"File"_s << false;
+        QTest::newRow("FILE") << u"FILE"_s << false;
+        QTest::newRow("HTTP, a revocation list") << u"HTTP"_s << true;
+    }
+
+    void whatACertificateNamesIsFetchedFromNowhere()
+    {
+        // (The second security review of 0.3.0, 2-C1.) Windows' TLS chosen (useWindowsOwnTls, by the first case), the
+        // program's own fetcher is before Windows' own for every kind of address a certificate names its signer, its
+        // revocation list or its OCSP by: Windows' own way of fetching one, as its chain engine fetches, is refused,
+        // and nothing reaches the address. certificate_fetches.h. Whatever letters the kind of the address is written
+        // in.
+        QFETCH(QString, kind);
+        QFETCH(bool, revocationList);
+        QVERIFY(core::useWindowsOwnTls());
+        // (A file's address is refused by Windows' own fetcher too, before it reads the file, here:
+        // ERROR_NOT_SUPPORTED, seen. What holds a file to the program's refusal is this: Windows asks the program's
+        // fetcher first, and it is the program's fetcher that is asked for the address.)
+        const QString small = kind.toLower();
+        QVERIFY2(fetcherInFrontIsThisProgramsFor(small.toLatin1().constData()), qPrintable(kind));
+        QMutex seen;
+        QStringList asked;
+        core::fetches::whileRefusing([&seen, &asked](const QString& address) {
+            const QMutexLocker locked(&seen);
+            asked.append(address);
+        });
+        const auto noLonger = qScopeGuard([] { core::fetches::whileRefusing({}); });
+        QTcpServer place;
+        QVERIFY(place.listen(QHostAddress::LocalHost));
+        int reached = 0;
+        connect(&place, &QTcpServer::newConnection, &place, [&place, &reached] {
+            while (QTcpSocket* one = place.nextPendingConnection()) {
+                ++reached;
+                one->disconnectFromHost();
+            }
+        });
+        QTemporaryDir folder;
+        QVERIFY(folder.isValid());
+        const QString file = folder.filePath(u"signer.crt"_s);
+        {
+            QFile signer(file);
+            QVERIFY(signer.open(QIODevice::WriteOnly));
+            const QList<QSslCertificate> shown = QSslCertificate::fromPath(tlsOf("first").certificateFile, QSsl::Pem);
+            QVERIFY(!shown.isEmpty());
+            signer.write(shown.constFirst().toDer());
+        }
+        // (The kind in the letters of the row, the rest as QUrl writes a file's address.)
+        const QString address =
+            small == u"file"_s ? kind + QUrl::fromLocalFile(file).toString().sliced(small.size())
+            : small == u"ldap"_s
+                ? u"%1://127.0.0.1:%2/CN=signer,DC=qkvm,DC=test?cACertificate?base?objectClass=certificationAuthority"_s
+                      .arg(kind)
+                      .arg(place.serverPort())
+                : u"%1://127.0.0.1:%2/signer.crt"_s.arg(kind).arg(place.serverPort());
+        const std::wstring wide = address.toStdWString();
+        void* found = nullptr;
+        // (As the chain engine asks for a signer or a revocation list: over the wire, in its time; with nobody's
+        // sign-on.)
+        const BOOL fetched =
+            CryptRetrieveObjectByUrlW(wide.c_str(), revocationList ? CONTEXT_OID_CRL : CONTEXT_OID_CERTIFICATE,
+                                      CRYPT_WIRE_ONLY_RETRIEVAL, 3000, &found, nullptr, nullptr, nullptr, nullptr);
+        const DWORD why = GetLastError();
+        if (found != nullptr && revocationList) {
+            CertFreeCRLContext(static_cast<PCCRL_CONTEXT>(found));
+        } else if (found != nullptr) {
+            CertFreeCertificateContext(static_cast<PCCERT_CONTEXT>(found));
+        }
+        QTest::qWait(300);
+        QVERIFY2(fetched == FALSE, qPrintable(address));
+        QCOMPARE(reached, 0);
+        const QMutexLocker locked(&seen);
+        QVERIFY2(!asked.isEmpty(), qPrintable(u"The program's fetcher was not asked for %1"_s.arg(address)));
+        for (const QString& one : std::as_const(asked)) {
+            QVERIFY2(one.compare(address, Qt::CaseInsensitive) == 0,
+                     qPrintable(u"%1 asked for %2"_s.arg(one, address)));
+        }
+        qInfo("%s: refused (0x%08lx), the program's fetcher asked for %s", qPrintable(address),
+              static_cast<unsigned long>(why), qPrintable(asked.join(u", "_s)));
+    }
+
+    void windowsListOfRootsGoesOnWithSigningOnForbidden()
+    {
+        // (2-C1.) The one kind of address that goes on to Windows' own fetcher (isWindowsRootList): with signing on
+        // forbidden, whatever was asked for, and nobody's sign-on handed along, though one is offered. (Here a stand-in
+        // for Windows' own fetcher takes it: nothing leaves this PC.) Any other address never comes there.
+        QVERIFY(core::useWindowsOwnTls());
+        // (Never on past here where the fetcher in front for http is not this program's: the address asked for below
+        // is Microsoft's, and Windows' own would fetch it.)
+        QVERIFY2(fetcherInFrontIsThisProgramsFor("http"),
+                 "The fetcher in front for http is not this program's: not asked on");
+        struct Forwarded {
+            QString address;
+            unsigned long flags = 0;
+            const void* credentials = nullptr;
+        };
+        QList<Forwarded> forwarded;
+        core::fetches::insteadOfWindows(
+            [&forwarded](const QString& address, unsigned long flags, const void* credentials) {
+                forwarded.append({address, flags, credentials});
+            });
+        const auto standIn = qScopeGuard([] { core::fetches::insteadOfWindows({}); });
+        CRYPT_PASSWORD_CREDENTIALSW password{};
+        password.cbSize = sizeof(password);
+        std::wstring user = L"someone";
+        std::wstring secret = L"a-pass";
+        password.pszUsername = user.data();
+        password.pszPassword = secret.data();
+        CRYPT_CREDENTIALS someones{};
+        someones.cbSize = sizeof(someones);
+        someones.pszCredentialsOid = CREDENTIAL_OID_PASSWORD_CREDENTIALS_W;
+        someones.pvCredentials = &password;
+        const auto ask = [&someones](const QString& address) {
+            const std::wstring wide = address.toStdWString();
+            void* found = nullptr;
+            const BOOL fetched =
+                CryptRetrieveObjectByUrlW(wide.c_str(), CONTEXT_OID_CERTIFICATE, CRYPT_WIRE_ONLY_RETRIEVAL, 3000,
+                                          &found, nullptr, &someones, nullptr, nullptr);
+            if (found != nullptr) {
+                CertFreeCertificateContext(static_cast<PCCERT_CONTEXT>(found));
+            }
+            return fetched;
+        };
+        const QString roots =
+            u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/authrootstl.cab"_s;
+        QVERIFY(ask(roots) == FALSE); // (the stand-in fetched nothing)
+        QCOMPARE(forwarded.size(), 1);
+        QCOMPARE(forwarded.constFirst().address, roots);
+        QVERIFY2((forwarded.constFirst().flags & CRYPT_NO_AUTH_RETRIEVAL) != 0,
+                 qPrintable(u"flags 0x%1"_s.arg(forwarded.constFirst().flags, 8, 16, QChar(u'0'))));
+        QVERIFY((forwarded.constFirst().flags & CRYPT_WIRE_ONLY_RETRIEVAL) != 0); // (and what was asked for, kept)
+        QVERIFY(forwarded.constFirst().credentials == nullptr);
+        QVERIFY(ask(u"http://www.microsoft.com/pkiops/certs/a.crt"_s) == FALSE);
+        QCOMPARE(forwarded.size(), 1);
+        // Nor a name of a certificate's own choosing in the list's folder, which is none of the files Windows asks for
+        // there.
+        QVERIFY(ask(u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/signer.crt"_s) == FALSE);
+        QCOMPARE(forwarded.size(), 1);
+    }
+
+    void onlyWindowsListOfRootsAtItsOwnAddressGoesOn_data()
+    {
+        QTest::addColumn<QString>("address");
+        QTest::addColumn<bool>("goesOn");
+        QTest::newRow("its list")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/authrootstl.cab"_s << true;
+        QTest::newRow("a root of it")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43.crt"_s
+            << true;
+        QTest::newRow("its list, in capitals")
+            << u"HTTP://CTLDL.WINDOWSUPDATE.COM/MSDOWNLOAD/UPDATE/V3/STATIC/TRUSTEDR/EN/AUTHROOTSTL.CAB"_s << true;
+        QTest::newRow("its list of what is not trusted")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/disallowedcertstl.cab"_s
+            << true;
+        QTest::newRow("its rules of pins")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/pinrulesstl.cab"_s << true;
+        QTest::newRow("a root of it, in small letters")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/0563b8630d62d75abbc8ab1e4bdfb5a899b24d43.crt"_s
+            << true;
+        QTest::newRow("its folder alone")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/"_s << false;
+        // In its folder, but none of the files Windows asks for there.
+        QTest::newRow("a name of a certificate's own choosing")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/signer.crt"_s << false;
+        QTest::newRow("another file")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/authrootseq.txt"_s << false;
+        QTest::newRow("a root, a digit short")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/0563B8630D62D75ABBC8AB1E4BDFB5A899B24D4.crt"_s
+            << false;
+        QTest::newRow("a root, a digit more")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/0563B8630D62D75ABBC8AB1E4BDFB5A899B24D431.crt"_s
+            << false;
+        QTest::newRow("a root, with what is no hex digit")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/0563B8630D62D75ABBC8AB1E4BDFB5A899B24D4G.crt"_s
+            << false;
+        QTest::newRow("a root, ending otherwise")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/0563B8630D62D75ABBC8AB1E4BDFB5A899B24D43.cer"_s
+            << false;
+        QTest::newRow("its list, with more after it")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/authrootstl.cab?x=1"_s << false;
+        QTest::newRow("its list, with more in front")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/xauthrootstl.cab"_s << false;
+        QTest::newRow("its list, in a folder below")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/x/authrootstl.cab"_s << false;
+        QTest::newRow("its list, after a climb")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/../en/authrootstl.cab"_s
+            << false;
+        QTest::newRow("a climb out of it")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/../../../../../pkiops/a.crt"_s
+            << false;
+        QTest::newRow("over https")
+            << u"https://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/a.crt"_s << false;
+        QTest::newRow("at a port")
+            << u"http://ctldl.windowsupdate.com:80/msdownload/update/v3/static/trustedr/en/a.crt"_s << false;
+        QTest::newRow("a name in front")
+            << u"http://ctldl.windowsupdate.com.example/msdownload/update/v3/static/trustedr/en/a.crt"_s << false;
+        QTest::newRow("somebody at it")
+            << u"http://user@ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/a.crt"_s << false;
+        QTest::newRow("another folder of it")
+            << u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/de/a.crt"_s << false;
+        QTest::newRow("another host of Microsoft's") << u"http://www.microsoft.com/pkiops/certs/a.crt"_s << false;
+        QTest::newRow("a device's") << u"http://192.168.1.20/signer.crt"_s << false;
+        QTest::newRow("ldap") << u"ldap://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/a"_s << false;
+        QTest::newRow("none") << QString() << false;
+    }
+
+    void onlyWindowsListOfRootsAtItsOwnAddressGoesOn()
+    {
+        QFETCH(QString, address);
+        QFETCH(bool, goesOn);
+        QCOMPARE(core::isWindowsRootList(address), goesOn);
     }
 
     void whatIsSaidOfAnAddressThatIsRefusedForItIsOneCodeOfTheProgramsOwnAndOneSentence()

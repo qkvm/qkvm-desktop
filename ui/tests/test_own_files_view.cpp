@@ -1181,6 +1181,22 @@ private slots:
         QTest::newRow("a VNC server known by the certificate its file names")
             << knownBy(aVncServer(u"vncs://192.0.2.7:5901"_s, u"VNC pinned"_s), "first") << true << true
             << u"Known by its certificate "_s + inShortOf(pinned.certificate);
+        // A PC's Intel AMT engine on its plain port is signed in to by Digest, which does not send the password itself:
+        // said in its family's words, as its row in the settings says "Unencrypted (http)", the page's words for it,
+        // with what that way gives away in short, as its card says it (the second security review of 0.3.0, 3-C1).
+        const auto aPcWithIntelAmt = [](const QString& address, const QString& name) {
+            Device device = kvmAt(address, name);
+            device.kind = u"amt"_s;
+            device.machine = u"amt:"_s + QString(32, u'a');
+            return device;
+        };
+        QTest::newRow("a PC with Intel AMT in the clear, at this PC")
+            << aPcWithIntelAmt(u"http://127.0.0.1:20992"_s, u"AMT here"_s) << true << false
+            << u"Unencrypted (http): anything on the way can make its engine do whatever its account may"_s + dot() +
+                   u"Its address is this PC itself"_s;
+        QTest::newRow("a PC with Intel AMT known by the certificate its file names")
+            << knownBy(aPcWithIntelAmt(u"https://192.0.2.8:16993"_s, u"AMT pinned"_s), "first") << true << true
+            << u"Known by its certificate "_s + inShortOf(pinned.certificate);
         QTest::newRow("one that cannot be taken")
             << notKeptHere(saying(kvmAt(elsewhere(4), u"A small one"_s), u"system"_s)) << false << false
             << u"Cannot be taken: this PC's wall does not keep it as the file has it"_s;

@@ -51,7 +51,7 @@ Push-Location $DesktopRoot
 try {
     & {
         Write-Output "QKVM Desktop, checked on $(Get-Date -Format 'yyyy-MM-dd HH:mm') with the tools of $env:QKVM_BUILD_ENVIRONMENT"
-        $parts = 'base', 'engine', 'input', 'bmc', 'rfb', 'core', 'ui', 'bench' | Where-Object { Test-Path -LiteralPath $_ }
+        $parts = 'base', 'engine', 'input', 'bmc', 'amt', 'rfb', 'core', 'ui', 'bench' | Where-Object { Test-Path -LiteralPath $_ }
         $cpp = @(Get-ChildItem -Path $parts -Recurse -File -Include *.h, *.cpp | ForEach-Object FullName)
         $qml = @(Get-ChildItem -Path $parts -Recurse -File -Include *.qml | ForEach-Object FullName)
 

@@ -167,6 +167,20 @@ void LocalWall::changeMedia(const QString& machine, const QString& image, const 
 void LocalWall::mountMedia(const QString& machine, const MediaMount& mount,
                            std::function<void(base::Result<MediaDone>)> done)
 {
+    // A mount for one computer of several goes only to a driver that asks its KVM which is on screen right before it
+    // connects (a kvmd's), as keys that name one do (act): of any other family nothing is done (the second security
+    // review of 0.3.0, 4-C2). (Only a kvmd's status lists inputs here: the media box names none for another.)
+    if (mount.input) {
+        const auto kvm = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+        if (kvm == kvms().end() || kvm->kind != "kvmd"_L1) {
+            later([done = std::move(done)] {
+                done(base::Error{"input_changed",
+                                 "qKVM could not tell which computer it shows now (it has no inputs to choose from), "
+                                 "and its drive goes to the computer on screen. Nothing was done: look at it again."});
+            });
+            return;
+        }
+    }
     changeMedia(
         machine, mount.image, mount.machine, "mounted", mount.restart || mount.boot == "once"_L1,
         [mount](OwnMedia& driver, std::function<void(base::Result<MediaDone>)> then) {

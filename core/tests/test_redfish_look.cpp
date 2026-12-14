@@ -675,6 +675,11 @@ private slots:
             << QJsonArray()
             << QJsonObject{{u"Members@odata.nextLink"_s, u"/redfish/v1/UpdateService/FirmwareInventory?$skip=2"_s}};
         QTest::newRow("more than the list holds") << QJsonArray() << QJsonObject{{u"Members@odata.count"_s, 40}};
+        // (The outside review of 0.3.0, part B, z1.7: a count that is there and is no number, or fewer than it lists,
+        // says no more of the list than that it may not be whole: before, either was read as no count, and a version
+        // was said from a list that may be incomplete.)
+        QTest::newRow("a count that is no number") << QJsonArray() << QJsonObject{{u"Members@odata.count"_s, u"2"_s}};
+        QTest::newRow("a count of fewer than it lists") << QJsonArray() << QJsonObject{{u"Members@odata.count"_s, 1}};
     }
 
     void v3AnInventoryNotAllOfWhichCanBeReadSaysNoVersion()

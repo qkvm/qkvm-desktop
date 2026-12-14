@@ -142,10 +142,14 @@ public:
     // 401; a page that is not there, 404; 200 with a JSON that says no RedfishVersion).
     int rootIsNone = 0;
     int rootIsNoneWith = 401;
+    // The answer to a sign-in is held, where set, until this says false and loginTakesMs have passed (StandIn
+    // Answered::held: a test's own gate)
+    std::shared_ptr<std::atomic<bool>> loginHeld;
     int loginStatus = 201;          // another: a sign-in is answered with it, whatever the password
     int loginTakesMs = 0;           // a sign-in is answered only after this long
     bool loginNever = false;        // a sign-in is taken, and never answered
     int loginsNever = 0;            // ...so many of them, from the next one on
+    bool loginHangsUp = false;      // a sign-in is taken, and its line closed without a word: no session is made
     bool bodyNamesItsPlace = false; // a sign-in's answer names the session's place (@odata.id)
     QString unauthorizedAt;         // a place it refuses (401) under a session it knows: one the account may not read
     bool signOutNever = false;      // a sign-out is taken, and never answered
@@ -475,6 +479,11 @@ private:
     {
         ++logins;
         loginBodies.append(asked.body);
+        if (loginHangsUp) {
+            Answered gone;
+            gone.hangUp = true;
+            return gone;
+        }
         Answered said;
         if (loginStatus != 201) {
             said = error(loginStatus, QStringLiteral("No more sessions"));
@@ -523,6 +532,7 @@ private:
             }
         }
         said.afterMs = loginTakesMs;
+        said.held = loginHeld;
         said.never = loginNever || loginsNever > 0;
         loginsNever = std::max(0, loginsNever - 1);
         return said;

@@ -9,6 +9,7 @@
 #include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QHostAddress>
 #include <QList>
 #include <QNetworkAccessManager>
 #include <QObject>
@@ -127,6 +128,12 @@ public:
         // The address as whoever keeps this KVM has it written down (the wall's settings, OwnKvm::address), by which
         // what is kept of it is known (keptKey); empty: nobody keeps it.
         QString keptAs = {};
+        // Of a driver made for an addition's one sign-in (OneSignIn): the address of `address`'s name where the KVM
+        // answered the probe (KvmProbe::Found::at). Its sign-ins, and the questions on its own line, go there and to no
+        // other address of the name, as to the name in every other way (DeviceAsker::onlyTo; T30); where they cannot
+        // be held to it, nothing of them goes. Nothing else of it is held to it (keys, pictures, events): such a
+        // driver is asked who the KVM is, and nothing more. Null: where the name is found, as ever.
+        QHostAddress at = {};
     };
 
     // The times it keeps. A test makes them short. (The first three are also what an asking of
@@ -191,6 +198,11 @@ public:
         // The test calls it when that time is to be over (never while it is told); a picture whole since, or a stream
         // that is over, makes it do nothing. None: the timer, as in the program.
         std::function<void(std::function<void()> over)> streamPictureBy;
+        // For a test: told each time a picture is to be handed to whoever asked for it (askPicture), with what hands
+        // it, in the place of the turn of the loop it is handed in. The test calls it when it likes (never while it is
+        // told), and so says what comes about before that turn, which no load then decides. A driver that is gone by
+        // then hands nothing. None: the next turn, as in the program.
+        std::function<void(std::function<void()> hand)> handBy;
         // A power board the KVM said it has, this long ago or less, is not taken away by a look that says otherwise or
         // says nothing; and what it said of the computer is kept this long through such answers, which say nothing of
         // it (the web's BOARD_KEPT and POWER_KEPT). A Comet's board answers one asker at a time and tells whoever asks
@@ -495,7 +507,12 @@ public:
     // that is asked (a press of it, by every rule of one: switched on where it is off, else reset). Not while something
     // stands against it, nor over another image that is in its drive; asked again after it, and taken out again at
     // once where it is in otherwise than it was asked. Answered with a note where there is more to say than that it was
-    // done.
+    // done. Its drive goes to whichever of its computers is on screen: only where its switch, read right before the
+    // connect and again right before a restart's press, and read again before either goes again signed in anew, shows
+    // the input the mount names (MediaMount::input), called as it was then, or, where the mount names none, says in
+    // kvmd's own word that it has no switch; and within Pace::keysAfterReadMs of that read (mediaInputStill,
+    // Ask::readFirst; the second security review of 0.3.0, 4-C2). One that names none, of a KVM that has shown several
+    // inputs, is refused at once.
     void mountMedia(const MediaMount& mount, std::function<void(base::Result<MediaDone>)> done) override;
     // `image`: what was in its drive when it was asked. Nothing in it: done, with that said. Another: refused.
     void unmountMedia(const QString& image, std::function<void(base::Result<MediaDone>)> done) override;
@@ -600,6 +617,12 @@ private:
         // Keys or a text typed on the machine: answered "stopped", and never sent, where whoever had it typed says to
         // stop (stopTyping) while it waits to be handed to its line (for a sign-in).
         bool types = false;
+        // Read first, right before it goes, each time it goes (once more where it is sent a second time, signed in
+        // anew): it goes only where that answers no error (`refused`), and by the time it gives (`by`: outBy), else
+        // it is answered that error and nothing of it goes. A mount's connect, and the press of a restart after it, by
+        // a read of the KVM's switch (mediaInputStill; the second security review of 0.3.0, 4-C2).
+        using ReadThen = std::function<void(std::optional<base::Error> refused, QDeadlineTimer by)>;
+        std::function<void(const ReadThen&)> readFirst;
     };
     struct Reply {
         int status = 0;
@@ -613,6 +636,7 @@ private:
     };
     struct Tries {
         bool relogged = false; // signed in anew after the KVM refused the session
+        bool read = false;     // its read first (Ask::readFirst) answered, for this sending of it
     };
     struct Frame {
         Snapshot picture;
@@ -637,7 +661,8 @@ private:
     // (kvm::httpsInstead): "https_only" with that address (kvm::httpsOnly). Nothing for any other answer.
     std::optional<base::Error> sentOn(int status, const QByteArray& location) const;
     // One question of somebody who is signed in: signs in where that is needed, and once more
-    // where the KVM has forgotten the session.
+    // where the KVM has forgotten the session (its read first, where it has one, read again before
+    // that: Ask::readFirst).
     void request(const Ask& question, std::function<void(base::Result<Reply>)> done);
     void request(const Ask& question, std::function<void(base::Result<Reply>)> done, Tries tries);
     // The same, and the result of a good answer: what most questions want.
@@ -747,9 +772,13 @@ private:
     // Whether a board that says so of the computer (by the last look, or at the press) is no witness of its power: off
     // beside a picture, where the card says "Power unknown" (with the note's why, or alone on a KVM that has shown
     // several inputs) or nothing of the power; or off while the video of the computer on screen is not known, because
-    // another computer came onto the screen and no look since has said its video (m_videoUnknownFrom): unknown is never
-    // "off" (the third re-check of the outside review of 0.2.1, t2.1). A short press of the power button is refused
-    // then (act, pressBoard), in the words of powerUnknown, which say which of the three.
+    // another computer came onto the screen, or none is known on screen of a KVM kept as one of several inputs, and no
+    // look since has said its video (m_videoUnknownFrom): unknown is never "off" (the third re-check of the outside
+    // review of 0.2.1, t2.1; z2.2); or off on a KVM that has shown several inputs beside no picture either, which is
+    // the computer on screen's, perhaps another than the board's (the second security review of 0.3.0; its card says
+    // "Power off" there, as the web's does). A short press of the power button is refused then (act, pressBoard), in
+    // the words of powerUnknown, which say which of the three, and where its switch has named no input on screen for
+    // looks in a row while its video is not known, that instead (B2).
     bool noWitnessOfThePower(std::optional<bool> boardSays) const;
     base::Error powerUnknown() const;
     // (`outdone`: something newer than the look was heard meanwhile, of which the look may have read the older: it is
@@ -768,7 +797,8 @@ private:
     // Puts what the last picture said where the state of a look said nothing; true: it did.
     bool standIn(Status& status) const;
     // Another computer is on the KVM's screen than what was seen showed: the pictures that are
-    // kept, what the last one said, and what a picture that is on its way will bring.
+    // kept, and the failures held, what the last one said, and what a picture that is on its way
+    // will bring.
     void forgetWhatWasSeen();
     // Its video is not known of the computer on screen now (m_videoUnknownFrom): the first look that begins after
     // the one under way, and says whether there is a picture, says it. And for the next driver of this KVM.
@@ -778,9 +808,12 @@ private:
     // no longer ago than what is known of a KVM counts as how it is (Pace::freshMs). For a
     // stream's question that a gateway answered in the KVM's place (KvmdStream).
     bool sawItsVideoAwake() const;
-    void expectUp(const std::function<void(std::optional<base::Error>)>& then);
-    // `anew`: for askNewSnapshot, which is not handed a picture somebody had before.
-    void askPicture(int width, bool anew, std::function<void(base::Result<Snapshot>)> done);
+    // `firstContactMs`: how long it waits for a look at the most (Pace::firstContactMs; less for a picture asked anew,
+    // what its patience has left: the outside review of 0.3.0, part B, z2.6).
+    void expectUp(int firstContactMs, const std::function<void(std::optional<base::Error>)>& then);
+    // `anew`: for askNewSnapshot, which is not handed a picture somebody had before. `askedAt`: as picture's (here
+    // where the picture handed out was of the screen before another computer came onto it in the turn it waited).
+    void askPicture(int width, bool anew, std::function<void(base::Result<Snapshot>)> done, qint64 askedAt = -1);
     // `askedAt`: where this asking begins anew for another (the screen changed under the one before), when that one
     // was made, whose patience it keeps; none (-1): it is its own.
     void picture(const QString& size, qint64 arrived, bool anew,
@@ -803,6 +836,10 @@ private:
     // The power board (kvmd_board.cpp). Where its holds are kept, and what this KVM is found by there.
     BoardHolds& boards() const;
     BoardHolds::Of boardOf() const;
+    // act(), with a read first (Ask::readFirst) of a question that goes as a plain one, a press of its power board
+    // among them: the press of a restart after a mount (restartForMedia).
+    void actAfterARead(const Action& what, std::function<void(const Ask::ReadThen&)> readFirst,
+                       std::function<void(base::Result<Done>)> done);
     // A press, from the asking to the answer; and after the board answered yes and the button's hold is over, the
     // change it must bring looked for (`before`: whether the computer was on before it, where that is known).
     void pressBoard(const QString& kind, Ask click, std::function<void(base::Result<Done>)> done);
@@ -867,8 +904,10 @@ private:
     // it, the card is due to be looked at again, and that is said (statusChanged).
     void driveSaid(QJsonObject state, bool onTheLine);
     // One of kvmd's changes of its drive or storage, sent once; why not, in the web's words (`what` it did not do).
+    // (With a read first, where it has one: Ask::readFirst.)
     void changeTheDrive(const QString& path, const QUrlQuery& query, const QString& what,
-                        std::function<void(std::optional<base::Error>)> then);
+                        std::function<void(std::optional<base::Error>)> then,
+                        std::function<void(const Ask::ReadThen&)> readFirst = {});
     // Its storage asked until it lists an image, no longer lists it (in a list read whole: kvmd::Listed::whole), or
     // lists it whole at a size (listedUntil).
     struct ListedNow {
@@ -898,8 +937,18 @@ private:
     // again, read back, and said. What cannot be read is left as it is, and said.
     void mountedOtherwise(const std::optional<MountedMedia>& now, const QString& image, bool thisOne,
                           const std::function<void(base::Result<MediaDone>)>& done);
-    // The machine restarted after a mount (`named`: what it is called in a sentence): a note, or why not.
-    void restartForMedia(const QString& named, std::function<void(base::Result<QString>)> then);
+    // The machine restarted after a mount (MediaMount::machine: what it is called in a sentence), where its switch
+    // shows the input the mount names still, read right before the press (mediaInputStill): a note, or why not.
+    void restartForMedia(const MediaMount& mount, std::function<void(base::Result<QString>)> then);
+    // Whether what a mount connects, or a restart after it presses, goes to the computer it was asked for (the second
+    // security review of 0.3.0, 4-C2), its switch read now, as for keys (keysFor): the read first of either
+    // (Ask::readFirst), which then goes within Pace::keysAfterReadMs of that read's answer, or not at all (`by`).
+    // Nothing where it does, else why not (`input_changed`, ending in `nothing`, what was not done). A mount that names
+    // no input: only on kvmd's own word that it has no switch, and never of a KVM that has shown several. One that
+    // names one: where its switch shows another, calls that one otherwise, or does not say, or a newer read shown
+    // already does so, refused. What the read said is what the status says from then on, as a read before keys
+    // (switchReadBeforeKeys).
+    void mediaInputStill(const MediaMount& mount, const QString& nothing, const Ask::ReadThen& then);
     // An upload, from its asking to its answer (kvmd_media.cpp): carried on its own line, read back from what kvmd
     // answered, and over.
     struct Upload;
@@ -985,13 +1034,18 @@ private:
     bool m_stateSaysSize = false;
     bool m_looking = false;
     quint64 m_look = 0; // counts the looks
-    // Another computer came onto its screen (forgetWhatWasSeen) and no look that began after has said its video yet
-    // (answered, with a word of whether there is a picture: its streamer's, or a picture's): the number (m_look) of
-    // the first look that does. Nothing: its video is as a look said it. What a status says of
-    // the video (signal, size) while this is set may be the computer's before, and the power board's "off" is no
-    // witness of the power then: never taken for "off" (noWitnessOfThePower; Status::videoUnsure; the third re-check of
-    // the outside review of 0.2.1, t2.1).
+    // Another computer came onto its screen (forgetWhatWasSeen), or this driver of a KVM kept as one of several inputs
+    // knows of none on screen yet (keepWith), and no look that began after has said its video yet (answered, with a
+    // word of whether there is a picture: its streamer's, or a picture's): the number (m_look) of the first look that
+    // does. Nothing: its video is as a look said it. What a status says of the video (signal, size) while this is set
+    // may be another computer's, and the power board's "off" is no witness of the power then: never taken for "off"
+    // (noWitnessOfThePower; Status::videoUnsure; the third re-check of the outside review of 0.2.1, t2.1; z2.2).
     std::optional<quint64> m_videoUnknownFrom;
+    // Of the looks that answered and could have said that video (from m_videoUnknownFrom on), how many in a row, the
+    // last the latest, found no input on screen named by its switch, of a KVM that has shown several inputs (lookOver);
+    // none again wherever that video is noted as not known anew. What a refused short press says by it (powerUnknown:
+    // the release review of 0.3.0, part B, B2); nothing else goes by it.
+    int m_looksNamingNoInput = 0;
     quint64 m_awaitedLook = 0; // the look a picture last waited for
     int m_sourceWidth = 0;
     kvmd::About m_about;
@@ -1000,8 +1054,6 @@ private:
     // Which computer is on its screen as far as this driver knows: by its last look, or by having
     // put another there itself since.
     std::optional<int> m_portSeen;
-    // The look under way began before any read of its switch had said which computer is on screen (u2.7).
-    bool m_portUnseenAtLook = false;
     // What its switch called the input on screen when it was last seen, and which input that is (the outside review of
     // 0.2.1, 2.15: the same input called otherwise is another computer to what was seen of its screen).
     std::optional<QString> m_portNameSeen;

@@ -4655,6 +4655,116 @@ private slots:
         QVERIFY(quiet.view.isOn());
     }
 
+    // The outside review of 0.3.0, z4.1: a KVM that has several inputs says none on screen now (a read of its switch
+    // that failed, after it said input 0), and whoever sits here takes keyboard and mouse: the input they are taken on
+    // is not known. Its input is looked at while they are held, and where no look brings a word that names one within
+    // the time from that taking, they are given back, and that is said (before, nothing was looked at, and they were
+    // held until a word came, which was then taken for the input they were on). A word that names one within that time
+    // is the input they are on.
+    void aTakeOnASeveralInputKvmThatSaysNoInputIsGivenBackWithoutAWord()
+    {
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputLookEveryMs = 40;
+        pace.inputWordOldAfterMs = 300;
+        Desk desk(pace);
+        int looks = 0;
+        desk.control->useInputLook([&looks](const QString& machine) { looks += machine == u"a"_s ? 1 : 0; });
+        desk.control->setSeveralInputs(true);
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        desk.control->setShownInput(-1);
+        QElapsedTimer since;
+        since.start();
+        QVERIFY(desk.take());
+        while (desk.view.isOn() && since.elapsed() < 3000) {
+            QTest::qWait(20);
+        }
+        QVERIFY2(!desk.view.isOn(), "held 3 s on an input not known, with no word of it");
+        QVERIFY2(since.elapsed() >= 250, qPrintable(QString::number(since.elapsed())));
+        QVERIFY2(looks >= 3, qPrintable(QString::number(looks)));
+        QCOMPARE(desk.live.take(), letGo);
+        QVERIFY2(desk.view.problem().contains(u"did not say which computer it shows"_s),
+                 qPrintable(desk.view.problem()));
+        // Taken again, and a look brings a word that names input 1 within that time: they are on input 1, and a word
+        // of input 0 after it is a switch made elsewhere.
+        QVERIFY(desk.take());
+        desk.control->setShownInput(1);
+        desk.control->inputWordCame();
+        QVERIFY(desk.view.isOn());
+        desk.control->setShownInput(0);
+        QVERIFY(!desk.view.isOn());
+        QVERIFY2(desk.view.problem().contains(u"shows another computer now"_s), qPrintable(desk.view.problem()));
+    }
+
+    // R22: ...and a first word that names an input comes after that time is over, ahead of the look that would give
+    // them back for it: they are given back as that look would, not held on the input it names. So too a word of the
+    // input asked for here, once the word of the one they are on is old.
+    void aWordOfTheInputAfterItsTimeIsOverGivesThemBack_data()
+    {
+        QTest::addColumn<bool>("known");
+        QTest::newRow("a first word") << false;
+        QTest::newRow("a word of the input asked for here") << true;
+    }
+
+    void aWordOfTheInputAfterItsTimeIsOverGivesThemBack()
+    {
+        QFETCH(const bool, known);
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputLookEveryMs = 60'000; // (no look comes in this test: the word comes ahead of its turn)
+        pace.inputWordOldAfterMs = 300;
+        Desk desk(pace);
+        desk.control->useInputLook([](const QString&) {});
+        desk.control->setSeveralInputs(true);
+        desk.control->setShownInput(known ? 0 : -1);
+        if (known) {
+            desk.control->inputWordCame();
+        }
+        QVERIFY(desk.take());
+        if (known) {
+            desk.switchedAndAnswered(1, true);
+        }
+        QTest::qWait(450);
+        QVERIFY(desk.view.isOn());
+        desk.control->setShownInput(1);
+        QVERIFY2(!desk.view.isOn(), "held on a word that came after the time for one was over");
+        QCOMPARE(desk.live.take(), letGo);
+        QVERIFY2(desk.view.problem().contains(u"did not say which computer it shows"_s),
+                 qPrintable(desk.view.problem()));
+    }
+
+    // R20: on such a KVM, keyboard and mouse held on an input not known are given back for a text, and the text went,
+    // with no word of an input for longer than allowed: they are not asked for again (a yes would be given back at
+    // once, the word being old) until a word names the input it shows; then they are, on that one.
+    void aTakingAgainOnASeveralInputKvmWithNoInputKnownWaitsForAWord()
+    {
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputLookEveryMs = 60'000; // (no look of its own comes in this test)
+        pace.inputWordOldAfterMs = 300;
+        Desk desk(Says::NoWord, pace);
+        desk.control->useInputLook([](const QString&) {});
+        desk.control->setSeveralInputs(true);
+        desk.control->setShownInput(-1);
+        QVERIFY(desk.take());
+        QTest::qWait(400);
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        std::exchange(finished, {})(true);
+        QCoreApplication::processEvents();
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "asked for again with no input known, the word old");
+        QVERIFY(!desk.control->isOn());
+        // A word that names input 1: asked for again, and held on that one.
+        desk.control->setShownInput(1);
+        desk.control->inputWordCame();
+        QCOMPARE(desk.live.take(), QStringList{u"ask"_s});
+        desk.live.give();
+        QVERIFY2(desk.view.isOn(), qPrintable(desk.view.problem()));
+        desk.control->setShownInput(0);
+        QVERIFY(!desk.view.isOn());
+    }
+
     // The outside re-check of 0.2.1, n4.1: a switch asked for here is expected while it is on its way, and on for half
     // a minute once taken; refused, or not answered as done, it is expected no more, nor once keyboard and mouse were
     // given back: a switch to that input made elsewhere then gives them back as any does.
@@ -6061,6 +6171,209 @@ private slots:
         QCOMPARE(desk.live.take(), letGo);
     }
 
+    // The outside review of 0.3.0, part B, z4.2: keyboard and mouse taken again on the input they were held on, where
+    // the KVM showed another computer by the time the yes came (a switch not asked for here): given back as the yes
+    // comes, before anything of them begins, and never shown taken. (Red before: the keys began, and the view was told
+    // they were on, before that word was looked at.)
+    void aRetakeGrantedAfterTheKvmShowedAnotherInputNeverBeginsKeys()
+    {
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputWordOldAfterMs = 60'000;
+        pace.answerWithinMs = 60'000;
+        Desk desk(Says::NoWord, pace);
+        desk.control->useInputLook([](const QString&) {});
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        desk.control->textAfterRelease(u"a"_s, [](const auto& done) { done(true); }, [] {});
+        desk.live.refuse({}, {});
+        QCoreApplication::processEvents();
+        QVERIFY2(desk.live.take().contains(u"ask"_s), "they were not asked for again");
+        // The KVM shows the other computer before the yes comes.
+        desk.control->setShownInput(1);
+        desk.control->inputWordCame();
+        const int begun = desk.keys.begun;
+        const auto shownOn = std::make_shared<bool>(false);
+        const QMetaObject::Connection watched =
+            QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, shownOn] {
+                if (!desk.ending && desk.view.isOn()) {
+                    *shownOn = true;
+                }
+            });
+        desk.live.give();
+        QObject::disconnect(watched);
+        QVERIFY2(!*shownOn, "keyboard and mouse were shown taken on the computer before");
+        QCOMPARE(desk.keys.begun, begun);
+        QVERIFY(!desk.control->isOn());
+        QVERIFY2(desk.view.problem().contains(u"shows another computer now"_s), qPrintable(desk.view.problem()));
+    }
+
+    void aRetakeWhoseTellingOutlivesTheWordIsNotSent_data()
+    {
+        QTest::addColumn<bool>("saysItsInput");
+        QTest::newRow("a KVM that says which input it shows") << true;
+        QTest::newRow("a KVM that says none") << false;
+    }
+
+    // The outside review of 0.3.0, part B, z4.4: keyboard and mouse given back for a text and taken again after it,
+    // where what looks at that asking holds it past the life of the KVM's last word of its input: the asking is not
+    // sent (its yes would be given back at once, the word being old by then), and that is said. A KVM that never says
+    // which input it shows has no word to grow old, and its taking again goes. (Red before: the asking went.)
+    void aRetakeWhoseTellingOutlivesTheWordIsNotSent()
+    {
+        QFETCH(const bool, saysItsInput);
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputWordOldAfterMs = 1500;
+        pace.answerWithinMs = 60'000;
+        Desk desk(Says::NoWord, pace);
+        desk.control->useInputLook([](const QString&) {});
+        if (saysItsInput) {
+            desk.control->setShownInput(0);
+            desk.control->inputWordCame();
+        }
+        QVERIFY(desk.take());
+        desk.control->textAfterRelease(u"a"_s, [](const auto& done) { done(true); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        bool held = false;
+        const QMetaObject::Connection watched =
+            QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &held] {
+                if (!desk.ending && desk.view.isAsking() && !std::exchange(held, true)) {
+                    // (Held past the word's life, as an observer that runs a loop of its own could.)
+                    const QDeadlineTimer old = desk.control->whenTheWordOfTheInputIsOld();
+                    while (!old.hasExpired()) {
+                        QTest::qSleep(10);
+                    }
+                }
+            });
+        desk.live.refuse({}, {});
+        QCoreApplication::processEvents();
+        QObject::disconnect(watched);
+        QVERIFY2(held, "keyboard and mouse were not asked for again");
+        if (!saysItsInput) {
+            QVERIFY2(desk.live.take().contains(u"ask"_s), "the taking again of a KVM that says no input did not go");
+            QVERIFY(desk.control->isAsking());
+            return;
+        }
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "the taking again went with the KVM's word of its input old");
+        QVERIFY(!desk.control->isAsking());
+        QVERIFY(!desk.view.isBusy());
+        QVERIFY2(desk.view.problem().contains(u"did not say which computer it shows"_s),
+                 qPrintable(desk.view.problem()));
+    }
+
+    // Z1 (after z4.4): keyboard and mouse given back for a text and taken again after it, where what looks at that
+    // asking shows another machine on the same line: the asking is not sent, and nothing is said of the input of the
+    // machine shown now, of which no word came yet (it is old until one does): nothing was taken or given back on it.
+    // (Red before: its bar said that this KVM did not say which computer it shows, and that keyboard and mouse were
+    // given back.)
+    void aRetakeEndedByAnotherMachineShownInItsTellingSaysNothingOfThatOnesInput()
+    {
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputWordOldAfterMs = 60'000;
+        pace.answerWithinMs = 60'000;
+        Desk desk(Says::NoWord, pace);
+        desk.control->useInputLook([](const QString&) {});
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        desk.control->textAfterRelease(u"a"_s, [](const auto& done) { done(true); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        bool shown = false;
+        const QMetaObject::Connection watched =
+            QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &shown] {
+                if (!desk.ending && desk.view.isAsking() && !std::exchange(shown, true)) {
+                    desk.control->have(&desk.live, u"b"_s); // (another machine on the same line)
+                }
+            });
+        desk.live.refuse({}, {});
+        QCoreApplication::processEvents();
+        QObject::disconnect(watched);
+        QVERIFY2(shown, "keyboard and mouse were not asked for again");
+        QVERIFY2(desk.control->wordOfTheInputIsOld(), "the machine shown now had a word of its input");
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "the taking again went to the machine shown since");
+        QVERIFY(!desk.control->isAsking());
+        QVERIFY(!desk.view.isBusy());
+        QCOMPARE(desk.view.problem(), QString());
+    }
+
+    void aWordInsideTheAskingsTellingIsNotItsAnswer_data()
+    {
+        QTest::addColumn<bool>("pastTheAnswerTime");
+        QTest::newRow("a yes as it is told") << false;
+        QTest::newRow("a yes as it is told, past the time to answer") << true;
+    }
+
+    // The outside review of 0.3.0, part B, z4.6: a yes the line says inside the telling of an asking, before that
+    // asking is sent (by a loop of what looks at the telling, or a line that speaks at once), is no answer of it:
+    // nobody waits for it, and keyboard and mouse are given back at once. The asking is then not sent, as none is while
+    // the machine owes a word (that giving back's), and nothing is said of it. Whoever sits here takes them once that
+    // word came. (Red before: the asking that was never sent took it, and keyboard and mouse were on; past the time to
+    // answer, it was said to have been answered late, and given back twice.)
+    void aWordInsideTheAskingsTellingIsNotItsAnswer()
+    {
+        QFETCH(const bool, pastTheAnswerTime);
+        Desk desk(Says::EveryWord, MachineControl::Pace{20, 40, 100});
+        bool told = false;
+        const QMetaObject::Connection watched =
+            QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &told, pastTheAnswerTime] {
+                if (!desk.ending && desk.view.isAsking() && !std::exchange(told, true)) {
+                    if (pastTheAnswerTime) {
+                        QTest::qSleep(300);
+                    }
+                    desk.live.give();
+                }
+            });
+        desk.view.take();
+        QObject::disconnect(watched);
+        QVERIFY(told);
+        QVERIFY2(!desk.view.isOn(), "a yes heard before the asking was sent was taken as its answer");
+        QVERIFY(!desk.control->isOn());
+        QCOMPARE(desk.keys.begun, 0);
+        QVERIFY(!desk.control->isAsking());
+        QCOMPARE(desk.live.take(), letGo);
+        QCOMPARE(desk.view.problem(), QString());
+        QCoreApplication::processEvents(); // (the machine's word for that giving back)
+        QVERIFY(desk.take());
+    }
+
+    void theAnswerTimeOverInsideTheAskingsTellingSaysNothingOfTheMachine_data()
+    {
+        QTest::addColumn<bool>("aYesAfter");
+        QTest::newRow("the time over as it is told") << false;
+        QTest::newRow("the time over as it is told, and a yes after it") << true;
+    }
+
+    // Z5 (after z4.6): what looks at the telling of an asking runs a loop of its own past the time to answer, and the
+    // answer's timer comes inside it, before the asking is sent: nothing was asked, so nothing is said of the machine
+    // (that it did not answer, or answered late), and the asking is not sent then, with no time left to wait for its
+    // answer. A yes in that loop is nobody's, and given back at once, as z4.6 has it. (Red before: the bar said the
+    // machine did not answer when its keyboard and mouse were asked for, and with the yes, that it answered late.)
+    void theAnswerTimeOverInsideTheAskingsTellingSaysNothingOfTheMachine()
+    {
+        QFETCH(const bool, aYesAfter);
+        Desk desk(Says::EveryWord, MachineControl::Pace{20, 40, 100});
+        bool told = false;
+        const QMetaObject::Connection watched =
+            QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &told, aYesAfter] {
+                if (!desk.ending && desk.view.isAsking() && !std::exchange(told, true)) {
+                    QTest::qWait(300); // (a loop of its own: the answer's timer has its turn in it)
+                    if (aYesAfter) {
+                        desk.live.give();
+                    }
+                }
+            });
+        desk.view.take();
+        QObject::disconnect(watched);
+        QVERIFY(told);
+        QCOMPARE(desk.view.problem(), QString());
+        QVERIFY(!desk.control->isAsking());
+        QVERIFY(!desk.control->isOn());
+        QCOMPARE(desk.keys.begun, 0);
+        QCOMPARE(desk.live.take(), aYesAfter ? letGo : QStringList());
+        QCoreApplication::processEvents(); // (the machine's word for that giving back, where there was one)
+        QVERIFY(desk.take());
+    }
+
     // The seventh re-check of the outside review of 0.2.1, x4.9: the timer of the wait for the KVM's word, where it
     // comes before the time for that word is over, ends nothing: what waits goes on waiting, and has them taken again
     // by the word that comes after.
@@ -6130,6 +6443,163 @@ private slots:
         QVERIFY(desk.take());
         desk.control->setShownInput(newerSwitch ? 2 : 1);
         QCOMPARE(desk.view.isOn(), newerSwitch);
+    }
+
+    // The outside review of 0.3.0, z4.3: something opened in this window, or a key pressed in it, while a text, keys or
+    // a saved action that keyboard and mouse are to be had again after goes, or as its end, or the refusal of its
+    // giving back, is told: they are not had again (what is typed or opened then is not the machine's when they come),
+    // the switch kept for them goes, and that is said.
+    void aBoxOpenedWhileATextRunsLeavesKeyboardAndMouseUntaken_data()
+    {
+        QTest::addColumn<int>("when");
+        QTest::addColumn<bool>("byAKey");
+        QTest::newRow("something opened while it goes") << 0 << false;
+        QTest::newRow("a key while it goes") << 0 << true;
+        QTest::newRow("something opened as its end is told") << 1 << false;
+        QTest::newRow("something opened as the refusal of its giving back is told") << 2 << false;
+    }
+
+    void aBoxOpenedWhileATextRunsLeavesKeyboardAndMouseUntaken()
+    {
+        QFETCH(const int, when);
+        QFETCH(const bool, byAKey);
+        Desk desk(Says::NoWord);
+        heldOnInputZeroWithASwitchToOneTaken(desk);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        bool wentOn = false;
+        const auto goOn = [&desk, &wentOn, byAKey] {
+            if (!desk.ending && !std::exchange(wentOn, true)) {
+                desk.view.wentOn(byAKey);
+            }
+        };
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(
+            u"a"_s, [&](auto done) { finished = std::move(done); },
+            when == 2 ? desk.unlessEnding(goOn) : std::function<void()>([] {}));
+        QCOMPARE(desk.live.take(), letGo);
+        if (when == 2) {
+            desk.live.refuse(u"busy"_s, u"Busy"_s);
+        } else {
+            desk.live.refuse({}, {});
+            QVERIFY(finished);
+            if (when == 0) {
+                goOn();
+            } else {
+                QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, goOn] {
+                    if (!desk.view.isBusy()) {
+                        goOn();
+                    }
+                });
+            }
+            std::exchange(finished, {})(true);
+        }
+        QCoreApplication::processEvents();
+        QVERIFY(wentOn);
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "keyboard and mouse were asked for again after that");
+        QVERIFY(!desk.control->isAsking());
+        QVERIFY(!desk.control->isOn());
+        const QString said = byAKey ? u"A key was pressed before keyboard and mouse were taken again"_s
+                                    : u"Something else was opened in this window"_s;
+        QVERIFY2(desk.view.problem().contains(said), qPrintable(desk.view.problem()));
+        // The switch kept for them is gone: taken by hand, they are not followed to that input.
+        aSwitchToTheInputThatWasAskedForGivesThemBack(desk);
+    }
+
+    // R21: a switch asked for from this window while such a text goes, and then something opened in the window: only
+    // the switch kept as the text gave keyboard and mouse back goes. The newer one stays expected, and keyboard and
+    // mouse taken by hand follow the input it names.
+    void aBoxOpenedWhileATextRunsLeavesANewerSwitchExpected()
+    {
+        Desk desk(Says::NoWord);
+        heldOnInputZeroWithASwitchToOneTaken(desk);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        desk.switchedAndAnswered(2, true);
+        desk.view.wentOn(false);
+        std::exchange(finished, {})(true);
+        QCoreApplication::processEvents();
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "keyboard and mouse were asked for again after that");
+        QVERIFY(!desk.control->isOn());
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        desk.control->setShownInput(2);
+        QVERIFY2(desk.view.isOn(), qPrintable(desk.view.problem()));
+    }
+
+    // R21's pattern: ...and where the look at what is under way is given up while the text runs, or the text fails,
+    // nothing is taken again after it either, and the same holds: the newer switch stays expected.
+    void aNewerSwitchStaysWhereTheTextsTakingAgainIsDropped_data()
+    {
+        QTest::addColumn<bool>("fails");
+        QTest::newRow("the look at what is under way is given up") << false;
+        QTest::newRow("the text fails") << true;
+    }
+
+    void aNewerSwitchStaysWhereTheTextsTakingAgainIsDropped()
+    {
+        QFETCH(const bool, fails);
+        int owner = 0;
+        Desk desk(Says::NoWord);
+        heldOnInputZeroWithASwitchToOneTaken(desk);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        desk.control->useUnderWayLook([](const QString&) { return false; }, &owner);
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        desk.switchedAndAnswered(2, true);
+        if (!fails) {
+            desk.control->dropUnderWayLook(&owner);
+        }
+        std::exchange(finished, {})(!fails);
+        QCoreApplication::processEvents();
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "keyboard and mouse were asked for again after that");
+        QVERIFY(!desk.control->isOn());
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        desk.control->setShownInput(2);
+        QVERIFY2(desk.view.isOn(), qPrintable(desk.view.problem()));
+    }
+
+    // R24: the line answers the giving back for a text at once, inside the call, the text is written inside it too, and
+    // what looks at its end opens something in the window: why keyboard and mouse were not taken again is said, and is
+    // not undone by the end of that giving back.
+    void aBoxOpenedAsATextEndsInsideItsGivingBackIsSaid()
+    {
+        Desk desk(Says::NoWord);
+        QVERIFY(desk.take());
+        desk.live.answersAtOnce = [&desk](bool on) {
+            if (!on) {
+                desk.live.holds = false;
+                emit desk.live.controlChanged(false, {}, {});
+            }
+        };
+        bool wentOn = false;
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &wentOn] {
+            if (!desk.ending && !desk.view.isBusy() && !desk.view.isOn() && !std::exchange(wentOn, true)) {
+                desk.view.wentOn(false);
+            }
+        });
+        desk.control->textAfterRelease(u"a"_s, [](const auto& done) { done(true); }, [] {});
+        QVERIFY(wentOn);
+        QCoreApplication::processEvents();
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "keyboard and mouse were asked for again after that");
+        QVERIFY(!desk.control->isOn());
+        QVERIFY2(desk.view.problem().contains(u"Something else was opened in this window"_s),
+                 qPrintable(desk.view.problem()));
     }
 
     // The seventh re-check of the outside review of 0.2.1, w4.6: a switch asked for from this window and taken while
@@ -6225,6 +6695,390 @@ private slots:
         QVERIFY2(!desk.live.take().contains(u"ask"_s),
                  "they were asked for again with nothing to hold them to what is under way");
         QVERIFY(!desk.control->isAsking());
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, y4.2: ...and where it is given up as the taking again is
+    // told, before it is sent: it was never made, and nothing is given back nor waited for in answer to it. Keyboard
+    // and mouse are asked for at once by whoever sits here then; and where they are, in that same telling, they are
+    // asked for once, by that asking, and not again by the taking again it came after.
+    void aRetakeWhoseLookIsGivenUpAsItIsToldBeforeItIsSentIsNeverMade_data()
+    {
+        QTest::addColumn<bool>("takenInTheTelling");
+        QTest::newRow("taken by hand after it") << false;
+        QTest::newRow("taken by hand in the same telling") << true;
+    }
+    void aRetakeWhoseLookIsGivenUpAsItIsToldBeforeItIsSentIsNeverMade()
+    {
+        QFETCH(const bool, takenInTheTelling);
+        int owner = 0;
+        Desk desk(Says::NoWord);
+        QVERIFY(desk.take());
+        desk.control->useUnderWayLook([](const QString&) { return false; }, &owner);
+        desk.control->textAfterRelease(u"a"_s, [](const auto&) {}, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse(u"busy"_s, u"Busy"_s);
+        bool givenUp = false;
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &owner, &givenUp, takenInTheTelling] {
+            if (!desk.ending && desk.view.isAsking() && !std::exchange(givenUp, true)) {
+                desk.control->dropUnderWayLook(&owner);
+                if (takenInTheTelling) {
+                    desk.control->take();
+                }
+            }
+        });
+        QCoreApplication::processEvents(); // (the taking again, posted)
+        QVERIFY(givenUp);
+        if (takenInTheTelling) {
+            QCOMPARE(desk.live.take().count(u"ask"_s), 1);
+            QVERIFY2(desk.control->isAsking(), "the asking made by hand was ended by the taking again it came after");
+            return;
+        }
+        QVERIFY2(desk.live.take().isEmpty(), "the line was told of an asking that never went out");
+        QVERIFY(!desk.control->isAsking());
+        // (Why it ended is said, as for an asking that went out.)
+        QVERIFY2(desk.view.problem().contains(u"were not taken again"_s), qPrintable(desk.view.problem()));
+        QVERIFY2(!desk.view.isBusy(), "an answer is waited for to an asking that never went out");
+        desk.control->take();
+        QVERIFY2(desk.live.take().contains(u"ask"_s), "they were not asked for by hand");
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, t4.1: the KVM's word of its input comes inside the look that
+    // the taking again asks for, the taking again is made inside it, its yes comes at once, and what looks at that ends
+    // the control: nothing of the control is read after that (the address sanitizer says so).
+    void aWordThatComesInsideTheRetakesLookAndEndsTheControlLeavesNothingOfItTouched()
+    {
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputWordOldAfterMs = 1500;
+        Desk desk(Says::NoWord, pace);
+        bool armed = false;
+        desk.control->useInputLook([&desk, &armed](const QString&) {
+            if (std::exchange(armed, false) && !desk.ending) {
+                desk.control->setShownInput(0);
+                desk.control->inputWordCame();
+            }
+        });
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        // The text goes on until the KVM's last word of its input is old: the taking again waits for a new one.
+        QTRY_VERIFY_WITH_TIMEOUT(desk.control->wordOfTheInputIsOld(), 10'000);
+        const QPointer<MachineControl> control(desk.control.get());
+        desk.live.answersAtOnce = [&desk](bool on) {
+            desk.live.holds = on;
+            if (on) {
+                emit desk.live.controlChanged(true, {}, {});
+            }
+        };
+        const auto ended = std::make_shared<bool>(false);
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, ended] {
+            if (!desk.ending && desk.control != nullptr && desk.control->isOn() && !std::exchange(*ended, true)) {
+                desk.endsTheControl();
+            }
+        });
+        armed = true;
+        std::exchange(finished, {})(true);
+        QVERIFY(*ended);
+        QVERIFY(control.isNull());
+        QCoreApplication::processEvents();
+    }
+
+    // ...and where the word comes inside a look of the input looks' own turn, as the taking again waits for it: nothing
+    // of the control is read after that either (the address sanitizer says so; the review of the eighth re-check's
+    // fixes, t4.1: the turn went on to look at whether to go on looking).
+    void aWordThatComesInsideALookOfItsOwnTurnAndEndsTheControlLeavesNothingOfItTouched()
+    {
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputWordOldAfterMs = 1500;
+        pace.inputLookEveryMs = 50;
+        Desk desk(Says::NoWord, pace);
+        bool armed = false;
+        desk.control->useInputLook([&desk, &armed](const QString&) {
+            if (std::exchange(armed, false) && !desk.ending) {
+                desk.control->setShownInput(0);
+                desk.control->inputWordCame();
+            }
+        });
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        QTRY_VERIFY_WITH_TIMEOUT(desk.control->wordOfTheInputIsOld(), 10'000);
+        const QPointer<MachineControl> control(desk.control.get());
+        desk.live.answersAtOnce = [&desk](bool on) {
+            desk.live.holds = on;
+            if (on) {
+                emit desk.live.controlChanged(true, {}, {});
+            }
+        };
+        const auto ended = std::make_shared<bool>(false);
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, ended] {
+            if (!desk.ending && desk.control != nullptr && desk.control->isOn() && !std::exchange(*ended, true)) {
+                desk.endsTheControl();
+            }
+        });
+        // The taking again's own look brings no word: it waits for one, and the looks' turn asks again.
+        std::exchange(finished, {})(true);
+        QVERIFY(!*ended);
+        QVERIFY(!control.isNull());
+        armed = true;
+        QTRY_VERIFY_WITH_TIMEOUT(control.isNull(), 10'000);
+        QVERIFY(*ended);
+        QCoreApplication::processEvents();
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, w4.4: where what looks at what is under way is given up as a
+    // text that is over is told, before keyboard and mouse are taken again after it: they are not, with nothing to hold
+    // them to what is under way. And the switch asked for from this window that was kept for that taking again goes
+    // with it: taken by hand later, they do not follow a report of that input, which nobody here chose now.
+    void aRetakeAfterATextWhoseLookIsGivenUpAsTheEndIsToldIsNotMade_data()
+    {
+        QTest::addColumn<bool>("switchKept");
+        QTest::newRow("no switch kept") << false;
+        QTest::newRow("a switch kept for the taking again") << true;
+    }
+    void aRetakeAfterATextWhoseLookIsGivenUpAsTheEndIsToldIsNotMade()
+    {
+        QFETCH(const bool, switchKept);
+        int owner = 0;
+        Desk desk(Says::NoWord);
+        if (switchKept) {
+            heldOnInputZeroWithASwitchToOneTaken(desk);
+            if (QTest::currentTestFailed()) {
+                return;
+            }
+        } else {
+            QVERIFY(desk.take());
+        }
+        desk.control->useUnderWayLook([](const QString&) { return false; }, &owner);
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        bool givenUp = false;
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &owner, &givenUp] {
+            if (!desk.ending && !desk.view.isBusy() && !std::exchange(givenUp, true)) {
+                desk.control->dropUnderWayLook(&owner);
+            }
+        });
+        std::exchange(finished, {})(true);
+        QCoreApplication::processEvents();
+        QVERIFY(givenUp);
+        QVERIFY2(!desk.live.take().contains(u"ask"_s),
+                 "they were asked for again with nothing to hold them to what is under way");
+        QVERIFY(!desk.control->isAsking());
+        QVERIFY(!desk.control->isOn());
+        if (switchKept) {
+            desk.control->take();
+            desk.live.give();
+            desk.control->setShownInput(1);
+            QVERIFY2(!desk.control->isOn(), "keyboard and mouse followed a switch that was kept for what was not made");
+            QVERIFY2(desk.view.problem().contains(u"shows another computer now"_s), qPrintable(desk.view.problem()));
+        }
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, u4.1: whoever sits here takes keyboard and mouse as a text
+    // that is over is told, before they are taken again after it, and the grant and a report of the input they were
+    // switched to before both come inside that call: the switch that was kept for the taking again is gone with that
+    // take, and the report is a switch that nobody here chose now. Where no report comes, they stay taken by hand,
+    // asked for once, and are not asked for again by the taking again that was to come after the text, nor told that it
+    // was not made. (And where the text failed, with nothing to be had again after it: the switch kept for it is gone
+    // before that end is told, not after it. The outside review of 0.3.0, u4.1.)
+    void aManualTakeAsATextsEndIsToldDropsTheSwitchKeptForTheRetakeBeforeAReportComes_data()
+    {
+        QTest::addColumn<bool>("reported");
+        QTest::addColumn<bool>("went");
+        QTest::newRow("the input switched to before reported") << true << true;
+        QTest::newRow("no report") << false << true;
+        QTest::newRow("the text failed, the input switched to before reported") << true << false;
+    }
+    void aManualTakeAsATextsEndIsToldDropsTheSwitchKeptForTheRetakeBeforeAReportComes()
+    {
+        QFETCH(const bool, reported);
+        QFETCH(const bool, went);
+        Desk desk(Says::NoWord);
+        heldOnInputZeroWithASwitchToOneTaken(desk);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        if (!reported) {
+            // (Something under way on the machine: the taking again that is not made would say so beside their take.)
+            desk.control->useUnderWayLook([](const QString&) { return true; });
+        }
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        bool took = false;
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &took, reported] {
+            if (!desk.ending && !desk.view.isBusy() && !std::exchange(took, true)) {
+                desk.control->take();
+                desk.live.give();
+                if (reported) {
+                    desk.control->setShownInput(1);
+                }
+            }
+        });
+        std::exchange(finished, {})(went);
+        QCoreApplication::processEvents();
+        QVERIFY(took);
+        if (!reported) {
+            QVERIFY(desk.control->isOn());
+            QCOMPARE(desk.live.take().count(u"ask"_s), 1);
+            QVERIFY2(!desk.view.problem().contains(u"Something else was begun"_s), qPrintable(desk.view.problem()));
+            return;
+        }
+        QVERIFY2(!desk.control->isOn(), "keyboard and mouse followed a switch that was kept for what was not made");
+        QVERIFY2(desk.view.problem().contains(u"shows another computer now"_s), qPrintable(desk.view.problem()));
+    }
+
+    // ...and where another action begins as that end is told (one that asks for no switch of its own): nothing is taken
+    // again, and the switch kept for that taking again goes with it, as inside a refusal of the giving back. Taken by
+    // hand later, they do not follow a report of that input, which nobody here chose now.
+    void anActionBegunAsATextsEndIsToldDropsTheSwitchKeptForTheRetakeThatIsNotMade()
+    {
+        Desk desk(Says::NoWord);
+        heldOnInputZeroWithASwitchToOneTaken(desk);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        bool began = false;
+        bool secondStarted = false;
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &began, &secondStarted] {
+            if (!desk.ending && !desk.view.isBusy() && !std::exchange(began, true)) {
+                desk.control->textAfterRelease(u"a"_s, [&secondStarted](const auto&) { secondStarted = true; }, [] {});
+            }
+        });
+        std::exchange(finished, {})(true);
+        QCoreApplication::processEvents();
+        QVERIFY(began);
+        QVERIFY(secondStarted);
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "they were asked for again beside the action begun");
+        QVERIFY(!desk.control->isOn());
+        desk.control->take();
+        desk.live.give();
+        desk.control->setShownInput(1);
+        QVERIFY2(!desk.control->isOn(), "keyboard and mouse followed a switch that was kept for what was not made");
+        QVERIFY2(desk.view.problem().contains(u"shows another computer now"_s), qPrintable(desk.view.problem()));
+    }
+
+    // The outside review of 0.3.0, z4.7: whoever sits here takes keyboard and mouse as the end of a text that failed is
+    // told, they are given at once, and a switch of the KVM's input is asked for from this window there: that switch is
+    // theirs, and stays expected after the telling. Its word keeps them.
+    void aSwitchAskedInsideAFailedTextsTellingStaysExpected()
+    {
+        Desk desk(Says::NoWord);
+        desk.control->setShownInput(0);
+        QVERIFY(desk.take());
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        bool took = false;
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &took] {
+            if (!desk.ending && !desk.view.isBusy() && !std::exchange(took, true)) {
+                desk.control->take();
+                desk.live.give();
+                desk.control->expectInput(u"a"_s, 1);
+            }
+        });
+        std::exchange(finished, {})(false);
+        QCoreApplication::processEvents();
+        QVERIFY(took);
+        QVERIFY(desk.control->isOn());
+        QCOMPARE(desk.live.take(), QStringList{u"ask"_s});
+        desk.control->setShownInput(1);
+        QVERIFY2(desk.control->isOn(), qPrintable(desk.view.problem()));
+        QVERIFY(desk.live.take().isEmpty());
+    }
+
+    // ...and where the text went, with the giving back answered at once, inside the call, and the text written at once,
+    // so that the taking again after it is posted: a switch asked for from this window as that end is told is not the
+    // taking again's. That is not made beside it, and the switch stays expected.
+    void aSwitchAskedAsTheEndOfATextWrittenAtOnceIsToldTakesNothingAgainBesideIt()
+    {
+        quint64 asking = 0;
+        Desk desk(Says::NoWord);
+        heldOnInputZeroWithASwitchToOneTaken(desk);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        desk.live.answersAtOnce = [&desk](bool on) {
+            if (on) {
+                desk.live.give();
+            } else {
+                desk.live.holds = false;
+                emit desk.live.controlChanged(false, {}, {});
+            }
+        };
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &asking] {
+            if (!desk.ending && asking == 0 && !desk.view.isBusy() && !desk.view.isOn() && !desk.view.isAsking()) {
+                asking = desk.control->expectInput(u"a"_s, 2);
+            }
+        });
+        desk.control->textAfterRelease(u"a"_s, [](const auto& done) { done(true); }, [] {});
+        QVERIFY(asking != 0);
+        QCoreApplication::processEvents();
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "keyboard and mouse were taken again beside that switch");
+        QVERIFY(!desk.control->isOn());
+        // Answered as taken; whoever sits here takes them on input 0, and the KVM shows 2: they follow.
+        desk.live.answersAtOnce = {};
+        desk.control->switchAnswered(u"a"_s, 2, asking, true);
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        desk.control->setShownInput(2);
+        QVERIFY2(desk.view.isOn(), qPrintable(desk.view.problem()));
+    }
+
+    // ...and the same where its giving back was answered a turn later, so that the taking again after the text is made
+    // at once as its end is told (R19, the direct path): not beside the switch asked for there, which stays expected.
+    void aSwitchAskedAsTheEndOfATextIsToldTakesNothingAgainBesideIt()
+    {
+        quint64 asking = 0;
+        Desk desk(Says::NoWord);
+        heldOnInputZeroWithASwitchToOneTaken(desk);
+        if (QTest::currentTestFailed()) {
+            return;
+        }
+        std::function<void(bool)> finished;
+        desk.control->textAfterRelease(u"a"_s, [&](auto done) { finished = std::move(done); }, [] {});
+        QCOMPARE(desk.live.take(), letGo);
+        desk.live.refuse({}, {});
+        QVERIFY(finished);
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, &asking] {
+            if (!desk.ending && asking == 0 && !desk.view.isBusy() && !desk.view.isOn() && !desk.view.isAsking()) {
+                asking = desk.control->expectInput(u"a"_s, 2);
+            }
+        });
+        std::exchange(finished, {})(true);
+        QVERIFY(asking != 0);
+        QCoreApplication::processEvents();
+        QVERIFY2(!desk.live.take().contains(u"ask"_s), "keyboard and mouse were taken again beside that switch");
+        QVERIFY(!desk.control->isOn());
+        // Answered as taken; whoever sits here takes them on input 0, and the KVM shows 2: they follow.
+        desk.control->switchAnswered(u"a"_s, 2, asking, true);
+        desk.control->setShownInput(0);
+        desk.control->inputWordCame();
+        QVERIFY(desk.take());
+        desk.control->setShownInput(2);
+        QVERIFY2(desk.view.isOn(), qPrintable(desk.view.problem()));
     }
 
     // The seventh re-check of the outside review of 0.2.1, t4.2: what Type text's pause holds at the machine is taken
@@ -6616,18 +7470,22 @@ private slots:
         QElapsedTimer since;
         since.start();
         desk.control->setShownInput(0);
+        const qint64 wordBefore = QDeadlineTimer::current().deadline();
         desk.control->inputWordCame();
-        // (And from outside: where each asking goes out, against a deadline of this test's own, which began once the
-        // word was said and so is never earlier than the controller's. None goes out later than a little past it,
-        // whichever way the controller made its mind up. The sixth re-check of the outside review of 0.2.1, u4.3. A
-        // little is what a pause of this thread between the controller's decision and the call that tells of the
-        // asking may take, which is a few statements, and no more than 40 ms: one that is a hundred late is no longer
-        // let through. The seventh, u4.3.)
-        QElapsedTimer sinceTheWord;
-        sinceTheWord.start();
+        const qint64 wordAfter = QDeadlineTimer::current().deadline();
+        // (And from outside: where each asking goes out, against the moment the controller's word grows old, read once
+        // as it was said, and bracketed by this test's own clock. None goes out later than a little past it, whichever
+        // way the controller made its mind up. The sixth re-check of the outside review of 0.2.1, u4.3. A little is
+        // what a pause of this thread between the controller's decision and the call that tells of the asking may
+        // take, which is a few statements, and no more than 40 ms: one that is a hundred late is no longer let through.
+        // The seventh, u4.3; and the eighth: a clock of the test's own, started after the word was said, let a pause
+        // between the two starts through as well.)
+        const qint64 old = desk.control->whenTheWordOfTheInputIsOld().deadline();
+        QVERIFY(old >= wordBefore + pace.inputWordOldAfterMs);
+        QVERIFY(old <= wordAfter + pace.inputWordOldAfterMs);
         QStringList askedAfterTheWordWasOld;
         desk.live.whenAskedFor = [&] {
-            const qint64 late = sinceTheWord.elapsed() - pace.inputWordOldAfterMs;
+            const qint64 late = QDeadlineTimer::current().deadline() - old;
             if (late > 40) {
                 askedAfterTheWordWasOld.append(u"asked %1 ms after its word was old"_s.arg(late));
             }
@@ -6676,6 +7534,7 @@ private slots:
             }
         }
         QVERIFY(retakes >= 3);
+        QCOMPARE(desk.control->whenTheWordOfTheInputIsOld().deadline(), old); // (made young by none of them)
         QVERIFY2(askedOld.isEmpty(), qPrintable(askedOld.join(u"; "_s)));
         QVERIFY2(refusedYoung.isEmpty(), qPrintable(refusedYoung.join(u"; "_s)));
         QVERIFY2(askedAfterTheWordWasOld.isEmpty(), qPrintable(askedAfterTheWordWasOld.join(u"; "_s)));
@@ -6981,6 +7840,161 @@ private slots:
         late.live.give();
         QVERIFY(late.view.isOn());
         QCOMPARE(late.keys.begun, 1);
+    }
+
+    // The outside review of 0.3.0, z4.5: the thread is held up past the time the machine is given to answer, and its
+    // yes is heard before the timer's own turn: it is late all the same, given back at once, and said so, as where the
+    // timer came first. The timer's turn finds nothing more to do.
+    void aGrantPastTheAnswerTimeIsGivenBack()
+    {
+        Desk late(Says::NoWord, MachineControl::Pace{20, 40, 100});
+        late.view.take();
+        QCOMPARE(late.live.take(), QStringList{u"ask"_s});
+        QTest::qSleep(300);
+        late.live.give();
+        QVERIFY2(!late.view.isOn(), "a yes heard after the time to answer was over was taken");
+        QVERIFY(!late.control->isOn());
+        QCOMPARE(late.keys.begun, 0);
+        QCOMPARE(late.live.take(), (QStringList{u"release all"_s, u"give back"_s, u"release all"_s, u"give back"_s}));
+        QCOMPARE(late.view.problem(), answeredLate);
+        QCoreApplication::processEvents();
+        QVERIFY(late.live.take().isEmpty());
+        QCOMPARE(late.view.problem(), answeredLate);
+    }
+
+    // R23: ...and what looks at that giving up shows another line in the window, and asks it for keyboard and mouse, or
+    // asks nothing: the old line's late yes is no answer of the new asking, and the line shown now is not given back.
+    void aLateGrantOfALineReplacedAsItWasGivenUpIsNothingToTheNewOne_data()
+    {
+        QTest::addColumn<bool>("asksAnew");
+        QTest::newRow("and asks it") << true;
+        QTest::newRow("and asks nothing") << false;
+    }
+
+    void aLateGrantOfALineReplacedAsItWasGivenUpIsNothingToTheNewOne()
+    {
+        QFETCH(const bool, asksAnew);
+        // (Before the desk, so that both outlast its control.)
+        NotedLive other(Says::NoWord);
+        bool shown = false;
+        Desk late(Says::NoWord, MachineControl::Pace{20, 40, 100});
+        late.view.take();
+        QCOMPARE(late.live.take(), QStringList{u"ask"_s});
+        QObject::connect(&late.view, &ControlView::changed, &late.view, [&late, &other, &shown, asksAnew] {
+            if (!late.ending && !late.view.isAsking() && !late.view.isOn() && !std::exchange(shown, true)) {
+                late.control->have(&other, u"a"_s);
+                if (asksAnew) {
+                    late.view.take();
+                }
+            }
+        });
+        QTest::qSleep(300);
+        late.live.give();
+        QVERIFY(shown);
+        QVERIFY2(!late.view.isOn(), "the old line's late yes was taken as the answer of the new asking");
+        QCOMPARE(other.take(), asksAnew ? QStringList{u"ask"_s} : QStringList{});
+        QCOMPARE(late.control->isAsking(), asksAnew);
+        if (asksAnew) {
+            other.give();
+            QVERIFY2(late.view.isOn(), qPrintable(late.view.problem()));
+        }
+    }
+
+    // R6 (z4.5's path, and the answer timer's own): an asking that is given up (its time runs out, its yes is heard
+    // after that time, a key is pressed, or the window leaves the front) is ended by stop(). Where the line answers
+    // that giving back at once, inside the call, and what looks at the asking's end ends the control there, nothing of
+    // the control is written after that (the address sanitizer says so).
+    void anAskingGivenUpWhoseEndEndsTheControlLeavesNothingOfItTouched_data()
+    {
+        QTest::addColumn<int>("how");
+        QTest::newRow("its time runs out") << 0;
+        QTest::newRow("its yes comes late") << 1;
+        QTest::newRow("a key is pressed") << 2;
+        QTest::newRow("the window leaves the front") << 3;
+    }
+    void anAskingGivenUpWhoseEndEndsTheControlLeavesNothingOfItTouched()
+    {
+        QFETCH(int, how);
+        Desk desk(Says::NoWord, MachineControl::Pace{20, 40, 100});
+        desk.view.take();
+        QCOMPARE(desk.live.take(), QStringList{u"ask"_s});
+        const QPointer<MachineControl> control(desk.control.get());
+        desk.live.answersAtOnce = [&desk](bool on) {
+            if (!on) {
+                desk.live.holds = false;
+                emit desk.live.controlChanged(false, {}, {});
+            }
+        };
+        const auto ended = std::make_shared<bool>(false);
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, ended] {
+            if (!desk.ending && desk.control != nullptr && !desk.view.isAsking() && !std::exchange(*ended, true)) {
+                desk.endsTheControl();
+            }
+        });
+        if (how == 0) {
+            QVERIFY(QTest::qWaitFor([&control] { return control.isNull(); }, 5000));
+        } else if (how == 1) {
+            QTest::qSleep(300);
+            desk.live.give();
+        } else if (how == 2) {
+            desk.view.wentOn(true);
+        } else {
+            desk.control->setInFront(false);
+        }
+        QVERIFY(*ended);
+        QVERIFY(control.isNull());
+        QCoreApplication::processEvents();
+    }
+
+    // N3 (R6's model): keyboard and mouse that are held, or a takeover asked for, are given back by stop() as another
+    // line is handed in, as the control is no longer allowed, as the account may take over no more, as Type text pauses
+    // them, and as the machine's mouse mode changes. Where what looks at that giving back ends the control there,
+    // nothing of the control is touched after that (the address sanitizer says so).
+    void aGivingBackWhoseEndEndsTheControlLeavesNothingOfItTouched_data()
+    {
+        QTest::addColumn<int>("how");
+        QTest::newRow("another line is handed in") << 0;
+        QTest::newRow("it is no longer allowed") << 1;
+        QTest::newRow("the account may take over no more") << 2;
+        QTest::newRow("Type text pauses them") << 3;
+        QTest::newRow("the mouse mode changes") << 4;
+    }
+    void aGivingBackWhoseEndEndsTheControlLeavesNothingOfItTouched()
+    {
+        QFETCH(int, how);
+        Desk desk(Says::NoWord);
+        if (how == 2) {
+            desk.control->setTakeoverAllowed(true);
+            desk.live.reportOwner({u"Operator"_s, u"operator"_s, false});
+            desk.view.take();
+            desk.view.answerTakeover(true);
+            QVERIFY(desk.view.isAsking());
+        } else {
+            QVERIFY(desk.take());
+        }
+        const QPointer<MachineControl> control(desk.control.get());
+        const auto ended = std::make_shared<bool>(false);
+        QObject::connect(&desk.view, &ControlView::changed, &desk.view, [&desk, ended] {
+            if (!desk.ending && desk.control != nullptr && !desk.view.isOn() && !desk.view.isAsking() &&
+                !std::exchange(*ended, true)) {
+                desk.endsTheControl();
+            }
+        });
+        if (how == 0) {
+            desk.control->have(nullptr, {});
+        } else if (how == 1) {
+            desk.control->setAllowed(false);
+        } else if (how == 2) {
+            desk.control->setTakeoverAllowed(false);
+        } else if (how == 3) {
+            desk.control->pauseForText(u"a"_s);
+        } else {
+            desk.live.mode = core::Live::Pointer::Relative;
+            emit desk.live.pointerModeChanged();
+        }
+        QVERIFY(*ended);
+        QVERIFY(control.isNull());
+        QCoreApplication::processEvents();
     }
 
     void afterTheOneWordOfAMachineThatCallsAnAskingOffWithoutAWordTheOtherRunsOutItsTime()

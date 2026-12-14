@@ -184,6 +184,55 @@ private slots:
         QVERIFY(redfish::link(longest + u'a').isEmpty());
     }
 
+    void aListedComputerIsAloneOnlyWhereTheCountItGivesSaysOne_data()
+    {
+        QTest::addColumn<QJsonValue>("count"); // undefined: none given
+        QTest::addColumn<bool>("alone");
+        QTest::newRow("none given") << QJsonValue(QJsonValue::Undefined) << true;
+        QTest::newRow("one") << QJsonValue(1) << true;
+        QTest::newRow("two") << QJsonValue(2) << false;
+        QTest::newRow("nought") << QJsonValue(0) << false;
+        QTest::newRow("two as text") << QJsonValue(u"2"_s) << false;
+        QTest::newRow("one as text") << QJsonValue(u"1"_s) << false;
+        QTest::newRow("more than a thousand million") << QJsonValue(2e9) << false;
+        QTest::newRow("a null") << QJsonValue(QJsonValue::Null) << false;
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, y1.5: a list of the computers that holds one, and gives a
+    // count that is no number, none, or more than one, is no word that that one is alone there (before: a count that
+    // was no number, or too large, was taken for none, and nought passed; planted: such a count taken for none, red at
+    // the text, the null and the largest).
+    void aListedComputerIsAloneOnlyWhereTheCountItGivesSaysOne()
+    {
+        QFETCH(QJsonValue, count);
+        QFETCH(bool, alone);
+        QJsonObject listed{{u"Members"_s, QJsonArray{QJsonObject{{u"@odata.id"_s, u"/redfish/v1/Systems/Self"_s}}}}};
+        if (!count.isUndefined()) {
+            listed.insert(u"Members@odata.count"_s, count);
+        }
+        QCOMPARE(redfish::soleMember(listed), alone ? u"/redfish/v1/Systems/Self"_s : QString());
+    }
+
+    // N2: a list of the computers that goes on to another page lists several, as it is not one listed alone (before:
+    // one member and a next page was neither, and was never kept as several).
+    void aListThatGoesOnToAnotherPageListsSeveral()
+    {
+        const QJsonObject one{{u"@odata.id"_s, u"/redfish/v1/Systems/Self"_s}};
+        const QJsonObject paged{{u"Members"_s, QJsonArray{one}},
+                                {u"Members@odata.nextLink"_s, u"/redfish/v1/Systems?$skip=1"_s}};
+        QVERIFY(redfish::soleMember(paged).isEmpty());
+        QVERIFY(redfish::listsSeveral(paged));
+        QVERIFY(!redfish::listsSeveral(QJsonObject{{u"Members"_s, QJsonArray{one}}}));
+        const QJsonObject other{{u"@odata.id"_s, u"/redfish/v1/Systems/Node2"_s}};
+        QVERIFY(redfish::listsSeveral(QJsonObject{{u"Members"_s, QJsonArray{one, other}}}));
+        // A next page given as null names no page: not several (kept as such for good, a controller that once said it
+        // was refused until removed and added again: 030c-4-F3); and still no word that the one listed is alone.
+        const QJsonObject none{{u"Members"_s, QJsonArray{one}},
+                               {u"Members@odata.nextLink"_s, QJsonValue(QJsonValue::Null)}};
+        QVERIFY(!redfish::listsSeveral(none));
+        QVERIFY(redfish::soleMember(none).isEmpty());
+    }
+
     void whatAControllerSaysAboutItselfIsNotTakenAtFaceValue()
     {
         // (test_redfish.py:766) A name nobody filled in, a name that is one line of script, a temperature

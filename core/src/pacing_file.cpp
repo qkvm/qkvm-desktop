@@ -35,6 +35,8 @@ namespace {
 constexpr QByteArrayView sealedFor = "qkvm sign-in pacing 1";
 // The most of a file read back: far more than SignInPacing keeps.
 constexpr qint64 largestFile = qint64{16} * 1024 * 1024;
+// (What is written, sealed and in base64, with the few words around it: below that.)
+static_assert((PacingFile::mostWrittenBytes + 64) / 3 * 4 + 1024 < largestFile);
 // The most noes or silent ones in a row read back: more than any pacing counts in a day.
 constexpr int mostInARow = 100'000;
 constexpr int mostPutAside = 10;
@@ -45,21 +47,43 @@ struct Line {
     int noes = 0;
     int silent = 0;
     qint64 untilMs = 0;
+    bool stands = false; // a hold that has not run out, or a sign-in that is out: written first (contentOf)
 };
 
 QByteArray contentOf(const QList<Line>& lines)
 {
-    QJsonArray kept;
-    for (const Line& one : lines) {
-        kept.append(QJsonObject{{u"digest"_s, QString::fromLatin1(one.mark.digest.toHex())},
-                                {u"road"_s, one.mark.road},
-                                {u"address"_s, one.mark.address},
-                                {u"user"_s, one.mark.user},
-                                {u"noes"_s, one.noes},
-                                {u"silent"_s, one.silent},
-                                {u"until"_s, static_cast<double>(one.untilMs)}});
-    }
-    return QJsonDocument(QJsonObject{{u"kept"_s, kept}}).toJson(QJsonDocument::Compact);
+    // As many as fit in PacingFile::mostWrittenBytes (no bound held it below what is read back: the outside security
+    // review of 0.3.0, 1-F3): first those that stand, a hold that has not run out and a sign-in that is out, then the
+    // rest, of each the newest first; written in their order, the oldest first. (The newest alone, a hold that stood
+    // was left out where newer ones that protect nothing filled the file, and its password was offered as soon as the
+    // program started again: 1-F3 still.)
+    QList<QByteArray> written(lines.size());
+    qsizetype bytes = 0;
+    const auto take = [&lines, &written, &bytes](bool standing) {
+        for (qsizetype at = lines.size() - 1; at >= 0; --at) {
+            const Line& one = lines.at(at);
+            if (one.stands != standing) {
+                continue;
+            }
+            QByteArray entry = QJsonDocument(QJsonObject{{u"digest"_s, QString::fromLatin1(one.mark.digest.toHex())},
+                                                         {u"road"_s, one.mark.road},
+                                                         {u"address"_s, one.mark.address},
+                                                         {u"user"_s, one.mark.user},
+                                                         {u"noes"_s, one.noes},
+                                                         {u"silent"_s, one.silent},
+                                                         {u"until"_s, static_cast<double>(one.untilMs)}})
+                                   .toJson(QJsonDocument::Compact);
+            if (bytes + entry.size() + 1 > PacingFile::mostWrittenBytes) {
+                return;
+            }
+            bytes += entry.size() + 1;
+            written[at] = std::move(entry);
+        }
+    };
+    take(true);
+    take(false);
+    written.removeIf([](const QByteArray& entry) { return entry.isEmpty(); });
+    return "{\"kept\":[" + written.join(',') + "]}";
 }
 
 // A whole number in a JSON value, within [0, most]; none otherwise.
@@ -115,7 +139,7 @@ QList<Line> linesOf(const QList<SignInPacing::Saved>& kept, qint64 at)
     QList<Line> lines;
     lines.reserve(kept.size());
     for (const SignInPacing::Saved& one : kept) {
-        lines.append(Line{one.mark, one.noes, one.silent, at + one.leftMs});
+        lines.append(Line{one.mark, one.noes, one.silent, at + one.leftMs, one.leftMs > 0 || one.out});
     }
     return lines;
 }
@@ -268,7 +292,7 @@ void PacingFile::read()
     kept.reserve(lines->size());
     for (const Line& one : *lines) {
         kept.append(SignInPacing::Saved{one.mark, one.noes, one.silent,
-                                        std::clamp<qint64>(one.untilMs - at, 0, m_pace.longestHoldMs)});
+                                        std::clamp<qint64>(one.untilMs - at, 0, m_pace.longestHoldMs), false});
     }
     m_pacing.restore(kept);
 }

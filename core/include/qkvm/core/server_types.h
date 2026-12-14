@@ -147,6 +147,11 @@ struct ServerReadings {
     // A PC with Intel AMT: its tile's view as the status says it (`amt.view`): "health", "stills" or
     // "live"; empty where it says none of those.
     QString amtView;
+    // This PC's own PC with Intel AMT (AmtDevice): what its card says of its power where "On" or "Off" is not all of
+    // it, in the web's words ("Shutting down", "Resetting", "Sleeping"; the web's POWER_WORDS); empty: on or off, as
+    // `power` says. And where a shutdown it was asked for is late, what to make of that (the web's amt.shutdown).
+    QString powerWord;
+    QString powerLate;
 };
 
 // A Fingerbot paired with a KVM, which presses the computer's power button with an arm (`fingerbot` in `can`): its
@@ -529,7 +534,8 @@ base::Result<WallFile> wallFileFrom(const QByteArray& answer, const QByteArray& 
 bool isSealedFile(const QByteArray& file);
 base::Result<FileContents> fileContentsFrom(const QByteArray& answer);
 base::Result<Taken> takenFrom(const QByteArray& answer);
-// What the three calls are sent: the bodies of POST /api/v1/export, /api/v1/import/read and /api/v1/import.
+// What the three calls are sent: the bodies of POST /api/v1/export, /api/v1/import/read and /api/v1/import, each made
+// once (secretJson), for its caller to write over once nothing else holds it.
 QByteArray exportBody(const QString& password, const QString& passphrase, const QStringList& parts);
 QByteArray importBody(const QByteArray& file, const QString& passphrase, const QStringList* take);
 // Where the server says a machine's console is entered, signed in: POST /api/v1/devices/{id}/console.
@@ -541,7 +547,7 @@ QUrl webAddress(const QString& written);
 // Whether two such addresses are the same place: the same scheme, host and port.
 bool sameSite(const QUrl& one, const QUrl& other);
 // An action as POST /api/v1/devices/{id}/actions takes it: the server's word for it, and of the rest
-// only what that kind needs.
+// only what that kind needs. A text's is made once, with nothing of the text made beside it: the caller writes it over.
 QByteArray bodyOf(const Action& action);
 
 // --- Virtual media through a server (0.3.0): an image in a machine's drive, and the machine started from it ----------
@@ -622,6 +628,13 @@ struct MediaMount {
     // The mark of the list the image was picked from (MediaList::listed), sent with it; empty: none is sent (a server
     // before 0.3.2, as before).
     QString listed;
+    // Of a KVM of this PC's own wall that has shown several inputs, whose drive goes to whichever computer is on
+    // screen: the input on screen when its question was shown (Status::shownPort), and what its switch called it then
+    // (Port::name), which its driver holds the connect, and a restart after it, to (KvmdDevice::mountMedia; the second
+    // security review of 0.3.0, 4-C2). Nothing: as for a KVM of one input. Never sent to a server. (Given at their
+    // declaration, so that a mount written without them, as for a server, says nothing of either.)
+    std::optional<int> input = std::nullopt;
+    QString inputName = {};
 };
 
 // What a mount, an unmount and a deletion answer once done: a sentence where there is more to say than that, and what

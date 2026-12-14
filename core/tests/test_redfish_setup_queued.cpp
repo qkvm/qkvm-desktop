@@ -299,6 +299,43 @@ private slots:
         pace.goodbyes->finish(pace.signOutWithinMs);
     }
 
+    // ...and one that is set while the press signs in anew after a 401 to its change, shown by the read before that
+    // change goes again: it is shown before the change too, and proves nothing of it once the controller queues it
+    // (the eighth re-check of the outside review of 0.2.1, y1.3: it was taken for the queued change made, and the
+    // record let go of when the restart took it). (Planted: what that read shows not noted, red at the mark.)
+    void anOverrideSetWhileThePressSignsInAnewProvesNothingOfAQueuedChange()
+    {
+        RedfishByHand bmc;
+        offersSetup(bmc);
+        const QString monitor = u"/redfish/v1/TaskService/Tasks/7/Monitor"_s;
+        bmc.bootQueuedAs = Answered(202, {}, "application/json", {"Location: " + monitor.toLatin1()});
+        bmc.tasks.insert(monitor, {Answered(202, {}), Answered(204, {})});
+        bool refused = false;
+        bmc.whenAsked = [&bmc, &refused](const Asked& asked) {
+            if (!refused && asked.method == "PATCH" && asked.body.contains("BiosSetup")) {
+                refused = true;
+                bmc.sessions.clear(); // (the session ran out: 401)
+                // (Set by hand in the BMC meanwhile, before the new session reads.)
+                bmc.bootEnabled = u"Once"_s;
+                bmc.bootTarget = u"BiosSetup"_s;
+            }
+        };
+        const RedfishDevice::Pace pace = taskPace();
+        auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
+        const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
+        bmc.whenAsked = nullptr;
+        QVERIFY2(refused, "the change was not refused as the test wants");
+        QVERIFY2(pressed.ok(), saidBy(pressed).c_str());
+        QCOMPARE(bmc.actions, QStringList{u"system ForceRestart"_s});
+        QVERIFY2(says(pressed, "queued the change"), saidBy(pressed).c_str());
+        QVERIFY2(pace.overrides->standing(bmc.address(), device->machine())
+                     .value_or(qkvm::core::SetupOverrides::Left{})
+                     .queued,
+                 "an override set while the press signed in anew was taken for the queued change's own");
+        device.reset();
+        pace.goodbyes->finish(pace.signOutWithinMs);
+    }
+
     // A start into BIOS setup whose server, restarted, shows another tool's override in place of the one it was to take
     // (a provisioning tool's network boot for every boot, say): the press ends as one that left it as it is, but that
     // is no override taken, and a record an earlier press marked queued stays marked (outside review of D1, round 2,
@@ -1008,6 +1045,74 @@ private slots:
         QCOMPARE(restarts, 1);
         device.reset();
         pace.goodbyes->finish(pace.signOutWithinMs);
+    }
+
+    // ...and so is the change of the override itself (the outside review of 0.3.0, part B, z1.3): refused with a 401,
+    // and the sign-in again takes past the restart's time. It is not sent again: the press says it took too long, and
+    // nothing was set or restarted (before: it went again whenever the sign-in ended, and the restart after it was
+    // refused as too late).
+    void theOverrideIsNotSentAgainAfterARefusalPastTheRestartTime()
+    {
+        RedfishByHand bmc;
+        offersSetup(bmc);
+        RedfishDevice::Pace pace = setupPace();
+        const int signInTakesMs = pace.setupWithinMs + 500;
+        pace.signInQuietMs = signInTakesMs + 2000;
+        int changes = 0;
+        bmc.whenAsked = [&bmc, &changes, signInTakesMs](const Asked& asked) {
+            if (asked.method == "PATCH" && asked.body.contains("BiosSetup") && ++changes == 1) {
+                bmc.sessions.clear(); // (the session ran out: 401, not done)
+                bmc.loginTakesMs = signInTakesMs;
+            }
+        };
+        auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
+        const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
+        QCOMPARE(codeOf(pressed), std::string("action_failed"));
+        QVERIFY2(says(pressed, "Nothing was done: the controller took more than 4 seconds."), saidBy(pressed).c_str());
+        QCOMPARE(changes, 1);
+        QVERIFY2(bootChanges(bmc).isEmpty(), qPrintable(bootChanges(bmc).join(u", "_s)));
+        QVERIFY2(bmc.actions.isEmpty(), qPrintable(bmc.actions.join(u", "_s)));
+        // (The sign-in's whole time again, its driver still there: the late sign-in has been answered by then, and
+        // nothing went after it, 030c-4-F8.)
+        QTest::qWait(signInTakesMs);
+        QCOMPARE(changes, 1);
+        QCOMPARE(bmc.bootEnabled, u"Disabled"_s);
+        device.reset();
+        pace.goodbyes->finish(pace.signOutWithinMs);
+        QVERIFY(bootChanges(bmc).isEmpty());
+    }
+
+    // The outside review of 0.3.0, part B, z1.1: a card known by nothing (neither its computer nor its controller gives
+    // a number, and the driver took the computer listed alone for its own) has its restart judged on its controller's
+    // list read anew, as a card known by its controller alone has: another node that gives no number either may stand
+    // at its place by then. Here the controller queues the change (a 204 that names a task's monitor, which restarts
+    // at once) and lists a second such node before the restart: nothing is restarted (before: the restart went on the
+    // list read at the press).
+    void aRestartOfACardKnownByNothingWaitsForItsListAnew()
+    {
+        RedfishByHand bmc;
+        offersSetup(bmc);
+        bmc.beServer(QJsonValue(), QJsonValue());
+        bmc.bootQueuedAs = Answered(204, {}, "application/json", {"Location: /redfish/v1/TaskService/Tasks/7/Monitor"});
+        bool listedTwo = false;
+        bmc.whenAsked = [&bmc, &listedTwo](const Asked& asked) {
+            if (asked.method == "PATCH" && asked.body.contains("BiosSetup")) {
+                listedTwo = true;
+                bmc.others = {{u"Node2"_s, QJsonValue(), u"On"_s}};
+            }
+        };
+        const RedfishDevice::Pace pace = setupPace();
+        auto device = std::make_unique<RedfishDevice>(at(bmc), bmc.password, pace);
+        const base::Result<qkvm::core::Done> pressed = doneBy(*device, "bios_setup");
+        bmc.whenAsked = nullptr;
+        QVERIFY2(listedTwo, saidBy(pressed).c_str());
+        QVERIFY2(device->machine().isEmpty(), qPrintable(device->machine()));
+        QVERIFY2(!pressed.ok(), saidBy(pressed).c_str());
+        QVERIFY2(bmc.resetsAsked.isEmpty(), qPrintable(bmc.resetsAsked.join(u", "_s)));
+        QVERIFY2(bmc.actions.isEmpty(), qPrintable(bmc.actions.join(u", "_s)));
+        device.reset();
+        pace.goodbyes->finish(pace.signOutWithinMs);
+        QVERIFY(bmc.resetsAsked.isEmpty());
     }
 
     // A task seen under way and then done, whose computer answers no read from the change on: gone on with as after a

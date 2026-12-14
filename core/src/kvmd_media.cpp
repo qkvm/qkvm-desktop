@@ -49,6 +49,59 @@ base::Error changedMeanwhile(const QString& why)
     return {"changed", why.toStdString()};
 }
 
+// A mount, or the restart after it, refused for the input it named (the second security review of 0.3.0, 4-C2), in
+// the words of keys refused so (KvmdDevice::inputRefused, inputRenamed, oneInputRefused): its drive goes to the
+// computer on screen. `nothing`: what was not done.
+base::Error driveUnread(const QString& why, const QString& nothing)
+{
+    return {"input_changed",
+            u"qKVM could not tell which computer it shows now (%1), and its drive goes to the computer on screen. %2: "
+            u"look at it again."_s.arg(why, nothing)
+                .toStdString()};
+}
+
+base::Error driveInputRefused(int asked, std::optional<int> on, const QString& why, const QString& nothing)
+{
+    if (!on) {
+        return driveUnread(why, nothing);
+    }
+    return {"input_changed", u"It shows another computer than the one you saw (input %1): input %2 is on screen now, "
+                             u"and its drive goes to the computer on screen. %3: look at it again."_s.arg(asked + 1)
+                                 .arg(*on + 1)
+                                 .arg(nothing)
+                                 .toStdString()};
+}
+
+// A connect or a press that was to go within Pace::keysAfterReadMs of its read of the switch (Ask::readFirst), and
+// went nowhere (this PC busy meanwhile, or its line let in later): in those words, as keys that did not go
+// (KvmdDevice::keysThatNeverWent). Nothing for another error.
+std::optional<base::Error> neverWentAfterTheRead(const base::Error& why, const QString& nothing)
+{
+    if (why.code == DeviceAsker::tooLateCode) {
+        return driveUnread(u"nothing could go to it within half a second of the read of its switch"_s, nothing);
+    }
+    if (why.code == DeviceAsker::spokeFirstCode) {
+        return driveUnread(u"it sent something before it was asked"_s, nothing);
+    }
+    return std::nullopt;
+}
+
+base::Error driveInputRenamed(int input, const QString& was, const QString& is, const QString& nothing)
+{
+    const auto called = [](const QString& name) { return name.isEmpty() ? u"nothing"_s : u"\"%1\""_s.arg(name); };
+    return {"input_changed", u"It may show another computer than the one you saw: input %1 was called %2 then, and is "
+                             u"called %3 now. %4: look at it again."_s.arg(input + 1)
+                                 .arg(called(was), called(is), nothing)
+                                 .toStdString()};
+}
+
+base::Error driveOfSeveralInputs(const QString& nothing)
+{
+    return {"input_changed", u"It has several inputs, and its drive goes to the computer on screen: this was asked as "
+                             u"for a KVM of one input. %1: look at it again."_s.arg(nothing)
+                                 .toStdString()};
+}
+
 // What a restart for an image says where the machine's board did not say whether it was on: it was reset, which did
 // nothing to it if it was off. (A JetKVM's says the same.)
 QString restartedNotKnowingWhetherOn()
@@ -174,7 +227,8 @@ void KvmdDevice::askMedia(std::function<void(base::Result<MediaList>)> done)
 }
 
 void KvmdDevice::changeTheDrive(const QString& path, const QUrlQuery& query, const QString& what,
-                                std::function<void(std::optional<base::Error>)> then)
+                                std::function<void(std::optional<base::Error>)> then,
+                                std::function<void(const Ask::ReadThen&)> readFirst)
 {
     Ask change;
     change.method = "POST"_ba;
@@ -182,6 +236,7 @@ void KvmdDevice::changeTheDrive(const QString& path, const QUrlQuery& query, con
     change.query = query;
     change.urgent = true;
     change.doesSomething = true;
+    change.readFirst = std::move(readFirst);
     request(change, [what, then = std::move(then)](const base::Result<Reply>& reply) {
         if (!reply) {
             then(reply.error());
@@ -266,6 +321,9 @@ void KvmdDevice::mountMedia(const MediaMount& mount, std::function<void(base::Re
         refused = invalid(u"%1 cannot be restarted from here"_s.arg(named));
     } else if (!kvmd::isDeviceImage(mount.image)) {
         refused = invalid(u"That is not an image of the KVM's that qKVM lists"_s);
+    } else if (!mount.input && severalShown()) {
+        // (As keys that name no input of such a KVM: ONE_INPUT. The second security review of 0.3.0, 4-C2.)
+        refused = driveOfSeveralInputs(u"Nothing was done"_s);
     }
     if (refused) {
         later([done = std::move(done), why = *refused] { done(why); });
@@ -377,11 +435,15 @@ void KvmdDevice::connectChosen(const MediaMount& mount, bool restart,
 {
     QUrlQuery in;
     in.addQueryItem(u"connected"_s, u"1"_s);
+    // Its drive is part of its USB gadget, and goes to whichever computer is on screen when it is connected: only to
+    // the one the mount named, its switch read right before, and read again before it goes again signed in anew; and
+    // within half a second of that read, or not at all (Ask::readFirst; the second security review of 0.3.0, 4-C2).
+    // The image is left chosen otherwise.
     changeTheDrive(
         u"/api/msd/set_connected"_s, in, u"connect its drive"_s,
         [this, mount, restart, asAsked, done](const std::optional<base::Error>& refused) {
             if (refused) {
-                done(*refused);
+                done(neverWentAfterTheRead(*refused, u"Nothing was connected"_s).value_or(*refused));
                 return;
             }
             askTheDrive(true, true, [this, mount, restart, asAsked, done](const base::Result<QJsonObject>& state) {
@@ -403,7 +465,7 @@ void KvmdDevice::connectChosen(const MediaMount& mount, bool restart,
                     done(MediaDone{{}, now});
                     return;
                 }
-                restartForMedia(mount.machine, [this, done](const base::Result<QString>& said) {
+                restartForMedia(mount, [this, done](const base::Result<QString>& said) {
                     const std::optional<MountedMedia> mounted =
                         m_msd ? kvmd::mountedOf(*m_msd, kvmd::MediaNotes::program(), mediaKey()) : std::nullopt;
                     if (!said) {
@@ -413,7 +475,8 @@ void KvmdDevice::connectChosen(const MediaMount& mount, bool restart,
                     done(MediaDone{said.value(), mounted});
                 });
             });
-        });
+        },
+        [this, mount](const Ask::ReadThen& then) { mediaInputStill(mount, u"Nothing was connected"_s, then); });
 }
 
 void KvmdDevice::mountedOtherwise(const std::optional<MountedMedia>& now, const QString& image, bool thisOne,
@@ -486,21 +549,28 @@ void KvmdDevice::mountedOtherwise(const std::optional<MountedMedia>& now, const 
         });
 }
 
-void KvmdDevice::restartForMedia(const QString& named, std::function<void(base::Result<QString>)> then)
+void KvmdDevice::restartForMedia(const MediaMount& mount, std::function<void(base::Result<QString>)> then)
 {
     // A machine that cannot be told to start from it, restarted for its firmware to find it: a power button's press,
     // by every rule of one (act). Switched on where it is off, else reset; where its board does not say whether it is
     // on, reset, and said so (a reset does nothing to a machine that is off: review cx4-1 L4). (The web's
-    // `media_restart`.)
-    askTheBoard([this, named, then = std::move(then)](std::optional<bool> on, bool /*busy*/) {
+    // `media_restart`.) Only where its switch shows the input the mount named still, read right before the press, and
+    // read again before it goes again signed in anew; and within half a second of that read, or not at all
+    // (actAfterARead, Ask::readFirst): the image went to the computer on screen (the second security review of 0.3.0,
+    // 4-C2).
+    const auto notRestarted = [named = mount.machine](base::Error why) {
+        why.message = u"The image is mounted, and %1 was not restarted: "_s.arg(named).toStdString() + why.message;
+        return why;
+    };
+    askTheBoard([this, mount, notRestarted, then = std::move(then)](std::optional<bool> on, bool /*busy*/) {
         const bool wasOff = on == std::optional<bool>(false);
-        act(Action::plain(wasOff ? u"atx_power"_s : u"atx_reset"_s),
-            [named, on, then](const base::Result<Done>& pressed) {
+        actAfterARead(
+            Action::plain(wasOff ? u"atx_power"_s : u"atx_reset"_s),
+            [this, mount](const Ask::ReadThen& read) { mediaInputStill(mount, u"Nothing was pressed"_s, read); },
+            [on, notRestarted, then](const base::Result<Done>& pressed) {
                 if (!pressed) {
-                    base::Error why = pressed.error();
-                    why.message =
-                        u"The image is mounted, and %1 was not restarted: "_s.arg(named).toStdString() + why.message;
-                    then(why);
+                    then(notRestarted(
+                        neverWentAfterTheRead(pressed.error(), u"Nothing was pressed"_s).value_or(pressed.error())));
                     return;
                 }
                 QString said = !on   ? restartedNotKnowingWhetherOn()
@@ -511,6 +581,82 @@ void KvmdDevice::restartForMedia(const QString& named, std::function<void(base::
                 }
                 then(said + u": pick the KVM's drive in its boot menu where it does not start from it by itself."_s);
             });
+    });
+}
+
+void KvmdDevice::mediaInputStill(const MediaMount& mount, const QString& nothing, const Ask::ReadThen& then)
+{
+    Ask read;
+    read.path = u"/api/switch"_s;
+    read.urgent = true;
+    read.vital = false;
+    const quint64 readNumber = ++m_switchAsked;
+    request(read, [this, input = mount.input, name = mount.inputName, nothing, readNumber,
+                   then](const base::Result<Reply>& reply) {
+        // What it was read for goes within Pace::keysAfterReadMs of this, or not at all (Ask::readFirst): counted from
+        // when this thread took its answer up, which it does as it comes unless it is busy elsewhere.
+        const QDeadlineTimer by(m_pace.keysAfterReadMs, Qt::PreciseTimer);
+        const auto refused = [&then](base::Error why) { then(std::move(why), QDeadlineTimer()); };
+        const std::optional<kvmd::SwitchSaid> said =
+            reply ? kvmd::switchSaid(reply.value().status, reply.value().body) : std::nullopt;
+        const std::optional<kvmd::Ports> ports = said && !said->none ? kvmd::portsFrom(said->state) : std::nullopt;
+        heardTheSwitch(said);
+        // (What it says is what the status says from then on, as of a read before keys.)
+        switchReadBeforeKeys(readNumber, ports);
+        const QString unread =
+            !reply ? u"its switch did not answer: %1"_s.arg(QString::fromStdString(reply.error().message))
+                   : u"its switch did not answer: /api/switch failed (HTTP %1)"_s.arg(reply.value().status);
+        if (!input) {
+            // As keys that name none (keysFor): only on kvmd's own word that it has no switch. Where the read listed
+            // several (heardTheSwitch: it has shown them), that it has (ONE_INPUT); where it gave no word of kvmd's, or
+            // answered as a switch that is there (one listed, one starting, out of step), which computer is on screen
+            // is not known: what could not be read is not taken as "one input".
+            if (severalShown()) {
+                refused(driveOfSeveralInputs(nothing));
+            } else if (!said) {
+                refused(driveUnread(unread, nothing));
+            } else if (!said->none) {
+                refused(driveUnread(u"its switch answered, and not as one that is not there"_s, nothing));
+            } else {
+                then(std::nullopt, by);
+            }
+            return;
+        }
+        // (As keysFor holds keys that name an input to it, and in its words.)
+        if (!ports || ports->shown != *input) {
+            QString why = unread;
+            if (said && !said->none && kvmd::inputsListed(said->state) >= 2) {
+                why = u"it does not say which of its inputs is on screen"_s;
+            } else if (said) {
+                why = u"it says it has no inputs to choose from"_s;
+            }
+            refused(driveInputRefused(*input, ports ? std::optional<int>(ports->shown) : std::nullopt, why, nothing));
+            return;
+        }
+        // A read asked after this one, and shown already, is the newer word of what is on screen (the outside review
+        // of 0.3.0, part B, z2.1; the outside re-check of 0.2.1, n2.2 and x2.1).
+        if (readNumber < m_switchShownBy) {
+            if (!m_switchShown) {
+                refused(driveInputRefused(*input, std::nullopt,
+                                          u"a newer read of its switch does not say which input is on screen"_s,
+                                          nothing));
+                return;
+            }
+            if (m_switchShown->shown != *input) {
+                refused(driveInputRefused(*input, m_switchShown->shown, {}, nothing));
+                return;
+            }
+            if (const QString nowCalled = m_switchShown->list.at(*input).name; nowCalled != name) {
+                refused(driveInputRenamed(*input, name, nowCalled, nothing));
+                return;
+            }
+        }
+        if (const QString called = ports->list.at(*input).name; called != name) {
+            // (Another computer may be on it: the outside review of 0.2.1, 2.5.)
+            refused(driveInputRenamed(*input, name, called, nothing));
+            return;
+        }
+        then(std::nullopt, by);
     });
 }
 

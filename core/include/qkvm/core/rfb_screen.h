@@ -6,10 +6,12 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <QByteArray>
 #include <QElapsedTimer>
+#include <QHostAddress>
 #include <QObject>
 #include <QPointer>
 #include <QString>
@@ -65,11 +67,41 @@ class RfbReader;
 //   asked before each whether they may still have it typed.
 //
 // Frames are read off this thread (RfbReader), and what changed of the screen handed to Shown as AMI's console hands
-// it; the card's still is made there too. On the thread it was made on.
+// it; the card's still is made there too. The screen is there (look()), and a still made of it, only once the session's
+// first frame was read whole (firstFrameRead): a server sends a large screen over many reads, and what came of it first
+// is shown as it comes, but no still holds the rest of it black (S1). On the thread it was made on.
 class RfbScreen : public ServerConsole {
     Q_OBJECT
 
 public:
+    // A handshake of the line's own before RFB begins (Intel AMT's redirection port: AmtScreen): what arrives is fed to
+    // it first, and what it says goes out, until it says it is over; what came after that is RFB's first bytes. It
+    // fails the session in its own words; each of its answers has Limits::beforeStepMs to come, the whole of it
+    // Limits::beforeWithinMs from the line being let in (then tooLate's words), and RFB's own handshake its handshakeMs
+    // from its end. On this object's thread.
+    class Before {
+    public:
+        Before() = default;
+        virtual ~Before() = default;
+        Before(const Before&) = delete;
+        Before& operator=(const Before&) = delete;
+        Before(Before&&) = delete;
+        Before& operator=(Before&&) = delete;
+
+        virtual QByteArray takeOutgoing() = 0;
+        virtual void feed(const QByteArray& bytes) = 0;
+        virtual bool over() const = 0;
+        virtual QByteArray takeLeftover() = 0;
+        virtual std::optional<base::Error> failed() const = 0;
+        // How many of the server's answers it has read whole, and whether it waits for the server now.
+        virtual int answersRead() const = 0;
+        virtual bool awaitsServer() const = 0;
+        // What is said where it did not end in time.
+        virtual base::Error tooLate() const = 0;
+        // The line ended before it was over: what is said in place of the line's own words (none: those).
+        virtual std::optional<base::Error> cut(DeviceLine::End why) = 0;
+    };
+
     // The way into one console session.
     struct WayIn {
         QUrl address; // the controller's: https or http, its host, its port where it has one of its own
@@ -103,6 +135,16 @@ public:
         // Called once when the session this way was for is over and its line has gone, on every road. On this
         // object's thread; it may be called after whoever made the way is gone (it holds only weak references).
         std::function<void()> done;
+        // Where set, the one address the line goes to, under `address`'s name in every other way
+        // (DeviceLine::Where::at: the address an engine's answer of which PC it is came from).
+        QHostAddress at;
+        // A handshake before RFB (Before); none: RFB from the first byte.
+        std::shared_ptr<Before> before;
+        // RFB as this server speaks it, where it is not the reader's own way (rfb::Options): the encodings it is told
+        // of (none: the reader's own), sixteen bits a pixel, and the greetings it means 3.8 by.
+        std::vector<std::int32_t> encodings;
+        bool rgb565 = false;
+        std::vector<std::string> greetedAs38;
     };
     using Answer = std::function<void(base::Result<WayIn>)>;
     using Wanted = std::function<bool()>;
@@ -157,6 +199,10 @@ public:
         // What the screen is called in what it says (the web's THING): empty, a server's console behind its
         // controller ("The server's console", "The controller's console"); else this, as "the VNC server".
         QString thing;
+        // A handshake before RFB (WayIn::before): each of its answers within this (REDIRECTION_STEP), the whole of it
+        // within this (REDIRECTION_WITHIN).
+        int beforeStepMs = 8000;
+        int beforeWithinMs = 30000;
     };
     // How long after a session that came to nothing (its code, whether it had served a while, and how long it was let
     // in: -1 where it never was) the next may be asked for, where a family keeps a ladder of its own (a VNC server's,
@@ -194,6 +240,9 @@ public:
     bool letIn() const;
     int width() const;
     int height() const;
+    // The session that is open has read its first frame whole: an update that drew, read to its end (the web's
+    // client.frames). Shown is told at the moment it was, whatever that read changed.
+    bool firstFrameRead() const;
     // The RFB version the session that is open speaks: 3, 7 or 8 (of 3.x); 0 before its handshake is over.
     int rfbMinor() const;
     // How long the session that is open has been let in (ms); -1 before its handshake is over.
@@ -201,6 +250,13 @@ public:
     // The next session may be asked for now, whatever wait stands after the last one (a family's, for whoever watches
     // it enlarged during a wait of its own: a VNC server's run of ends). Nothing where none stands.
     void retryNow();
+    // The session that is open, or being asked for, is let go of now, as after Limits::idleMs without anybody looking
+    // (no failure: the next look opens another at once), where only looking holds it: nobody has it live, nobody waits
+    // for keys or the pointer, and no typing is under way (an Intel AMT engine's still, whose session shows a border on
+    // the PC's own monitor while it lasts). `whoeverHasIt`: whatever holds it (a power cut its engine does not do while
+    // a session is open; a view that holds none): what is down let go of, as ever, and a typing under way ended there
+    // ("stopped"). Not for good, as close() is. Whether nothing holds it now.
+    bool letGo(bool whoeverHasIt = false);
     // Why the last session came to nothing, for as long as the next may not be asked for yet.
     std::optional<base::Error> standing() const;
     // The family's own ladder (Hold), in place of Limits::retryMs.
@@ -242,6 +298,8 @@ private:
     QString said(const QString& ofAConsole, const QString& reason) const;
     void entered(WayIn way);
     void heard(const QByteArray& bytes);
+    // What came while a handshake before RFB is under way (WayIn::before).
+    void beforeHeard(const QByteArray& bytes);
     void takeReads();
     void tick();
     void pace();
@@ -281,6 +339,7 @@ private:
     std::vector<StillAsked> m_stillsAsked;
     std::uint64_t m_stillsMade = 0;
     bool m_asking = false;
+    std::uint64_t m_openings = 0; // the number of the way asked for last: only that one is waited for
     bool m_closed = false;
     qint64 m_wantedAt = 0;
     qint64 m_keptAt = -1;

@@ -8,12 +8,16 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <initializer_list>
 #include <mutex>
+#include <new>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <intrin.h>
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -35,35 +39,50 @@ constexpr std::int64_t second = 1'000'000; // (microseconds)
 // What the two threads of the child that stands still have come to: each is in the function it stands in.
 std::atomic<bool> mainIsIn{false};
 std::atomic<bool> otherIsIn{false};
+std::atomic<int> cameBack{0};
 
-// Waits for what never comes: a function of its own name, which the report of where a thread stood must hold.
-__declspec(noinline) void stalledForTheTest()
+// Waits for what never comes, called by a function of its own name, which the report of where a thread stood must hold:
+// named where the program's symbols are found, and by its place in the program where they are not (0.2.1's Arm leg:
+// the programs are taken to that machine without them). That place is the one this call returns to in it, which is
+// where the walk of its thread finds it: said first, by the library it is in and how far into that, as the report says
+// a place it has no name for.
+__declspec(noinline) void waitHere(const char* function, std::atomic<bool>& in)
 {
+    auto place = reinterpret_cast<DWORD64>(_ReturnAddress());
+#if defined(_M_ARM64)
+    place &= 0x0000'FFFF'FFFF'FFFFULL; // (as placesOf has it)
+#endif
+    say("QKVM test child: " + std::string(function) + " stands at " + placeInModule(place) + "\n");
     std::mutex lock;
     std::condition_variable never;
     std::unique_lock guard(lock);
-    never.wait(guard, [] {
-        mainIsIn = true;
+    never.wait(guard, [&in] {
+        in = true;
         return false;
     });
+}
+
+// (Something after the call, which never comes: the call is not the function's last, made as a jump that leaves no
+// place of this function on the stack.)
+__declspec(noinline) void stalledForTheTest()
+{
+    waitHere("stalledForTheTest", mainIsIn);
+    ++cameBack;
 }
 
 __declspec(noinline) void stalledOnAnotherThreadForTheTest()
 {
     SetThreadDescription(GetCurrentThread(), L"the thread of the test that waits too");
-    std::mutex lock;
-    std::condition_variable never;
-    std::unique_lock guard(lock);
-    never.wait(guard, [] {
-        otherIsIn = true;
-        return false;
-    });
+    waitHere("stalledOnAnotherThreadForTheTest", otherIsIn);
+    ++cameBack;
 }
 
 // The child that stands still, in two functions on two threads. Its watch begins only once both are in them (a third
 // thread begins it), so that what the report must name is there to be named, however slowly the machine made them.
-int standsStill()
+// `named`: whether the report looks for the names of the functions in the program's symbols (symbolsLookedFor).
+int standsStill(bool named)
 {
+    symbolsLookedFor = named;
     std::thread other(stalledOnAnotherThreadForTheTest);
     other.detach();
     std::thread starter([] {
@@ -75,12 +94,16 @@ int standsStill()
         // however long a loaded machine, or a slow report, makes it, is no time of standing still, and the words say
         // exactly the two seconds that were given, and not more by what the machine took; the sixth re-check of the
         // outside review of 0.2.1, v5.7, and the seventh, v5.7: the words were allowed as many seconds as the child
-        // lived. The watch is the program's own.)
+        // lived. And it goes on only once the case and the place are told: a pause before that, of eight looks, ended
+        // the child with the words of none; the eighth, v5.7. The watch is the program's own.)
         static Watch watch;
+        static std::atomic<bool> told{false};
         static std::atomic<std::int64_t> reads{0};
-        watch.begin("the child that stands still", Limits{2s, 0s}, [] { return reads++ * 250'000; });
+        watch.begin("the child that stands still", Limits{2s, 0s},
+                    [] { return told ? reads++ * 250'000 : std::int64_t{0}; });
         watch.inCase("theCaseOfTheChild");
         watch.moved("waiting for what never comes");
+        told = true;
     });
     starter.detach();
     stalledForTheTest();
@@ -123,11 +146,67 @@ std::atomic<bool> holdTheHeap{false};
 std::atomic<bool> heapIsLocked{false};
 std::atomic<bool> askTheHeap{false};
 
+// The thread of the child whose lock is held that writes the long text (0: none yet), and whether it has asked for room
+// for that text: said by what it asks with (operator new), inside the lock of the watch's texts by then, before it
+// waits for the memory that is held (the outside review of 0.3.0, part B, z5.3: said before the lock was taken, a
+// writer paused on its way to it let a watcher that took that lock pass all the same).
+std::atomic<DWORD> theWriter{0};
+std::atomic<bool> writerIsIn{false};
+const std::string writerAsks = "QKVM test child: the writer asks for room with the lock in hand\n";
+
+// The memory this program asks for by new and gives back by delete (the watcher's texts, and every std::string): the C
+// library's, under a lock of this program's own, which a child takes alone to hold it. HeapLock of the process heap is
+// what a thread holding the heap was made of before, and on Windows on Arm it did not stop a block of 40,000 bytes
+// from being given to another thread (0.2.1's Arm leg: the witness got its block, and the case proved nothing), where
+// what the C library's allocator takes is its own business. A lock of the program's own around every block holds the
+// same on every machine. (Not under the address sanitizer, whose allocator is its own: the cases say nothing of the
+// heap there.)
+SRWLOCK theMemory = SRWLOCK_INIT;
+
+// Holds the memory of this program, and the process heap too, for good: what a thread that stands still holding the
+// heap does to the others.
+void holdTheMemory()
+{
+    AcquireSRWLockExclusive(&theMemory);
+    HeapLock(GetProcessHeap());
+}
+
+} // namespace
+
+#if !defined(__SANITIZE_ADDRESS__)
+// (Every form of new and delete of the C++ library that is not replaced here goes to these two.)
+// NOLINTNEXTLINE(misc-new-delete-overloads): the sized and array forms of delete go to this one
+void* operator new(std::size_t size)
+{
+    if (size >= 40'000 && theWriter != 0 && GetCurrentThreadId() == theWriter && !writerIsIn.exchange(true)) {
+        say(writerAsks);
+    }
+    AcquireSRWLockShared(&theMemory);
+    // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): what new gives is the C library's
+    void* const block = std::malloc(size == 0 ? 1 : size);
+    ReleaseSRWLockShared(&theMemory);
+    if (block == nullptr) {
+        throw std::bad_alloc();
+    }
+    return block;
+}
+
+void operator delete(void* block) noexcept
+{
+    AcquireSRWLockShared(&theMemory);
+    // NOLINTNEXTLINE(cppcoreguidelines-no-malloc,cppcoreguidelines-owning-memory): given back to the C library
+    std::free(block);
+    ReleaseSRWLockShared(&theMemory);
+}
+#endif
+
+namespace {
+
 // The child that stands still while a thread of its own holds the heap: what the watcher must copy to say where it
-// stood asks for memory, and the program is ended all the same (the sixth, v5.5). Its witness asks the heap for a block
-// of the size the words are, once the heap is held, and says so before and after: where it says it got it, the heap was
-// not held, and the child proves nothing (the seventh, x5.8: it was ended by the same code whether the heap was held
-// or not).
+// stood asks for memory, and the program is ended all the same (the sixth, v5.5). Its witness asks for a block of the
+// size the words are, once the heap is held, and says so before and after: where it says it got it, the heap was not
+// held, and the child proves nothing (the seventh, x5.8: it was ended by the same code whether the heap was held or
+// not). It asks as the watcher's texts do, by new (theMemory).
 int heapIsHeld()
 {
     static const std::string asks = "QKVM test child: the witness asks the heap\n";
@@ -137,16 +216,16 @@ int heapIsHeld()
             std::this_thread::sleep_for(1ms);
         }
         say(asks);
-        void* const block = HeapAlloc(GetProcessHeap(), 0, 40'000);
+        void* const block = ::operator new(40'000);
         say(got);
-        HeapFree(GetProcessHeap(), 0, block);
+        ::operator delete(block);
     });
     witness.detach();
     std::thread holder([] {
         while (!holdTheHeap) {
             std::this_thread::sleep_for(1ms);
         }
-        HeapLock(GetProcessHeap());
+        holdTheMemory();
         heapIsLocked = true;
         Sleep(INFINITE);
     });
@@ -174,18 +253,28 @@ int heapIsHeld()
 // with the lock of that text in hand: the watcher takes no lock to find that the program stood still, and ends it all
 // the same (the seventh, v5.5: it waited for that lock to look, and was held by the thread that held it). The text is
 // made before the heap is held, and longer than the one the watch holds, so that writing it asks the heap for room
-// there; the thread that writes it says so before and after, and where it says it got through, the heap was not held.
+// there; the thread that writes it says so as it asks (writerAsks) and after, and where it says it got through, the
+// heap was not held. The child's watch has a clock of its own, which stands until the writer has asked, and then goes
+// on a quarter of a second at each look: the watch does not find it standing still before the writer is inside the
+// lock, however long the writer was paused on its way there (z5.3). (Not under the address sanitizer, whose allocator
+// is its own, and where nothing says the writer asked: the watch's own clock there.)
 int lockIsHeld()
 {
     static const std::string longText(40'000, 'w');
-    static const std::string asks = "QKVM test child: the writer asks for room with the lock in hand\n";
     static const std::string got = "QKVM test child: the writer got through\n";
+    static Watch watch;
+    static std::atomic<std::int64_t> reads{0};
+#if defined(__SANITIZE_ADDRESS__)
+    const Watch::Clock clock;
+#else
+    const Watch::Clock clock = [] { return writerIsIn ? reads++ * 250'000 : std::int64_t{0}; };
+#endif
     std::thread writer([] {
         while (!askTheHeap) {
             std::this_thread::sleep_for(1ms);
         }
-        say(asks);
-        StandStill::moved(longText);
+        theWriter = GetCurrentThreadId();
+        watch.moved(longText);
         say(got);
     });
     writer.detach();
@@ -193,14 +282,14 @@ int lockIsHeld()
         while (!holdTheHeap) {
             std::this_thread::sleep_for(1ms);
         }
-        HeapLock(GetProcessHeap());
+        holdTheMemory();
         heapIsLocked = true;
         Sleep(INFINITE);
     });
     holder.detach();
-    StandStill::begin("the child whose lock is held at the heap", 2s);
-    StandStill::inCase("theCaseOfTheChild");
-    while (!StandStill::isUnderWay()) {
+    watch.begin("the child whose lock is held at the heap", Limits{2s, 0s}, clock);
+    watch.inCase("theCaseOfTheChild");
+    while (!watch.isUnderWay()) {
         std::this_thread::sleep_for(1ms);
     }
     holdTheHeap = true;
@@ -368,10 +457,20 @@ private slots:
     // A program with nothing moving for two seconds is ended by the watcher, with exit code 3: its words name the
     // program, how long (the fifth re-check of the outside review of 0.2.1, v5.7: not twenty, not none: the watch looks
     // every quarter of a second, and 15 is what a slow machine is given), what it went on to last and the case, and
-    // each thread, the named one by its name, with the function it stands in.
+    // each thread, the named one by its name, with the function it stands in: by its name where the program's symbols
+    // are beside it, and by its place in the program where they are not (0.2.1's Arm leg, whose programs have none).
+    void aProgramThatStandsStillIsEndedWithWordsThatSayWhere_data()
+    {
+        QTest::addColumn<QByteArray>("asked");
+        QTest::addColumn<bool>("named");
+        QTest::newRow("by the program's symbols, where they are beside it") << QByteArray("--stands-still") << true;
+        QTest::newRow("by the places in the program, without symbols") << QByteArray("--stands-still-unnamed") << false;
+    }
     void aProgramThatStandsStillIsEndedWithWordsThatSayWhere()
     {
-        const Ran ran = runChild("--stands-still");
+        QFETCH(const QByteArray, asked);
+        QFETCH(bool, named);
+        const Ran ran = runChild(asked.constData());
         QVERIFY2(ran.ended, qPrintable(ran.said));
         QVERIFY2(ran.code == 3, qPrintable(QStringLiteral("exit code %1: %2").arg(ran.code).arg(ran.said)));
         const QString lacking = firstLacking(
@@ -394,11 +493,40 @@ private slots:
         const QFileInfo program(QCoreApplication::applicationFilePath());
         const QString symbols =
             program.absolutePath() + QLatin1Char('/') + program.completeBaseName() + QLatin1String(".pdb");
-        QVERIFY2(QFileInfo::exists(symbols),
-                 qPrintable(QStringLiteral("no symbols beside the program: %1").arg(symbols)));
-        const QString unnamed = firstLacking(ran.said, {"stalledForTheTest", "stalledOnAnotherThreadForTheTest"});
-        QVERIFY2(unnamed.isEmpty(),
-                 qPrintable(QStringLiteral("the threads' places do not name \"%1\": %2").arg(unnamed, ran.said)));
+        if (named && !QFileInfo::exists(symbols)) {
+            qInfo("No symbols beside the program (%s): the functions are found by their places in it.",
+                  qPrintable(symbols));
+            named = false;
+        }
+        if (named) {
+            // On the report's lines of the places, and not anywhere: each function says its own name in a line of its
+            // own, which holds it whatever the report found (the outside review of 0.3.0, part B, z5.2).
+            for (const char* const function : {"stalledForTheTest", "stalledOnAnotherThreadForTheTest"}) {
+                const QRegularExpression told(
+                    QStringLiteral("^QKVM test:     [^\\r\\n]*\\b%1\\+0x").arg(QLatin1StringView(function)),
+                    QRegularExpression::MultilineOption);
+                QVERIFY2(told.match(ran.said).hasMatch(),
+                         qPrintable(QStringLiteral("the threads' places do not name \"%1\": %2")
+                                        .arg(QLatin1StringView(function), ran.said)));
+            }
+            return;
+        }
+        // Without them: the place each said it stands at, by the program and how far into it, is a line of the report.
+        const QRegularExpression standsAt(QStringLiteral("QKVM test child: (\\w+) stands at (\\S+)"));
+        QStringList found;
+        for (QRegularExpressionMatchIterator each = standsAt.globalMatch(ran.said); each.hasNext();) {
+            const QRegularExpressionMatch one = each.next();
+            const QString function = one.captured(1);
+            found.append(function);
+            const QString place = QRegularExpression::escape(one.captured(2));
+            const QRegularExpression told(QStringLiteral("^QKVM test:     %1\\r?$").arg(place),
+                                          QRegularExpression::MultilineOption);
+            const QString notTold = QStringLiteral("the place %1 of %2 is not told: %3");
+            QVERIFY2(told.match(ran.said).hasMatch(), qPrintable(notTold.arg(one.captured(2), function, ran.said)));
+        }
+        found.sort();
+        QCOMPARE(found, (QStringList{QStringLiteral("stalledForTheTest"),
+                                     QStringLiteral("stalledOnAnotherThreadForTheTest")}));
     }
 
     // A program that moves all the time and takes longer than the whole of what it is given is ended at it, with the
@@ -543,7 +671,8 @@ private slots:
         const bool lookedAtMine = looked == std::vector<DWORD>{myId};
         // (None but a thread of this process was held still for the look, either: the walker checks whose it is before
         // it holds one, and not after; the seventh re-check of the outside review of 0.2.1, w5.8: the ids it said were
-        // the same where it held the other process's thread still for a moment first.)
+        // the same where it held the other process's thread still for a moment first. Written down by placesOf as it
+        // holds one: the eighth, w5.8.)
         const bool heldOnlyMine = held == std::vector<DWORD>{myId};
         child.kill();
         child.waitForFinished();
@@ -566,6 +695,13 @@ private slots:
         both.moved(began + 9 * second);
         QCOMPARE(both.at(began + 19 * second - 1), Deadlines::Why::none);
         QCOMPARE(both.at(began + 19 * second), Deadlines::Why::stoodStill);
+        // (Why, and how long it stood and ran, of one reading: what the words say: the eighth re-check of the outside
+        // review of 0.2.1, y5.6.)
+        const Deadlines::Seen stood = both.seen(began + 19 * second);
+        QCOMPARE(stood.why, Deadlines::Why::stoodStill);
+        QCOMPARE(stood.stoodUs, 10 * second);
+        QCOMPARE(stood.ranUs, 19 * second);
+        QCOMPARE(both.seen(began + 19 * second - 1).why, Deadlines::Why::none);
         // (A movement told late does not take the last one back.)
         both.moved(began + 5 * second);
         QCOMPARE(both.stoodUs(began + 12 * second), 3 * second);
@@ -685,7 +821,10 @@ private slots:
 int main(int argc, char** argv)
 {
     if (argc == 2 && std::string_view(argv[1]) == "--stands-still") {
-        return standsStill();
+        return standsStill(true);
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "--stands-still-unnamed") {
+        return standsStill(false);
     }
     if (argc == 2 && std::string_view(argv[1]) == "--runs-long") {
         return runsLong();

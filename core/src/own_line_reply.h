@@ -6,6 +6,7 @@
 #include <QByteArray>
 #include <QByteArrayView>
 #include <QDeadlineTimer>
+#include <QHostAddress>
 #include <QNetworkReply>
 #include <QTimer>
 #include <QUrl>
@@ -107,8 +108,14 @@ public:
         // asks a question again by itself (a GET, never one that does something, or goes only on its line).
         bool againOnce = false;
         // On the line handed on alone: where that ended before it went, or something came on it before that, it goes
-        // nowhere (lineMadeAnew). Any other goes on a line made for it then, whatever it asks: nothing of it went.
+        // nowhere (lineMadeAnew), but where it is held to an address (`at`). Any other goes on a line made for it then,
+        // whatever it asks: nothing of it went.
         bool onlyOnThisLine = false;
+        // Where set, every line made for it goes to that one address, and to no other its host is found at
+        // (DeviceLine::Where::at): the one the answer before it came from (DeviceAsker::Ask::anewToItsPeer). One that
+        // goes only on the line handed on goes once on a line made anew there, where that line ended before it went.
+        // None: wherever its host is found, as ever.
+        QHostAddress at{};
         // Of an answer that never ends (Ask::endless): the line held back, as its reader falls behind, where one more
         // of its pieces would not fit beside what waits. Any other answer its reader takes nothing of until it is
         // whole, so that it is held back only where its bound (setReadBufferSize) is full, and a body that ends
@@ -152,6 +159,9 @@ public:
     // Which of this program's lines it is on (Waiting: none, 0): a line keeps its number from the reply that made it to
     // the next it is handed to, one made anew (askAnew) gets one of its own.
     quint64 lineNumber() const { return m_lineNumber; }
+    // The address its line reached (DeviceLine::reached), where its answer came to its end: where a question that
+    // answers it may go on a line made anew (DeviceAsker::Ask::anewToItsPeer). Null otherwise.
+    const QHostAddress& answeredFrom() const { return m_answeredFrom; }
     // Its turn came: on `line` (its number, and it is the kept one) or, where there is none, on one made for it.
     // Nothing where it was let go of while it waited.
     void start(std::unique_ptr<DeviceLine> line, quint64 number);
@@ -228,6 +238,8 @@ private:
     QTimer m_quiet;
     bool m_againOnce = false;
     bool m_onlyOnThisLine = false;
+    QHostAddress m_heldTo;       // Asked::at
+    QHostAddress m_answeredFrom; // answeredFrom
     bool m_endless = false;
     QDeadlineTimer m_outBy{QDeadlineTimer::Forever};
     qint64 m_saidAt = 0; // where on its line the question was said (DeviceLine::mark), once it was

@@ -131,6 +131,123 @@ private slots:
         QVERIFY(ui::menuFor(of).row(u"power:bios_setup"_s) == nullptr);
     }
 
+    // This PC's own PC with Intel AMT, as its driver says it (AmtDevice: no picture, its power known, `power`,
+    // `reset` and `power_state`): the power buttons of a server, each asked about first in a question that names the
+    // PC; neither keys, nor BIOS setup, nor views, nor a restart of its engine, which its driver does not list.
+    void anOwnAmtPcHasAServersPowerButtonsAskedFirst()
+    {
+        MenuOf of;
+        of.machine.id = u"own-a"_s;
+        of.machine.name = u"Front desk"_s;
+        of.machine.kind = u"amt"_s;
+        of.machine.hasPicture = false;
+        of.machine.own = true;
+        of.status = online();
+        of.status->hasPicture = false;
+        of.status->powerIsKnown = true;
+        of.status->power = true;
+        of.status->capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s};
+        Menu menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, u"Power"_s),
+                 (QStringList{u"power:power_off"_s, u"power:atx_power_long"_s, u"power:atx_reset"_s}));
+        for (const QString& id : rows(menu, u"Power"_s)) {
+            const ui::Ask asked = menu.row(id)->ask.value_or(ui::Ask{});
+            QVERIFY2(asked.confirm, qPrintable(id));
+            QVERIFY2(asked.question.endsWith(u" on Front desk?"_s), qPrintable(asked.question));
+        }
+        QCOMPARE(menu.row(u"power:power_off"_s)->ask.value_or(ui::Ask{}).question, u"Shut down on Front desk?"_s);
+        QCOMPARE(menu.row(u"power:atx_reset"_s)->ask.value_or(ui::Ask{}).action.kind, u"atx_reset"_s);
+        QVERIFY(menu.row(u"power:atx_reset"_s)->danger);
+        for (const MenuSection& one : menu.sections) {
+            QVERIFY2(one.title != u"Keyboard"_s && one.title != u"View"_s, qPrintable(one.title));
+            for (const MenuRow& row : one.rows) {
+                QVERIFY2(row.id != u"power:bios_setup"_s && row.id != u"reboot"_s && !row.id.startsWith(u"keys:"_s),
+                         qPrintable(row.id));
+            }
+        }
+        // Off: switched on, and no shutdown offered.
+        of.status->power = false;
+        menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, u"Power"_s),
+                 (QStringList{u"power:power_on"_s, u"power:atx_power_long"_s, u"power:atx_reset"_s}));
+        QCOMPARE(menu.row(u"power:power_on"_s)->ask.value_or(ui::Ask{}).question, u"Power on on Front desk?"_s);
+        // Between two states (resetting, say): both, as for a server whose power is not said.
+        of.status->power.reset();
+        QCOMPARE(rows(ui::menuFor(of), u"Power"_s), (QStringList{u"power:power_on"_s, u"power:power_off"_s,
+                                                                 u"power:atx_power_long"_s, u"power:atx_reset"_s}));
+    }
+
+    // ...and where its driver says its screen and its view (AmtDevice, step 5): its three views as a server's AMT PC
+    // has them, with its KVM switch where its driver lists it (on, or off), asked about first in a question that
+    // names the PC. Neither where the driver lists neither.
+    void anOwnAmtPcHasItsViewsAndItsKvmSwitch()
+    {
+        MenuOf of;
+        of.machine.id = u"own-a"_s;
+        of.machine.name = u"Front desk"_s;
+        of.machine.kind = u"amt"_s;
+        of.machine.amtView = u"stills"_s;
+        of.machine.own = true;
+        of.status = online();
+        of.status->hasScreen = true;
+        of.status->powerIsKnown = true;
+        of.status->power = true;
+        of.status->server = core::ServerReadings{};
+        of.status->server->amtView = u"stills"_s;
+        of.status->capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"screen"_s, u"keys"_s,
+                                              u"text"_s,  u"live"_s,  u"control"_s,     u"kvm_off"_s};
+        Menu menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, u"View"_s), (QStringList{u"view:health"_s, u"view:stills"_s, u"view:live"_s}));
+        QVERIFY(!menu.row(u"view:stills"_s)->enabled);
+        // Its KVM switch with the rows at the top, after Edit..., as the page's Actions box has it (app.js, the action
+        // grid), and in the page's words: its button, its question (switchKvmOff), its yes, and what it says once done.
+        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s, u"kvm:off"_s}));
+        QCOMPARE(menu.row(u"kvm:off"_s)->label, u"Switch off its KVM"_s);
+        const ui::Ask off = menu.row(u"kvm:off"_s)->ask.value_or(ui::Ask{});
+        QCOMPARE(off.action.kind, u"kvm_off"_s);
+        QVERIFY(off.confirm);
+        QCOMPARE(off.title, u"Switch off its KVM"_s);
+        QCOMPARE(off.question,
+                 u"This changes a setting of the PC: its management engine will no longer show its screen or take keys "
+                 "and the mouse from the network, from qKVM or anybody else, until its KVM is switched on again. Front "
+                 "desk stays on the wall with its power buttons and how it is."_s);
+        QCOMPARE(off.warning, QString());
+        QCOMPARE(off.yes, u"Switch off"_s);
+        QCOMPARE(off.done, u"its KVM is off"_s);
+        of.status->capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"kvm_on"_s};
+        menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, u"View"_s), (QStringList{u"view:health"_s, u"view:stills"_s, u"view:live"_s}));
+        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s, u"kvm:on"_s}));
+        QCOMPARE(menu.row(u"kvm:on"_s)->label, u"Switch on its KVM"_s);
+        const ui::Ask on = menu.row(u"kvm:on"_s)->ask.value_or(ui::Ask{});
+        QCOMPARE(on.action.kind, u"kvm_on"_s);
+        QVERIFY(on.confirm);
+        QCOMPARE(on.title, u"Switch on its KVM"_s);
+        QCOMPARE(
+            on.question,
+            u"This changes a setting of the PC: its management engine will let whoever has its password see its "
+            "screen and use its keyboard and mouse, from the network. Its redirection listener is switched on with "
+            "it, which the engine's serial console and remote storage use as well. The KVM stays on until it is "
+            "switched off again: under Actions here (the listener is then left on), or in the PC's MEBx. Intel AMT "
+            "draws a red and yellow border on the PC's own screen while somebody looks."_s);
+        QCOMPARE(on.warning, QString());
+        QCOMPARE(on.yes, u"Switch on"_s);
+        // (Not "its screen comes with the next look": where a session needs the code shown on the PC (User Consent, or
+        // client control mode), none opens, and the menu does not know that; its card says why: L4.)
+        QCOMPARE(on.done, u"its KVM is on. Its card shows its screen when it comes, or says why it does not."_s);
+        // In Health only the next look opens no session: said so (030c-2-F13), by the view its status says before the
+        // one saved with it, in words that promise no screen where a session needs that code (L4).
+        of.status->server->amtView = u"health"_s;
+        QCOMPARE(ui::menuFor(of).row(u"kvm:on"_s)->ask.value_or(ui::Ask{}).done,
+                 u"its KVM is on. Health only opens no KVM session: choose Stills or Live KVM, under View, for its "
+                 "screen."_s);
+        of.status->server->amtView = u"stills"_s;
+        of.status->capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s};
+        menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, u"View"_s), (QStringList{u"view:health"_s, u"view:stills"_s, u"view:live"_s}));
+        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s}));
+    }
+
     void aCometHasItsMediaWhereItsDriverSaysItsDriveIsOn()
     {
         // GAPS A2: "Media..." for a KVM of this PC's own wall, which says no `can`, where its driver says its drive is

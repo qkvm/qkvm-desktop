@@ -1,6 +1,43 @@
-# What all parts share. Headers only so far.
+# What all parts share. Headers only, but for qkvm_still_shape below.
 add_library(qkvm_base INTERFACE)
 target_include_directories(qkvm_base INTERFACE include)
+
+# What a JPEG or PNG still from outside is held to before FFmpeg or Qt sees a byte of it (still_shape.h, the second
+# security review of 0.3.0, 9-C1): the engine holds its stills to it, the interface a KVM's snapshot a screen watch
+# compares and an alert's picture opened. Plain C++ on the standard library and the program's own inflater (qkvm_rfb);
+# every index of the standard library's checked in every build, the release one too, as in rfb/ and bmc/.
+add_library(qkvm_still_shape STATIC include/qkvm/base/still_shape.h src/still_shape.cpp)
+set_target_properties(qkvm_still_shape PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+target_compile_definitions(qkvm_still_shape PRIVATE _MSVC_STL_HARDENING=1)
+target_link_libraries(qkvm_still_shape PUBLIC qkvm_base PRIVATE qkvm_build qkvm_rfb)
+
+# libFuzzer's target of still_shape (the fuzz preset, which the gate runs: CMakeLists.txt, qkvm_add_fuzzer), the
+# second security review of 0.3.0: still_shape.cpp and the inflater it reads a PNG's picture data with compiled into it
+# again; its seeds, by the seed maker (core/fuzz), the stills of engine/tests/crafted_stills.h and of every producer. By
+# hand, for as long as one likes:
+#     cmake --preset fuzz; cmake --build --preset fuzz
+#     build\fuzz\bin\fuzz_still_shape <corpus> build\fuzz\fuzz\seeds\still_shape -max_len=16384 -malloc_limit_mb=64
+# The inflater is built into it without libFuzzer's eyes (the address sanitizer and the library's hardening kept), as
+# fuzz_rfb_inflate fuzzes it: with them it read a still's picture data at some 2 to 4 MB/s, and a still within the
+# reader's rules and MAX_LEN, a PNG whose stream of zeros inflates to 16 MB, took 17 s a run, the test data's 16-bit PNG
+# still 0.4 to 0.8 s; without them, 1.9 to 3.8 s and 0.1 s (measured 2026-12-13).
+if(QKVM_FUZZ)
+    add_library(qkvm_still_shape_fuzz_inflater OBJECT ../rfb/src/inflate.cpp)
+    target_compile_definitions(qkvm_still_shape_fuzz_inflater
+        PRIVATE _MSVC_STL_HARDENING=1 _MSVC_STL_USE_ABORT_AS_DOOM_FUNCTION=1)
+    target_include_directories(qkvm_still_shape_fuzz_inflater PRIVATE ../rfb/include)
+    target_link_libraries(qkvm_still_shape_fuzz_inflater PRIVATE qkvm_build qkvm_base)
+    set_target_properties(qkvm_still_shape_fuzz_inflater PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+    qkvm_add_fuzzer(fuzz_still_shape
+        SOURCES fuzz/fuzz_still_shape.cpp fuzz/fuzz_still_shape.h src/still_shape.cpp include/qkvm/base/still_shape.h
+            $<TARGET_OBJECTS:qkvm_still_shape_fuzz_inflater>
+        INCLUDES include ../rfb/include MAX_LEN 16384 MALLOC_MB 64 SEEDS still_shape)
+else()
+    # (Compiled, not linked, in the other presets: the gate's clang-tidy reads it with the flags it is built with.)
+    add_library(qkvm_still_shape_fuzz_way_in OBJECT fuzz/fuzz_still_shape.cpp)
+    target_link_libraries(qkvm_still_shape_fuzz_way_in PRIVATE qkvm_build qkvm_base qkvm_still_shape qkvm_rfb)
+    set_target_properties(qkvm_still_shape_fuzz_way_in PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
+endif()
 
 qkvm_add_test(test_base_result SOURCES tests/test_result.cpp LIBRARIES qkvm_base)
 # What changed of a screen, as one packet: written by core, read by the engine.

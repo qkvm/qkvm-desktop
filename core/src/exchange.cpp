@@ -17,6 +17,7 @@
 #include <QSet>
 #include <QUrl>
 
+#include <qkvm/core/amt_answers.h>
 #include <qkvm/core/kvm_probe.h>
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/proxmox_answers.h>
@@ -949,8 +950,10 @@ bool isAServersNumberOfBefore(QStringView text) noexcept
            });
 }
 
-constexpr std::array<QLatin1StringView, 5> kindsOfDevice{"kvmd"_L1, "jetkvm"_L1, "redfish"_L1, "vnc"_L1, "proxmox"_L1};
+constexpr std::array kindsOfDevice{"kvmd"_L1, "jetkvm"_L1, "redfish"_L1, "amt"_L1, "vnc"_L1, "proxmox"_L1};
 constexpr std::array<QLatin1StringView, 3> waysOfChecking{"pinned"_L1, "system"_L1, "insecure"_L1};
+// A PC with Intel AMT's three views, the first where none is said (the web's AMT_VIEWS).
+constexpr std::array<QLatin1StringView, 3> viewsOfAPc{"stills"_L1, "health"_L1, "live"_L1};
 
 bool isOneOf(const json::Value* value, std::span<const QLatin1StringView> those) noexcept
 {
@@ -1033,6 +1036,8 @@ std::optional<Device> deviceFrom(const json::Value& entry, Certificates& certifi
     // A VNC server's address says so by itself (vnc://, vncs://), and is written as its family writes it (the web's
     // vnc_url); every other device's as a KVM's.
     const bool ofAVncServer = vnc::namesOne(url->text);
+    // (And a PC with Intel AMT's, where the entry says so, has an address and a number of its own family's.)
+    const bool ofAPc = isTextOf(entry.find(u"kind"), "amt"_L1);
     QString address;
     if (ofAVncServer) {
         const base::Result<QString> at = vnc::addressFrom(url->text);
@@ -1048,7 +1053,11 @@ std::optional<Device> deviceFrom(const json::Value& entry, Certificates& certifi
             said.whose = name.value_or(QString());
             return no(whyNoAddress(url->text));
         }
-        address = where.value().toString(QUrl::FullyEncoded);
+        // A PC with Intel AMT's written without a port is at its engine's own (16993 over TLS, 16992 plain), as an add
+        // or an edit takes it: at 443 or 80 no engine answers, and its redirection port would not be known (the web's
+        // at_its_port, in its reader too).
+        address = (ofAPc ? kvm::atItsPort(where.value(), kvm::portWasTyped(url->text)) : where.value())
+                      .toString(QUrl::FullyEncoded);
     }
     const std::optional<QString> user = shortLineOr(entry.find(u"username"), longestUser, u"admin"_s);
     const std::optional<QString> group = shortLineOr(entry.find(u"group"), longestGroupAsWritten, QString());
@@ -1088,10 +1097,23 @@ std::optional<Device> deviceFrom(const json::Value& entry, Certificates& certifi
     if (link != nullptr && (!link->isText() || signsOf(link->text) > longestConsoleLink)) {
         return no("its console link is not one", "its console link is longer than a file holds");
     }
+    // Which view a PC with Intel AMT's card is in: one of its three, or none said (null too), which is the first. Asked
+    // of every entry, as the server asks it.
+    const json::Value* view = entry.find(u"amt_view");
+    if (view != nullptr && view->kind != json::Value::Kind::Null && !isOneOf(view, viewsOfAPc)) {
+        return no("the view of its tile is not said in a way this version knows");
+    }
     // What its card checks before anything is sent to the machine: one that is no such number is not "none",
     // which would have the card take whatever answers first (the server's rule, in its order).
     const json::Value* machine = entry.find(u"machine");
     if (machine != nullptr && !(machine->isText() && (machine->text.isEmpty() || isAnIdent(machine->text)))) {
+        return no("the number its machine gave for itself is not one");
+    }
+    // A PC with Intel AMT's, of its own family's shape alone (amt::isOwnNumber), as this PC's wall keeps one: held to a
+    // number of another shape, its card would match no PC, and would not be read back at the next start. Here this
+    // reader is the stricter of the two: the server takes any number a driver gives, and none of its own PCs' is of
+    // another shape.
+    if (machine != nullptr && ofAPc && !machine->text.isEmpty() && !amt::isOwnNumber(machine->text)) {
         return no("the number its machine gave for itself is not one");
     }
 
@@ -1147,6 +1169,10 @@ std::optional<Device> deviceFrom(const json::Value& entry, Certificates& certifi
     }
     const json::Value* keepBoth = entry.find(u"keep_both");
     device.keepBoth = keepBoth != nullptr && keepBoth->isFlag() && keepBoth->flag;
+    // (A PC's view as the file says it, the first where it says none; of anything else, the first.)
+    if (ofAPc && isOneOf(view, viewsOfAPc)) {
+        device.amtView = view->text;
+    }
     // A Proxmox guest: its url names its Proxmox (over HTTPS alone), its node and its number, as the web keeps one.
     // Read as a wall keeps it, which is what both writers mean (each keeps 443 unwritten): a url without a port is a
     // guest of a Proxmox at 443, and not at the 8006 the Add box takes for an address typed without one. Read that way,
@@ -1818,6 +1844,16 @@ private:
     std::vector<int> m_inside; // for each thing that is open: how many things it has so far
 };
 
+// An address as it is written the one way ("https://host", "http://host:port"), with the port its way has anyway
+// written out where none is: 443 over HTTPS, 80 plain.
+QString withItsPortWrittenOut(const QString& address)
+{
+    if (QUrl(address).port() >= 0) {
+        return address;
+    }
+    return address + (address.startsWith("https://"_L1) ? u":443"_s : u":80"_s);
+}
+
 // A file's parts written out, as the server gathers them (gather in exchange.py): every field
 // in the server's order, and with `secrets` false nothing that is kept encrypted on a wall.
 void writeParts(Script& script, const Content& content, bool secrets)
@@ -1830,8 +1866,11 @@ void writeParts(Script& script, const Content& content, bool secrets)
             script.name("name");
             script.text(device.name);
             script.name("url");
-            // (A Proxmox guest's as the web keeps it: its Proxmox, its node and its number.)
+            // (A Proxmox guest's as the web keeps it: its Proxmox, its node and its number. A PC with Intel AMT's with
+            // its port written out where its way has it anyway, 443 or 80: read without one, it would be at its
+            // engine's own port, and not where it was.)
             script.text(device.kind == "proxmox"_L1 ? proxmox::guestUrl(QUrl(device.address), device.node, device.vmid)
+                        : device.kind == "amt"_L1   ? withItsPortWrittenOut(device.address)
                                                     : device.address);
             script.name("username");
             script.text(device.user);
@@ -1855,6 +1894,14 @@ void writeParts(Script& script, const Content& content, bool secrets)
             script.text(device.consoleLinkAsWritten.asAFileHadIt());
             script.name("alerts");
             script.flag(device.alerts);
+            // A PC with Intel AMT's alone, where the server writes it: a file without it is one of before, whose PCs
+            // are read as stills. A view that is none of the three is written as the first, as the server writes it.
+            if (device.kind == "amt"_L1) {
+                const bool known =
+                    std::ranges::any_of(viewsOfAPc, [&device](QLatin1StringView one) { return device.amtView == one; });
+                script.name("amt_view");
+                script.text(known ? device.amtView : QString(viewsOfAPc.front()));
+            }
             script.name("ident");
             script.text(device.ident);
             if (device.keepBoth) {
@@ -2516,6 +2563,11 @@ std::optional<ConsoleAddress> consoleAddress(const LinkAsWritten& link)
 bool isADevicesOwnNumber(QStringView text) noexcept
 {
     return isAnIdent(text);
+}
+
+bool isAKindOfDevice(QStringView kind) noexcept
+{
+    return std::ranges::any_of(kindsOfDevice, [kind](QLatin1StringView one) { return kind == one; });
 }
 
 } // namespace qkvm::core::exchange

@@ -22,7 +22,9 @@ namespace qkvm::core {
 // seen to work. A server left booting into its setup stops there at its next ordinary boot, and stays down. So it is
 // kept beside the settings, and told at the next start, on the server's card and as a notice, until a look shows the
 // override off. Nothing secret is in it: the controller's address and the server's mark, as the settings keep them, and
-// two times.
+// two times. From 0.3.0 on, so are the PCs with Intel AMT whose BIOS setup boot may be armed (docs/amt-design.md
+// section 9, item 3): the same record, its mark the PC's number ("amt:", amt::isOwnNumber), told in a PC's words;
+// 0.2.1 keeps such a record as it stands and tells nothing of it.
 //
 // * Noted (mayBeSet) the moment the change of the override can go out, and written to the file before it goes: a
 //   program ended by force leaves it noted. With it, until when a look proves nothing (`doubtUntil`): the press still
@@ -68,7 +70,7 @@ public:
 
     struct Left {
         QString address; // the controller's, as a URL says it whole
-        QString machine; // the mark of its computer ("server:" and a digest); empty: none was kept
+        QString machine; // the mark of its computer ("server:" and a digest, or a PC's "amt:"); empty: none was kept
         QDateTime since; // when it was noted, in UTC
         QDateTime doubtUntil;
         // The controller only queued a change of a press's (markQueued): no look lets it go.
@@ -203,6 +205,10 @@ public:
     QStringList toldAtStart(const QList<OwnKvm>& kvms) const;
     // What the card of a server that stands here says; `queued`: its record is marked queued (markQueued).
     static QString onTheCard(bool queued = false);
+    // ...and the card of a PC with Intel AMT, whose BIOS setup boot may be armed (AmtDevice, amt_setup.cpp); `taken`:
+    // by a press that was taken, the PC not seen started since; none: by a press its driver did not see (one before a
+    // restart), whether taken or not, as the start's notice says it (L5).
+    static QString onAPcsCard(std::optional<bool> taken = false);
 
     // Whether `left` is of the server at `address` whose computer's mark is `machine`.
     static bool isOf(const Left& left, const QUrl& address, const QString& machine);

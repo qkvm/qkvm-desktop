@@ -77,6 +77,9 @@ public:
     // server that sends a message slowly.
     int trickleEveryMs = 0;
     std::size_t trickleFrom = 0;
+    // With trickleEveryMs: while this is true, no piece of a trickled update after its first goes (a test lets the rest
+    // go by setting it false, at the moment it chooses).
+    bool trickleHeld = false;
     std::vector<std::uint8_t> security{1};
     // With VNC authentication among `security`: the password it takes (a door's ticket, as a Proxmox guest's console
     // has one); none: it answers no challenge, as obmc-ikvm does.
@@ -271,6 +274,9 @@ private:
             if (*at >= all.size()) {
                 pieces->stop();
                 return;
+            }
+            if (trickleHeld && *at > 0) {
+                return; // (held: tried again at the next tick)
             }
             line->sendBinaryMessage(all.mid(*at, piece));
             *at += piece;

@@ -4,6 +4,8 @@
 #include <optional>
 
 #include <QByteArray>
+#include <QHostAddress>
+#include <QList>
 #include <QObject>
 #include <QString>
 #include <QUrl>
@@ -124,9 +126,13 @@ class KvmProbe : public QObject {
 
 public:
     enum class Kind {
-        Kvmd,          // a KVM that runs kvmd (PiKVM, GL.iNet Comet): it answered in kvmd's own shape
-        JetKvm,        // a JetKVM: it says so itself
-        Redfish,       // a server's management controller: it shows the root of its Redfish service
+        Kvmd,    // a KVM that runs kvmd (PiKVM, GL.iNet Comet): it answered in kvmd's own shape
+        JetKvm,  // a JetKVM: it says so itself
+        Redfish, // a server's management controller: it shows the root of its Redfish service
+        // A business PC's Intel AMT management engine: what answers its WS-Management question asked with no
+        // password says so in every answer, by its Server header or the realm of its sign-in
+        // (amt::looksLikeAnEngine). Found by askForAnEngine alone, which asks nothing else.
+        Amt,
         SomethingElse, // something answers there, and is none of these
         Nothing,       // nothing answers there, in the time it is given
         // Nothing was asked there: the address is an HTTPS one, and what this copy of the program
@@ -172,6 +178,12 @@ public:
         // send its API on alone), else another's. Nothing anywhere else. Not followed: whoever adds or changes a KVM
         // there says "https_only" (kvm::whyNotSignedInTo), and nothing goes to that address by itself.
         std::optional<QUrl> sentOnTo;
+        // Of a question at a name that was asked at each of its addresses (askForAnEngine; ask and
+        // askForAJetKvm of a probe that asks so, askAtEachAddress): the address of that name where something answered
+        // it. A sign-in that follows goes there and nowhere else (each family's Where::at, H1; T30). Null at an address
+        // that is one already, of a name asked as Qt finds it (none of its addresses one a line can be held to, Y3),
+        // and where nothing answered.
+        QHostAddress at;
     };
 
     // What a KVM of the wall is known by, for an asking that is held to it: by a certificate,
@@ -197,12 +209,19 @@ public:
         // (RedfishDevice::Pace::rootUnsignedMs, the web's ROOT_WAIT_TIMES). An older board took nine to twenty
         // seconds to show it, and is no "nothing" for that. Its question may take as much longer in all.
         int rootQuietMs = 0;
+        // How a name is found where each of its addresses is asked (askForAnEngine; askAtEachAddress): its addresses,
+        // in their order, handed to `found` on `context`'s thread, and not at all once `context` has ended. `found`
+        // holds only `context`'s pointer. None: as Windows finds it (QHostInfo). A test has a name found at addresses
+        // of its choosing (one that stays silent first, one with a zone).
+        using LookUp =
+            std::function<void(const QString& name, QObject* context, std::function<void(QList<QHostAddress>)> found)>;
+        LookUp lookUp{};
 
         // The times of an asking that goes before a sign-in by a driver with these times of its
         // own (KvmdDevice::Pace: connectWithinMs, quietMs, transferMs): the same, step for step;
         // and, before a controller's, its root's (`driversRootMs`, as above).
-        static constexpr Pace beforeASignInWith(int driversConnectMs, int driversQuietMs, int driversTransferMs,
-                                                int driversRootMs = 0)
+        static Pace beforeASignInWith(int driversConnectMs, int driversQuietMs, int driversTransferMs,
+                                      int driversRootMs = 0)
         {
             return Pace{driversConnectMs, driversQuietMs, driversConnectMs + driversQuietMs + driversTransferMs,
                         driversRootMs};
@@ -232,16 +251,62 @@ public:
     // address a JetKVM may answer at (kvm::bothWaysOf, kvm::otherWayOf), where nothing else is asked.
     // Its certificate is not judged, as ask() does not, and is told (`shown`, `trustedByWindows`): only
     // `kind` JetKvm, of an answer that says `isSetup`, counts; anything else that answered is
-    // SomethingElse. Nothing travels on its line but that question.
-    void askForAJetKvm(const QUrl& address, std::function<void(Found)> done);
+    // SomethingElse. Nothing travels on its line but that question. `at`: an address of the address's name that its
+    // line goes to, and no other, as to the name in every other way (its name said to it, and over TLS its certificate
+    // judged by the name): a JetKVM's look at its HTTPS before a sign-in held to that address (JetKvmDevice::Where::at,
+    // T30). One a line cannot be held to (one with a zone) is not asked, and nothing answers. Null: as ask() asks.
+    void askForAJetKvm(const QUrl& address, std::function<void(Found)> done, const QHostAddress& at = QHostAddress());
+    // An Intel AMT engine's question alone (`GET /wsman`, with no password), asked as ask() asks it: for the places an
+    // engine listens at (kvm::enginePlacesOf), where nothing else is asked (the web's what_answers). Only `kind` Amt,
+    // of what says it is an engine, counts; anything else that answered is SomethingElse; Nothing where nothing did,
+    // and `nothingListens` where its line was refused as it called (a TLS handshake that failed, and a line that
+    // took too long, are something that listens). Its certificate is not judged, as ask() does not, and is told.
+    // Nothing travels on its line but that question. At a name, the name is looked up here, and each of its addresses
+    // asked in its order on a line held to it, as AmtDevice walks a name's addresses: the name is said to it, and over
+    // TLS its certificate is judged by the name. The first where something answers is the one (`Found::at`). Each
+    // address is given a question's whole time; the next is asked beside it once no line of it was let in within a
+    // moment, or once it ended with nothing: one that stays silent keeps none after it from being asked (Y3). A name
+    // none of whose addresses a line can be held to (each one with a zone) answers nothing here.
+    void askForAnEngine(const QUrl& address, std::function<void(Found)> done);
+    // From now on ask() and askForAJetKvm() at a name ask as askForAnEngine does: the name is looked up here, and its
+    // addresses asked on lines held to each; the first where something answers, whatever it said, is the one, and is
+    // told (`Found::at`). For an addition (KvmAdding), whose sign-in goes to that address alone (T30). A name none of
+    // whose addresses a line can be held to (each an IPv6 address with a zone, fe80::1%12) is asked where Qt finds it,
+    // as before T30, and told with no address: its sign-in goes by the name (Y3). Else each line goes where Qt finds
+    // the name, as ever (the wall's looks, an edit's).
+    void askAtEachAddress() { m_atEachAddress = true; }
 
 private:
-    void asked(const QUrl& address, const std::optional<Known>& heldTo, bool jetKvmAlone,
-               std::function<void(Found)> done);
+    // Which question alone is asked, where not the three.
+    enum class Alone { No, JetKvm, Engine };
+    void asked(const QUrl& address, const std::optional<Known>& heldTo, Alone alone, std::function<void(Found)> done,
+               const QHostAddress& at = QHostAddress());
 
     Pace m_pace;
     // Whether TLS is Windows' own: chosen when the probe is made, before any of its lines is.
     bool m_windowsOwnTls;
+    bool m_atEachAddress = false; // (askAtEachAddress)
 };
+
+namespace kvm {
+
+// The ports a PC's Intel AMT engine answers WS-Management at (the web's PORTS): with TLS, and plain beside it. A test's
+// stand-ins are at ports of their own (KvmAdding::Pace::enginePorts, Discovery's engine seam).
+struct EnginePorts {
+    int tls = 16993;
+    int plain = 16992;
+};
+// Whether a port was typed in the text an address was made of (addressFrom), whichever it is: 443 and 80 too, which an
+// address does not write where its way has them anyway.
+bool portWasTyped(const QString& typed);
+// Where an engine is asked for an address (the web's amt.detect): typed with a port (`portTyped`), there and nowhere
+// else; typed without one, at its host on the engine's own two ports, TLS first. Nothing for an address that is none.
+QList<QUrl> enginePlacesOf(const QUrl& address, bool portTyped, EnginePorts ports = {});
+// A PC with Intel AMT's address where its card is changed (the web's at_its_port): typed without a port, at the
+// engine's own port of its way (16993 over TLS, 16992 plain), not at 443 or 80, beside which its redirection port is
+// not known; typed with one, as it was typed.
+QUrl atItsPort(const QUrl& address, bool portTyped, EnginePorts ports = {});
+
+} // namespace kvm
 
 } // namespace qkvm::core

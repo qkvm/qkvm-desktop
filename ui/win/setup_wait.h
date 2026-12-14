@@ -40,6 +40,16 @@ bool tokenRunsAboveThePerson(void* token);
 // Whether this process runs above the person, by its own token.
 bool runsAboveThePerson();
 
+// How a token runs, of the person signed in: as the person; above them by this start's own choice (started as
+// administrator, where Windows gives the account a token of the person's too: TokenElevationTypeFull); or above them at
+// every start, where it gives it none (an administrator's account with UAC off, or the built-in Administrator:
+// TokenElevationTypeDefault), and no start of the program runs as the person.
+enum class Standing { AsThePerson, AboveByChoice, AboveAtEveryStart };
+// Of a token's words: elevated and its integrity (as aboveThePerson), and its kind of elevation (TOKEN_ELEVATION_TYPE).
+Standing standingOf(bool elevated, unsigned long integrity, int elevationType);
+// This process's, by its own token (where that cannot be read: above the person by choice).
+Standing thisProcessStanding();
+
 // Not `afterUpdate`: with no Setup at work, go on; with one at work, being updated, at once. A Setup is at work where
 // its mutex `name` is there and a process that runs keeps its event setupRunsName(name, its number): a mutex alone,
 // kept there by a handle elsewhere after Setup has ended, is none (review R2). `afterUpdate` (Setup's own start, while

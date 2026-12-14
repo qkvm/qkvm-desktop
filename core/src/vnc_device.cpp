@@ -14,6 +14,7 @@
 #include <QThread>
 #include <QTimer>
 
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/kvm_probe.h>
 #include <qkvm/core/tls.h>
 
@@ -284,6 +285,9 @@ std::optional<base::Error> certificateEnd(DeviceLine::End why)
     }
     if (why == DeviceLine::End::CertificateUntrusted || why == DeviceLine::End::CertificateOfUnknownSigner) {
         return base::Error{"cert_invalid", "The device's certificate is not trusted"};
+    }
+    if (why == DeviceLine::End::CertificateChainNotSent) {
+        return base::Error{"cert_invalid", kvm::chainNotSentSentence};
     }
     if (why == DeviceLine::End::CertificateUnread) {
         return base::Error{"cert_invalid", "The certificate saved for this device cannot be read. Look at its "

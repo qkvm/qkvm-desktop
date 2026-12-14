@@ -50,7 +50,7 @@ endif()
 # it, and a crash in one can still be read.
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT ProgramDatabase)
 
-project(QkvmDesktop VERSION 0.2.1 LANGUAGES CXX)
+project(QkvmDesktop VERSION 0.3.0 LANGUAGES CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT MSVC_CXX_ARCHITECTURE_ID MATCHES "^(x64|ARM64)$")
     message(FATAL_ERROR "QKVM Desktop is built for Windows x64 and ARM64 with Microsoft's compiler, and for nothing "
@@ -283,6 +283,7 @@ add_subdirectory(base)
 add_subdirectory(engine)
 add_subdirectory(input)
 add_subdirectory(bmc)
+add_subdirectory(amt)
 add_subdirectory(rfb)
 add_subdirectory(core)
 add_subdirectory(bench)

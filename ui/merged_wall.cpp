@@ -916,9 +916,12 @@ void MergedWall::tellControl(const WallView& wall)
     screen->control->have(screen->live->live(), enlarged,
                           machine == m_machines.end() ? QString() : MachineActions::markOf(*machine));
     // (And the input its KVM says it shows: keyboard and mouse taken on one go no further once it says another. The
-    // outside review of 0.2.1, 4.6.)
+    // outside review of 0.2.1, 4.6. With whether it has several, also where it says none: taken on an input not known,
+    // they are held only until the time for a first word of it is over. The outside review of 0.3.0, z4.1.)
     const auto status = m_status.constFind(enlarged);
-    screen->control->setShownInput(enlarged.isEmpty() || status == m_status.constEnd() ? -1 : status->shownPort);
+    const bool said = !enlarged.isEmpty() && status != m_status.constEnd();
+    screen->control->setSeveralInputs(said && status->severalInputs);
+    screen->control->setShownInput(said ? status->shownPort : -1);
 }
 
 void MergedWall::tellDetails(WallView& wall)

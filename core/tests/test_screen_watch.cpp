@@ -1,6 +1,8 @@
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <source_location>
 #include <utility>
@@ -32,6 +34,8 @@
 #include "made_up_kvm.h"
 #include "memory_secrets.h"
 #include "stand_in.h"
+
+#include <qt_windows.h>
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
@@ -197,20 +201,80 @@ private:
             QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"machines"_s, machines}}).toJson(QJsonDocument::Compact);
         return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
     }
-    // What the file in `folder` says of a KVM: {told, said}, as it stands there now (empty where nothing is).
-    static QJsonObject keptOf(const QString& folder, const QString& machine)
+    // The state file in `folder` as it stands there now. (Where the watch may be writing it, read between its writes:
+    // SavesApart.)
+    static QByteArray stateOf(const QString& folder)
     {
         QFile file(QDir(folder).filePath(u"screens.json"_s));
-        if (!file.open(QIODevice::ReadOnly)) {
-            return {};
-        }
-        return QJsonDocument::fromJson(file.readAll())
-            .object()
-            .value(u"machines"_s)
-            .toObject()
-            .value(machine)
-            .toObject();
+        return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
     }
+    // What a state file of `bytes` says of a KVM: {told, said} (empty where nothing is).
+    static QJsonObject keptIn(const QByteArray& bytes, const QString& machine)
+    {
+        return QJsonDocument::fromJson(bytes).object().value(u"machines"_s).toObject().value(machine).toObject();
+    }
+    // What the file in `folder` says of a KVM, as it stands there now.
+    static QJsonObject keptOf(const QString& folder, const QString& machine)
+    {
+        return keptIn(stateOf(folder), machine);
+    }
+    // The file read between the watch's writes of it, and not while one is under way (Times::whileSaving, whenSaved): a
+    // write puts the newer file in place of the older one by renaming it over that, which anyone who has the older one
+    // open then makes fail, whatever it shares, and what it held is not in the file until the next write (the review of
+    // the eighth re-check's fixes: a case that read the file over and over as it waited for an entry waited in vain,
+    // once, on a loaded machine).
+    struct SavesApart {
+        struct Shared {
+            std::mutex lock;
+            bool reading = false; // (a write that is to begin waits for it)
+            bool writing = false;
+        };
+        std::shared_ptr<Shared> shared = std::make_shared<Shared>();
+        std::function<void()> before() const
+        {
+            return [shared = shared] {
+                std::unique_lock hold(shared->lock);
+                while (shared->reading) {
+                    hold.unlock();
+                    QThread::msleep(2);
+                    hold.lock();
+                }
+                shared->writing = true;
+            };
+        }
+        std::function<void()> after() const
+        {
+            return [shared = shared] {
+                const std::lock_guard hold(shared->lock);
+                shared->writing = false;
+            };
+        }
+        // The file as the last write that is done left it (empty where it is not there, or where a write under way
+        // was not done within 20 s).
+        QByteArray read(const QString& folder) const
+        {
+            {
+                const std::lock_guard hold(shared->lock);
+                shared->reading = true;
+            }
+            QElapsedTimer waited;
+            waited.start();
+            bool between = false;
+            while (!between && waited.elapsed() < 20'000) {
+                {
+                    const std::lock_guard hold(shared->lock);
+                    between = !shared->writing;
+                }
+                if (!between) {
+                    QThread::msleep(2);
+                }
+            }
+            QByteArray bytes = between ? stateOf(folder) : QByteArray();
+            const std::lock_guard hold(shared->lock);
+            shared->reading = false;
+            return bytes;
+        }
+    };
 
 private slots:
     void initTestCase()
@@ -547,6 +611,9 @@ private slots:
         ScreenWatch::Times times = timesOf(clocks);
         HeldFiles files;
         times.whileFiling = files.hook();
+        const SavesApart saves;
+        times.whileSaving = saves.before();
+        times.whenSaved = saves.after();
         ScreenWatch watch(times);
         const auto letGo = qScopeGuard([&files] { files.letGo(); });
         watch.keepIn(folder.path());
@@ -561,7 +628,7 @@ private slots:
             clocks.ms += 1000;
         }
         // The round that finds the outage: what it found is written, and its picture is being kept, held so; the next
-        // finds the screen back.
+        // finds the screen back. (The file is read between its writes here: SavesApart.)
         QVERIFY(filesDone(watch));
         files.hold();
         watch.roundNow();
@@ -573,7 +640,8 @@ private slots:
         // The picture is still held, and the file already has both: the history is written in a thread of its own, and
         // does not wait behind a picture that is slow to keep (the sixth re-check of the outside review of 0.2.1,
         // u5.1: it queued behind it, and a program that ended there lost the recovery).
-        QTRY_VERIFY_WITH_TIMEOUT(keptOf(folder.path(), u"k1"_s).value(u"said"_s).toArray().size() == 2, 20'000);
+        QTRY_VERIFY_WITH_TIMEOUT(keptIn(saves.read(folder.path()), u"k1"_s).value(u"said"_s).toArray().size() == 2,
+                                 20'000);
         // What the file says once the outage is told and the recovery is not: both are on their way from the file
         // thread, and the handler of the outage, called as the first is told, reads the file as it is written by then
         // (the program ended before the second): as soon as it holds what was found, which it does without the
@@ -588,7 +656,7 @@ private slots:
             QElapsedTimer waited;
             waited.start();
             do {
-                between = keptOf(folder.path(), u"k1"_s);
+                between = keptIn(saves.read(folder.path()), u"k1"_s);
                 if (between.value(u"said"_s).toArray().size() >= 2) {
                     return;
                 }
@@ -680,6 +748,9 @@ private slots:
         ScreenWatch::Times times = timesOf(clocks);
         HeldFiles files;
         times.whileFiling = files.hook();
+        const SavesApart saves;
+        times.whileSaving = saves.before();
+        times.whenSaved = saves.after();
         ScreenWatch watch(times);
         const auto letGo = qScopeGuard([&files] { files.letGo(); });
         watch.keepIn(folder.path());
@@ -697,8 +768,10 @@ private slots:
         files.hold();
         watch.roundNow();
         QTRY_VERIFY_WITH_TIMEOUT(!watch.isComparing() && watch.isTelling(), 20'000);
-        QTRY_VERIFY_WITH_TIMEOUT(keptOf(folder.path(), u"k1"_s).value(u"said"_s).toArray().size() == 1, 20'000);
-        QCOMPARE(keptOf(folder.path(), u"k1"_s).value(u"told"_s).toArray(), QJsonArray{});
+        // (Read between its writes: SavesApart.)
+        QTRY_VERIFY_WITH_TIMEOUT(keptIn(saves.read(folder.path()), u"k1"_s).value(u"said"_s).toArray().size() == 1,
+                                 20'000);
+        QCOMPARE(keptIn(saves.read(folder.path()), u"k1"_s).value(u"told"_s).toArray(), QJsonArray{});
         QCOMPARE(watch.standing(u"k1"_s), QStringList{u"no_signal"_s}); // (it does stand, as the watch has it)
         files.letGo();
         QTRY_VERIFY_WITH_TIMEOUT(!watch.isTelling(), 20'000);
@@ -855,6 +928,549 @@ private slots:
         QCOMPARE(QFileInfo(QDir(huge.path()).filePath(u"screens.json.too-big"_s)).size(), hugeSize);
     }
 
+    // The eighth re-check of the outside review of 0.2.1, y5.2: a second history too big to read is put aside beside
+    // the first one put aside, under a name of its own: the first, the only copy of what it held, stays as it is.
+    void aSecondHistoryTooBigToReadIsPutAsideBesideTheFirst()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        times.mostReadBytes = 1000;
+        const QDir dir(folder.path());
+        const QByteArray first = "the history put aside before";
+        {
+            QFile aside(dir.filePath(u"screens.json.too-big"_s));
+            QVERIFY(aside.open(QIODevice::WriteOnly) && aside.write(first) == first.size());
+            QFile big(dir.filePath(u"screens.json"_s));
+            QVERIFY(big.open(QIODevice::WriteOnly) && big.resize(times.mostReadBytes + 1));
+        }
+        ScreenWatch watch(times);
+        QTest::ignoreMessage(QtWarningMsg,
+                             "qKVM: the file of what the screen watches kept is too big to read: put aside");
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        QFile aside(dir.filePath(u"screens.json.too-big"_s));
+        QVERIFY(aside.open(QIODevice::ReadOnly));
+        QCOMPARE(aside.readAll(), first);
+        QCOMPARE(QFileInfo(dir.filePath(u"screens.json.too-big-2"_s)).size(), times.mostReadBytes + 1);
+        QVERIFY(!QFileInfo::exists(dir.filePath(u"screens.json"_s)));
+    }
+
+    // The eighth, w5.1's rest, and the review of its fixes, w5.1 and N1: a history that is there and cannot be read
+    // (another program holds it), is too big to read, or is not what this reads (not such a file), and cannot be put
+    // aside, is not taken for none: nothing of this run's is written over it, also once it is let go of, and no picture
+    // is taken away for a newer one on its account (it may name them); the watches go on all the same.
+    void aHistoryThatCannotBeReadNorPutAsideIsNotWrittenOver_data()
+    {
+        QTest::addColumn<QByteArray>("content"); // (none: a history of k9 that could be read)
+        QTest::addColumn<bool>("shared");        // for reading, and not for being moved; or not at all
+        QTest::addColumn<QByteArray>("warning");
+        const QByteArray file = "qKVM: the file of what the screen watches kept ";
+        const QByteArray tooBig = file + "is too big to read, and could not be put aside: it is left as it is";
+        const QByteArray held = file + "could not be read: it is left as it is";
+        const QByteArray notSuch = file + "could not be read, nor put aside: it is left as it is";
+        QTest::newRow("too big, and held against being put aside") << QByteArray(1001, ' ') << true << tooBig;
+        QTest::newRow("held against being read") << QByteArray() << false << held;
+        QTest::newRow("not such a file, held against being put aside") << "not a history"_ba << true << notSuch;
+    }
+    void aHistoryThatCannotBeReadNorPutAsideIsNotWrittenOver()
+    {
+        QFETCH(const QByteArray, content);
+        QFETCH(const bool, shared);
+        QFETCH(const QByteArray, warning);
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        times.mostReadBytes = 1000;
+        const QString path = QDir(folder.path()).filePath(u"screens.json"_s);
+        if (content.isEmpty()) {
+            QVERIFY(seed(folder.path(), {{u"k9"_s, kvmOf(QJsonArray{}, QJsonArray{entry(u"no_signal"_s, false)})}}));
+        } else {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly) && file.write(content) == content.size());
+        }
+        const QByteArray was = stateOf(folder.path());
+        QVERIFY(!was.isEmpty());
+        // A picture of an alert of k1 before, which the history may name.
+        const QString older = QDir(folder.path()).filePath(u"k1-100.jpg"_s);
+        {
+            QFile picture(older);
+            QVERIFY(picture.open(QIODevice::WriteOnly) && picture.write(screen(40)) > 0);
+        }
+        // Held as another program may hold it: read, and shared for reading only (it is read, or looked at, and cannot
+        // be moved), or not shared at all (it cannot be read).
+        const QString native = QDir::toNativeSeparators(path);
+        HANDLE held = CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()), GENERIC_READ,
+                                  shared ? FILE_SHARE_READ : 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const auto release = qScopeGuard([&held] {
+            if (held != INVALID_HANDLE_VALUE) {
+                CloseHandle(held);
+            }
+        });
+        ScreenWatch watch(times);
+        QTest::ignoreMessage(QtWarningMsg, warning.constData());
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        // An alert found while it is held is told all the same, with its picture, and written nowhere; and the picture
+        // before it stays.
+        QString state = u"online"_s;
+        watch.watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        static_cast<void>(round(watch));
+        watch.saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(watch).isEmpty());
+        state = u"no_signal"_s;
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        const QList<ScreenWatch::Event> told = round(watch, 1);
+        QCOMPARE(told.size(), 1);
+        QVERIFY(filesDone(watch));
+        QVERIFY(QFileInfo::exists(QDir(folder.path()).filePath(u"k1-"_s + told.constFirst().stamp + u".jpg"_s)));
+        QVERIFY2(QFileInfo::exists(older), "a picture the history may name was taken away for a newer one");
+        // Let go of, after this run had something of its own to write: it stays as it is this run, and is not put
+        // aside either.
+        CloseHandle(std::exchange(held, INVALID_HANDLE_VALUE));
+        static_cast<void>(round(watch));
+        watch.forget(u"k2"_s); // (a write, made at once)
+        static_cast<void>(round(watch));
+        QVERIFY(filesDone(watch));
+        QVERIFY(!QFileInfo::exists(path + u".too-big"_s));
+        QVERIFY(!QFileInfo::exists(path + u".not-read"_s));
+        QVERIFY2(stateOf(folder.path()) == was, "the history that could not be read was written over");
+        QVERIFY(QFileInfo::exists(older));
+    }
+
+    // The review of the eighth re-check's fixes, w5.1 and N1: a history that could not be read as it was held, or that
+    // is too big to read and could not be put aside then, is looked at again at the rounds while this run has nothing
+    // of its own to write; once it is let go of it is read (or put aside), as at a start, and what is written after
+    // that is written with it.
+    void aHistoryHeldAtTheStartIsReadOnceItIsLetGoOf_data()
+    {
+        QTest::addColumn<bool>("tooBig");
+        QTest::newRow("held against being read") << false;
+        QTest::newRow("too big, and held against being put aside") << true;
+    }
+    void aHistoryHeldAtTheStartIsReadOnceItIsLetGoOf()
+    {
+        QFETCH(const bool, tooBig);
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        times.mostReadBytes = 1000;
+        const QString path = QDir(folder.path()).filePath(u"screens.json"_s);
+        if (tooBig) {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly) && file.resize(times.mostReadBytes + 1));
+        } else {
+            const QJsonObject k9 = kvmOf(QJsonArray{u"no_signal"_s}, QJsonArray{entry(u"no_signal"_s, false)});
+            QVERIFY(seed(folder.path(), {{u"k9"_s, k9}}));
+        }
+        const QByteArray was = stateOf(folder.path());
+        const QString native = QDir::toNativeSeparators(path);
+        HANDLE held = CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()), GENERIC_READ,
+                                  tooBig ? FILE_SHARE_READ : 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const auto release = qScopeGuard([&held] {
+            if (held != INVALID_HANDLE_VALUE) {
+                CloseHandle(held);
+            }
+        });
+        ScreenWatch watch(times);
+        QSignalSpy reads(&watch, &ScreenWatch::readBack);
+        QTest::ignoreMessage(QtWarningMsg, tooBig ? "qKVM: the file of what the screen watches kept is too big to "
+                                                    "read, and could not be put aside: it is left as it is"
+                                                  : "qKVM: the file of what the screen watches kept could not be read: "
+                                                    "it is left as it is");
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        QString state = u"online"_s;
+        watch.watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        // Rounds while it is held: looked at again, said no more, and nothing of it is known.
+        for (int turn = 0; turn < 3; ++turn) {
+            QVERIFY(round(watch).isEmpty());
+        }
+        QVERIFY(filesDone(watch));
+        QCOMPARE(reads.size(), 1);
+        QVERIFY(watch.told(u"k9"_s).isEmpty());
+        // Let go of: the next round looks, and it is read.
+        CloseHandle(std::exchange(held, INVALID_HANDLE_VALUE));
+        if (tooBig) {
+            QTest::ignoreMessage(QtWarningMsg,
+                                 "qKVM: the file of what the screen watches kept is too big to read: put aside");
+        }
+        QVERIFY(round(watch).isEmpty());
+        QTRY_COMPARE_WITH_TIMEOUT(reads.size(), 2, 20'000);
+        if (tooBig) {
+            QVERIFY(!QFileInfo::exists(path));
+            QFile aside(path + u".too-big"_s);
+            QVERIFY(aside.open(QIODevice::ReadOnly));
+            QVERIFY(aside.readAll() == was);
+        } else {
+            QCOMPARE(watch.told(u"k9"_s).size(), 1);
+            QCOMPARE(watch.standing(u"k9"_s), QStringList{u"no_signal"_s});
+        }
+        // An alert after that is written, with what was read beside it.
+        watch.saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(watch).isEmpty());
+        state = u"no_signal"_s;
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        QCOMPARE(round(watch, 1).size(), 1);
+        QVERIFY(filesDone(watch));
+        QTRY_COMPARE_WITH_TIMEOUT(keptOf(folder.path(), u"k1"_s).value(u"said"_s).toArray().size(), 1, 20'000);
+        QCOMPARE(keptOf(folder.path(), u"k9"_s).value(u"said"_s).toArray().size(), tooBig ? 0 : 1);
+    }
+
+    // ...and a look again that is under way as this run comes to write something of its own (a KVM taken off the wall)
+    // is not taken in when it comes back, though it could read the file: the file stays as it is for the run, and
+    // nothing of it is put beside what the run knows by then.
+    void aLookAgainUnderWayAsThisRunWritesIsNotTakenIn()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        HeldFiles files;
+        times.whileFiling = files.hook();
+        const QString path = QDir(folder.path()).filePath(u"screens.json"_s);
+        QVERIFY(seed(folder.path(),
+                     {{u"k9"_s, kvmOf(QJsonArray{u"no_signal"_s}, QJsonArray{entry(u"no_signal"_s, false)})}}));
+        const QByteArray was = stateOf(folder.path());
+        const QString native = QDir::toNativeSeparators(path);
+        HANDLE held = CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()), GENERIC_READ, 0, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const auto release = qScopeGuard([&held] {
+            if (held != INVALID_HANDLE_VALUE) {
+                CloseHandle(held);
+            }
+        });
+        ScreenWatch watch(times);
+        const auto letGo = qScopeGuard([&files] { files.letGo(); });
+        QSignalSpy reads(&watch, &ScreenWatch::readBack);
+        QTest::ignoreMessage(QtWarningMsg,
+                             "qKVM: the file of what the screen watches kept could not be read: it is left as it is");
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        QVERIFY(filesDone(watch));
+        // A round looks again, and its look is held where it begins; meanwhile the file is let go of, and a KVM is
+        // taken off the wall.
+        files.hold();
+        watch.watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"online"_s, 1, 0}}; });
+        QVERIFY(round(watch).isEmpty());
+        CloseHandle(std::exchange(held, INVALID_HANDLE_VALUE));
+        watch.forget(u"k2"_s);
+        files.letGo();
+        QVERIFY(filesDone(watch));
+        // (What the look made known was given to this thread before it was done: whatever is given after it now comes
+        // after that.)
+        bool after = false;
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [&after] { after = true; }, Qt::QueuedConnection);
+        QTRY_VERIFY_WITH_TIMEOUT(after, 20'000);
+        QVERIFY2(watch.told(u"k9"_s).isEmpty(), "what was looked at as this run wrote was taken in");
+        QCOMPARE(reads.size(), 1);
+        watch.forget(u"k3"_s);
+        QVERIFY(filesDone(watch));
+        QVERIFY2(stateOf(folder.path()) == was, "the history that could not be read was written over");
+    }
+
+    // The outside review of 0.3.0, part B, z5.5: ...and where that look puts the file aside (too big to read, and let
+    // go of while it was under way), nothing stands there any more to be written over: this run's history is written
+    // from then on. (Red before: the look was dropped, the file was taken to stand there still, and nothing was written
+    // for the rest of the run.)
+    void aLookAgainThatPutsTheHistoryAsideLetsTheRunWrite()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        times.mostReadBytes = 1000;
+        HeldFiles files;
+        times.whileFiling = files.hook();
+        const QString path = QDir(folder.path()).filePath(u"screens.json"_s);
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly) && file.resize(times.mostReadBytes + 1));
+        }
+        const QByteArray was = stateOf(folder.path());
+        const QString native = QDir::toNativeSeparators(path);
+        HANDLE held = CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()), GENERIC_READ, FILE_SHARE_READ,
+                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const auto release = qScopeGuard([&held] {
+            if (held != INVALID_HANDLE_VALUE) {
+                CloseHandle(held);
+            }
+        });
+        ScreenWatch watch(times);
+        const auto letGo = qScopeGuard([&files] { files.letGo(); });
+        QTest::ignoreMessage(QtWarningMsg, "qKVM: the file of what the screen watches kept is too big to read, and "
+                                           "could not be put aside: it is left as it is");
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        QVERIFY(filesDone(watch));
+        // A round looks again, and its look is held where it begins; meanwhile the file is let go of, and a KVM is
+        // taken off the wall.
+        files.hold();
+        QString state = u"online"_s;
+        watch.watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        QVERIFY(round(watch).isEmpty());
+        CloseHandle(std::exchange(held, INVALID_HANDLE_VALUE));
+        watch.forget(u"k2"_s);
+        QTest::ignoreMessage(QtWarningMsg,
+                             "qKVM: the file of what the screen watches kept is too big to read: put aside");
+        files.letGo();
+        QVERIFY(filesDone(watch));
+        bool after = false;
+        QMetaObject::invokeMethod(QCoreApplication::instance(), [&after] { after = true; }, Qt::QueuedConnection);
+        QTRY_VERIFY_WITH_TIMEOUT(after, 20'000);
+        {
+            QFile aside(path + u".too-big"_s);
+            QVERIFY(aside.open(QIODevice::ReadOnly));
+            QVERIFY(aside.readAll() == was);
+        }
+        // An alert after that is written.
+        watch.saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(watch).isEmpty());
+        state = u"no_signal"_s;
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        QCOMPARE(round(watch, 1).size(), 1);
+        QVERIFY(filesDone(watch));
+        QTRY_COMPARE_WITH_TIMEOUT(keptOf(folder.path(), u"k1"_s).value(u"said"_s).toArray().size(), 1, 20'000);
+    }
+
+    void aHistoryHeldAtItsWriteIsWrittenOnceLetGo_data()
+    {
+        QTest::addColumn<bool>("atTheEnd");
+        QTest::newRow("at the next round") << false;
+        QTest::newRow("as the watch ends") << true;
+    }
+
+    // The outside review of 0.3.0, part B, z5.1: a history whose write failed as another program held the file (open,
+    // and not shared for being moved over) is written again once it is let go of: at the next round, or as the watch
+    // ends. (Red before: what that write held was in no file until something else was written, and at the end nothing
+    // was.)
+    void aHistoryHeldAtItsWriteIsWrittenOnceLetGo()
+    {
+        QFETCH(const bool, atTheEnd);
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        const QString path = QDir(folder.path()).filePath(u"screens.json"_s);
+        QVERIFY(seed(folder.path(), {}));
+        const QByteArray was = stateOf(folder.path());
+        auto watch = std::make_unique<ScreenWatch>(times);
+        watch->keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch->isReading(), 20'000);
+        // Held from here on as another program may hold it: read and written, and not moved.
+        const QString native = QDir::toNativeSeparators(path);
+        HANDLE held =
+            CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const auto release = qScopeGuard([&held] {
+            if (held != INVALID_HANDLE_VALUE) {
+                CloseHandle(held);
+            }
+        });
+        QString state = u"online"_s;
+        watch->watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        static_cast<void>(round(*watch));
+        watch->saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(*watch).isEmpty());
+        state = u"no_signal"_s;
+        QVERIFY(round(*watch).isEmpty());
+        clocks.ms += 1000;
+        QCOMPARE(round(*watch, 1).size(), 1);
+        // (Its writes, the one after its notice too, are over.)
+        QVERIFY(filesDone(*watch));
+        QTest::qWait(3 * times.writeWithinMs);
+        QVERIFY(filesDone(*watch));
+        QVERIFY2(stateOf(folder.path()) == was, "the history that was held was written over");
+        CloseHandle(std::exchange(held, INVALID_HANDLE_VALUE));
+        if (atTheEnd) {
+            watch.reset();
+        } else {
+            QTest::ignoreMessage(QtWarningMsg,
+                                 "qKVM: the file of what the screen watches kept could not be written: it "
+                                 "is written again at the next round");
+            QVERIFY(round(*watch).isEmpty());
+            QVERIFY(filesDone(*watch));
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(keptOf(folder.path(), u"k1"_s).value(u"said"_s).toArray().size(), 1, 20'000);
+    }
+
+    // The outside review of 0.3.0, part B, z5.6: a picture of an alert is never put in the place of a file of the same
+    // name that stands in the folder already (one of an older alert, which a history this run could not read may name,
+    // where the clock was set back to its millisecond): that alert is told without a picture, and the file stays as it
+    // was. (Red before: it was replaced, and the older entry showed the newer screen.)
+    void aPictureOfAnAlertNeverReplacesOneOfTheSameName()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch watch(timesOf(clocks));
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        QString state = u"online"_s;
+        watch.watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        static_cast<void>(round(watch));
+        watch.saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(watch).isEmpty());
+        state = u"no_signal"_s;
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        // A picture of an older alert stands under the name the next one is to be kept under.
+        const QString name =
+            u"k1-"_s + QString::number(clocks.wall.addMSecs(clocks.ms).toMSecsSinceEpoch()) + u".jpg"_s;
+        const QByteArray older = screen(40);
+        {
+            QFile picture(QDir(folder.path()).filePath(name));
+            QVERIFY(picture.open(QIODevice::WriteOnly) && picture.write(older) == older.size());
+        }
+        const QList<ScreenWatch::Event> told = round(watch, 1);
+        QCOMPARE(told.size(), 1);
+        QVERIFY(filesDone(watch));
+        QCOMPARE(told.constFirst().stamp, QString());
+        QFile picture(QDir(folder.path()).filePath(name));
+        QVERIFY(picture.open(QIODevice::ReadOnly));
+        QVERIFY2(picture.readAll() == older, "the picture of the older alert was replaced");
+    }
+
+    // The outside review of 0.3.0, part B, z5.7: alerts held behind one whose handler runs an event loop of its own are
+    // said one after another once it returns, in the order found, each from as deep in the stack as the first of them
+    // (and not one call deeper for each: five hundred of them went half a megabyte down).
+    void alertsHeldBehindAHandlerAreSaidAtOneDepth()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch watch(timesOf(clocks));
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        QString state = u"online"_s;
+        watch.watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        static_cast<void>(round(watch));
+        constexpr int cycles = 250; // (two alerts each: a recovery, and an outage)
+        QList<ScreenWatch::Event> said;
+        QList<quintptr> depths;
+        bool first = true;
+        bool behindIt = false;
+        QObject::connect(&watch, &ScreenWatch::alerted, &watch, [&](const ScreenWatch::Event& event) {
+            said.append(event);
+            const int here = 0;
+            depths.append(reinterpret_cast<quintptr>(&here));
+            if (!std::exchange(first, false)) {
+                return;
+            }
+            // The first outage's handler stays in loops of its own while the KVM's next alerts are found behind it.
+            const auto roundHere = [&watch] {
+                watch.roundNow();
+                return QTest::qWaitFor([&watch] { return !watch.isComparing() && !watch.isFiling(); }, 60'000);
+            };
+            for (int cycle = 0; cycle < cycles; ++cycle) {
+                state = u"online"_s;
+                if (!roundHere()) {
+                    return;
+                }
+                state = u"no_signal"_s;
+                if (!roundHere()) {
+                    return;
+                }
+                clocks.ms += 1000;
+                if (!roundHere()) {
+                    return;
+                }
+            }
+            QCoreApplication::processEvents();
+            behindIt = said.size() == 1;
+        });
+        state = u"no_signal"_s;
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        static_cast<void>(round(watch, 1));
+        QVERIFY(filesDone(watch));
+        QVERIFY2(behindIt, "the alerts found behind the first were not held while its handler ran");
+        QCOMPARE(said.size(), 1 + 2 * cycles);
+        for (qsizetype at = 0; at < said.size(); ++at) {
+            QCOMPARE(said.at(at).back, at % 2 == 1);
+        }
+        const auto [least, most] = std::ranges::minmax(depths.mid(1));
+        QVERIFY2(most - least < quintptr{64} * 1024,
+                 qPrintable(u"they were said %1 bytes apart in the stack"_s.arg(most - least)));
+    }
+
+    // The review of the eighth re-check's fixes, w5.1: a history that is opened and is not what this reads (not such a
+    // file, one of another version, one that is not read whole) is not taken for none either: it is put aside as it is,
+    // as one that is too big is, and the watches begin a history of their own beside it.
+    void aHistoryThatIsNotWhatThisReadsIsPutAside_data()
+    {
+        QTest::addColumn<QByteArray>("content");
+        QTest::addColumn<bool>("locked"); // a part of it, against being read
+        const QByteArray ofK9 =
+            QJsonDocument(QJsonObject{{u"k9"_s, kvmOf(QJsonArray{}, QJsonArray{entry(u"no_signal"_s, false)})}})
+                .toJson(QJsonDocument::Compact);
+        QTest::newRow("not such a file") << "not a history"_ba << false;
+        QTest::newRow("of another version") << R"({"version": 2, "machines": )"_ba + ofK9 + "}" << false;
+        QTest::newRow("not read whole") << R"({"version": 1, "machines": )"_ba + ofK9 + "}" << true;
+    }
+    void aHistoryThatIsNotWhatThisReadsIsPutAside()
+    {
+        QFETCH(const QByteArray, content);
+        QFETCH(const bool, locked);
+        const QTemporaryDir folder;
+        Clocks clocks;
+        const QString path = QDir(folder.path()).filePath(u"screens.json"_s);
+        {
+            QFile file(path);
+            QVERIFY(file.open(QIODevice::WriteOnly) && file.write(content) == content.size());
+        }
+        // (Locked by a program that lets it be moved: the part is read by none but it.)
+        HANDLE holder = INVALID_HANDLE_VALUE;
+        OVERLAPPED where{};
+        const auto release = qScopeGuard([&holder, &where] {
+            if (holder != INVALID_HANDLE_VALUE) {
+                UnlockFileEx(holder, 0, 1000, 0, &where);
+                CloseHandle(holder);
+            }
+        });
+        if (locked) {
+            const QString native = QDir::toNativeSeparators(path);
+            holder = CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()), GENERIC_READ | GENERIC_WRITE,
+                                 FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                                 FILE_ATTRIBUTE_NORMAL, nullptr);
+            QVERIFY(holder != INVALID_HANDLE_VALUE);
+            constexpr DWORD alone = LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY;
+            QVERIFY(LockFileEx(holder, alone, 0, 1000, 0, &where) != FALSE);
+        }
+        ScreenWatch watch(timesOf(clocks));
+        QTest::ignoreMessage(QtWarningMsg,
+                             "qKVM: the file of what the screen watches kept could not be read: put aside");
+        watch.keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
+        QVERIFY(!QFileInfo::exists(path));
+        QVERIFY(watch.told(u"k9"_s).isEmpty());
+        if (holder != INVALID_HANDLE_VALUE) {
+            UnlockFileEx(holder, 0, 1000, 0, &where);
+            CloseHandle(std::exchange(holder, INVALID_HANDLE_VALUE));
+        }
+        {
+            QFile aside(path + u".not-read"_s);
+            QVERIFY(aside.open(QIODevice::ReadOnly));
+            QVERIFY(aside.readAll() == content);
+        }
+        // An alert after that is written in a history of its own, and what was put aside stays as it is.
+        QString state = u"online"_s;
+        watch.watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        static_cast<void>(round(watch));
+        state = u"no_signal"_s;
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        QCOMPARE(round(watch, 1).size(), 1);
+        QVERIFY(filesDone(watch));
+        QTRY_COMPARE_WITH_TIMEOUT(keptOf(folder.path(), u"k1"_s).value(u"said"_s).toArray().size(), 1, 20'000);
+        QFile aside(path + u".not-read"_s);
+        QVERIFY(aside.open(QIODevice::ReadOnly));
+        QVERIFY(aside.readAll() == content);
+    }
+
     // The bounds of the state file as the program has them: a million bytes written, 64 MiB read.
     void theBoundsOfTheStateFileAreAMillionBytesWrittenAndSixtyFourMebibytesRead()
     {
@@ -944,8 +1560,8 @@ private slots:
 
     // The seventh, w5.2, u5.1: what the file says stands is what was last said: an outage said, and its recovery found
     // and not said, stands in the file (a handler of the outage that ends the program does not lose the recovery's
-    // notice), and what was found and not said is no entry of the history at the next start, found again as it is
-    // told and not entered twice (x5.4).
+    // notice), and what was found and not said is found again at the next start as it is told, and not entered twice
+    // (x5.4): it is that entry of the history, kept from the start (the eighth, y5.3).
     void whatTheFileSaysStandsIsWhatWasLastSaidAndWhatWasNotSaidIsNotEnteredTwice()
     {
         const QTemporaryDir folder;
@@ -982,21 +1598,23 @@ private slots:
         QCOMPARE(filed.value(u"said"_s).toArray().size(), 2);
         QCOMPARE(filed.value(u"told"_s).toArray(), QJsonArray{u"no_signal"_s});
         QCOMPARE(filed.value(u"unsaid"_s).toObject(), (QJsonObject{{u"no_signal"_s, 1}}));
-        // At the next start: the outage is in the history and stands; the recovery is not, and is told when found.
+        // At the next start: the outage stands; the recovery is in the history and does not stand, and is told when it
+        // is found, as that entry.
         ScreenWatch next(timesOf(clocks));
         next.keepIn(folder.path());
         QTRY_VERIFY_WITH_TIMEOUT(!next.isReading(), 20'000);
         QCOMPARE(next.standing(u"k1"_s), QStringList{u"no_signal"_s});
-        QCOMPARE(next.told(u"k1"_s).size(), 1);
+        QCOMPARE(next.told(u"k1"_s).size(), 2);
         next.watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"online"_s, 1, 0}}; });
         const QList<ScreenWatch::Event> told = round(next, 1);
         QCOMPARE(told.size(), 1);
         QVERIFY(told.constFirst().back);
         QCOMPARE(next.told(u"k1"_s).size(), 2);
+        QVERIFY(next.told(u"k1"_s).constFirst().back);
     }
 
     // ...and an outage that was found and not said before the program ended is found again at the next start, and is
-    // one entry of the history, and not two (x5.4).
+    // one entry of the history, and not two (x5.4); also where the history is written before it is found again (y5.3).
     void anOutageFoundAndNotSaidBeforeTheProgramEndedIsEnteredOnceWhenFoundAgain()
     {
         const QTemporaryDir folder;
@@ -1004,16 +1622,106 @@ private slots:
         QJsonObject card = kvmOf(QJsonArray{}, QJsonArray{entry(u"no_signal"_s, false)});
         card.insert(u"unsaid"_s, QJsonObject{{u"no_signal"_s, 1}});
         QVERIFY(seed(folder.path(), {{u"k1"_s, card}}));
+        auto watch = std::make_unique<ScreenWatch>(timesOf(clocks));
+        watch->keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(!watch->isReading(), 20'000);
+        QCOMPARE(watch->told(u"k1"_s).size(), 1);
+        QVERIFY(watch->standing(u"k1"_s).isEmpty());
+        watch->forget(u"k2"_s); // (a write, made at once)
+        QVERIFY(filesDone(*watch));
+        QCOMPARE(keptOf(folder.path(), u"k1"_s).value(u"unsaid"_s).toObject(), (QJsonObject{{u"no_signal"_s, 1}}));
+        watch.reset();
+        ScreenWatch next(timesOf(clocks));
+        next.keepIn(folder.path());
+        next.watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"no_signal"_s, 1, 0}}; });
+        QVERIFY(round(next).isEmpty());
+        clocks.ms += 1000;
+        QCOMPARE(round(next, 1).size(), 1);
+        QCOMPARE(next.told(u"k1"_s).size(), 1);
+    }
+
+    // The eighth, y5.3, u5.1: an alert the run before found and did not say, whose screen came back (or went dark, or
+    // still, again for its minutes) while the program was closed, is kept in the history with its time and picture: it
+    // is not found again, and the next alert of its watch is an entry of its own.
+    void anAlertNotSaidThatIsOverByTheNextStartIsKept_data()
+    {
+        QTest::addColumn<QString>("watched");
+        QTest::addColumn<bool>("back");
+        QTest::newRow("an outage of no signal, the signal back") << u"no_signal"_s << false;
+        QTest::newRow("an unchanged screen, the screen changing") << u"unchanged"_s << false;
+        QTest::newRow("a recovery from an unchanged screen, the screen still") << u"unchanged"_s << true;
+        QTest::newRow("a recovery from no signal, no signal again") << u"no_signal"_s << true;
+    }
+    void anAlertNotSaidThatIsOverByTheNextStartIsKept()
+    {
+        QFETCH(QString, watched);
+        QFETCH(bool, back);
+        const QTemporaryDir folder;
+        Clocks clocks;
+        const bool dark = watched == u"no_signal"_s;
+        // The one not said, the newest; a recovery's outage before it, said. The outage's picture is there.
+        QJsonArray said{back ? entry(watched, true) : entry(watched, false, u"100"_s)};
+        if (back) {
+            said.append(entry(watched, false, u"100"_s));
+        }
+        QFile picture(QDir(folder.path()).filePath(u"k1-100.jpg"_s));
+        QVERIFY(picture.open(QIODevice::WriteOnly) && picture.write(screen(90)) > 0);
+        picture.close();
+        QJsonObject card = kvmOf(back ? QJsonArray{watched} : QJsonArray{}, said);
+        card.insert(u"unsaid"_s, QJsonObject{{watched, 1}});
+        QVERIFY(seed(folder.path(), {{u"k1"_s, card}}));
         ScreenWatch watch(timesOf(clocks));
         watch.keepIn(folder.path());
         QTRY_VERIFY_WITH_TIMEOUT(!watch.isReading(), 20'000);
-        QVERIFY(watch.told(u"k1"_s).isEmpty());
-        QVERIFY(watch.standing(u"k1"_s).isEmpty());
-        watch.watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"no_signal"_s, 1, 0}}; });
-        QVERIFY(round(watch).isEmpty());
+        const qsizetype entries = said.size();
+        QCOMPARE(watch.told(u"k1"_s).size(), entries);
+        const ScreenWatch::Event kept = watch.told(u"k1"_s).constFirst();
+        QCOMPARE(kept.back, back);
+        QCOMPARE(kept.at, QDateTime(QDate(2026, 11, 6), QTime(12, 0), QTimeZone(QTimeZone::UTC)));
+        QString state = dark && back ? u"no_signal"_s : u"online"_s;
+        watch.watch(
+            [&state, dark] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, dark ? 1 : 0, dark ? 0 : 1}}; });
+        if (dark && !back) {
+            // The signal is back: nothing is told, and the outage stays as it was.
+            QVERIFY(round(watch).isEmpty());
+            QCOMPARE(watch.told(u"k1"_s).size(), entries);
+            state = u"no_signal"_s;
+            QVERIFY(round(watch).isEmpty());
+        } else if (dark) {
+            QVERIFY(round(watch).isEmpty()); // (no signal, as before the recovery: the outage stands)
+        } else {
+            // A first picture, and then another: the screen changes. (Pictures are taken from its first round on.)
+            QVERIFY(round(watch).isEmpty());
+            watch.saw(u"k1"_s, screen(40), true);
+            QVERIFY(round(watch).isEmpty());
+            watch.saw(u"k1"_s, screen(back ? 40 : 80), true);
+            QVERIFY(round(watch).isEmpty());
+            QCOMPARE(watch.told(u"k1"_s).size(), entries);
+            watch.saw(u"k1"_s, screen(back ? 40 : 80), true);
+        }
         clocks.ms += 1000;
-        QCOMPARE(round(watch, 1).size(), 1);
-        QCOMPARE(watch.told(u"k1"_s).size(), 1);
+        if (back) {
+            // The screen still, or with no signal, for its minutes, as it stood before the program was closed: the
+            // recovery stays in the history, the outage stands, and nothing is told.
+            QVERIFY(round(watch).isEmpty());
+            QCOMPARE(watch.told(u"k1"_s).size(), entries);
+            QCOMPARE(watch.told(u"k1"_s).constFirst(), kept);
+            QCOMPARE(watch.standing(u"k1"_s), QStringList{watched});
+            // ...and back later.
+            if (dark) {
+                state = u"online"_s;
+            } else {
+                watch.saw(u"k1"_s, screen(80), true);
+            }
+            clocks.ms += 1000;
+        }
+        // An outage again later (a recovery, where the one kept is one): an entry of its own, beside the one kept.
+        const QList<ScreenWatch::Event> told = round(watch, 1);
+        QCOMPARE(told.size(), 1);
+        QCOMPARE(told.constFirst().back, back);
+        QCOMPARE(watch.told(u"k1"_s).size(), entries + 1);
+        QCOMPARE(watch.told(u"k1"_s).at(1), kept);
+        QVERIFY(filesDone(watch));
     }
 
     // The seventh, x5.3: a stamp of sixteen nines in the history (a file that was edited by hand) does not make every
@@ -1066,6 +1774,78 @@ private slots:
         QVERIFY(filesDone(watch));
         QTRY_VERIFY2_WITH_TIMEOUT(watch.told(u"k1"_s).constFirst().stamp.isEmpty(),
                                   "a picture that is not there is named", 20'000);
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, y5.4: a handler that destroys the watch as it is told what
+    // stands is read back is the last thing that happens to it: the pictures its history names are not looked for by
+    // a watch that is gone. (Where the watch were touched after it, the program stops here: under the address
+    // sanitizer as a use of what was freed, and in Debug mostly as a crash. No case can say so by a failing line, as
+    // what is freed may read as it was: the sanitizer's leg of the gate, which runs every program, is what says it.
+    // The review of the eighth re-check's fixes, N5.)
+    void aHandlerThatDestroysTheWatchAsWhatStandsIsReadBackIsTheLastThingThatHappensToIt()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        const QJsonArray said{entry(u"no_signal"_s, false, u"100"_s)};
+        QVERIFY(seed(folder.path(), {{u"k1"_s, kvmOf(QJsonArray{}, said)}}));
+        auto watch = std::make_unique<ScreenWatch>(timesOf(clocks));
+        const QPointer<ScreenWatch> guard(watch.get());
+        int reads = 0;
+        connect(watch.get(), &ScreenWatch::readBack, this, [&watch, &reads] {
+            ++reads;
+            watch.reset();
+        });
+        watch->keepIn(folder.path());
+        QTRY_VERIFY_WITH_TIMEOUT(guard == nullptr, 20'000);
+        QCOMPARE(reads, 1);
+        QTest::qWait(200); // (what a watch that went on would have given its file thread, and told back, comes by now)
+    }
+
+    // The eighth, y5.5: pictures with the hidden attribute are pictures all the same, as askPicture opens them by their
+    // names: the history keeps naming one after a restart (a listing of the folder leaves it out; and only one that is
+    // surely not there is taken for gone), and they go as the others do, once they are old or with their KVM.
+    void picturesWithTheHiddenAttributeAreNamedAndGoAsTheOthers()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        // k1's newest picture is there, hidden; k2's is not there at all.
+        const QJsonObject first = kvmOf(QJsonArray{}, QJsonArray{entry(u"no_signal"_s, false, u"100"_s)});
+        const QJsonObject second = kvmOf(QJsonArray{}, QJsonArray{entry(u"no_signal"_s, false, u"200"_s)});
+        QVERIFY(seed(folder.path(), {{u"k1"_s, first}, {u"k2"_s, second}}));
+        const QDir dir(folder.path());
+        const auto hidden = [](const QString& path, const QDateTime& at) {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly) || file.write(screen(90)) <= 0 ||
+                !file.setFileTime(at, QFileDevice::FileModificationTime)) {
+                return false;
+            }
+            file.close();
+            return SetFileAttributesW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(path).utf16()),
+                                      FILE_ATTRIBUTE_HIDDEN) != 0;
+        };
+        const QString named = dir.filePath(u"k1-100.jpg"_s);
+        const QString old = dir.filePath(u"k3-1000.jpg"_s);
+        QVERIFY(hidden(named, clocks.wall));
+        QVERIFY(hidden(old, clocks.wall.addDays(-31)));
+        QVERIFY(pictures(folder.path()).isEmpty()); // (as a listing has them)
+        ScreenWatch watch(timesOf(clocks));
+        watch.keepIn(folder.path());
+        QVERIFY(filesDone(watch));
+        QTRY_VERIFY2_WITH_TIMEOUT(watch.told(u"k2"_s).constFirst().stamp.isEmpty(),
+                                  "a picture that is not there is named", 20'000);
+        QCOMPARE(watch.told(u"k1"_s).constFirst().stamp, u"100"_s);
+        std::optional<QByteArray> picture;
+        QVERIFY(askedPicture(watch, u"k1"_s, u"100"_s, picture));
+        QCOMPARE(picture, std::optional<QByteArray>(screen(90)));
+        // The first round's sweep takes the old one, and the KVM that leaves takes its own.
+        watch.watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"online"_s, 0, 1}}; });
+        static_cast<void>(round(watch));
+        QVERIFY(filesDone(watch));
+        QVERIFY2(!QFileInfo::exists(old), "an old picture with the hidden attribute is left");
+        QVERIFY(QFileInfo::exists(named));
+        watch.forget(u"k1"_s);
+        QVERIFY(filesDone(watch));
+        QVERIFY2(!QFileInfo::exists(named), "the picture of a KVM that left is left, as it has the hidden attribute");
     }
 
     // The seventh, x5.5: a KVM taken off the wall, and the folder given again before its removal is written, does not
@@ -1204,6 +1984,96 @@ private slots:
         QCOMPARE(said.size(), 1); // (the one that left is told of nobody)
         // Only the picture of the one put back is left.
         QCOMPARE(pictures(folder.path()), QStringList{u"k1-"_s + alert.stamp + u".jpg"_s});
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, y5.1: a KVM taken off the wall while its picture is being
+    // read for Details, the read stalled on the disk: the interface goes on, the KVM's thread let go of once the read
+    // is done and not waited for; and a watch that goes meanwhile waits for it only so long, as it does for its others.
+    void aKvmTakenOffWhileItsPictureIsBeingReadHoldsNothing_data()
+    {
+        QTest::addColumn<bool>("goes");
+        QTest::newRow("its thread is let go of once the read is done") << false;
+        QTest::newRow("the watch goes while the read stalls") << true;
+    }
+    void aKvmTakenOffWhileItsPictureIsBeingReadHoldsNothing()
+    {
+        QFETCH(bool, goes);
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        if (goes) {
+            times.filesWithinMs = 300;
+        }
+        // (Held for as long as the test says; and by itself no longer than ten seconds, where a build that waits for it
+        // holds the test too. Shared: where the watch goes, its thread is the program's and outlives the case's
+        // locals.)
+        const auto armed = std::make_shared<std::atomic<bool>>(false);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto entered = std::make_shared<std::atomic<int>>(0);
+        times.whileFiling = [armed, held, entered] {
+            if (*armed && (*entered)++ == 0) {
+                QElapsedTimer waited;
+                waited.start();
+                while (*held && waited.elapsed() < 10'000) {
+                    QThread::msleep(5);
+                }
+            }
+        };
+        const auto letGo = qScopeGuard([held] {
+            *held = false;
+            for (QThreadPool* const left :
+                 QCoreApplication::instance()->findChildren<QThreadPool*>(Qt::FindDirectChildrenOnly)) {
+                left->waitForDone(20'000);
+            }
+        });
+        auto watch = std::make_unique<ScreenWatch>(times);
+        watch->keepIn(folder.path());
+        bool onWall = true;
+        QString state = u"online"_s;
+        watch->watch([&state, &onWall] {
+            return onWall ? QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}} : QList<ScreenWatch::Watched>{};
+        });
+        static_cast<void>(round(*watch));
+        watch->saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(*watch).isEmpty());
+        state = u"no_signal"_s;
+        QVERIFY(round(*watch).isEmpty());
+        clocks.ms += 1000;
+        QCOMPARE(round(*watch, 1).size(), 1); // (its picture kept in the KVM's own thread)
+        QVERIFY(filesDone(*watch));
+        const QString stamp = watch->told(u"k1"_s).constFirst().stamp;
+        QVERIFY(!stamp.isEmpty());
+        QCOMPARE(watch->findChildren<QThreadPool*>().size(), 1);
+        // Its picture asked for, as Details does, and the reading of it held as by a disk that stalls.
+        *armed = true;
+        const auto answered = std::make_shared<std::atomic<bool>>(false);
+        watch->askPicture(u"k1"_s, stamp, [answered](const std::optional<QByteArray>&) { *answered = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(entered->load() >= 1, 20'000);
+        onWall = false;
+        QElapsedTimer took;
+        took.start();
+        watch->forget(u"k1"_s);
+        if (goes) {
+            QTest::ignoreMessage(QtWarningMsg,
+                                 QRegularExpression(u"screen watches. files were still being read or written"_s));
+            watch.reset();
+            QVERIFY2(took.elapsed() < 2000, QByteArray::number(took.elapsed()).constData());
+            return;
+        }
+        // (What is put off to the next turns of the loop, a deletion, is done meanwhile.)
+        QTest::qWait(200);
+        QVERIFY2(took.elapsed() < 3000, QByteArray::number(took.elapsed()).constData());
+        QVERIFY(!*answered);
+        *held = false;
+        QTRY_VERIFY_WITH_TIMEOUT(answered->load(), 20'000);
+        QVERIFY(filesDone(*watch));
+        // Let go of once its read is done: at the next round at the latest.
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&watch] {
+                watch->roundNow();
+                return watch->findChildren<QThreadPool*>().isEmpty();
+            }(),
+            20'000);
     }
 
     // The seventh, t5.3: where a handler of an alert whose picture was kept runs an event loop of its own, the recovery
@@ -1431,6 +2301,62 @@ private slots:
         QVERIFY(told.at(2).back);
     }
 
+    // The eighth, t5.3: what was held back while a handler ran an event loop of its own is told in the order it was
+    // found also where a handler of the first of it runs one too: what is found in that one is told behind the rest of
+    // what was held, and not before it. k1 goes dark; the first handler finds it back and dark again (both held back),
+    // and the handler of its being back finds it back once more. (Planted: what was held taken off the watch whole:
+    // the last recovery is told before the outage held with the first.)
+    void whatWasHeldBackIsToldInOrderAlsoWhereAHandlerOfTheFirstOfItRunsItsOwnLoop()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch watch(timesOf(clocks));
+        watch.keepIn(folder.path());
+        QString state = u"online"_s;
+        watch.watch([&state] { return QList<ScreenWatch::Watched>{{u"k1"_s, state, 1, 0}}; });
+        static_cast<void>(round(watch));
+        watch.saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(watch).isEmpty());
+        state = u"no_signal"_s;
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        QVERIFY(filesDone(watch));
+        // A round made inside a handler: over, what its file thread was given done, and the calls that came of it taken
+        // in (held back, where they are to be).
+        bool roundsMade = true;
+        const auto roundInside = [&watch, &roundsMade] {
+            watch.roundNow();
+            roundsMade =
+                QTest::qWaitFor([&watch] { return !watch.isComparing() && !watch.isFiling(); }, 20'000) && roundsMade;
+            QCoreApplication::processEvents();
+        };
+        int handled = 0;
+        QObject::connect(&watch, &ScreenWatch::alerted, &watch, [&](const ScreenWatch::Event&) {
+            const int which = ++handled;
+            if (which == 1) {
+                state = u"online"_s;
+                clocks.ms += 1000;
+                roundInside(); // (back: held)
+                state = u"no_signal"_s;
+                roundInside();
+                clocks.ms += 1000;
+                roundInside(); // (dark again: held)
+            } else if (which == 2) {
+                state = u"online"_s;
+                clocks.ms += 1000;
+                roundInside(); // (back again, found while the first of what was held is told)
+            }
+        });
+        QList<bool> seenByTheSecond;
+        QObject::connect(&watch, &ScreenWatch::alerted, &watch,
+                         [&seenByTheSecond](const ScreenWatch::Event& event) { seenByTheSecond.append(event.back); });
+        watch.roundNow(); // (the outage)
+        QTRY_VERIFY_WITH_TIMEOUT(handled >= 1, 20'000);
+        QVERIFY(filesDone(watch));
+        QVERIFY2(roundsMade, "a round made inside a handler was not over within 20 s");
+        QCOMPARE(seenByTheSecond, (QList<bool>{false, true, false, true}));
+    }
+
     // The fourth re-check of the outside review of 0.2.1, u5.2: an alert with no picture of one KVM (a screen that came
     // back) is told as it is found, where it has no alert of its own kept waiting, and not behind the picture of
     // another KVM that is still being kept: its KVM's alerts are in the order they were found in, and the others'
@@ -1532,6 +2458,53 @@ private slots:
         files.letGo();
         QTRY_VERIFY_WITH_TIMEOUT(!watch.isTelling(), 60'000);
         QCOMPARE(said.size(), 1); // (the one that left is told of nobody)
+    }
+
+    // ...nor by a handler of an alert of the one that left that runs an event loop of its own: the alert of the one put
+    // back under its id, whose picture is kept meanwhile, is told within that loop. (The eighth re-check of the outside
+    // review of 0.2.1, u5.2. Planted: the alerts being told counted by id alone: told only once that handler is over.)
+    void anAlertOfAKvmPutBackUnderTheIdOfOneThatLeftIsNotHeldBackByAHandlerOfTheOneThatLeft()
+    {
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch watch(timesOf(clocks));
+        watch.keepIn(folder.path());
+        watch.watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"no_signal"_s, 1, 0}}; });
+        static_cast<void>(round(watch));
+        watch.saw(u"k1"_s, screen(90), true);
+        QVERIFY(round(watch).isEmpty());
+        clocks.ms += 1000;
+        QVERIFY(filesDone(watch));
+        QList<ScreenWatch::Event> told;
+        bool inside = false;
+        bool toldInside = false;
+        QObject::connect(&watch, &ScreenWatch::alerted, &watch, [&](const ScreenWatch::Event&) {
+            if (std::exchange(inside, true)) {
+                return;
+            }
+            // The KVM leaves the wall, and one is put back under its id: its first round, a picture seen, no signal for
+            // a minute.
+            watch.forget(u"k1"_s);
+            watch.roundNow();
+            static_cast<void>(QTest::qWaitFor([&watch] { return !watch.isComparing(); }, 20'000));
+            watch.saw(u"k1"_s, screen(70), true);
+            clocks.ms += 1000;
+            watch.roundNow();
+            toldInside = QTest::qWaitFor([&told] { return !told.isEmpty(); }, 20'000);
+        });
+        QObject::connect(&watch, &ScreenWatch::alerted, &watch,
+                         [&told](const ScreenWatch::Event& event) { told.append(event); });
+        watch.roundNow(); // (the outage of the one that leaves, its picture kept)
+        QTRY_VERIFY_WITH_TIMEOUT(inside, 20'000);
+        QVERIFY(filesDone(watch));
+        QVERIFY2(toldInside,
+                 "the alert of the one put back was told only once the handler of the one that left was over");
+        // (The one put back first, within the loop; the one that left behind it, to the handlers after the first.)
+        QCOMPARE(told.size(), 2);
+        QVERIFY(!told.at(0).back);
+        QVERIFY(!told.at(0).stamp.isEmpty());
+        QVERIFY(!told.at(1).stamp.isEmpty());
+        QVERIFY(told.at(0).stamp != told.at(1).stamp);
     }
 
     // The fourth re-check of the outside review of 0.2.1, u5.3: an alert on its way for a KVM that left the wall is
@@ -1804,6 +2777,40 @@ private slots:
         QTRY_COMPARE(pictures(folder.path()), QStringList{u"k3-2000.jpg"_s});
     }
 
+    void theSweepTakesOnlyPicturesOfTheWatchesOwnNames()
+    {
+        // z5.8: what the sweep deletes is a watch's own picture, "<id>-<stamp>.jpg", hidden or not; another JPEG put in
+        // the folder, however old, stays.
+        const QTemporaryDir folder;
+        Clocks clocks;
+        const QDir dir(folder.path());
+        const auto old = [&clocks](const QString& path, bool hidden) {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly) || file.write(screen(10)) <= 0 ||
+                !file.setFileTime(clocks.wall.addDays(-31), QFileDevice::FileModificationTime)) {
+                return false;
+            }
+            file.close();
+            const QString native = QDir::toNativeSeparators(path);
+            return !hidden ||
+                   SetFileAttributesW(reinterpret_cast<const wchar_t*>(native.utf16()), FILE_ATTRIBUTE_HIDDEN) != 0;
+        };
+        const QString label = dir.filePath(u"rack-label.jpg"_s);
+        const QString notes = dir.filePath(u"notes.jpg"_s);
+        const QString own = dir.filePath(u"A-100.jpg"_s);
+        QVERIFY(old(label, true));
+        QVERIFY(old(notes, false));
+        QVERIFY(old(own, true));
+        ScreenWatch watch(timesOf(clocks));
+        watch.keepIn(folder.path());
+        watch.watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"online"_s, 0, 1}}; });
+        static_cast<void>(round(watch));
+        QVERIFY(filesDone(watch));
+        QVERIFY2(!QFileInfo::exists(own), "an old picture of a watch's own name is left");
+        QVERIFY2(QFileInfo::exists(label), "an old hidden JPEG of another name is taken");
+        QVERIFY2(QFileInfo::exists(notes), "an old JPEG of another name is taken");
+    }
+
     void aKvmOfThisPcsWallIsWatchedByThePicturesItsCardsAreHanded()
     {
         // The wall shows its watches the pictures it hands out, and asks nothing of a KVM for them; and what a KVM is
@@ -1906,10 +2913,16 @@ private slots:
         // written over what is still being read.)
         auto lost = std::make_shared<std::atomic<bool>>(false);
         QThread* const here = QThread::currentThread();
-        times.whileFiling = [held, elsewhere, lost, here, state = QDir(folder.path()).filePath(u"screens.json"_s)] {
+        // (The file is read there between the watch's writes of it, and not while one is under way, SavesApart: a read
+        // in another of its threads that held the file open as a write put the new one in its place had Windows refuse
+        // that, and k2 stood in the file the third read. So it did too where that write came later than the 300 ms the
+        // third was made after. One of the two failed the case once, in gate int030h, under the address sanitizer.)
+        const SavesApart saves;
+        times.whileSaving = saves.before();
+        times.whenSaved = saves.after();
+        times.whileFiling = [held, elsewhere, lost, here, saves, kept = folder.path()] {
             *elsewhere = QThread::currentThread() != here;
-            QFile file(state);
-            if (!file.open(QIODevice::ReadOnly) || !file.readAll().contains("\"k1\"")) {
+            if (!saves.read(kept).contains("\"k1\"")) {
                 *lost = true;
             }
             QElapsedTimer waited;
@@ -1936,8 +2949,9 @@ private slots:
         QCOMPARE(again.standing(u"k1"_s), QStringList{u"unchanged"_s});
         QVERIFY(again.standing(u"k2"_s).isEmpty());
         QVERIFY(again.told(u"k2"_s).isEmpty());
-        // Written so (k1 kept, k2 gone), and read back so by a third.
-        QTest::qWait(300);
+        // Written so (k1 kept, k2 gone), and read back so by a third, once that write is done (and not after a time: a
+        // loaded machine outruns that).
+        QVERIFY(filesDone(again));
         ScreenWatch third(timesOf(clocks));
         third.keepIn(folder.path());
         QTRY_VERIFY(!third.isReading());

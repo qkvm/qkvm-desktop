@@ -1,9 +1,11 @@
+#include <QBuffer>
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QHash>
 #include <QImage>
+#include <QImageWriter>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
@@ -12,14 +14,20 @@
 #include <QtEndian>
 
 #include <algorithm>
+#include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <initializer_list>
+#include <string_view>
 #include <utility>
 #include <vector>
 
+#include "../../amt/tests/engine_says.h"
 #include "../../bmc/fuzz/bmc_seeds.h"
+#include "../../engine/tests/crafted_stills.h"
 #include "../../rfb/tests/rfb_by_hand.h"
 #include "../../rfb/tests/rfb_sweep_streams.h"
 #include "../tests/rfb_screen_sweep_inputs.h"
@@ -35,6 +43,7 @@
 //                                              SEEDS)
 namespace rfbt = qkvm::rfb::tests;
 namespace coret = qkvm::core::tests;
+namespace crafted = qkvm::engine::crafted;
 
 namespace {
 
@@ -548,6 +557,300 @@ void bmcSeeds(Seeds& seeds)
     }
 }
 
+// --- amt's
+// ---------------------------------------------------------------------------------------------------------------
+
+// Intel AMT's redirection handshake (amt/fuzz/fuzz_redirection.h): as an engine says it whole, with what the maker
+// adds and marks that the session is recorded; as one that refuses each way; each fed in parts of three bytes and more.
+void amtSeeds(Seeds& seeds)
+{
+    namespace amtt = qkvm::amt::tests;
+    const auto put = [&seeds](std::uint8_t part, const amtt::Said& said) {
+        seeds.put(QStringLiteral("amt_redirection"), amtt::harnessInput(part, said));
+    };
+    // (An engine as the stand-in's own, with one thing of it changed.)
+    const auto engine = [](const std::function<void(amtt::Engine&)>& change) {
+        amtt::Engine made;
+        change(made);
+        return amtt::says(made);
+    };
+    put(255, amtt::says({}));
+    put(7, engine([](amtt::Engine& made) {
+            made.maker = {0x01, 0x02, 0x03, 0x04};
+            made.marks = 1;
+        }));
+    put(3, engine([](amtt::Engine& made) {
+            made.marks = 3;
+            made.rfb = {};
+        }));
+    put(64, engine([](amtt::Engine& made) { made.status = 2; }));
+    put(64, engine([](amtt::Engine& made) { made.kinds = {1, 3}; }));
+    put(64, engine([](amtt::Engine& made) { made.realm = "Digest:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"; }));
+    put(64, engine([](amtt::Engine& made) { made.qop = "auth-int"; }));
+    put(64, engine([](amtt::Engine& made) { made.verdict = 1; }));
+}
+
+// What an Intel AMT engine answers over WS-Management, and what its 401s say (core/fuzz/fuzz_amt.h): as an engine
+// writes them, each after two bytes of the harness's own (the status by fuzz_status.h's table, 0 is 200, 1 is 400, 5
+// is 401, 12 is 500; and the kind, 0 SOAP's, 4 none). The pages' numbers are none, or of three different digits alone:
+// none reaches the harness's canary.
+void amtAnswerSeeds(Seeds& seeds)
+{
+    const auto put = [&seeds](char status, char kind, const QByteArray& said) {
+        seeds.put(QStringLiteral("amt"), QByteArray(1, status) + QByteArray(1, kind) + said);
+    };
+    const QByteArray head = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><a:Envelope "
+                            "xmlns:a=\"http://www.w3.org/2003/05/soap-envelope\" "
+                            "xmlns:b=\"http://schemas.xmlsoap.org/ws/2004/08/addressing\" "
+                            "xmlns:e=\"http://schemas.xmlsoap.org/ws/2004/09/enumeration\"><a:Header><b:Action "
+                            "a:mustUnderstand=\"true\">http://schemas.xmlsoap.org/ws/2004/09/enumeration/"
+                            "PullResponse</b:Action><b:MessageID>uuid:00000000-8086-8086-8086-000000000001"
+                            "</b:MessageID></a:Header><a:Body>";
+    const QByteArray tail = "</a:Body></a:Envelope>";
+    const auto package = [](const QByteArray& guid) {
+        return "<g:CIM_ComputerSystemPackage xmlns:g=\"http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/"
+               "CIM_ComputerSystemPackage\"><g:Antecedent><b:Address>http://schemas.xmlsoap.org/ws/2004/08/addressing/"
+               "role/anonymous</b:Address></g:Antecedent>" +
+               (guid.isEmpty() ? QByteArray() : "<g:PlatformGUID>" + guid + "</g:PlatformGUID>") +
+               "</g:CIM_ComputerSystemPackage>";
+    };
+    put('\x00', '\x00',
+        head + "<e:PullResponse><e:Items>" + package("00000000000000000000000000000012") +
+            "</e:Items><e:EndOfSequence/></e:PullResponse>" + tail);
+    put('\x00', '\x00',
+        head + "<e:PullResponse><e:Items>" + package({}) + package("00000000000000000000000000000000") +
+            "</e:Items><e:EnumerationContext>A1000000-0000-0000-0000-000000000000</e:EnumerationContext>"
+            "</e:PullResponse>" +
+            tail);
+    put('\x0c', '\x00',
+        head + "<e:PullResponse><e:Items>" + package("3C4A5B6C7D8E4F60A1B2C3D4E5F60718") +
+            "</e:Items><e:EndOfSequence/></e:PullResponse>" + tail);
+    put('\x00', '\x00',
+        head +
+            "<e:EnumerateResponse><e:EnumerationContext>A1000000-0000-0000-0000-000000000000"
+            "</e:EnumerationContext></e:EnumerateResponse>" +
+            tail);
+    put('\x00', '\x00',
+        head +
+            "<g:AMT_BootSettingData xmlns:g=\"http://intel.com/wbem/wscim/1/amt-schema/1/AMT_BootSettingData\">"
+            "<g:BIOSPause>false</g:BIOSPause><g:BIOSSetup>false</g:BIOSSetup><g:BootMediaIndex>0</g:BootMediaIndex>"
+            "<g:ElementName>Intel(r) AMT Boot Configuration Settings</g:ElementName><g:InstanceID>Intel(r) AMT:"
+            "BootSettingData 0</g:InstanceID><g:SecureErase>false</g:SecureErase><g:UseSOL>false</g:UseSOL>"
+            "</g:AMT_BootSettingData>" +
+            tail);
+    put('\x00', '\x00',
+        head +
+            "<g:RequestPowerStateChange_OUTPUT xmlns:g=\"http://schemas.dmtf.org/wbem/wscim/1/cim-schema/2/"
+            "CIM_PowerManagementService\"><g:ReturnValue>0</g:ReturnValue></g:RequestPowerStateChange_OUTPUT>" +
+            tail);
+    put('\x01', '\x00',
+        head +
+            "<a:Fault><a:Code><a:Value>a:Sender</a:Value><a:Subcode><a:Value>b:AccessDenied</a:Value></a:Subcode>"
+            "</a:Code><a:Reason><a:Text xml:lang=\"en-US\">The sender was not authorized to access the resource."
+            "</a:Text></a:Reason><a:Detail></a:Detail></a:Fault>" +
+            tail);
+    put('\x0c', '\x00',
+        head +
+            "<a:Fault><a:Code><a:Value>a:Receiver</a:Value><a:Subcode><a:Value>b:InternalError</a:Value>"
+            "</a:Subcode></a:Code><a:Reason><a:Text xml:lang=\"en-US\">The service cannot comply with the request "
+            "due to internal processing errors.</a:Text></a:Reason></a:Fault>" +
+            tail);
+    // (What fuzz_amt found at gate int030l, F1, so that every run begins at it: that fault without its subcode, 112
+    // bytes in its reason that are no UTF-8, each read as the sign that stands for one, three bytes when it is said.)
+    put('\x0c', '\x00',
+        head +
+            "<a:Fault><a:Code><a:Value>a:Receiver</a:Value></a:Code><a:Reason><a:Text xml:lang=\"en-US\">The service "
+            "cannot comply with the request due to internal processing e" +
+            QByteArray(112, static_cast<char>(0xFF)) + "rrors.</a:Text></a:Reason></a:Fault>" + tail);
+    put('\x05', '\x04',
+        "Digest realm=\"Digest:A1B2C3D4E5F60718293A4B5C6D7E8F90\", nonce=\"7Rf3aT0mX9pQ2wE5kL8n\", "
+        "stale=\"false\", qop=\"auth\"");
+    put('\x05', '\x04',
+        "Basic realm=\"x\", Digest realm=\"Digest:0123456789ABCDEF0123456789ABCDEF\", nonce=\"Zm9v\", "
+        "stale=\"true\", qop=\"auth-int,auth\", algorithm=SHA-256, opaque=\"0f1e2d3c\"");
+}
+
+// --- a still's shape, before FFmpeg is handed it ---------------------------------------------------------------------
+
+// A small screen: a desktop's gradient, a window on it, and lines of what would be its text.
+QImage aSmallScreen()
+{
+    QImage screen(48, 27, QImage::Format_RGB32);
+    for (int y = 0; y < screen.height(); ++y) {
+        for (int x = 0; x < screen.width(); ++x) {
+            QRgb colour = qRgb(20 + x * 4, 40 + y * 6, 120);
+            if (x >= 8 && x < 40 && y >= 5 && y < 22) {
+                colour = (y % 3 == 0 && x > 10 && x < 12 + (y * 7) % 26) ? qRgb(30, 30, 30) : qRgb(245, 245, 245);
+            }
+            screen.setPixel(x, y, colour);
+        }
+    }
+    return screen;
+}
+
+// `image` as Qt's own writers write it (libjpeg's and libpng's), or nothing where it could not.
+QByteArray written(const QImage& image, const char* format, bool progressive = false, bool optimised = false)
+{
+    QByteArray made;
+    QBuffer buffer(&made);
+    buffer.open(QIODevice::WriteOnly);
+    QImageWriter writer(&buffer, format);
+    writer.setQuality(80);
+    writer.setProgressiveScanWrite(progressive);
+    writer.setOptimizedWrite(optimised);
+    if (!writer.write(image)) {
+        std::fprintf(stderr, "Qt wrote no %s still (%s): its seed is left out\n", format,
+                     qPrintable(writer.errorString()));
+        return {};
+    }
+    return made;
+}
+
+// A PNG of `width` by `height`, `depth` bits of colour type `colour` (with a palette where it is one), its picture data
+// stored, its rows' filters each of the five in turn, in `parts` IDAT chunks.
+crafted::Bytes pngOfKind(std::uint32_t width, std::uint32_t height, int depth, int colour, std::size_t parts)
+{
+    const std::size_t channels = colour == 2 ? 3 : colour == 4 ? 2 : colour == 6 ? 4 : 1;
+    const std::size_t row = 1 + (width * channels * static_cast<std::size_t>(depth) + 7) / 8;
+    crafted::Bytes picture;
+    picture.reserve(row * height);
+    for (std::size_t one = 0; one < row * height; ++one) {
+        picture.push_back(static_cast<std::uint8_t>(one % row == 0 ? (one / row) % 5 : (one * 37) & 0xFFU));
+    }
+    const crafted::Bytes stream = crafted::storedStream(picture);
+    crafted::Bytes png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    crafted::Bytes header;
+    crafted::bigEndian(header, width);
+    crafted::bigEndian(header, height);
+    header.insert(header.end(), {static_cast<std::uint8_t>(depth), static_cast<std::uint8_t>(colour), 0, 0, 0});
+    const auto add = [&png](const crafted::Bytes& chunk) { png.insert(png.end(), chunk.begin(), chunk.end()); };
+    add(crafted::pngChunk("IHDR", header));
+    if (colour == 3) {
+        crafted::Bytes palette;
+        for (std::size_t entry = 0; entry < (std::size_t{1} << static_cast<unsigned>(depth)); ++entry) {
+            palette.insert(palette.end(), {static_cast<std::uint8_t>(entry * 40), static_cast<std::uint8_t>(entry * 90),
+                                           static_cast<std::uint8_t>(255 - entry)});
+        }
+        add(crafted::pngChunk("PLTE", palette));
+    }
+    const std::size_t each = (stream.size() + parts - 1) / parts;
+    for (std::size_t from = 0; from < stream.size(); from += each) {
+        add(crafted::pngChunk("IDAT", crafted::Bytes(stream.begin() + static_cast<std::ptrdiff_t>(from),
+                                                     stream.begin() + static_cast<std::ptrdiff_t>(
+                                                                          std::min(stream.size(), from + each)))));
+    }
+    add(crafted::pngChunk("IEND", {}));
+    return png;
+}
+
+// What a still is held to before FFmpeg or Qt is handed it (base/still_shape.h, the second security review of 0.3.0,
+// 9-C1), as its tests read it (engine/tests/test_stills.cpp): the stills of every producer, which are the test data's
+// (tools/make_testdata.ps1: FFmpeg's JPEG previews of a desktop and of a pattern, and its PNG stills of every kind, of
+// 16 KiB at the most, as fuzz_still_shape takes), the web's picture of no signal, and Qt's own JPEGs and PNGs of each
+// kind it writes; then the tests' crafted ones (crafted_stills.h), at the edges of what is taken, of a few KiB at the
+// most. No JPEG has fill bytes in a scan's data: that is its canary's (fuzz_still_shape.h).
+void stillShapeSeeds(Seeds& seeds)
+{
+    const auto put = [&seeds](const QByteArray& still) {
+        if (!still.isEmpty()) {
+            seeds.put(QStringLiteral("still_shape"), still);
+        }
+    };
+    const auto putMade = [&seeds](const crafted::Bytes& still) { seeds.put(QStringLiteral("still_shape"), still); };
+    const QString data = QStringLiteral(QKVM_TESTDATA);
+    for (const char* name :
+         {"desktop-preview-480/001.jpg", "desktop-preview-640-422/001.jpg", "pattern-preview-480/001.jpg",
+          "desktop-stills-png/rgb.png", "desktop-stills-png/rgb-16.png", "desktop-stills-png/rgba-half.png",
+          "desktop-stills-png/palette.png", "desktop-stills-png/grey.png", "desktop-stills-png/grey-16.png",
+          "desktop-stills-png/grey-alpha.png", "desktop-stills-png/black-white.png"}) {
+        QFile file(data + u'/' + QString::fromLatin1(name));
+        if (!file.open(QIODevice::ReadOnly)) {
+            std::fprintf(stderr,
+                         "the test data's still %s is not there (tools/make_testdata.ps1 makes it): its seed is "
+                         "left out\n",
+                         name);
+            continue;
+        }
+        put(file.readAll());
+    }
+    // The web's picture of no signal: one dark pixel, as a qKVM server sends it.
+    put(QByteArray::fromHex("89504e470d0a1a0a0000000d494844520000000100000001080200000090" // signature, IHDR
+                            "7753de0000000c49444154789c6310939005000093004cb3d2d01b"       // IDAT
+                            "0000000049454e44ae426082"));                                  // IEND
+    const QImage screen = aSmallScreen();
+    QImage seen = screen.convertToFormat(QImage::Format_ARGB32);
+    for (int y = 0; y < seen.height(); ++y) {
+        for (int x = 0; x < seen.width(); ++x) {
+            seen.setPixel(x, y, (seen.pixel(x, y) & 0x00FFFFFFU) | (static_cast<QRgb>(x * 5) << 24U));
+        }
+    }
+    const QImage grey = screen.convertToFormat(QImage::Format_Grayscale8);
+    put(written(screen, "jpeg"));
+    put(written(screen, "jpeg", true));
+    put(written(screen, "jpeg", false, true));
+    put(written(grey, "jpeg"));
+    put(written(grey, "jpeg", true));
+    put(written(screen, "png"));
+    put(written(seen, "png"));
+    put(written(grey, "png"));
+    put(written(screen.convertToFormat(QImage::Format_Grayscale16), "png"));
+    put(written(screen.convertToFormat(QImage::Format_RGBX64), "png"));
+    put(written(seen.convertToFormat(QImage::Format_RGBA64), "png"));
+    put(written(screen.convertToFormat(QImage::Format_Indexed8), "png"));
+    put(written(screen.convertToFormat(QImage::Format_Mono), "png"));
+
+    // JPEGs: the least, each kind of frame, each segment it may hold, fill after its end, its largest size; as many
+    // parts as are taken (192: smallJpeg's six and 186 comments), as many scans of a progressive frame (64).
+    putMade(crafted::smallJpeg());
+    putMade(crafted::smallJpeg({}, {}, 0xC1));
+    putMade(crafted::smallJpeg({}, {}, 0xC2));
+    putMade(crafted::smallJpeg({}, {}, 0xC0, 4096, 2304));
+    putMade(crafted::smallJpeg(crafted::jpegSegment(0xDD, {0x00, 0x04})));
+    putMade(crafted::smallJpeg(crafted::jpegSegment(0xFE, {'q', 'K', 'V', 'M'})));
+    putMade(crafted::smallJpeg(crafted::jpegSegment(0xE0, {'J', 'F', 'I', 'F', 0, 1, 2, 0, 0, 1, 0, 1, 0, 0})));
+    putMade(crafted::smallJpeg(crafted::largeHuffmanTable(1)));
+    putMade(crafted::smallJpeg({}, {0x00, 0xFF, 0xFF, 0x00}));
+    putMade(crafted::smallJpeg(crafted::repeated(crafted::jpegSegment(0xFE, {}), std::size_t{4} * 186)));
+    putMade(crafted::baselineJpeg(64, 48, 4096));
+    putMade(crafted::progressiveJpeg(1024, 1024, 16384, 3));
+    putMade(crafted::progressiveJpeg(1024, 1024, 16384, 63));
+    putMade(crafted::progressiveJpeg(1024, 1024, 16384, 64)); // (one scan too many)
+    // PNGs: the least, with every chunk it may have, as many chunks as are taken (64), each kind of picture, its data
+    // in parts, in stored blocks of nothing around it, in a dynamic block of zeros to its picture's edge and past it.
+    putMade(crafted::onePixelPng());
+    crafted::Bytes every;
+    for (const auto& [type, body] : std::initializer_list<std::pair<std::string_view, crafted::Bytes>>{
+             {"PLTE", {0, 0, 0}},
+             {"tRNS", {0, 0}},
+             {"gAMA", {0, 0, 0xB1, 0x8F}},
+             {"cHRM", crafted::Bytes(32, 0x10)},
+             {"sRGB", {0}},
+             {"sBIT", {8}},
+             {"cICP", {1, 13, 0, 1}},
+             {"mDCV", crafted::Bytes(24, 0x20)},
+             {"cLLI", crafted::Bytes(8, 0x01)},
+             {"pHYs", {0, 0, 0x0E, 0xC4, 0, 0, 0x0E, 0xC4, 1}},
+             {"bKGD", {0, 0}},
+             {"tIME", {0x07, 0xEA, 12, 13, 10, 0, 0}},
+             {"tEXt", {'S', 'o', 'f', 't', 'w', 'a', 'r', 'e', 0, 'q', 'K', 'V', 'M'}}}) {
+        const crafted::Bytes chunk = crafted::pngChunk(type, body);
+        every.insert(every.end(), chunk.begin(), chunk.end());
+    }
+    putMade(crafted::onePixelPng(every));
+    putMade(crafted::onePixelPng(crafted::repeated(crafted::pngChunk("tEXt", {'a', 0}), std::size_t{14} * 64)));
+    // (Each depth of each colour type there is, depth and type: grey, red green blue, a palette's, grey and alpha, and
+    // red green blue and alpha.)
+    constexpr std::array<int, 30> kinds{1, 0, 2, 0, 4, 0, 8, 0, 16, 0,  8, 2, 16, 2,  1,
+                                        3, 2, 3, 4, 3, 8, 3, 8, 4,  16, 4, 8, 6,  16, 6};
+    for (std::size_t kind = 0; kind < kinds.size(); kind += 2) {
+        putMade(pngOfKind(5, 3, kinds[kind], kinds[kind + 1], 1));
+    }
+    putMade(pngOfKind(17, 9, 8, 6, 3));
+    putMade(crafted::pngOf(1, 1, 8, 0, false, {}, crafted::storedStream({0, 0}, 2, 1)));
+    putMade(crafted::pngOf(64, 64, 8, 0, false, {}, crafted::zerosStream(16)));
+    putMade(crafted::pngOfZeros(256));
+}
+
 // --- each target's one small seed
 // ----------------------------------------------------------------------------------------
 
@@ -581,6 +884,15 @@ void smallestSeeds(Seeds& seeds)
     const qkvm::bmc::ami::Bytes allowed = qkvm::bmc::ami::message(qkvm::bmc::ami::kind::allowed);
     console.insert(console.end(), allowed.begin(), allowed.end());
     seeds.put(QStringLiteral("bmc_ami_console"), console);
+    // An engine's answer to the start of a session, fed whole.
+    seeds.put(QStringLiteral("amt_redirection"),
+              qkvm::amt::tests::harnessInput(255, {qkvm::amt::tests::startedWith(0), {}}));
+    // A PNG's signature alone.
+    seeds.put(QStringLiteral("still_shape"), QByteArray::fromHex("89504e470d0a1a0a"));
+    // An engine's answer of 200 with nothing in its body.
+    seeds.put(QStringLiteral("amt"),
+              QByteArray(2, '\x00') +
+                  QByteArray("<a:Envelope xmlns:a=\"http://www.w3.org/2003/05/soap-envelope\"><a:Body/></a:Envelope>"));
 }
 
 int made(int argc, char** argv)
@@ -606,6 +918,9 @@ int made(int argc, char** argv)
     h264RtpSeeds(seeds);
     jetkvmSeeds(seeds);
     bmcSeeds(seeds);
+    amtSeeds(seeds);
+    amtAnswerSeeds(seeds);
+    stillShapeSeeds(seeds);
     std::printf("%d seeds made, and %d small ones\n", seeds.made(), smallest.made());
     return seeds.ok() && smallest.ok() ? 0 : 1;
 }

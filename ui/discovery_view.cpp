@@ -211,7 +211,7 @@ void DiscoveryView::stop()
 
 void DiscoveryView::choose(int index)
 {
-    // (Only of a family this program adds by itself: a kvmd, or a JetKVM.)
+    // (Only of a family this program adds by itself: a kvmd, a JetKVM, a server's controller, a PC with Intel AMT.)
     if (!m_active || index < 0 || index >= m_devices.size() ||
         core::kvm::familyOf(m_devices.at(index).kind).isEmpty()) {
         return;
@@ -244,6 +244,8 @@ QVariant DiscoveryView::data(const QModelIndex& index, int role) const
             return u"jetkvm"_s;
         case core::KvmProbe::Kind::Redfish:
             return u"redfish"_s;
+        case core::KvmProbe::Kind::Amt:
+            return u"amt"_s;
         default:
             return QString();
         }

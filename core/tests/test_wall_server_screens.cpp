@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -11,7 +12,9 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QEvent>
+#include <QPointer>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -264,6 +267,63 @@ bool can(const core::Status& status, const QString& word)
 {
     return status.capabilities && status.capabilities->contains(word);
 }
+
+// Waits until `count` has stood still for a second, ten seconds at the most: what was on its way has come by then, on a
+// loaded machine too (a fixed wait before a count was taken may end before the last of it came).
+void steadyNow(const std::function<std::size_t()>& count)
+{
+    QElapsedTimer all;
+    all.start();
+    QElapsedTimer still;
+    still.start();
+    std::size_t last = count();
+    while (still.elapsed() < 1000 && all.elapsed() < 10'000) {
+        QTest::qWait(50);
+        if (const std::size_t now = count(); now != last) {
+            last = now;
+            still.restart();
+        }
+    }
+}
+
+// The first turn of the loop a server's driver takes once something keeps its screen from it (another server found at
+// its address, or a computer its card asks about), held until `meanwhile` is over: as where what `meanwhile` brings
+// about is handled before that turn comes. `meanwhile` says whether it came about. (Every object of the program is
+// watched: the wall's drivers are its own.)
+class TurnHeld : public QObject {
+public:
+    explicit TurnHeld(std::function<bool()> meanwhile) : m_meanwhile(std::move(meanwhile))
+    {
+        QCoreApplication::instance()->installEventFilter(this);
+    }
+    ~TurnHeld() override { QCoreApplication::instance()->removeEventFilter(this); }
+
+    bool over() const { return m_over; }
+    bool cameAbout() const { return m_cameAbout; }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (m_held || event->type() != QEvent::MetaCall) {
+            return false;
+        }
+        auto* driver = qobject_cast<core::RedfishDevice*>(watched);
+        if (driver == nullptr || driver->status().hasScreen) {
+            return false;
+        }
+        m_held = true;
+        const QPointer<core::RedfishDevice> it(driver);
+        m_cameAbout = m_meanwhile();
+        m_over = true;
+        return it == nullptr; // (a driver let go of meanwhile has no turn to take)
+    }
+
+private:
+    std::function<bool()> m_meanwhile;
+    bool m_held = false;
+    bool m_over = false;
+    bool m_cameAbout = false;
+};
 
 } // namespace
 
@@ -848,6 +908,144 @@ private slots:
         QCOMPARE(downs(after), 0);
         QVERIFY2(downs(0) < text.size(), qPrintable(QString::number(downs(0))));
         QVERIFY(server.console.keyboards().empty() || server.console.keyboards().back().keys.empty());
+    }
+
+    void aLiveViewEndsAndTakesNoKeyOnceALookFindsAnotherServerAtItsAddress()
+    {
+        // (The outside security review of 0.3.0, 6-F2; the owner's rule of 2026-11-22: nothing but reads goes to
+        // another server at its address.) A card known by its computer's number has a live view of its console held
+        // with keyboard and mouse. Then another server comes to answer at its address (another number for itself), and
+        // a look finds it: the live view ends in those words, the console is let go of, and a key and a pointer move
+        // said to the live view after that reach nothing (before: the console stayed open, and they went to it).
+        Server server;
+        OwnWall own;
+        const QString id = own.add(server);
+        QVERIFY(!id.isEmpty());
+        QVERIFY(cameTo(own.wall, id, [](const core::Status& s) { return s.state == "online"_L1; }).hasScreen);
+        const base::Result<std::unique_ptr<core::Live>> opened = liveOf(own.wall, id);
+        QVERIFY2(opened.ok(), opened.ok() ? "" : opened.error().message.c_str());
+        core::Live& live = *opened.value();
+        QSignalSpy control(&live, &core::Live::controlChanged);
+        QSignalSpy closed(&live, &core::Live::closed);
+        live.askControl(true);
+        QTRY_VERIFY_WITH_TIMEOUT(!control.isEmpty() && control.constLast().at(0).toBool(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(server.console.watching >= 1, 10000);
+        server.bmc.uuid = RedfishByHand::fresh();
+        QCOMPARE(
+            cameTo(own.wall, id, [](const core::Status& s) { return s.errorCode == "another_machine"_L1; }).errorCode,
+            u"another_machine"_s);
+        const auto keysBefore = server.console.keyboards().size();
+        const auto miceBefore = server.console.mice().size();
+        live.key(0x04, true);
+        live.pointerAt(1000, 1000);
+        live.key(0x04, false);
+        QTest::qWait(500);
+        QCOMPARE(server.console.keyboards().size(), keysBefore);
+        QCOMPARE(server.console.mice().size(), miceBefore);
+        QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 10000);
+        QCOMPARE(closed.constFirst().constFirst().toString(), u"another_machine"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(server.console.watching, 0, 10000);
+        const base::Result<std::unique_ptr<core::Live>> again = liveOf(own.wall, id);
+        QVERIFY(!again.ok() || !again.value()->isOpen());
+        QTest::qWait(300);
+        QCOMPARE(server.console.watching, 0);
+    }
+
+    void aKeyOrAPointerMoveSaidAsItsCardIsToldNoGoesNowhere()
+    {
+        // (6-F2.) As where its card is told No (cx2-4, L1), with a key and a pointer move said to its live view in the
+        // same turn of the loop as the No, before the live view is ended: they are held by the live view itself (its
+        // keys and mouse go only while nothing keeps the screen from it, as a typing from the menu): its keyboard and
+        // mouse are no longer its at once, nothing reaches the console, and the live view ends in the No's words.
+        Server server;
+        server.bmc.uuid = u"00000000-0000-0000-0000-000000000000"_s;
+        OwnWall own;
+        const QString id = own.add(server);
+        QVERIFY(!id.isEmpty());
+        QVERIFY(cameTo(own.wall, id, [](const core::Status& s) { return s.state == "online"_L1; }).hasScreen);
+        server.bmc.uuid = RedfishByHand::fresh();
+        const core::Status asking = cameTo(own.wall, id, [](const core::Status& s) { return s.asksItsServer; });
+        QVERIFY(asking.asksItsServer);
+        server.bmc.uuid = u"00000000-0000-0000-0000-000000000000"_s;
+        QVERIFY(cameTo(own.wall, id, [](const core::Status& s) { return !s.asksItsServer && s.hasScreen; }).hasScreen);
+        const base::Result<std::unique_ptr<core::Live>> opened = liveOf(own.wall, id);
+        QVERIFY2(opened.ok(), opened.ok() ? "" : opened.error().message.c_str());
+        core::Live& live = *opened.value();
+        QSignalSpy control(&live, &core::Live::controlChanged);
+        QSignalSpy closed(&live, &core::Live::closed);
+        live.askControl(true);
+        QTRY_VERIFY_WITH_TIMEOUT(!control.isEmpty() && control.constLast().at(0).toBool(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(server.console.watching >= 1, 10000);
+        steadyNow([&server] { return server.console.keyboards().size() + server.console.mice().size(); });
+        const auto keysBefore = server.console.keyboards().size();
+        const auto miceBefore = server.console.mice().size();
+        core::Action no = core::Action::plain(u"not_its_server"_s);
+        no.text = asking.askedAbout;
+        auto said = std::make_shared<std::optional<base::Result<core::Done>>>();
+        own.wall.act(id, no, [said](base::Result<core::Done> answer) { said->emplace(std::move(answer)); });
+        QVERIFY(closed.isEmpty() && live.hasControl()); // (the live view is ended a turn of the loop later)
+        live.key(0x04, true);
+        const bool heldAtOnce = !live.hasControl();
+        live.pointerAt(1000, 1000);
+        live.key(0x04, false);
+        QTRY_VERIFY_WITH_TIMEOUT(said->has_value(), 10000);
+        const base::Result<core::Done> answer = said->value_or(base::Error{"never", "The call was never answered."});
+        QVERIFY2(answer.ok(), answer.ok() ? "" : answer.error().message.c_str());
+        QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 10000);
+        QCOMPARE(closed.constFirst().constFirst().toString(), u"another_machine"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(server.console.watching, 0, 10000);
+        QTest::qWait(300);
+        QCOMPARE(server.console.keyboards().size(), keysBefore);
+        QCOMPARE(server.console.mice().size(), miceBefore);
+        QVERIFY(heldAtOnce);
+    }
+
+    void aLiveViewEndsOnceSomethingKeepsItsScreenThoughItsOwnServerAnswersBeforeThatTurn_data()
+    {
+        QTest::addColumn<bool>("asking");
+        QTest::newRow("another server at its address") << false;
+        QTest::newRow("a computer its card asks about") << true;
+    }
+
+    void aLiveViewEndsOnceSomethingKeepsItsScreenThoughItsOwnServerAnswersBeforeThatTurn()
+    {
+        // (6-F2, as its verify found it open.) A live view of a card's console held with keyboard and mouse; then a
+        // look finds another server at its address (or a computer its card asks about, known by its controller alone),
+        // and before the turn of the loop that lets go of the console the card's own server is judged to answer there
+        // again. A key said to the live view meanwhile is held, and its turn lost; the live view ends all the same, in
+        // the words of what was found, and the console is let go of (before: the console was kept, and the live view
+        // with it, its turn lost, and what it had down left down there).
+        QFETCH(bool, asking);
+        Server server;
+        const QJsonValue itsOwn = asking ? QJsonValue(u"00000000-0000-0000-0000-000000000000"_s) : server.bmc.uuid;
+        server.bmc.uuid = itsOwn;
+        OwnWall own;
+        const QString id = own.add(server);
+        QVERIFY(!id.isEmpty());
+        QVERIFY(cameTo(own.wall, id, [](const core::Status& s) { return s.state == "online"_L1; }).hasScreen);
+        const base::Result<std::unique_ptr<core::Live>> opened = liveOf(own.wall, id);
+        QVERIFY2(opened.ok(), opened.ok() ? "" : opened.error().message.c_str());
+        core::Live& live = *opened.value();
+        QSignalSpy control(&live, &core::Live::controlChanged);
+        QSignalSpy closed(&live, &core::Live::closed);
+        live.askControl(true);
+        QTRY_VERIFY_WITH_TIMEOUT(!control.isEmpty() && control.constLast().at(0).toBool(), 20000);
+        QTRY_VERIFY_WITH_TIMEOUT(server.console.watching >= 1, 10000);
+        bool heldAtOnce = false;
+        const TurnHeld held([&] {
+            live.key(0x05, true);
+            heldAtOnce = !live.hasControl();
+            server.bmc.uuid = itsOwn;
+            return QTest::qWaitFor([&] { return statusOf(own.wall, id).hasScreen; }, 20000);
+        });
+        server.bmc.uuid = RedfishByHand::fresh();
+        static_cast<void>(cameTo(own.wall, id, [&held](const core::Status&) { return held.over(); }));
+        QVERIFY2(held.over(), "nothing was found to keep its screen from it");
+        QVERIFY2(held.cameAbout(), "its own server was not judged to answer again before that turn");
+        QVERIFY(heldAtOnce);
+        QTRY_COMPARE_WITH_TIMEOUT(closed.size(), 1, 10000);
+        QCOMPARE(closed.constFirst().constFirst().toString(), u"another_machine"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(server.console.watching, 0, 10000);
     }
 
     void keysAndATextFromTheMenuGoOverTheConsole()

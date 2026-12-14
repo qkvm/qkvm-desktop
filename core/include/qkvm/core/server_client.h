@@ -167,6 +167,9 @@ public:
     // visit before, or of a server named before, shows nobody anything: the seventh re-check of the outside review of
     // 0.2.1, x3.2); empty before that.
     QByteArray shownCertificate() const { return m_shownCertificate; }
+    // And whether that refusal was of a server known by Windows' word whose chain, as it sends it, stops short
+    // (kvm::Objected::ChainNotSent): told with certificateUnknown and chainNotSentSentence.
+    bool shownChainNotSent() const { return m_shownChainNotSent; }
     // A certificate's SHA-256 as the server prints it when it starts: capitals, a colon between
     // every two.
     static QString written(const QByteArray& sha256);
@@ -382,6 +385,11 @@ public:
     static constexpr const char* certificateUnknown = "desktop:certificate_unknown";
     // The server showed another certificate than the one it is known by.
     static constexpr const char* certificateChanged = "desktop:certificate_changed";
+    // What is said with certificateUnknown of a server whose chain, as it sends it, stops short: Windows fetches no
+    // part of it from elsewhere (certificate_fetches.h, 2-C1).
+    static constexpr const char* chainNotSentSentence =
+        "Windows cannot complete this qKVM server's certificate chain from what it sends, and no part of it is fetched "
+        "from elsewhere. Have the server send its whole chain, or trust its certificate to know it by that.";
     // The server showed the certificate it is known by, and somebody else signed that one, whom
     // Windows does not trust. A server is known by a certificate only where it made the
     // certificate for itself; one that somebody signed is let in where Windows trusts the signer.
@@ -502,10 +510,13 @@ private:
     // while it waited, nor once the program was locked or the wall left (a console's or a live picture's pass, a wall's
     // order, a file of the wall: the seventh re-check, x3.6 to x3.8). `tile`: the machine's place, of what does
     // something or asks a pass: where it waited, and the wall names another machine at that tile by then, or none, it
-    // is not sent (x3.3; a tile the last wall did not have as it was asked holds it to nothing).
+    // is not sent (x3.3; a tile the last wall did not have as it was asked holds it to nothing). `askedAfter`: of one
+    // that waited for a word asked after it and is put behind the next asking, the number of the last word asked as
+    // it was made (m_wordsAsked then), which any word asked since lets go (the eighth re-check, y3.2: each such call
+    // waited one asking more than the one before it).
     void ask(std::function<QNetworkReply*()> send, qsizetype largest, bool signInCall, Answer done, int takenBack = 0,
              bool unnamed = false, bool does = false, Aim aimed = Aim::none, bool bound = false,
-             const QString& tile = {});
+             const QString& tile = {}, std::optional<quint64> askedAfter = std::nullopt);
     // Whether a call that names its machine so (`unnamed`, `aimed`: ask) is not for what answers now, by what it last
     // said of itself: refused, unsent.
     bool notForWhatAnswers(bool unnamed, Aim aimed) const;
@@ -534,8 +545,9 @@ private:
                  const QString& tile = {});
     // A start into BIOS setup (act): the machine's power read anew after the server's word of what it is (where the
     // start would wait for that word), and the start sent right after that read, only where the power is as the
-    // question said (Action::askedOn). Before, the word asked anew came between the read at the Yes and the start, for
-    // as long as it took (the seventh re-check of the outside review of 0.2.1, x3.5).
+    // question said (Action::askedOn), and that read's answer came within a few seconds of its going out (the eighth
+    // re-check, y3.1). Before, the word asked anew came between the read at the Yes and the start, for as long as it
+    // took (the seventh re-check of the outside review of 0.2.1, x3.5).
     void startIntoSetup(const QString& machine, const Action& what, std::function<QNetworkReply*()> send,
                         Answer answered, std::function<void(base::Result<Done>)> done);
     static constexpr int mostTakenBack = 3;
@@ -587,6 +599,7 @@ private:
     quint64 m_visits = 0;
     QByteArray m_knownCertificate;
     QByteArray m_shownCertificate;
+    bool m_shownChainNotSent = false;
     // Whether this server names the machine at each tile (heardItNames); how many walls were asked of it, and how many
     // had been when it last said so.
     //
@@ -606,10 +619,13 @@ private:
     bool m_versionUnread = false;
     // And whether a wall asked after a word that it names its machines named none (a server put back to 0.3.x says so
     // in just that): that word is taken for an old one, and asked anew before what names its machine goes (the seventh
-    // re-check of the outside review of 0.2.1, r3.1).
+    // re-check of the outside review of 0.2.1, r3.1). And the number of that wall (m_wordsAsked): only a word asked
+    // after it ends the doubt, not one asked before it whose answer came later (the eighth re-check, of r3.1).
     bool m_versionDoubted = false;
+    quint64 m_doubtedAsOf = 0;
     // Which machine each tile is at, and since which wall (noteWhereTheyAre): one taken away and put back is there
-    // anew. None: not on the last wall.
+    // anew. None: not on the last wall. And the number of the wall it was last taken from (m_wallsAsked): a wall asked
+    // before that one whose answer comes later is not taken (the eighth re-check of the outside review of 0.2.1, y3.5).
     struct Tile {
         QString picture;
         quint64 since = 0;
@@ -617,6 +633,7 @@ private:
     };
     QHash<QString, Tile> m_tileIs;
     quint64 m_wallsNoted = 0;
+    quint64 m_tilesAsOf = 0;
     // How often what waits to be done to a machine was stopped (stopWhatWaitsToAct).
     quint64 m_actsStopped = 0;
     // How many questions were asked that say what the server is (its word of itself, a wall, the rows of how its

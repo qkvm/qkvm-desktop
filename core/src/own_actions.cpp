@@ -230,6 +230,16 @@ base::Error wasChanged(const OwnAction& action, const char* before)
                 .toStdString()};
 }
 
+// What was done (`done`: a sentence that says it) where Windows did not let go of the text the action no longer has,
+// and where that text stands, in a KVM's password's words (T41; the second security review of 0.3.0, 1-C3).
+base::Error textStayed(const QString& done, const QString& entry)
+{
+    return {"text_stayed", words("%1, but Windows did not let go of its saved text: it stays in Windows Credential "
+                                 "Manager (Windows Credentials) as \"%2\" until it is removed there.")
+                               .arg(done, windowsTargetOf(entry))
+                               .toStdString()};
+}
+
 // The server's code for a text that is not to be had ("no_text"), and a sentence of this
 // program's own: the server's speaks of a text that "does not open", which is its vault's way.
 base::Error noText(const OwnAction& action)
@@ -410,11 +420,17 @@ QString OwnActions::secretOf(const QString& id, QChar place, int part)
     return u"action:"_s + id + u':' + place + QString::number(part);
 }
 
-void OwnActions::forgetPlace(const QString& id, QChar place)
+std::optional<QString> OwnActions::forgetPlace(const QString& id, QChar place)
 {
+    // (Windows' word on each delete, as for a KVM's password, T41: every part is asked to go, whatever the one before
+    // it said. The second security review of 0.3.0, 1-C3.)
+    std::optional<QString> stayed;
     for (int part = 1; part <= mostParts; ++part) {
-        m_secrets.forget(secretOf(id, place, part));
+        if (!m_secrets.forgetAndSay(secretOf(id, place, part)) && !stayed) {
+            stayed = secretOf(id, place, part);
+        }
     }
+    return stayed;
 }
 
 base::Result<QString> OwnActions::keepText(const QString& id, QChar place, const SecretBytes& text)
@@ -641,11 +657,16 @@ base::Result<SavedAction> OwnActions::change(QString id, int lookedAt, const Typ
         emit changed();
         return written.error();
     }
-    // What it no longer has is forgotten, now that the list names what it has.
+    // What it no longer has is forgotten, now that the list names what it has. Where Windows does not let go of it, the
+    // change stands all the same, and that is said (1-C3).
+    std::optional<QString> stayed;
     if (had && after.writing != before.writing) {
-        forgetPlace(id, had->place);
+        stayed = forgetPlace(id, had->place);
     }
     emit changed();
+    if (stayed) {
+        return textStayed(words("The change to %1 is saved").arg(calledInASentence(after)), *stayed);
+    }
     return action::asHandedOut(after);
 }
 
@@ -659,15 +680,20 @@ base::Result<void> OwnActions::remove(QString id, int lookedAt)
     if (const OwnAction& gone = all().at(at); gone.changed != lookedAt) {
         return wasChanged(gone, "removing");
     }
+    const QString called = calledInASentence(all().at(at));
     QList<OwnAction> without = all();
     without.removeAt(at);
     if (const base::Result<void> written = remember(without, "Removing this action"); !written) {
         return written.error();
     }
-    // Its text goes with it: whatever is kept under its id, in either place.
-    forgetPlace(id, placeA);
-    forgetPlace(id, placeB);
+    // Its text goes with it: whatever is kept under its id, in either place. Where Windows does not let go of it, the
+    // action is off the list all the same, and that is said, as of a KVM's password (T41; 1-C3).
+    const std::optional<QString> stayedA = forgetPlace(id, placeA);
+    const std::optional<QString> stayedB = forgetPlace(id, placeB);
     emit changed();
+    if (const std::optional<QString>& stayed = stayedA ? stayedA : stayedB) {
+        return textStayed(words("%1 is removed").arg(called), *stayed);
+    }
     return {};
 }
 

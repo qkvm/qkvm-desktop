@@ -1,0 +1,34 @@
+{
+    "kvms": [
+        {
+            "address": "https://192.0.2.31:16993",
+            "amt_view": "health",
+            "asked": true,
+            "certificate": "de09352984d3d4c8d6e3bd2d8e29efba91f508b3e4a6950d69e5b1df7567ef24",
+            "certificate_pem": "-----BEGIN CERTIFICATE-----\nMIIBHzCBxqADAgECAgID6DAKBggqhkjOPQQDAjAZMRcwFQYDVQQDDA5hbiBleGFt\ncGxlIEtWTTAeFw0yNjAxMDEwMDAwMDBaFw0zNTEyMzAwMDAwMDBaMBkxFzAVBgNV\nBAMMDmFuIGV4YW1wbGUgS1ZNMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEkoYW\n6kW9oO3ILuXrYCeiDLKpt4eq/ON7DwCe1F6av2t9ygp9QbxUMJBePxGOkOLuiQoT\nJW8q35yG1qcAPd9gujAKBggqhkjOPQQDAgNIADBFAiEA3xyTzdfJz+sYMmDqd0/9\nf18OyJhT9K1FPBtZBVRLdj8CICcxZ6T++/Z1QCNp3ZqXhAsCk9P+kXQrJuCsPA43\nCOJH\n-----END CERTIFICATE-----\n",
+            "group": "Office",
+            "id": "0d0a0002",
+            "kind": "amt",
+            "known_by_certificate": true,
+            "machine": "amt:a9cb0a06b098ed28c40ac5d008ea80c6",
+            "name": "Reception PC",
+            "number": "amt:a9cb0a06b098ed28c40ac5d008ea80c6",
+            "secret_kept": true,
+            "user": "admin"
+        },
+        {
+            "address": "http://192.0.2.32:16992",
+            "asked": false,
+            "certificate": "",
+            "group": "",
+            "id": "0d0a0003",
+            "kind": "amt",
+            "known_by_certificate": false,
+            "machine": "",
+            "name": "Lab PC",
+            "number": "",
+            "secret_kept": true,
+            "user": "operator"
+        }
+    ]
+}

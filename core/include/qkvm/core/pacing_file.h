@@ -42,6 +42,8 @@ namespace qkvm::core {
 //   inside this going (from the merged review, 8).
 // * A hold read back is never longer than `longestHoldMs` (a clock set back since), and one that has run out is kept
 //   for its counts: the next no after it still waits longer.
+// * What is written is held below what is read back (`mostWrittenBytes`): the entries that fit, those that stand (a
+//   hold that has not run out, a sign-in that is out) first, then the newest.
 // * A KVM taken off the wall has its entries cleared (SignInPacing::forgetPlace, LocalWall::remove), and so are they in
 //   the file at its next writing.
 //
@@ -52,6 +54,11 @@ class PacingFile : public QObject {
 public:
     static constexpr const char* keyName = "sign-in-pacing";
     static constexpr int version = 1;
+    // The most of what is written, before it is sealed: those that stand first, then the newest, as many as fit; the
+    // oldest of what protects nothing left out where more are kept.
+    // Sealed and in base64 it is some four thirds of that, far below the most a file is read back of (16 MiB): whatever
+    // is kept, what is written is read again (the outside security review of 0.3.0, 1-F3).
+    static constexpr qsizetype mostWrittenBytes = qsizetype{8} * 1024 * 1024;
 
     struct Pace {
         int writtenAfterMs = 1000;

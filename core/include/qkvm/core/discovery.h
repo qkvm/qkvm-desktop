@@ -2,10 +2,13 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <utility>
 
 #include <QHash>
 #include <QList>
 #include <QObject>
+#include <QSet>
 #include <QStringList>
 #include <QUrl>
 
@@ -18,13 +21,28 @@ namespace qkvm::core {
 // nothing. Each target is asked anonymously by KvmProbe; adding and trusting it remain separate.
 // This first slice accepts numeric private IPv4 addresses, CIDRs and inclusive address ranges.
 // Names, IPv6, announcements and Tailscale peer enumeration come later.
+//
+// Beside the families' questions, each target is asked whether a PC's Intel AMT engine answers
+// (KvmProbe::askForAnEngine, with no password), at the same time: at its host's two engine ports (16993 with TLS, 16992
+// plain; at the first alone where the scope was typed with https://, T35), or at the address itself where a port was
+// typed (and not there too where another scope has its engine ports asked, T36). As the web lists one (its discover):
+// at its TLS port where
+// it answers there; at its plain port only where nothing listens on its TLS port; at its TLS address where only the
+// plain port answers and something on the TLS port did not answer in time or did not finish a TLS handshake (adding it
+// says what is wrong there, and the plain way is the person's to type); and not at all where something that is no
+// engine answers on its TLS port. Looking is not signing in.
+// Beside a plain port where an engine answered, a TLS port whose line was neither let in nor refused within the
+// search's let-in is asked once more, given as long as an adding gives it (kvm::tlsRefusedWithinMs): Windows says that
+// a line is refused only after it has called again, so a port where nothing listens is told as one, and the PC listed
+// at its plain address, where Add finds it (L1, as an adding does, P5). Nowhere else, and once.
 class Discovery : public QObject {
     Q_OBJECT
 
 public:
     static constexpr int maxTargets = 4096;
     static constexpr int confirmationThreshold = 256;
-    // A KvmProbe asks three family endpoints together, so this is at most 48 requests at once.
+    // A KvmProbe asks three family endpoints together, and an engine's two ports are asked beside them, so this is at
+    // most 80 requests at once.
     static constexpr int maxConcurrent = 16;
 
     struct Network {
@@ -62,8 +80,17 @@ public:
     // work, including network requests. A late callback cannot revive a cancelled search.
     using Probe = std::function<void(const QUrl&, QObject* lifetime, std::function<void(KvmProbe::Found)>)>;
 
+    // The times of the search's own probes: an address's questions, and an engine's alone (searchPace); an engine's TLS
+    // port asked once more (tlsAgainPace: let in within kvm::tlsRefusedWithinMs, L1).
+    static KvmProbe::Pace searchPace();
+    static KvmProbe::Pace tlsAgainPace();
+
     explicit Discovery(QObject* parent = nullptr);
+    // A test's families' probe; no engine is asked.
     explicit Discovery(Probe probe, QObject* parent = nullptr);
+    // ...and a test's engine's probe too (as KvmProbe::askForAnEngine is asked); and the one that asks an engine's TLS
+    // port once more (as above; none: it is not asked again).
+    Discovery(Probe probe, Probe engines, Probe tlsAgain = {}, QObject* parent = nullptr);
     ~Discovery() override;
 
     // Validates before changing any existing run. Only one search may run across all windows. Searches
@@ -84,16 +111,37 @@ private:
     struct Target {
         QUrl address;
         bool tryHttp = false;
+        // Where an engine is asked for it (kvm::enginePlacesOf).
+        QList<QUrl> engines;
+    };
+    // What came of a target that is under way: of the families' questions, where they ended; of each engine place.
+    struct Pending {
+        std::optional<std::pair<QUrl, KvmProbe::Found>> families;
+        QList<std::optional<KvmProbe::Found>> engines;
+        bool tlsAskedAgain = false; // its engine's TLS port has been asked once more (L1)
     };
     static base::Result<QList<Target>> targetsFor(const QStringList& scopes);
     void pump(quint64 generation);
     void ask(int index, const QUrl& address);
+    void askTheEngines(int index);
+    // Asks the engine's place `place` of target `index` by `probe`, under `attempt`; its answer goes to engineAnswered.
+    void askAnEngine(const Probe& probe, int index, QObject* attempt, qsizetype place);
     void answered(quint64 generation, int index, QObject* attempt, const QUrl& address, const KvmProbe::Found& answer);
+    void engineAnswered(quint64 generation, int index, QObject* attempt, qsizetype place,
+                        const KvmProbe::Found& answer);
+    // A target is over once its families and its engine places have all answered: what was found is told then.
+    void over(quint64 generation, int index);
     void stop(bool cancelled);
 
     Probe m_probe;
+    Probe m_engines;  // none: no engine is asked
+    Probe m_tlsAgain; // none: no engine's TLS port is asked again
     QList<Target> m_targets;
     QHash<int, QObject*> m_active;
+    QHash<int, QObject*> m_enginesActive;
+    QHash<int, Pending> m_pending;
+    // What this search listed, by its address: listed once, however many of its scopes found it there (3-F11).
+    QSet<QString> m_listed;
     std::unique_ptr<QObject> m_run;
     quint64 m_generation = 0;
     int m_next = 0;

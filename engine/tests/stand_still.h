@@ -120,9 +120,29 @@ inline std::int64_t processAgeUs()
     return chargedAgeUs(ageBySystemClockUs(), base::steadyNowUs() - theProgramBeganAtUs);
 }
 
+// One step of the unwinder from `at`, or false where what it reads is not to be read here: the walk ends there, and not
+// the program. (A stack that is not of this process, whose addresses mean nothing here: the walker never holds such a
+// thread still, and a case that plants that is told so by its own words and not by a crash; the eighth re-check of the
+// outside review of 0.2.1, w5.8.)
+inline bool unwound(DWORD64 base, DWORD64 at, PRUNTIME_FUNCTION function, CONTEXT* context)
+{
+    __try {
+        PVOID handlerData = nullptr;
+        DWORD64 establisher = 0;
+        static_cast<void>(
+            RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, at, function, context, &handlerData, &establisher, nullptr));
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 // The places of one thread, innermost first, by the unwinder's tables: no memory is asked for, so that a thread held
-// still with the heap's lock in hand is no hindrance to this. Its own count.
-inline std::size_t placesOf(HANDLE thread, std::array<DWORD64, deepest>& places)
+// still with the heap's lock in hand is no hindrance to this. Its own count. `held`, where a test gives one, is told
+// the id of the thread this held still, by this as it lets it go, and not by a statement of the caller's beside the
+// call (the eighth re-check of the outside review of 0.2.1, w5.8: the call could be moved before the check of whose
+// thread it is, and what the caller wrote down was the same).
+inline std::size_t placesOf(HANDLE thread, std::array<DWORD64, deepest>& places, std::vector<DWORD>* held = nullptr)
 {
     CONTEXT context{};
     context.ContextFlags = CONTEXT_FULL;
@@ -149,11 +169,9 @@ inline std::size_t placesOf(HANDLE thread, std::array<DWORD64, deepest>& places)
             PRUNTIME_FUNCTION function = RtlLookupFunctionEntry(at, &base, nullptr);
             if (function == nullptr) {
                 context.Pc = context.Lr; // a function that keeps no frame: its return address is still in LR
-            } else {
-                PVOID handlerData = nullptr;
-                DWORD64 establisher = 0;
-                static_cast<void>(RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, at, function, &context, &handlerData,
-                                                   &establisher, nullptr));
+            } else if (!unwound(base, at, function, &context)) {
+                ++count;
+                break;
             }
 #else
             if (context.Rip == 0) {
@@ -174,17 +192,43 @@ inline std::size_t placesOf(HANDLE thread, std::array<DWORD64, deepest>& places)
                 }
                 context.Rip = back;
                 context.Rsp += sizeof(back);
-            } else {
-                PVOID handlerData = nullptr;
-                DWORD64 establisher = 0;
-                static_cast<void>(RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, context.Rip, function, &context,
-                                                   &handlerData, &establisher, nullptr));
+            } else if (!unwound(base, context.Rip, function, &context)) {
+                ++count;
+                break;
             }
 #endif
         }
     }
     ResumeThread(thread);
+    // (Written down once it goes on again, by this one that held it: nothing here takes a lock while it is held still,
+    // as a checked build's vector takes one of the C library's, which the thread may hold. The review of the eighth
+    // re-check's fixes, N6.)
+    if (held != nullptr) {
+        held->push_back(GetThreadId(thread));
+    }
     return count;
+}
+
+// Whether the names of the functions are looked for in the program's symbols. A test's, to see what the report says
+// where there are none, as on a machine the program is taken to without them (0.2.1's Arm leg): the library and how
+// far into it, which a test can check against the place its own code stands at (placeInModule).
+inline std::atomic<bool> symbolsLookedFor{true};
+
+// What stands at an address, by the library it is in and how far into that (none where it is in none).
+inline std::string placeInModule(DWORD64 address)
+{
+    HMODULE module = nullptr;
+    char path[MAX_PATH] = {};
+    char text[400] = {};
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           reinterpret_cast<LPCSTR>(address), &module) != FALSE &&
+        GetModuleFileNameA(module, path, MAX_PATH) != 0) {
+        const char* last = std::strrchr(path, '\\');
+        std::snprintf(text, sizeof(text), "%s+0x%llx", last != nullptr ? last + 1 : path,
+                      static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(module)));
+        return text;
+    }
+    return {};
 }
 
 // What stands at an address: the function and how far into it, or the library and how far into that.
@@ -197,20 +241,13 @@ inline std::string nameOf(DWORD64 address)
     symbol->MaxNameLen = 255;
     DWORD64 into = 0;
     char text[400] = {};
-    if (SymFromAddr(process, address, &into, symbol) != FALSE) {
+    if (symbolsLookedFor && SymFromAddr(process, address, &into, symbol) != FALSE) {
         std::snprintf(text, sizeof(text), "%s+0x%llx", static_cast<const char*>(symbol->Name),
                       static_cast<unsigned long long>(into));
         return text;
     }
-    HMODULE module = nullptr;
-    char path[MAX_PATH] = {};
-    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                           reinterpret_cast<LPCSTR>(address), &module) != FALSE &&
-        GetModuleFileNameA(module, path, MAX_PATH) != 0) {
-        const char* last = std::strrchr(path, '\\');
-        std::snprintf(text, sizeof(text), "%s+0x%llx", last != nullptr ? last + 1 : path,
-                      static_cast<unsigned long long>(address - reinterpret_cast<DWORD64>(module)));
-        return text;
+    if (std::string place = placeInModule(address); !place.empty()) {
+        return place;
     }
     std::snprintf(text, sizeof(text), "0x%llx", static_cast<unsigned long long>(address));
     return text;
@@ -253,6 +290,9 @@ inline void say(const std::string& text)
 // of 0.2.1, v5.5).
 inline void startSymbols()
 {
+    if (!symbolsLookedFor) {
+        return;
+    }
     char folder[MAX_PATH] = {};
     const DWORD length = GetModuleFileNameA(nullptr, folder, MAX_PATH);
     char* const lastSlash = std::strrchr(folder, '\\');
@@ -299,10 +339,7 @@ inline std::vector<DWORD> sayWhereTheThreadsAre(const std::vector<DWORD>& ids, s
             continue;
         }
         std::array<DWORD64, deepest> places{};
-        if (held != nullptr) {
-            held->push_back(id);
-        }
-        const std::size_t count = placesOf(thread, places);
+        const std::size_t count = placesOf(thread, places, held);
         const std::string name = nameOfThread(thread);
         std::string words = "QKVM test:   thread " + std::to_string(id);
         if (!name.empty()) {
@@ -369,17 +406,26 @@ public:
     }
     std::int64_t stoodUs(std::int64_t nowUs) const { return nowUs - m_movedUs.load(); }
     std::int64_t ranUs(std::int64_t nowUs) const { return nowUs - m_beganUs; }
-    // Why it is to be ended now, or none. Taking too long goes before standing still, where both are so.
-    Why at(std::int64_t nowUs) const
+    // Why it is to be ended now, or none, and how long it stood still and ran then: of one reading of the movement, so
+    // that one told between the decision and the words does not make them say it stood still for none, or for less (the
+    // eighth re-check of the outside review of 0.2.1, y5.6). Taking too long goes before standing still, where both are
+    // so.
+    struct Seen {
+        Why why = Why::none;
+        std::int64_t stoodUs = 0;
+        std::int64_t ranUs = 0;
+    };
+    Seen seen(std::int64_t nowUs) const
     {
-        if (m_mostUs > 0 && ranUs(nowUs) >= m_mostUs) {
-            return Why::tookTooLong;
+        Seen now{Why::none, stoodUs(nowUs), ranUs(nowUs)};
+        if (m_mostUs > 0 && now.ranUs >= m_mostUs) {
+            now.why = Why::tookTooLong;
+        } else if (m_stillUs > 0 && now.stoodUs >= m_stillUs) {
+            now.why = Why::stoodStill;
         }
-        if (m_stillUs > 0 && stoodUs(nowUs) >= m_stillUs) {
-            return Why::stoodStill;
-        }
-        return Why::none;
+        return now;
     }
+    Why at(std::int64_t nowUs) const { return seen(nowUs).why; }
 
 private:
     std::int64_t m_stillUs = 0;
@@ -591,8 +637,8 @@ private:
             }
             ++m_looks;
             const std::int64_t now = nowUs();
-            const Deadlines::Why why = m_deadlines.at(now);
-            if (why == Deadlines::Why::none) {
+            const Deadlines::Seen seen = m_deadlines.seen(now); // (one reading: y5.6)
+            if (seen.why == Deadlines::Why::none) {
                 continue;
             }
             // (The program's end is armed before anything is copied: the texts below ask for memory, and a thread that
@@ -601,7 +647,7 @@ private:
             if (m_terminator) {
                 m_terminator->arm();
             }
-            Stall stall{m_program, {}, {}, why, m_deadlines.stoodUs(now), m_deadlines.ranUs(now)};
+            Stall stall{m_program, {}, {}, seen.why, seen.stoodUs, seen.ranUs};
             if (takeTheTexts()) {
                 const std::lock_guard guard(m_lock, std::adopt_lock);
                 stall.inCase = m_case;

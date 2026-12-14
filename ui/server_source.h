@@ -178,6 +178,16 @@ private:
     // Under which names this server's session and its display link are kept.
     QString sessionName() const;
     QString displayName() const;
+    // What is kept under one of those names: nothing where it was to go and Windows did not let go of it. Forgetting
+    // one says whether it went; where it did not, it is noted (Remembered::secretsLeft) and used and watched no more,
+    // until another is kept in its place, which keepFor notes (the second security review of 0.3.0, 1-C3).
+    QByteArray keptFor(const QString& name) const;
+    // The same, read so that what Windows does not hand over is said as such, and not taken for nothing (the second
+    // security review of 0.3.0, 1-C2).
+    base::Result<std::optional<QByteArray>> readFor(const QString& name) const;
+    bool letGoOf(const QString& name);
+    void keepFor(const QString& name, const QByteArray& secret);
+    void noteLeft(const QString& name, bool left);
     // Signs in with the display link, where the server says nobody is signed in and there is one.
     void openByTheLink();
     // The same while the wall is up and its session is gone: the wall stays, and says that contact
@@ -188,7 +198,8 @@ private:
     void handTheLinkInAgain();
     // The server does not answer any more: said over the wall, with since when.
     void loseContact();
-    void forgetTheLink();
+    // (Whether Windows let go of it: letGoOf.)
+    bool forgetTheLink();
     void rememberTheServer();
     // Whether `event` would change anything where the connection is now.
     bool means(core::ConnectionEvent event) const;
@@ -272,6 +283,8 @@ private:
     // The certificate the server showed as its yes was asked for: what is shown, and what a yes keeps (the seventh
     // re-check of the outside review of 0.2.1, x3.2: the yes kept what the client had by the click).
     QByteArray m_trustAsked;
+    // And whether that certificate's chain, as the server sent it, stopped short (ServerClient::shownChainNotSent).
+    bool m_trustAskedChainNotSent = false;
     QTimer m_again;
     // How often the machines were looked at since the wall was come to: who is signed in is asked
     // with every fifteenth look, as the page asks, which is about once a minute.

@@ -373,6 +373,55 @@ private slots:
         QCOMPARE(pacing.times(first), 1);
     }
 
+    void pastFourTimesTheMostTheOldestNoesWhoseHoldHasRunOutGo()
+    {
+        // (The outside security review of 0.3.0, 1-F3.) A count of noes was never let go of, and what was kept had no
+        // bound. Up to four times the most every count stays; past it the oldest of those whose hold has run out goes,
+        // and only as many as make room. A no whose hold stands, and a sign-in that is out, stay past it too: only by
+        // those are more kept.
+        QCOMPARE(SignInPacing::mostKept * SignInPacing::mostAtAllTimes, qsizetype{32'768});
+        qint64 nowMs = 0;
+        SignInPacing pacing(2, [&nowMs] { return nowMs; });
+        const qsizetype atAll = 2 * SignInPacing::mostAtAllTimes;
+        QList<SignInPacing::Mark> refused;
+        for (qsizetype one = 0; one < atAll; ++one) {
+            refused.append(SignInPacing::Mark(QByteArray("refused-") + QByteArray::number(one)));
+            pacing.saidNo(refused.constLast(), steps);
+            ++nowMs;
+        }
+        QCOMPARE(pacing.kept(), atAll);
+        nowMs += steps.refusedMs;
+        QCOMPARE(pacing.waitLeftMs(refused.constLast()), 0);
+        QCOMPARE(pacing.times(refused.constFirst()), 1);
+        // One more, their holds run out: the oldest no goes, and only it.
+        const SignInPacing::Mark next("next");
+        pacing.saidNo(next, steps);
+        QCOMPARE(pacing.kept(), atAll);
+        QCOMPARE(pacing.times(refused.at(0)), 0);
+        for (qsizetype one = 1; one < atAll; ++one) {
+            QCOMPARE(pacing.times(refused.at(one)), 1);
+        }
+        QCOMPARE(pacing.times(next), 1);
+        // Paced still: its hold had run out, and its next no waits a minute, as at the first.
+        QCOMPARE(pacing.saidNo(refused.at(0), steps), 60'000);
+        QCOMPARE(pacing.times(refused.at(1)), 0);
+        // As many noes again, each of them standing: the rest that have run out go, those that stand are kept, more
+        // than four times the most; and a sign-in that is out too.
+        for (qsizetype one = 0; one < atAll; ++one) {
+            pacing.saidNo(QByteArray("standing-") + QByteArray::number(one), steps);
+        }
+        const SignInPacing::Mark out("out");
+        pacing.sent(out, steps);
+        QCOMPARE(pacing.kept(), atAll + 3);
+        for (qsizetype one = 1; one < atAll; ++one) {
+            QCOMPARE(pacing.times(refused.at(one)), 0);
+        }
+        QCOMPARE(pacing.times(refused.at(0)), 1);
+        QVERIFY(pacing.waitLeftMs(refused.at(0)) > 0);
+        QCOMPARE(pacing.times(next), 1);
+        QVERIFY(pacing.onlyOut(out));
+    }
+
     void theStepsAreTheDriversOwnAndTheLadderTheSame()
     {
         Paced paced;

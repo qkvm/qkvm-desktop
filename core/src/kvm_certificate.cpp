@@ -16,7 +16,11 @@ Objected objectedTo(const QSslCertificate& shown, const QList<QSslError>& object
                     const QByteArray& certificate)
 {
     if (!knownByCertificate) {
-        return Objected::Untrusted;
+        const bool stopsShort = std::ranges::any_of(objections, [](const QSslError& objection) {
+            return objection.error() == QSslError::UnableToGetIssuerCertificate ||
+                   objection.error() == QSslError::UnableToGetLocalIssuerCertificate;
+        });
+        return stopsShort ? Objected::ChainNotSent : Objected::Untrusted;
     }
     // (No certificate at all is never the one, whatever is saved as the one.)
     if (shown.isNull() || shown.digest(QCryptographicHash::Sha256) != certificate) {

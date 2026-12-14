@@ -131,6 +131,9 @@ int probe(const QString& typed, const std::optional<core::KvmProbe::Known>& know
         case core::KvmProbe::Kind::Redfish:
             kind = "a server's management controller";
             break;
+        case core::KvmProbe::Kind::Amt:
+            kind = "a PC's Intel AMT engine";
+            break;
         case core::KvmProbe::Kind::SomethingElse:
             kind = "something else";
             break;

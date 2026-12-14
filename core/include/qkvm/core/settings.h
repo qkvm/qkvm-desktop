@@ -100,7 +100,10 @@ struct OwnKvm {
     // GL.iNet Comet), "jetkvm", "redfish" (a server's management controller, M7), "vnc" (a VNC server, wave 2), or
     // "proxmox" (a virtual machine on Proxmox VE, wave 2: `address` its Proxmox's API, https as kvm::addressFrom
     // writes it, 8006 kept; `node` and `vmid` the guest; `user` the API token's ID; `machine` the number it gives for
-    // itself, rule 30), the families this program speaks to by itself (namesAFamily).
+    // itself, rule 30), or "amt" (a business PC's Intel AMT management engine, 0.3.0: `address` its WS-Management's,
+    // https://host:16993 or http://host:16992 as kvm::addressFrom writes it; `machine` and `number` the PC's own,
+    // amt::isOwnNumber; `amtView`; docs/amt-design.md section 3), the families this program speaks to by itself
+    // (namesAFamily).
     // The asking of what answers at its address takes its family and no other (local_wall.h). In the
     // settings' file it is so only where the file says a family the program speaks to in so many
     // words, in the form this build writes it: any other entry of the program's shape (one that says
@@ -176,6 +179,13 @@ struct OwnKvm {
     // to the wall is not looked at. In the settings' file only where there is one (`boot_order_was`); one that stands
     // there in any other shape is no "none", and the entry is one this build does not read, kept as it stands.
     std::optional<BootOrderWas> bootOrderWas;
+    // Of a PC with Intel AMT ("amt"): how its card shows it (the web's `amt_view`, the owner's decision of 2026-11-03):
+    // "stills" (a short session for a picture now and then; the default), "health" (no session ever) or "live" (one
+    // held while its card is shown). In the settings' file only where it is not "stills" (`amt_view`); one that stands
+    // there and is no view this build knows is no "stills", and the entry is one this build does not read, kept as it
+    // stands. Of anything else, "stills" and never written.
+    QString amtView = QStringLiteral("stills");
+    static bool namesAnAmtView(const QString& view);
 
     bool operator==(const OwnKvm&) const = default;
 };
@@ -233,6 +243,13 @@ struct Remembered {
     // Servers whose sign-in was saved on this PC. Credentials remain in SecretStore.
     QStringList servers;
     static constexpr qsizetype mostMonitoredServers = 32;
+    // From 0.3.0: the names of the servers' sessions and display links ("session at <address>", "display link at
+    // <address>", the address as ServerClient writes one) that were to go, at a sign-out or as a session no longer of
+    // use, and that Windows did not let go of. What stands under one of them is used and watched no more until it is
+    // gone, or another was kept in its place (the second security review of 0.3.0, 1-C3). No more than
+    // `mostSecretsLeft`.
+    QStringList secretsLeft;
+    static constexpr qsizetype mostSecretsLeft = 200;
     QList<MachineReference> favorites;
     QList<MachineReference> recentMachines; // most recently opened first
     static constexpr qsizetype mostFavorites = 32;
@@ -339,7 +356,7 @@ struct Remembered {
     // too, until a sign lets go of it (SPEC.md section 8); where that other one is taken off, with the id of another
     // KVM of the list still known by its certificate, where there is one (LocalWall::remember). In the file it stands
     // with its KVM ("held_for_twin": that id), only of a JetKVM over plain HTTP, and only where the id is another KVM
-    // of the list.
+    // of the list, one kept as it stands among them (kvmsItDoesNotRead: read and written back as it stands, T34).
     QHash<QString, QString> kvmsHeldForATwin;
     // ...and of each such hold, the certificate its HTTPS showed when it was held, by its SHA-256 (the one that other
     // KVM was known by then): where that other one is taken off, the hold goes over only to a KVM of the list still

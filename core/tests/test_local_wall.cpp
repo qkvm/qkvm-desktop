@@ -752,6 +752,42 @@ private slots:
         QCOMPARE(wall.remove(u"00000000"_s).error().code, std::string("not_found"));
     }
 
+    // T41: where Windows does not let go of a KVM's password record as it is taken off, the KVM is off the wall all the
+    // same, at the next start too, and the removal says plainly that the record stayed, and under which name it stands
+    // in Windows Credential Manager (never the password). One Windows lets go of is taken off as before. (A PC with
+    // Intel AMT's: test_local_wall_amt.)
+    void aRecordWindowsKeepsIsSaidWhenItsKvmIsTakenOff()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::Settings settings(file);
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quick());
+        const MadeUpKvm one;
+        const QString first = wall.add(at(one, u"One"_s), u"secret"_s).value();
+        QCOMPARE(settled(wall, first).state, u"online"_s);
+        const QSignalSpy changed(&wall, &LocalWall::changed);
+        secrets.forgetsNothing = true;
+        const base::Result<void> taken = wall.remove(first);
+        secrets.forgetsNothing = false;
+        QCOMPARE(codeOf(taken), std::string("password_stayed"));
+        const QString said = QString::fromStdString(taken.error().message);
+        QVERIFY2(said.startsWith(u"\"One\" is off the wall, but Windows did not let go of its saved password"_s),
+                 qPrintable(said));
+        QVERIFY2(said.contains(u"\"QKVM Desktop: kvm:%1\""_s.arg(first)), qPrintable(said));
+        QVERIFY(!said.contains(u"secret"_s));
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(wall.kvms().isEmpty());
+        QVERIFY(!statusOf(wall).contains(first));
+        QVERIFY(core::Settings(file).remembered().kvms.isEmpty());
+        QVERIFY(secrets.all.contains(LocalWall::secretOf(first)));
+        // (Its id is given to no card while its record stands.)
+        const QString second = wall.add(at(one, u"Again"_s), u"secret"_s).value();
+        QVERIFY(second != first);
+        QVERIFY(wall.remove(second).ok());
+        QVERIFY(!secrets.all.contains(LocalWall::secretOf(second)));
+    }
+
     // A server taken off the wall takes with it what stood for it of a start into BIOS setup that may have left its
     // override set, a queued one too (outside review's confirm round of 0.1.2, D1): its card is gone, and so is the
     // record. Another server's stays.
@@ -1220,7 +1256,7 @@ private slots:
         // A KVM of a family this build does not speak to is not added: it would be written and not
         // read back.
         core::OwnKvm ofAnother = at(kvm, u"An Intel AMT machine"_s);
-        ofAnother.kind = u"amt"_s;
+        ofAnother.kind = u"a-later-family"_s;
         QCOMPARE(wall.add(ofAnother, u"secret"_s).error().code, std::string("invalid"));
         // What the KVM's driver says may have been done, the wall says too.
         QVERIFY(wall.mayHaveBeenDone(id, base::Error{"dropped", ""}));
@@ -5871,6 +5907,146 @@ private slots:
         QVERIFY(wall.wasAskedWhatItIs(id));
     }
 
+    // T34: a JetKVM held for a KVM of the settings this build does not read (a later build's, kept as it stands): its
+    // hold, and the certificate it was made for, stay through the wall's changes, a KVM added and one taken off.
+    void aHoldForAKvmKeptAsItStandsStaysThroughTheWallsChanges()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        const core::testing::NobodyThere nobody;
+        const core::testing::NobodyThere elsewhere;
+        const QJsonObject later{{u"id"_s, u"0a1b2c3d"_s},
+                                {u"kind"_s, u"a-later-family"_s},
+                                {u"address"_s, u"https://127.0.0.1:%1"_s.arg(elsewhere.port())}};
+        const QByteArray madeFor = sha256Of("first");
+        const QJsonObject heldOne{{u"id"_s, u"0a1b2c3e"_s},
+                                  {u"kind"_s, u"jetkvm"_s},
+                                  {u"address"_s, u"http://127.0.0.1:%1"_s.arg(nobody.port())},
+                                  {u"held_for_twin"_s, u"0a1b2c3d"_s},
+                                  {u"held_for_twin_shown"_s, QString::fromLatin1(madeFor.toHex())}};
+        {
+            QFile settingsFile(file);
+            QVERIFY(settingsFile.open(QIODevice::WriteOnly));
+            QVERIFY(settingsFile.write(QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{heldOne, later}}}).toJson()) >
+                    0);
+        }
+        core::Settings settings(file);
+        MemorySecrets secrets;
+        LocalWall wall(settings, secrets, quickDrivers());
+        QCOMPARE(wall.keptAside().size(), 1);
+        QCOMPARE(settings.remembered().kvmsHeldForATwin.value(u"0a1b2c3e"_s), u"0a1b2c3d"_s);
+        const core::testing::NobodyThere third;
+        const OwnKvm another = knownAt(u"https://127.0.0.1:%1"_s.arg(third.port()), sha256Of("second"));
+        const QString added = wall.add(another, u"its own"_s).value();
+        QCOMPARE(settings.remembered().kvmsHeldForATwin.value(u"0a1b2c3e"_s), u"0a1b2c3d"_s);
+        QCOMPARE(settings.remembered().kvmsHeldForATwinShown.value(u"0a1b2c3e"_s), madeFor);
+        QVERIFY(wall.remove(added).ok());
+        const core::Remembered written = core::Settings(file).remembered();
+        QCOMPARE(written.kvmsHeldForATwin.value(u"0a1b2c3e"_s), u"0a1b2c3d"_s);
+        QCOMPARE(written.kvmsHeldForATwinShown.value(u"0a1b2c3e"_s), madeFor);
+        QCOMPARE(written.kvmsItDoesNotRead, QJsonArray{later});
+    }
+
+    // X1: a JetKVM held for a KVM of the settings this version does not show (a later version's, kept as it stands:
+    // T34) is held from the start as one held for a KVM of the wall: its kept password is not so much as read, nothing
+    // goes its plain way or to its HTTPS, and its asking sees that one behind its HTTPS (the certificate the hold was
+    // made for). A sign lets go of it, as of any hold.
+    void aHoldForAKvmKeptAsItStandsHoldsFromTheStart()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        MemorySecrets secrets;
+        JetKvmByHand plain;
+        const StandIn secure(
+            [](const Asked&) { return Answered(200, R"({"isSetup":true})"_ba, "application/json"_ba); }, tls("first"));
+        // (A sign: a certificate the hold was not made for, on an answer that is no JetKVM's.)
+        const StandIn another(
+            [](const Asked&) { return Answered(503, R"({"error":"Service Unavailable"})"_ba, "application/json"_ba); },
+            tls("second"));
+        const core::testing::NobodyThere nobody;
+        bool aSign = false;
+        core::DriverPaces paces = quickDrivers();
+        paces.jetkvm.otherWay = [from = plain.address(), to = QUrl(secure.address()),
+                                 elsewhere = QUrl(another.address()),
+                                 &aSign](const QUrl& address) -> std::optional<QUrl> {
+            if (address != from) {
+                return std::nullopt;
+            }
+            return aSign ? elsewhere : to;
+        };
+        QString id;
+        QString otherId;
+        {
+            core::Settings settings(file);
+            LocalWall wall(settings, secrets, paces);
+            OwnKvm other = knownAt(u"https://127.0.0.1:%1"_s.arg(nobody.port()), sha256Of("first"));
+            other.kind = u"jetkvm"_s;
+            otherId = wall.add(other, u"its own"_s).value();
+            LocalWall::FromAFile one;
+            one.kvm.address = plain.address().toString();
+            one.kvm.kind = u"jetkvm"_s;
+            one.password = u"secret"_s;
+            id = wall.takeFromAFile({one}).constFirst().value();
+            QVERIFY(QTest::qWaitFor([&] { return statusOf(wall).value(id).errorCode == u"same_device"_s; }, 30000));
+        }
+        QCOMPARE(core::Settings(file).remembered().kvmsHeldForATwin.value(id), otherId);
+        QCOMPARE(plain.signIns, 0);
+        // The KVM it is held for, as a later version would have it: of a family this one does not read, kept aside.
+        {
+            QFile settingsFile(file);
+            QVERIFY(settingsFile.open(QIODevice::ReadOnly));
+            QJsonObject all = QJsonDocument::fromJson(settingsFile.readAll()).object();
+            settingsFile.close();
+            QJsonArray kvms = all.value(u"kvms"_s).toArray();
+            for (qsizetype at = 0; at < kvms.size(); ++at) {
+                QJsonObject entry = kvms.at(at).toObject();
+                if (entry.value(u"id"_s).toString() == otherId) {
+                    entry.insert(u"kind"_s, u"a-later-family"_s);
+                    kvms.replace(at, entry);
+                }
+            }
+            all.insert(u"kvms"_s, kvms);
+            QVERIFY(settingsFile.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            QVERIFY(settingsFile.write(QJsonDocument(all).toJson()) > 0);
+        }
+        int readsOfIt = 0;
+        secrets.onRead = [&readsOfIt, &id](const QString& name) {
+            readsOfIt += name == LocalWall::secretOf(id) ? 1 : 0;
+        };
+        const int askedBefore = secure.count("/device/status");
+        core::Settings settings(file);
+        LocalWall wall(settings, secrets, paces);
+        QCOMPARE(wall.keptAside().size(), 1);
+        QCOMPARE(settings.remembered().kvmsHeldForATwin.value(id), otherId);
+        // Its card asked for (which has the wall ask what answers there), asked anew (what holds it is no asking that
+        // was left out), and watched a while after that.
+        static_cast<void>(statusOf(wall));
+        QTRY_VERIFY_WITH_TIMEOUT(secure.count("/device/status") > askedBefore, 20000);
+        bool heldAllTheWhile = true;
+        QElapsedTimer watch;
+        watch.start();
+        while (watch.elapsed() < 3000) {
+            heldAllTheWhile = heldAllTheWhile && statusOf(wall).value(id).errorCode == u"same_device"_s;
+            QTest::qWait(100);
+        }
+        secrets.onRead = nullptr;
+        QCOMPARE(readsOfIt, 0);
+        QCOMPARE(plain.signIns, 0);
+        QCOMPARE(secure.count("/auth/login-local"), 0);
+        QVERIFY2(heldAllTheWhile, qPrintable(tileOf(statusOf(wall).value(id))));
+        QVERIFY(!wall.wasAskedWhatItIs(id));
+        // Its card says so in words of its own: that one is not on the wall.
+        QVERIFY2(statusOf(wall).value(id).errorMessage.contains(u"that this version does not show"_s),
+                 qPrintable(tileOf(statusOf(wall).value(id))));
+        QCOMPARE(core::Settings(file).remembered().kvmsHeldForATwin.value(id), otherId);
+        // A sign lets go of it: on the wall as the JetKVM its plain way answers, and what was kept of the hold goes.
+        aSign = true;
+        QVERIFY2(QTest::qWaitFor([&] { return statusOf(wall).value(id).state == u"online"_s; }, 30000),
+                 qPrintable(tileOf(statusOf(wall).value(id))));
+        QVERIFY(wall.wasAskedWhatItIs(id));
+        QTRY_VERIFY_WITH_TIMEOUT(!core::Settings(file).remembered().kvmsHeldForATwin.contains(id), 30000);
+    }
+
     void aHoldStaysForAsLongAsAKvmOfTheWallIsKnownByThatCertificate()
     {
         // Outside review 2, 4.3: two KVMs of the wall known by one certificate (a PiKVM and its own VNC server, kept
@@ -6658,6 +6834,219 @@ private slots:
         QCOMPARE(wall.kvms().at(1).address, from.toString());
     }
 
+    // The eighth re-check of the outside review of 0.2.1, y2.1: a JetKVM that runs without a password over plain
+    // HTTP, where the store holds a record saved for its HTTPS (a settings backup put back, of a setup of it there):
+    // it is not followed there by itself, nor moved there by change() with that exception, as that record would be its
+    // password from then on, and what answers there may be another JetKVM put in its place. Its password is typed for
+    // that move. (Planted: the follow takes the record, red at the follow.) And N3 of that re-check: its details say
+    // so, the wall saying by itself that they changed, and the follow is not tried again (the store not read) while it
+    // is where it was and its secret what it was (before: nothing was said, and every offer read the store again).
+    void aJetKvmIsNotFollowedOntoHttpsWhereARecordKeptForThereWouldBeItsPassword()
+    {
+        class Following : public LocalWall {
+        public:
+            using LocalWall::followOntoHttps;
+            using LocalWall::LocalWall;
+        };
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        const core::testing::NobodyThere plainWay;
+        const core::testing::NobodyThere httpsWay;
+        const QUrl from(u"http://127.0.0.1:%1"_s.arg(plainWay.port()));
+        const QUrl to(u"https://127.0.0.1:%1"_s.arg(httpsWay.port()));
+        core::DriverPaces paces = quickDrivers();
+        paces.jetkvm.otherWay = [from, to](const QUrl& address) {
+            return address == from ? std::optional<QUrl>(to) : std::nullopt;
+        };
+        Following wall(settings, secrets, paces);
+        OwnKvm jet;
+        jet.address = from.toString();
+        jet.kind = u"jetkvm"_s;
+        const QString id = wall.add(jet, QString()).value();
+        QVERIFY(!wall.marksAPasswordFor(id));
+        const QByteArray dormant = savedFor("dormant", to.toString(), sha256Of("first"));
+        secrets.all.insert(LocalWall::secretOf(id), dormant);
+        core::KvmProbe::Found found;
+        found.kind = core::KvmProbe::Kind::JetKvm;
+        found.shown = sha256Of("first");
+        QVERIFY(wallOf(wall).machines.constFirst().note.isEmpty());
+        const QSignalSpy changed(&wall, &LocalWall::changed);
+        QVERIFY(!movedBy(wall.followOntoHttps(id, from, to, found)));
+        QCOMPARE(wall.kvms().constFirst().address, from.toString());
+        QVERIFY(!wall.followedOntoHttps(id));
+        QVERIFY(!wall.marksAPasswordFor(id));
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(id)), dormant);
+        const QString said = u"It answers over HTTPS too (%1), and was not moved there by itself: a password kept from "
+                             u"before for there would go with it. Type its password to move it."_s.arg(to.toString());
+        QCOMPARE(wallOf(wall).machines.constFirst().note, said);
+        QTRY_VERIFY(changed.count() >= 1);
+        // Offered again: not tried again, the store not read.
+        const int reads = secrets.reads;
+        QVERIFY(!movedBy(wall.followOntoHttps(id, from, to, found)));
+        QCOMPARE(secrets.reads, reads);
+        QCOMPARE(wallOf(wall).machines.constFirst().note, said);
+        const std::optional<OwnKvm> onto = LocalWall::ontoHttps(wall.kvms().constFirst(), found, paces.jetkvm.otherWay);
+        if (!onto) {
+            QFAIL("Its own HTTPS was not where the seam has it.");
+        }
+        QCOMPARE(codeOf(wall.change(id, *onto, std::nullopt, found)), std::string("password_needed"));
+        QCOMPARE(wall.kvms().constFirst().address, from.toString());
+        QVERIFY(!wall.marksAPasswordFor(id));
+        // With its password typed, it goes there, and its details say nothing more of it.
+        QVERIFY(wall.change(id, *onto, u"typed"_s, found).ok());
+        QCOMPARE(wall.kvms().constFirst().address, to.toString());
+        QVERIFY(wall.marksAPasswordFor(id));
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(id)), savedFor("typed", to.toString(), sha256Of("first")));
+        QVERIFY(wallOf(wall).machines.constFirst().note.isEmpty());
+    }
+
+    void aJetKvmNotFollowedOntoHttpsIsFollowedWhereItsHttpsShowsAnotherCertificate_data()
+    {
+        QTest::addColumn<QByteArray>("shownThen");
+        QTest::addColumn<bool>("trustedThen");
+        QTest::newRow("its certificate renewed there") << sha256Of("second") << false;
+        QTest::newRow("its certificate trusted by Windows there") << sha256Of("first") << true;
+    }
+
+    // The outside review of 0.3.0, part B, z2.5: ...and where its HTTPS shows another certificate by the next offer
+    // (renewed there), or one Windows trusts there by then, the record kept for there, pinned to the certificate
+    // before, is no password of what answers there now: the follow is tried again, it goes there with no password, and
+    // its details say no more that it was not moved. (Red before: it was not tried again while it was where it was and
+    // its secret what it was, whatever its HTTPS showed, and its card asked for a password it does not have.)
+    void aJetKvmNotFollowedOntoHttpsIsFollowedWhereItsHttpsShowsAnotherCertificate()
+    {
+        QFETCH(const QByteArray, shownThen);
+        QFETCH(const bool, trustedThen);
+        class Following : public LocalWall {
+        public:
+            using LocalWall::followOntoHttps;
+            using LocalWall::LocalWall;
+        };
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        const core::testing::NobodyThere plainWay;
+        const core::testing::NobodyThere httpsWay;
+        const QUrl from(u"http://127.0.0.1:%1"_s.arg(plainWay.port()));
+        const QUrl to(u"https://127.0.0.1:%1"_s.arg(httpsWay.port()));
+        core::DriverPaces paces = quickDrivers();
+        paces.jetkvm.otherWay = [from, to](const QUrl& address) {
+            return address == from ? std::optional<QUrl>(to) : std::nullopt;
+        };
+        Following wall(settings, secrets, paces);
+        OwnKvm jet;
+        jet.address = from.toString();
+        jet.kind = u"jetkvm"_s;
+        const QString id = wall.add(jet, QString()).value();
+        secrets.all.insert(LocalWall::secretOf(id), savedFor("dormant", to.toString(), sha256Of("first")));
+        core::KvmProbe::Found found;
+        found.kind = core::KvmProbe::Kind::JetKvm;
+        found.shown = sha256Of("first");
+        QVERIFY(!movedBy(wall.followOntoHttps(id, from, to, found)));
+        QVERIFY(wallOf(wall).machines.constFirst().note.startsWith(u"It answers over HTTPS too"_s));
+        found.shown = shownThen;
+        found.trustedByWindows = trustedThen;
+        QVERIFY2(movedBy(wall.followOntoHttps(id, from, to, found)),
+                 "not followed onto its HTTPS where the record kept for there is no password of what answers now");
+        QCOMPARE(wall.kvms().constFirst().address, to.toString());
+        QCOMPARE(wall.kvms().constFirst().knownByCertificate, !trustedThen);
+        QCOMPARE(wall.kvms().constFirst().certificate, trustedThen ? QByteArray() : shownThen);
+        QVERIFY(!wall.marksAPasswordFor(id));
+        const QString said =
+            trustedThen ? u"Over HTTPS now, on Windows' word for its certificate"_s
+                        : u"Over HTTPS now, known by its certificate %1"_s.arg(core::kvm::fingerprint(shownThen));
+        QCOMPARE(wallOf(wall).machines.constFirst().note, said);
+    }
+
+    // The outside review of 0.3.0, part B, z2.8: y2.1's own case, a record kept for its HTTPS on Windows' word (its
+    // lines say "none"), and an HTTPS whose certificate Windows trusts: not followed there by itself either, the store
+    // as it was, and not tried again. (A guard: it held before. Planted: the rule held to a pinned destination alone,
+    // red here.)
+    void aJetKvmIsNotFollowedOntoHttpsWindowsTrustsWhereARecordKeptForThereWouldBeItsPassword()
+    {
+        class Following : public LocalWall {
+        public:
+            using LocalWall::followOntoHttps;
+            using LocalWall::LocalWall;
+        };
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        const core::testing::NobodyThere plainWay;
+        const core::testing::NobodyThere httpsWay;
+        const QUrl from(u"http://127.0.0.1:%1"_s.arg(plainWay.port()));
+        const QUrl to(u"https://127.0.0.1:%1"_s.arg(httpsWay.port()));
+        core::DriverPaces paces = quickDrivers();
+        paces.jetkvm.otherWay = [from, to](const QUrl& address) {
+            return address == from ? std::optional<QUrl>(to) : std::nullopt;
+        };
+        Following wall(settings, secrets, paces);
+        OwnKvm jet;
+        jet.address = from.toString();
+        jet.kind = u"jetkvm"_s;
+        const QString id = wall.add(jet, QString()).value();
+        const QByteArray dormant = savedFor("dormant", to.toString());
+        secrets.all.insert(LocalWall::secretOf(id), dormant);
+        core::KvmProbe::Found found;
+        found.kind = core::KvmProbe::Kind::JetKvm;
+        found.shown = sha256Of("first");
+        found.trustedByWindows = true;
+        QVERIFY2(!movedBy(wall.followOntoHttps(id, from, to, found)),
+                 "followed onto its HTTPS, where the record kept for there would be its password");
+        QCOMPARE(wall.kvms().constFirst().address, from.toString());
+        QVERIFY(!wall.followedOntoHttps(id));
+        QVERIFY(!wall.marksAPasswordFor(id));
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(id)), dormant);
+        QVERIFY(wallOf(wall).machines.constFirst().note.startsWith(u"It answers over HTTPS too"_s));
+        const int reads = secrets.reads;
+        QVERIFY(!movedBy(wall.followOntoHttps(id, from, to, found)));
+        QCOMPARE(secrets.reads, reads);
+    }
+
+    // ...and the other way out of that hold, alone: its password typed at its plain address (its secret another), and
+    // no move with it. Its details say no more that it was not moved, and the next offer is tried again: the password
+    // typed goes there with it. (A guard: the y2.1 case changed address and password in one. Planted: the hold kept
+    // whatever was written, red here.)
+    void aJetKvmNotFollowedOntoHttpsIsTriedAgainOnceItsPasswordIsTypedWhereItIs()
+    {
+        class Following : public LocalWall {
+        public:
+            using LocalWall::followOntoHttps;
+            using LocalWall::LocalWall;
+        };
+        const QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        const core::testing::NobodyThere plainWay;
+        const core::testing::NobodyThere httpsWay;
+        const QUrl from(u"http://127.0.0.1:%1"_s.arg(plainWay.port()));
+        const QUrl to(u"https://127.0.0.1:%1"_s.arg(httpsWay.port()));
+        core::DriverPaces paces = quickDrivers();
+        paces.jetkvm.otherWay = [from, to](const QUrl& address) {
+            return address == from ? std::optional<QUrl>(to) : std::nullopt;
+        };
+        Following wall(settings, secrets, paces);
+        OwnKvm jet;
+        jet.address = from.toString();
+        jet.kind = u"jetkvm"_s;
+        const QString id = wall.add(jet, QString()).value();
+        secrets.all.insert(LocalWall::secretOf(id), savedFor("dormant", to.toString(), sha256Of("first")));
+        core::KvmProbe::Found found;
+        found.kind = core::KvmProbe::Kind::JetKvm;
+        found.shown = sha256Of("first");
+        QVERIFY(!movedBy(wall.followOntoHttps(id, from, to, found)));
+        QVERIFY(wallOf(wall).machines.constFirst().note.startsWith(u"It answers over HTTPS too"_s));
+        QVERIFY(wall.change(id, wall.kvms().constFirst(), u"typed"_s).ok());
+        QCOMPARE(wall.kvms().constFirst().address, from.toString());
+        QVERIFY(wallOf(wall).machines.constFirst().note.isEmpty());
+        QVERIFY2(movedBy(wall.followOntoHttps(id, from, to, found)),
+                 "not tried again once its secret was another, where it was");
+        QCOMPARE(wall.kvms().constFirst().address, to.toString());
+        QVERIFY(wall.marksAPasswordFor(id));
+        QCOMPARE(secrets.all.value(LocalWall::secretOf(id)), savedFor("typed", to.toString(), sha256Of("first")));
+    }
+
     void overHttpsNowIsSaidUntilItWasSeenAlsoAfterAStart()
     {
         // From the reading (L5): its details say it was moved onto HTTPS until whoever sits here has seen them,
@@ -7224,15 +7613,15 @@ private slots:
 
     void aKvmThisBuildDoesNotReadKeepsItsPlaceItsSecretAndItsId()
     {
-        // A wall of one KVM, and beside it in the file one that a later build added (an Intel AMT
-        // machine), with its password kept in the store under its id.
+        // A wall of one KVM, and beside it in the file one that a later build added (of a family this
+        // build does not name), with its password kept in the store under its id.
         const QTemporaryDir folder;
         const QString file = folder.filePath(u"settings.json"_s);
         const MadeUpKvm kvm;
         MemorySecrets secrets;
         const QString keptId = u"0c000009"_s;
         const QJsonObject kept{{u"id"_s, keptId},
-                               {u"kind"_s, u"amt"_s},
+                               {u"kind"_s, u"a-later-family"_s},
                                {u"address"_s, u"https://192.0.2.50"_s},
                                {u"name"_s, u"An Intel AMT machine"_s}};
         const QByteArray keptSecret = savedFor("its own", u"https://192.0.2.50"_s);
@@ -7256,8 +7645,8 @@ private slots:
         core::OwnKvm there;
         there.address = u"https://192.0.2.50"_s;
         QCOMPARE(wall.add(there, u"secret"_s).error().code, std::string("duplicate"));
-        QVERIFY(
-            QString::fromStdString(wall.add(there, u"secret"_s).error().message).startsWith(u"A KVM that another"_s));
+        const QString told = QString::fromStdString(wall.add(there, u"secret"_s).error().message);
+        QVERIFY(told.startsWith(u"A KVM in the settings that this version does not show"_s));
         core::OwnKvm alsoThere = there;
         alsoThere.address = u"http://192.0.2.50"_s;
         QCOMPARE(wall.add(alsoThere, u"secret"_s).error().code, std::string("duplicate"));
@@ -7271,7 +7660,7 @@ private slots:
         // A file's KVM of a family this build does not speak to is not taken.
         LocalWall::FromAFile ofAnother;
         ofAnother.kvm.address = u"https://192.0.2.60"_s;
-        ofAnother.kvm.kind = u"amt"_s;
+        ofAnother.kvm.kind = u"a-later-family"_s;
         QCOMPARE(wall.takeFromAFile({ofAnother}).constFirst().error().code, std::string("invalid"));
         // A KVM that is added elsewhere is given another id, and what the wall writes keeps the other
         // as it stood, behind its own; its secret is where it was.
@@ -7309,14 +7698,13 @@ private slots:
         {
             QFile written(file);
             QVERIFY(written.open(QIODevice::WriteOnly));
-            written.write(
-                QJsonDocument(
-                    QJsonObject{
-                        {u"kvms"_s,
-                         QJsonArray{
-                             QJsonObject{{u"kind"_s, u"kvmd"_s}, {u"id"_s, u"0c000001"_s}, {u"address"_s, address}},
-                             QJsonObject{{u"id"_s, u"0c000009"_s}, {u"kind"_s, u"amt"_s}, {u"address"_s, address}}}}})
-                    .toJson());
+            written.write(QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{QJsonObject{{u"kind"_s, u"kvmd"_s},
+                                                                                       {u"id"_s, u"0c000001"_s},
+                                                                                       {u"address"_s, address}},
+                                                                           QJsonObject{{u"id"_s, u"0c000009"_s},
+                                                                                       {u"kind"_s, u"a-later-family"_s},
+                                                                                       {u"address"_s, address}}}}})
+                              .toJson());
         }
         core::Settings settings(file);
         LocalWall wall(settings, secrets, quick());
@@ -7347,7 +7735,7 @@ private slots:
                                                                    {u"id"_s, u"0c000001"_s},
                                                                    {u"address"_s, u"http://192.0.2.80"_s}},
                                                        QJsonObject{{u"id"_s, u"0c000009"_s},
-                                                                   {u"kind"_s, u"amt"_s},
+                                                                   {u"kind"_s, u"a-later-family"_s},
                                                                    {u"address"_s, u"http://192.0.2.80:443"_s}}}}})
                     .toJson());
         }
@@ -7359,7 +7747,8 @@ private slots:
         const base::Result<void> refused = wall.change(moved.id, moved, u"secret"_s);
         QVERIFY(!refused.ok());
         QCOMPARE(refused.error().code, std::string("duplicate"));
-        QVERIFY(QString::fromStdString(refused.error().message).startsWith(u"A KVM that another"_s));
+        QVERIFY(QString::fromStdString(refused.error().message)
+                    .startsWith(u"A KVM in the settings that this version does not show"_s));
         QCOMPARE(wall.kvms().constFirst().address, u"http://192.0.2.80"_s);
     }
 
@@ -7380,7 +7769,7 @@ private slots:
                                                                             {u"id"_s, u"0c000001"_s},
                                                                             {u"address"_s, u"http://192.0.2.81"_s}},
                                                                 QJsonObject{{u"id"_s, u"0c000009"_s},
-                                                                            {u"kind"_s, u"amt"_s},
+                                                                            {u"kind"_s, u"a-later-family"_s},
                                                                             {u"address"_s, u"https://192.0.2.81"_s}}}}})
                               .toJson());
         }

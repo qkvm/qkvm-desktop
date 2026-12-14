@@ -177,8 +177,24 @@ private slots:
         // console reads: a release build said so many moves before the first was refused that the console, reading
         // 2 KiB every 20 ms, took more than letGoWithinMs to come to the letting go behind them (gate 48), and where
         // the console read on, what waited came to nothing between two looks now and then.
+        //
+        // It proves it only where what was said before the console read still waits when it is judged. Windows held
+        // some 255 KB for this console once it took nothing (measured on a builder VM by what the line's thread handed
+        // it, lines::whatWasHanded, eight times alike, quiet and with three busy threads for each core): some 130 KB
+        // after the fill first found something waiting, which is a moment's lag of the line's thread more often than
+        // Windows full, and some 130 KB more once the console read its 100 KiB. The five thousand moves of 53 bytes
+        // that came behind the letting go were 265 KB, within some 20 KB of that, and under a gate's load Windows took
+        // all of them now and then: nothing that was said before the reading waited when it was judged (gates 48,
+        // int1202h, int030b, and int030h, where a case that made its round again three times found so in all three).
+        // So the fill goes on until what waits has waited 300 ms (Windows holds back, a lag does not last so long),
+        // and twenty thousand moves, a megabyte, go behind the letting go: Windows takes no more than a quarter of
+        // them, and the rest waits from before the reading until the judging. The screen is looked at all along, as a
+        // wall that shows it does (gate int030b: looked at only at the start, the session was given back for nobody
+        // looking, Limits::idleMs, rightly). Any end of the session fails.
         ServerScreen::Limits limits = Wall::shortLimits();
-        limits.inputSayMs = 2000;
+        // (Nothing is held back for what waits: the moves behind the letting go are all said, however long a loaded
+        // machine takes to say them.)
+        limits.inputSayMs = 600000;
         limits.letGoWithinMs = 4000;
         limits.sayMs = 600000; // (and the line is not ended for what waits: only the watch could end the session)
         limits.mostWaitingBytes = qint64{64} * 1024 * 1024;
@@ -200,21 +216,26 @@ private slots:
             }
             return taken;
         };
-        // Moves until something waits to leave this program (what Windows holds for the console is full: it takes
-        // nothing now), and two hundred more; the letting go behind them; and five thousand moves behind it, said
-        // well within inputSayMs and taken.
+        // Moves until something waits to leave this program, and on, a few at a time, until it has waited 300 ms: what
+        // Windows holds for the console is full, and it takes nothing now. Two hundred more; the letting go behind
+        // them; and twenty thousand moves behind it. (The screen is looked at all along.)
         QElapsedTimer filling;
         filling.start();
-        while (wall.screen->inputWaitedMs() == 0 && filling.elapsed() < 30000) {
-            static_cast<void>(moves(50));
-            QCoreApplication::processEvents();
+        while (wall.screen->inputWaitedMs() < 300 && filling.elapsed() < 30000) {
+            static_cast<void>(moves(wall.screen->inputWaitedMs() == 0 ? 50 : 5));
+            wall.lookOnce();
+            QTest::qWait(5);
         }
-        QVERIFY2(filling.elapsed() < 30000, "nothing came to wait");
+        QVERIFY2(filling.elapsed() < 30000, "Windows never held back what the console did not take");
         QCOMPARE(moves(200), 200);
         QVERIFY(wall.screen->mouse(0, place, 1000, 0, turn.value()).ok()); // (let go of, behind what waits)
-        QCOMPARE(moves(5000), 5000);
-        // The console takes 100 KiB more, the letting go and what came before it (some 250 moves of 100 bytes or so,
-        // and what Windows held), and then nothing: what came after waits at every look.
+        QElapsedTimer saying;
+        saying.start();
+        QCOMPARE(moves(20'000), 20'000);
+        const qint64 saidInMs = saying.elapsed();
+        // The console takes 100 KiB more, and Windows takes what it can of what waits: the letting go and what came
+        // before it (no more than 300 moves of 53 bytes said as the fill came to its end, and the two hundred), and
+        // some 2500 moves after it, and then nothing: what came after waits at every look.
         // (The second re-check of the outside review of 0.2.1, r1.8: judged from when what waits has waited longer
         // than letGoWithinMs, and not from a fixed time, a slow and busy machine had Windows take all that came after
         // now and then, once the console had read (the gate of 2026-12-03); the case then said more moves, after a
@@ -232,6 +253,7 @@ private slots:
         QElapsedTimer backlogged;
         backlogged.start();
         while (backlogged.elapsed() < olderByMs) {
+            wall.lookOnce();
             QTest::qWait(10);
         }
         QElapsedTimer judging;
@@ -245,18 +267,45 @@ private slots:
             const qint64 sinceReading = judging.elapsed();
             return waited > limits.letGoWithinMs + 1000 && waited >= sinceReading + olderByMs - 100;
         };
+        // ...and where the oldest of what waits has waited less than half the margin over the time since the reading,
+        // it was said after the reading (or nothing waits): all that was said before it has left, and the case can
+        // prove nothing (Windows took a megabyte: then this fails, and says so). Only this thread standing still
+        // between the two looks, for longer than half the margin, could make a move said before the reading look so.
+        const auto theOldBacklogCameToNothing = [&wall, &judging] {
+            const qint64 waited = wall.screen->inputWaitedMs();
+            const qint64 sinceReading = judging.elapsed();
+            return waited < sinceReading + olderByMs / 2;
+        };
+        const QByteArray cameToNothing = "what was said before the console read came to nothing: twenty thousand moves "
+                                         "said in " +
+                                         QByteArray::number(saidInMs) + " ms went to Windows";
+        // (With no session nothing waits: whether it was ended is looked at first, every time.)
+        const auto howItEnded = [&ended] {
+            return ended.isEmpty() ? QString() : ended.at(0).at(0).toString() + u": "_s + ended.at(0).at(1).toString();
+        };
         while (!theOldBacklogHasWaitedLongEnough() && judging.elapsed() < 60000 && ended.isEmpty()) {
-            // (Said while the line takes them, refused once what waits has waited too long to be said to: either way
-            // something waits.)
-            static_cast<void>(moves(20));
+            QVERIFY2(!theOldBacklogCameToNothing(), cameToNothing.constData());
+            // (A few every few milliseconds, all taken: something waits whatever Windows does.)
+            QCOMPARE(moves(5), 5);
+            wall.lookOnce();
             QTest::qWait(5);
         }
+        QVERIFY2(ended.isEmpty(), qPrintable(howItEnded()));
         QVERIFY2(judging.elapsed() < 60000, "what came after the letting go never waited longer than it may");
 
-        QTest::qWait(1500);
-        QVERIFY(wall.screen->inputWaitedMs() > limits.letGoWithinMs + 1000);
-        QCOMPARE(ended.size(), 0);
+        QElapsedTimer more;
+        more.start();
+        while (more.elapsed() < 1500) {
+            wall.lookOnce();
+            QTest::qWait(30);
+        }
+        QVERIFY2(ended.isEmpty(), qPrintable(howItEnded()));
         QVERIFY(wall.screen->holdsTheConsole());
+        QVERIFY2(!theOldBacklogCameToNothing(), cameToNothing.constData());
+        QVERIFY(wall.screen->inputWaitedMs() > limits.letGoWithinMs + 1000);
+        qInfo("Twenty thousand moves said in %lld ms; what was said before the console read waited %lld ms, %lld ms "
+              "after it",
+              saidInMs, wall.screen->inputWaitedMs(), judging.elapsed());
         wall.console.readAgain();
         QTRY_VERIFY_WITH_TIMEOUT(
             std::ranges::any_of(wall.console.mice(), [](const auto& one) { return one.bits == 0; }), 30000);

@@ -14,5 +14,11 @@ inline constexpr int letInWithinMs = 4500;
 inline constexpr int quietMs = 8000;
 // And how much longer than those two together a whole answer may take.
 inline constexpr int transferMs = 24'000;
+// How long a PC's engine's TLS port is given to let a line in when it is asked once more, by an adding (P5) and by a
+// search (L1): where its plain port answered as an engine, and its TLS port's line was neither let in nor refused
+// within the first let-in. Windows says that a line is refused only after it has called again, which took 2 s on one PC
+// and 4.1 s on a loaded one, near an adding's 4.5 s and past a search's 1.5 s: about twice that. Nowhere else: an
+// address where no engine answers is not kept waiting the longer.
+inline constexpr int tlsRefusedWithinMs = 9000;
 
 } // namespace qkvm::core::kvm

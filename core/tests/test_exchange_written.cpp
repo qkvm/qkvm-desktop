@@ -515,6 +515,71 @@ private slots:
         }
     }
 
+    // L9: a wall's PCs with Intel AMT are written into a file, sealed and plain, as the web's export writes them (its
+    // gather in exchange.py): the PC each card is held to (machine), its view (amt_view, written for every PC, stills
+    // too), its certificate, its password where the file is sealed; and read back whole. One at 443 is written with its
+    // port: read without one, it would be at its engine's own port (16993), and not where it was.
+    void aWallsPcsWithIntelAmtAreWrittenAsTheWebWritesThemAndReadBackWhole()
+    {
+        Device pinned = deviceAt(u"https://192.168.1.31:16993"_s);
+        pinned.name = u"Desk 7"_s;
+        pinned.kind = u"amt"_s;
+        pinned.group = u"Office"_s;
+        pinned.password = u"made-up-password-1"_s;
+        pinned.certificatePem = theCertificate();
+        pinned.certificate = QCryptographicHash::hash(theCertificatesBytes(), QCryptographicHash::Sha256);
+        pinned.ident = u"amt:"_s + QString(32, u'a');
+        pinned.machine = pinned.ident;
+        pinned.amtView = u"health"_s;
+        Device plainPc = deviceAt(u"http://192.168.1.32:16992"_s);
+        plainPc.name = u"Desk 8"_s;
+        plainPc.kind = u"amt"_s;
+        plainPc.user = u"operator"_s;
+        plainPc.password = u"made-up-password-2"_s;
+        plainPc.machine = u"amt:"_s + QString(32, u'b');
+        plainPc.amtView = u"live"_s;
+        Device at443 = deviceAt(u"https://192.168.1.33"_s);
+        at443.name = u"Behind a proxy"_s;
+        at443.kind = u"amt"_s;
+        at443.tls = u"system"_s;
+        at443.password = u"made-up-password-3"_s;
+        at443.machine = u"amt:"_s + QString(32, u'c');
+        Content content;
+        content.sealed = true;
+        content.devices = QList<Device>{pinned, plainPc, at443};
+        Content plain = content;
+        plain.sealed = false;
+        pinned.password.clear();
+        plainPc.password.clear();
+        at443.password.clear();
+        plain.devices = QList<Device>{pinned, plainPc, at443};
+        WatchedWork work;
+        for (const bool sealed : {true, false}) {
+            const Content& wanted = sealed ? content : plain;
+            const base::Result<QByteArray> file = written(wanted, sealed ? thePassphrase() : QString(), work);
+            QCOMPARE(saidOf(file), u"read"_s);
+            const base::Result<Content> read = core::exchange::read(file.value(), sealed ? thePassphrase() : QString());
+            QCOMPARE(saidOf(read), u"read"_s);
+            QCOMPARE(read.value().leftOut, QStringList());
+            QCOMPARE(read.value().devices, wanted.devices);
+            QCOMPARE(devicesIn(read.value()).value(2).address, u"https://192.168.1.33"_s);
+            if (!sealed) {
+                QVERIFY(file.value().contains("\"amt_view\": \"health\""));
+                QVERIFY(file.value().contains("\"amt_view\": \"live\""));
+                QVERIFY(file.value().contains("\"amt_view\": \"stills\""));
+                QVERIFY(file.value().contains("\"url\": \"https://192.168.1.33:443\""));
+                QVERIFY(file.value().contains("\"machine\": \"amt:" + QByteArray(32, 'b') + '"'));
+                QVERIFY(!file.value().contains("made-up-password"));
+            }
+        }
+        // Of another family, no view is written: the web's gather writes it for a PC alone.
+        Content kvm;
+        kvm.devices = QList<Device>{deviceAt(u"https://192.168.1.21"_s)};
+        const base::Result<QByteArray> file = written(kvm, QString(), work);
+        QCOMPARE(saidOf(file), u"read"_s);
+        QVERIFY(!file.value().contains("amt_view"));
+    }
+
     void aPlainFileHoldsNoSecretAndIsReadWithoutAPassphrase()
     {
         WatchedWork work;

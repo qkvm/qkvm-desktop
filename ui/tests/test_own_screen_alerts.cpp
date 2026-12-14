@@ -1,16 +1,22 @@
+#include <chrono>
+#include <cstddef>
+
 #include <QBuffer>
 #include <QCryptographicHash>
 #include <QDateTime>
 #include <QImage>
+#include <QImageWriter>
 #include <QPainter>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimeZone>
 
+#include <qkvm/base/still_shape.h>
 #include <qkvm/core/incidents.h>
 #include <qkvm/core/screen_watch.h>
 
+#include "../../engine/tests/crafted_stills.h"
 #include "alerts_view.h"
 #include "details_view.h"
 #include "edit_kvm_view.h"
@@ -122,6 +128,42 @@ private slots:
         large.open(QIODevice::WriteOnly);
         huge.save(&large, "JPEG", 50);
         QVERIFY(!ui::shrunkScreen(tooLarge).has_value());
+    }
+
+    // A KVM's snapshot is decoded only where it is of the shape a KVM sends, before Qt's decoder sees a byte of it (the
+    // second security review of 0.3.0, 9-C1: base/still_shape.h). Qt's decoder cannot be stopped once it decodes, and
+    // while one decodes no watch's round ends and no KVM's alert is told: a progressive JPEG of a 4K screen with as
+    // many scans as a snapshot may hold took it more than five minutes in the release build. Each JPEG below but the
+    // last is one Qt decodes at once.
+    void aSnapshotOfNoShapeAKvmSendsIsNotDecoded()
+    {
+        namespace crafted = qkvm::engine::crafted;
+        const auto bytesOf = [](const crafted::Bytes& made) {
+            return QByteArray(reinterpret_cast<const char*>(made.data()), static_cast<qsizetype>(made.size()));
+        };
+        QImage screen(64, 48, QImage::Format_RGB32);
+        screen.fill(Qt::darkCyan);
+        QByteArray progressive;
+        QBuffer into(&progressive);
+        QImageWriter writer(&into, "jpeg");
+        writer.setProgressiveScanWrite(true);
+        QVERIFY(writer.write(screen));
+        QVERIFY(ui::shrunkScreen(progressive).has_value());
+        const crafted::Bytes comment = crafted::jpegSegment(0xFE, {'q'});
+        const auto comments = [&comment](int count) {
+            return crafted::repeated(comment, comment.size() * static_cast<std::size_t>(count));
+        };
+        QVERIFY(ui::shrunkScreen(bytesOf(crafted::smallJpeg(comments(base::mostJpegMarkers - 6)))).has_value());
+        QVERIFY(!ui::shrunkScreen(bytesOf(crafted::smallJpeg(comments(base::mostJpegMarkers - 5)))).has_value());
+        QVERIFY(!ui::shrunkScreen(bytesOf(crafted::smallJpeg({}, {'x'}))).has_value());
+        // The costly one refused before Qt sees it: the progressive JPEG of a 4K screen with as many scans as a
+        // snapshot may hold (ScreenWatch::mostPictureBytes).
+        const QByteArray costly =
+            bytesOf(crafted::progressiveJpeg(3840, 2160, static_cast<std::size_t>(ScreenWatch::mostPictureBytes)));
+        const auto began = std::chrono::steady_clock::now();
+        const bool decoded = ui::shrunkScreen(costly).has_value();
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+        QVERIFY2(!decoded && ms < 50, qPrintable(u"refused after %1 ms"_s.arg(ms)));
     }
 
     void aScreenWatchsAlertIsAnEntryAndANotice()

@@ -304,15 +304,16 @@ void JetKvmDevice::foundAt(std::function<void(QList<QHostAddress>)> then)
     QHostInfo::lookupHost(name, &waiting, [found](const QHostInfo& info) { found(info.addresses()); });
 }
 
-DeviceAsker* JetKvmDevice::uploadLine(const QHostAddress& at)
+DeviceAsker* JetKvmDevice::lineHeldTo(const QHostAddress& at)
 {
     // Made for it and let go of after it, whatever comes (a long upload cut off is no state for the line every look
-    // uses), held to what the JetKVM is known by as every line of this driver is.
+    // uses), held to what the JetKVM is known by as every line of this driver is. (The asking of which JetKVM it is on
+    // the road to its signalling line, askWhichItIsAt, gives its one question the usual quiet.)
     auto* line = new DeviceAsker(
         DeviceAsker::Where{m_where.address, m_where.knownByCertificate, m_where.certificate},
         DeviceAsker::Times{m_pace.connectWithinMs, m_pace.uploadQuietMs, m_pace.transferMs}, "authToken"_ba,
         this); // NOLINT(cppcoreguidelines-owning-memory): this driver's, let go of once it is answered
-    if (!line->onlyTo(at)) {
+    if (!line->onlyTo(at).ok()) {
         delete line; // NOLINT(cppcoreguidelines-owning-memory): made just now, and asked nothing
         return nullptr;
     }
@@ -331,7 +332,7 @@ void JetKvmDevice::askWhichAt(const std::shared_ptr<Upload>& upload, const QStri
     QHostAddress to;
     while (line == nullptr && !at.isEmpty()) {
         to = at.takeFirst();
-        line = uploadLine(to);
+        line = lineHeldTo(to);
     }
     if (line == nullptr) {
         // Its name was found at no address a line goes to.
@@ -375,7 +376,7 @@ void JetKvmDevice::post(const std::shared_ptr<Upload>& upload, const QString& id
                         const QHostAddress& at)
 {
     // On a line of its own, to the very address the JetKVM was asked which it is at (askWhichAt), and to no other.
-    DeviceAsker* line = uploadLine(at);
+    DeviceAsker* line = lineHeldTo(at);
     if (line == nullptr) {
         cut(upload, DeviceAsker::unreachable()); // (never: a line went to that address just now)
         return;

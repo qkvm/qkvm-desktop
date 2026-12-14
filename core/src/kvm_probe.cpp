@@ -2,11 +2,14 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <utility>
 
+#include <QAbstractSocket>
 #include <QHostAddress>
+#include <QHostInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
@@ -14,12 +17,14 @@
 #include <QNetworkProxy>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QSslCertificate>
 #include <QSslConfiguration>
 #include <QSslError>
 #include <QStringList>
 #include <QTimer>
 
+#include <qkvm/core/amt_answers.h>
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/network_end.h>
 #include <qkvm/core/tls.h>
@@ -37,6 +42,10 @@ constexpr int portOfHttp = 80;
 constexpr int largestPort = 65535;
 constexpr qsizetype mostPortDigits = 5;
 constexpr int noPort = -1; // as QUrl has it
+// How long the walk of a name's addresses waits for a line to the address it asks to be let in before it asks the next
+// beside it (NameWalk; RFC 8305's wait between attempts, a little longer: a line to a device on the local network is
+// let in within a few milliseconds, and a busy PC is not to ask a name's every address for that alone).
+constexpr int nextAddressAfterMs = 500;
 
 // Numbers as an address is made of them: four of at most three digits and 255, or eight groups of
 // at most four digits to the base of sixteen, with one "::" for groups that are nothing.
@@ -308,15 +317,15 @@ constexpr bool saysWhatIsBehindIsAway(int status)
     return status == 502 || status == 503 || status == 504;
 }
 
-// One asking of one address: the three questions, and what came of them. It has lines of its own
-// (a QNetworkAccessManager made for it), and that is what the word on the certificate rests on:
+// One asking of one address: the three questions (or an Intel AMT engine's alone), and what came of them. It has
+// lines of its own (a QNetworkAccessManager made for it), and that is what the word on the certificate rests on:
 // * No line is there from an earlier asking. On a line that was there already Qt says nothing of
 //   the certificate again, and what Windows had objected to would then pass for trusted.
 // * Qt passes over an objection only where it was told to here, and it is told only when a
 //   question has heard the objection, which is noted. So where no objection was noted, every line
 //   that came up was one Windows trusts, also a line that came up with no question waiting for it,
 //   which nobody hears of: Qt lets none up that Windows objects to by itself.
-// And nothing but the three questions ever travels on these lines: what Qt was told to pass over
+// And nothing but these questions ever travels on these lines: what Qt was told to pass over
 // holds for all of them, which is why no line of a probe is ever one a password goes out on.
 //
 // An asking that is held to what a KVM is known by (`heldTo`) passes nothing over that the KVM's
@@ -325,11 +334,15 @@ constexpr bool saysWhatIsBehindIsAway(int status)
 // A line that does not pass hears nothing, and where one did not, nothing that answered counts.
 class Asking : public QObject {
 public:
-    // `jetKvmAlone`: the JetKVM's question and no other (KvmProbe::askForAJetKvm).
-    Asking(QUrl address, KvmProbe::Pace pace, std::optional<KvmProbe::Known> heldTo, bool jetKvmAlone,
+    // `alone`: the JetKVM's question and no other (KvmProbe::askForAJetKvm), or an engine's (askForAnEngine).
+    enum class Alone { No, JetKvm, Engine };
+    // `onlyTo`: an address of the address's name, written as a URL's host (writtenFor), where its lines go to that one
+    // and to no other address of the name (the walk of a name's addresses, NameWalk; a JetKVM's look held to one,
+    // askForAJetKvm's `at`); empty: to its name.
+    Asking(QUrl address, KvmProbe::Pace pace, std::optional<KvmProbe::Known> heldTo, Alone alone, QString onlyTo,
            std::function<void(const KvmProbe::Found&)> hand, QObject* parent)
-        : QObject(parent), m_address(std::move(address)), m_pace(pace), m_heldTo(std::move(heldTo)),
-          m_jetKvmAlone(jetKvmAlone), m_hand(std::move(hand))
+        : QObject(parent), m_address(std::move(address)), m_pace(std::move(pace)), m_heldTo(std::move(heldTo)),
+          m_alone(alone), m_onlyTo(std::move(onlyTo)), m_hand(std::move(hand))
     {
         // Never somewhere else by itself, and straight to the address: a KVM is on the local network,
         // where the proxy this PC may use for the web is not.
@@ -337,16 +350,29 @@ public:
         m_network->setProxy(QNetworkProxy::NoProxy);
     }
 
+    // Told once, the first time one of its lines is let in: a question went out on it, or an answer came, or over TLS
+    // the two began to agree on how to speak. (The walk of a name's addresses, NameWalk: whether to ask the next.)
+    void whenLetIn(std::function<void()> told) { m_letIn = std::move(told); }
+
     void begin()
     {
         // What each family answers to anyone. kvmd says who is signed in, in its own shape whether
         // somebody is or not; a JetKVM says how it is; a controller shows the root of its service.
         // (Beside an address, where a JetKVM may answer the other way, its question alone: the two
-        // that are not asked are over before they began, and answered nothing.)
-        if (m_jetKvmAlone) {
-            m_questions[IsKvmd].over = true;
-            m_questions[IsRedfish].over = true;
-        } else {
+        // that are not asked are over before they began, and answered nothing. And an Intel AMT engine's
+        // question is asked alone, at the places an engine listens at, and nowhere else.)
+        for (Question& one : m_questions) {
+            one.over = true;
+        }
+        if (m_alone == Alone::Engine) {
+            m_questions[IsEngine].over = false;
+            put(IsEngine, QString::fromLatin1(amt::wsman));
+            return;
+        }
+        m_questions[IsJetKvm].over = false;
+        if (m_alone == Alone::No) {
+            m_questions[IsKvmd].over = false;
+            m_questions[IsRedfish].over = false;
             put(IsKvmd, u"/api/auth/check"_s);
             put(IsRedfish, u"/redfish/v1/"_s);
         }
@@ -354,7 +380,7 @@ public:
     }
 
 private:
-    enum Which { IsKvmd, IsJetKvm, IsRedfish, Questions };
+    enum Which { IsKvmd, IsJetKvm, IsRedfish, IsEngine, Questions };
 
     struct Question {
         bool wentOut = false;    // Qt has said that it went
@@ -379,7 +405,16 @@ private:
         m_questions[which].asked = true;
         QUrl url = m_address;
         url.setPath(path);
+        if (!m_onlyTo.isEmpty()) {
+            url.setHost(m_onlyTo, QUrl::StrictMode);
+        }
         QNetworkRequest request(url);
+        if (!m_onlyTo.isEmpty()) {
+            // To the one address it is held to, as to its name in every other way: its name and port said to it, and
+            // over TLS its certificate judged by its name (as DeviceAsker::onlyTo holds a driver's question).
+            request.setRawHeader("Host"_ba, m_address.authority(QUrl::FullyEncoded).toLatin1());
+            request.setPeerVerifyName(m_address.host());
+        }
         // (A controller's root, as long as a controller's driver waits for it: Pace::rootQuietMs.)
         const int quietMs = which == IsRedfish ? std::max(m_pace.quietMs, m_pace.rootQuietMs) : m_pace.quietMs;
         request.setTransferTimeout(quietMs);
@@ -407,7 +442,10 @@ private:
 
         // An answer is not gathered by Qt beyond what is taken while the interface is busy elsewhere.
         reply->setReadBufferSize(kvm::largestProbeAnswerBytes + 1);
-        const auto wentOut = [this, which] { m_questions[which].wentOut = true; };
+        const auto wentOut = [this, which] {
+            m_questions[which].wentOut = true;
+            letIn();
+        };
         connect(reply, &QNetworkReply::requestSent, this, wentOut);
         connect(reply, &QNetworkReply::metaDataChanged, this, wentOut);
         // To be let in at all it has a moment: an address where nothing is takes Windows far longer
@@ -443,6 +481,7 @@ private:
         // sent, and the answer only says what is there. It is noted, and passed over for exactly
         // what was objected to.
         connect(reply, &QNetworkReply::sslErrors, this, [this, which, reply](const QList<QSslError>& errors) {
+            letIn();
             m_objected = true;
             note(which, reply);
             if (!m_heldTo) {
@@ -462,6 +501,7 @@ private:
         });
         // The two have agreed on how to speak, and nothing has been sent yet.
         connect(reply, &QNetworkReply::encrypted, this, [this, which, reply] {
+            letIn();
             note(which, reply);
             if (m_heldTo && m_heldTo->byCertificate && shownBy(reply->sslConfiguration()) != m_heldTo->certificate) {
                 refuse(which, kvm::Objected::Changed);
@@ -506,6 +546,13 @@ private:
         if (question.soFar.size() > kvm::largestProbeAnswerBytes) {
             question.tooMuch = true;
             question.soFar.clear();
+        }
+    }
+
+    void letIn()
+    {
+        if (m_letIn) {
+            std::exchange(m_letIn, nullptr)();
         }
     }
 
@@ -570,6 +617,12 @@ private:
             case IsRedfish:
                 question.saidYes = status == 200 && says(question.soFar, "RedfishVersion"_L1);
                 break;
+            case IsEngine:
+                // What every answer of an engine carries, whatever it says to a question with no password: its name in
+                // its Server header, or the realm of the sign-in it asks for (the web's looks_like_amt).
+                question.saidYes = amt::looksLikeAnEngine(reply->rawHeader("Server"_ba),
+                                                          amt::challengeFrom(reply->rawHeader("WWW-Authenticate"_ba)));
+                break;
             case Questions:
                 break;
             }
@@ -594,7 +647,7 @@ private:
         // an address is asked by itself (askForAJetKvm), and what follows from the two for where a
         // password may go is weighed by whoever asked both (kvm::wayOf).
         static constexpr std::array order{std::pair{IsJetKvm, Kind::JetKvm}, std::pair{IsRedfish, Kind::Redfish},
-                                          std::pair{IsKvmd, Kind::Kvmd}};
+                                          std::pair{IsKvmd, Kind::Kvmd}, std::pair{IsEngine, Kind::Amt}};
         KvmProbe::Found found;
         if (m_refused) {
             // Held to what a KVM is known by, and a line showed something else: what answers
@@ -660,8 +713,10 @@ private:
     // What the KVM is known by, where the asking is held to that; nothing: it is asked of
     // whatever answers, and Windows' objections are passed over.
     std::optional<KvmProbe::Known> m_heldTo;
-    bool m_jetKvmAlone = false;
+    Alone m_alone = Alone::No;
+    QString m_onlyTo; // the one address of its name its lines go to, as a URL's host; empty: its name
     std::function<void(const KvmProbe::Found&)> m_hand;
+    std::function<void()> m_letIn; // whenLetIn's, until it is told
     std::array<Question, Questions> m_questions;
     bool m_objected = false; // Windows objected to a certificate shown on one of the lines
     // A line showed what the KVM is not known by, and how: of an asking that is held.
@@ -669,6 +724,173 @@ private:
     // Last, so that it goes first, and the questions with it, while what they are noted in is
     // still there. (Its questions here, the rest of it off the interface thread: network_end.h.)
     OwnNetwork m_network = ownNetwork();
+};
+
+// An address of a place's name, written as the place's host, where it can be written so and reads back as that very
+// one (DeviceAsker::onlyTo's rule: an IPv6 address with a zone cannot). Nothing where it cannot.
+std::optional<QString> writtenFor(const QUrl& place, const QHostAddress& at)
+{
+    if (at.isNull() || !at.scopeId().isEmpty()) {
+        return std::nullopt;
+    }
+    QString written =
+        at.protocol() == QAbstractSocket::IPv6Protocol ? QStringLiteral("[%1]").arg(at.toString()) : at.toString();
+    QUrl url = place;
+    url.setHost(written, QUrl::StrictMode);
+    if (!url.isValid() || QHostAddress(url.host()) != at) {
+        return std::nullopt;
+    }
+    return written;
+}
+
+// A question at a name asked at each of its addresses (KvmProbe::askForAnEngine; ask and askForAJetKvm of a probe that
+// asks so, KvmProbe::askAtEachAddress): the name looked up here, and its addresses asked on lines held to each
+// (Asking's `onlyTo`), as AmtDevice walks a name's addresses (H1). The first where something answers is the one,
+// whatever it said, and is told with what it said (Found::at): the sign-in that follows goes there alone (T30). Every
+// address is asked, each with a question's whole time, in their order: the next once no line to the one asked last was
+// let in within a moment (nextAddressAfterMs), beside it, or at once where it ended with nothing. So one that stays
+// silent, whether it lets nobody in or lets a line in and says nothing, keeps none after it from being asked (Y3);
+// before T30, Qt's own line by the name tried the name's IPv6 and IPv4 addresses side by side. Where none answered,
+// nothing did; and nothing listens there only where nothing listened at any address of the name.
+//
+// A name none of whose addresses a line can be held to (each an IPv6 address with a zone: writtenFor) is asked by the
+// name, where Qt finds it, as before T30, and told with no address: its sign-in goes by the name, as it went then (Y3).
+// Not an engine's: its driver holds every line to one address of the name, and to none with a zone (AmtDevice, H1).
+class NameWalk : public QObject {
+public:
+    // `alone`: which question alone is asked at each address, or the three (Asking's).
+    NameWalk(QUrl place, KvmProbe::Pace pace, Asking::Alone alone, std::function<void(const KvmProbe::Found&)> hand,
+             QObject* parent)
+        : QObject(parent), m_place(std::move(place)), m_pace(std::move(pace)), m_alone(alone), m_hand(std::move(hand))
+    {}
+
+    void begin()
+    {
+        // (Found as a test has it, where it says so: Pace::lookUp.)
+        const auto found = [this](const QList<QHostAddress>& addresses) { lookedUp(addresses); };
+        if (m_pace.lookUp) {
+            m_pace.lookUp(m_place.host(), this, found);
+            return;
+        }
+        QHostInfo::lookupHost(m_place.host(), this, [found](const QHostInfo& info) { found(info.addresses()); });
+    }
+
+private:
+    struct Address {
+        QHostAddress at;
+        QString written; // as a URL's host
+        bool letIn = false;
+        bool over = false;
+        KvmProbe::Found heard{}; // where it ended with nothing
+    };
+
+    void lookedUp(const QList<QHostAddress>& found)
+    {
+        for (const QHostAddress& one : found) {
+            if (const std::optional<QString> written = writtenFor(m_place, one)) {
+                m_addresses.append({one, *written});
+            }
+        }
+        if (m_addresses.isEmpty() && !found.isEmpty() && m_alone != Asking::Alone::Engine) {
+            // Found, and at no address a line can be held to: by the name, where Qt finds it.
+            const QPointer<NameWalk> walk(this);
+            auto asking = std::make_unique<Asking>(
+                m_place, m_pace, std::nullopt, m_alone, QString(),
+                [walk](const KvmProbe::Found& there) {
+                    if (walk) {
+                        walk->tell(there);
+                    }
+                },
+                this);
+            asking.release()->begin();
+            return;
+        }
+        if (m_addresses.isEmpty()) {
+            // (Found nowhere: nothing answers by that name.)
+            tell(KvmProbe::Found{});
+            return;
+        }
+        askNext();
+    }
+
+    void askNext()
+    {
+        const qsizetype index = m_asked++;
+        const QPointer<NameWalk> walk(this);
+        auto asking = std::make_unique<Asking>(
+            m_place, m_pace, std::nullopt, m_alone, m_addresses.at(index).written,
+            [walk, index](const KvmProbe::Found& found) {
+                if (walk) {
+                    walk->heard(index, found);
+                }
+            },
+            this);
+        asking->whenLetIn([walk, index] {
+            if (walk) {
+                walk->m_addresses[index].letIn = true;
+            }
+        });
+        // Not let in within a moment, and still the one asked last: the next beside it.
+        QTimer::singleShot(nextAddressAfterMs, this, [this, index] {
+            const Address& there = m_addresses.at(index);
+            if (!m_told && !there.letIn && !there.over && index + 1 == m_asked && m_asked < m_addresses.size()) {
+                askNext();
+            }
+        });
+        asking.release()->begin();
+    }
+
+    void heard(qsizetype index, KvmProbe::Found found)
+    {
+        if (m_told) {
+            return;
+        }
+        Address& there = m_addresses[index];
+        there.over = true;
+        if (found.kind != KvmProbe::Kind::Nothing) {
+            found.at = there.at;
+            tell(found);
+            return;
+        }
+        there.heard = found;
+        if (index + 1 == m_asked && m_asked < m_addresses.size()) {
+            askNext();
+            return;
+        }
+        if (m_asked < m_addresses.size() || !std::ranges::all_of(m_addresses, &Address::over)) {
+            return;
+        }
+        // Every address asked, and nothing answered at any of them: nothing listens only where nothing listened at
+        // each; and what the first of them in their order showed, where one did.
+        KvmProbe::Found nothing;
+        nothing.nothingListens =
+            std::ranges::all_of(m_addresses, [](const Address& one) { return one.heard.nothingListens; });
+        const auto showed =
+            std::ranges::find_if(m_addresses, [](const Address& one) { return !one.heard.shown.isEmpty(); });
+        if (showed != m_addresses.end()) {
+            nothing.shown = showed->heard.shown;
+            nothing.trustedByWindows = showed->heard.trustedByWindows;
+        }
+        tell(nothing);
+    }
+
+    // Told once; the askings still out go with the walk.
+    void tell(const KvmProbe::Found& found)
+    {
+        if (std::exchange(m_told, true)) {
+            return;
+        }
+        m_hand(found);
+        deleteLater();
+    }
+
+    QUrl m_place;
+    KvmProbe::Pace m_pace;
+    Asking::Alone m_alone;
+    std::function<void(const KvmProbe::Found&)> m_hand;
+    QList<Address> m_addresses;
+    qsizetype m_asked = 0; // how many of them, in their order, were asked so far
+    bool m_told = false;
 };
 
 } // namespace
@@ -785,6 +1007,54 @@ bool schemeWasTyped(const QString& typed)
     return typed.contains("://"_L1);
 }
 
+bool portWasTyped(const QString& typed)
+{
+    // Read as addressFrom reads the host and its port: what stands behind the host (or behind an IPv6 address's
+    // brackets), as far as where a path, a question mark or a cross begins. A colon with nothing behind it is no port.
+    QStringView rest = QStringView(typed).trimmed();
+    if (const qsizetype scheme = rest.indexOf("://"_L1); scheme >= 0) {
+        rest = rest.mid(scheme + 3);
+    }
+    const auto ends = [](QChar sign) { return sign == u'/' || sign == u'?' || sign == u'#'; };
+    const QStringView authority = rest.left(std::ranges::find_if(rest, ends) - rest.begin());
+    const qsizetype close = authority.startsWith(u'[') ? authority.indexOf(u']') : -1;
+    const QStringView behind = authority.mid(close + 1);
+    const qsizetype colon = behind.indexOf(u':');
+    return colon >= 0 && colon + 1 < behind.size();
+}
+
+QList<QUrl> enginePlacesOf(const QUrl& address, bool portTyped, EnginePorts ports)
+{
+    const QString scheme = address.scheme();
+    if (!address.isValid() || address.host().isEmpty() || (scheme != "https"_L1 && scheme != "http"_L1)) {
+        return {};
+    }
+    if (portTyped) {
+        return {address};
+    }
+    QList<QUrl> places;
+    for (const auto& [way, port] : {std::pair{u"https"_s, ports.tls}, std::pair{u"http"_s, ports.plain}}) {
+        QUrl place;
+        place.setScheme(way);
+        place.setHost(address.host(QUrl::FullyEncoded), QUrl::StrictMode);
+        place.setPort(port);
+        if (place.isValid()) {
+            places.append(place);
+        }
+    }
+    return places;
+}
+
+QUrl atItsPort(const QUrl& address, bool portTyped, EnginePorts ports)
+{
+    if (portTyped || address.host().isEmpty()) {
+        return address;
+    }
+    QUrl place = address;
+    place.setPort(address.scheme() == "https"_L1 ? ports.tls : ports.plain);
+    return place;
+}
+
 std::optional<QUrl> otherWayOf(const QUrl& address)
 {
     const QString scheme = address.scheme();
@@ -883,25 +1153,32 @@ KvmProbe::KvmProbe(QObject* parent) : KvmProbe(Pace{}, parent) {}
 
 // Windows' own TLS, as for a QKVM server (ServerClient) and for a KVM (KvmdDevice): whether
 // Windows trusts a certificate is asked of Windows, on every PC.
-KvmProbe::KvmProbe(Pace pace, QObject* parent) : QObject(parent), m_pace(pace), m_windowsOwnTls(useWindowsOwnTls()) {}
+KvmProbe::KvmProbe(Pace pace, QObject* parent)
+    : QObject(parent), m_pace(std::move(pace)), m_windowsOwnTls(useWindowsOwnTls())
+{}
 
 void KvmProbe::ask(const QUrl& address, std::function<void(Found)> done)
 {
-    asked(address, std::nullopt, false, std::move(done));
+    asked(address, std::nullopt, Alone::No, std::move(done));
 }
 
 void KvmProbe::askAsKnown(const QUrl& address, const Known& known, std::function<void(Found)> done)
 {
-    asked(address, known, false, std::move(done));
+    asked(address, known, Alone::No, std::move(done));
 }
 
-void KvmProbe::askForAJetKvm(const QUrl& address, std::function<void(Found)> done)
+void KvmProbe::askForAJetKvm(const QUrl& address, std::function<void(Found)> done, const QHostAddress& at)
 {
-    asked(address, std::nullopt, true, std::move(done));
+    asked(address, std::nullopt, Alone::JetKvm, std::move(done), at);
 }
 
-void KvmProbe::asked(const QUrl& address, const std::optional<Known>& heldTo, bool jetKvmAlone,
-                     std::function<void(Found)> done)
+void KvmProbe::askForAnEngine(const QUrl& address, std::function<void(Found)> done)
+{
+    asked(address, std::nullopt, Alone::Engine, std::move(done));
+}
+
+void KvmProbe::asked(const QUrl& address, const std::optional<Known>& heldTo, Alone alone,
+                     std::function<void(Found)> done, const QHostAddress& at)
 {
     // Always a turn of the loop later, whichever way it comes about, and not at all once the
     // probe is gone.
@@ -928,7 +1205,27 @@ void KvmProbe::asked(const QUrl& address, const std::optional<Known>& heldTo, bo
     place.setHost(address.host(QUrl::FullyEncoded));
     place.setPort(address.port());
     // The probe's own from here on: it goes with the probe, or by itself when it has been told.
-    std::make_unique<Asking>(place, m_pace, heldTo, jetKvmAlone, std::move(hand), this).release()->begin();
+    const Asking::Alone only = alone == Alone::JetKvm   ? Asking::Alone::JetKvm
+                               : alone == Alone::Engine ? Asking::Alone::Engine
+                                                        : Asking::Alone::No;
+    // Held to one address of its name (a JetKVM's look before a sign-in held to it, T30): there alone, or, where a line
+    // cannot be held to it, nowhere.
+    if (!at.isNull()) {
+        const std::optional<QString> onlyTo = writtenFor(place, at);
+        if (!onlyTo) {
+            hand(Found{});
+            return;
+        }
+        std::make_unique<Asking>(place, m_pace, heldTo, only, *onlyTo, std::move(hand), this).release()->begin();
+        return;
+    }
+    // A question at a name at each of its addresses (NameWalk, T30; Y3): an engine's always; the three, and a
+    // JetKVM's alone, where this probe asks so (askAtEachAddress). Never one held to what a KVM is known by.
+    if (QHostAddress(place.host()).isNull() && !heldTo && (alone == Alone::Engine || m_atEachAddress)) {
+        std::make_unique<NameWalk>(place, m_pace, only, std::move(hand), this).release()->begin();
+        return;
+    }
+    std::make_unique<Asking>(place, m_pace, heldTo, only, QString(), std::move(hand), this).release()->begin();
 }
 
 } // namespace qkvm::core

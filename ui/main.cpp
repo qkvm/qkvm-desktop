@@ -12,6 +12,7 @@
 #include <windows.h>
 
 #include <qkvm/core/auto_start.h>
+#include <qkvm/core/certificate_fetches.h>
 #include <qkvm/core/data_folder.h>
 #include <qkvm/core/jetkvm_connection.h>
 #include <qkvm/core/pacing_file.h>
@@ -72,6 +73,11 @@ extern "C" const int qkvmTestProgram = 0;
 
 int main(int argc, char* argv[])
 {
+    // First of all, before anything that could speak to anything is made: Windows fetches nothing a certificate names
+    // from inside this program (certificate_fetches.h, 2-C1). What it answers is had again by everything that speaks
+    // TLS, every speaker to a device or a server and the updater, each of which asks nothing over HTTPS where it did
+    // not hold (useWindowsOwnTls).
+    static_cast<void>(qkvm::core::refuseCertificateFetches());
     bool checksThePackage = false;
     bool afterUpdate = false;
     for (int index = 1; index < argc; ++index) {
@@ -145,8 +151,8 @@ int main(int argc, char* argv[])
     }
 
     // One running copy: started again, the program shows the copy that runs, and ends here. Where Windows does not let
-    // it see whether another runs (another account's copy in this session), it says so, and ends: two copies never
-    // write one profile.
+    // it see whether another runs (another account's copy in this session), or no copy of this account answers where
+    // its name was there already (10-C1), it says so, and ends: two copies never write one profile.
     const qkvm::ui::SingleInstance only(u"QKVM Desktop"_s);
     if (only.cannotTell()) {
         MessageBoxW(nullptr, only.whyNot().toStdWString().c_str(), L"qKVM", MB_OK | MB_ICONERROR);

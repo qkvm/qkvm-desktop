@@ -718,9 +718,9 @@ private slots:
 
     void plainAndSealedPortableFilesAreReadByBothSides()
     {
-        // This PC's own wall takes the families it has drivers for (kvmd, JetKVM, servers over Redfish): the server's
-        // PCs with Intel AMT, its VNC servers and its Proxmox guests are left out of the local reading, each with a
-        // sentence. How many it takes, by the kinds the plain file says (it is the first read).
+        // The local reading takes every device of a kind it knows, by the one list it judges kinds by
+        // (exchange::isAKindOfDevice); any other is left out, with a sentence. How many it takes, by the kinds the
+        // plain file says (it is the first read).
         const int all = m_fixture[u"device_count"_s].toInt();
         int takenHere = -1;
         for (const QString& passphrase : {QString(), u"fabricated export passphrase"_s}) {
@@ -747,8 +747,7 @@ private slots:
             if (passphrase.isEmpty()) {
                 takenHere = 0;
                 for (const auto& device : QJsonDocument::fromJson(exported->value().text)[u"devices"_s].toArray()) {
-                    const QString kind = device[u"kind"_s].toString();
-                    takenHere += kind == u"kvmd"_s || kind == u"jetkvm"_s || kind == u"redfish"_s ? 1 : 0;
+                    takenHere += core::exchange::isAKindOfDevice(device[u"kind"_s].toString()) ? 1 : 0;
                 }
                 QVERIFY(takenHere >= 5);
             }

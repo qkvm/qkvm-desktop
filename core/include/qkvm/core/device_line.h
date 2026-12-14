@@ -7,6 +7,7 @@
 #include <QByteArrayView>
 #include <QDeadlineTimer>
 #include <QElapsedTimer>
+#include <QHostAddress>
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -49,9 +50,10 @@ namespace qkvm::core {
 // Its socket is not on that thread (outside review 2.2). Windows judges a TLS server's certificate on the thread that
 // speaks TLS, at the handshake and again after it: Qt judges anew at every session ticket of TLS 1.3, every key update
 // and every renegotiation (measured: twice on every line to a server of Windows' own, four times on OpenSSL's after a
-// key update). Building the certificate's chain, Windows fetches a signer it names from where it names (an AIA fetch),
-// and on a PC without internet waits there for as long as it gives that: 17 s, measured, on the interface thread of a
-// vncs:// session. So the socket, its TLS, and every look at a certificate it is shown, the driver's rule's among them,
+// key update). Building the certificate's chain, Windows fetched a signer it names from where it names (an AIA fetch),
+// and on a PC without internet waited there for as long as it gives that: 17 s, measured, on the interface thread of a
+// vncs:// session. It fetches from nowhere now but Microsoft's list of roots (certificate_fetches.h, 2-C1), which may
+// wait as long. So the socket, its TLS, and every look at a certificate it is shown, the driver's rule's among them,
 // are on a thread of the line's own for its whole life (line_threads.h), and what they come to is handed here. The
 // line's own work stays here, as its user sees it: what it says and when, the times it is held to, its ends. Nothing
 // here waits for that thread: a line whose thread Windows holds still ends in its time. One that ends, is cut, or is
@@ -101,6 +103,12 @@ public:
         // holds it for its upgrade alone: it is written over once the upgrade went, and when the line goes without
         // one; whoever hands one in hands in the one copy of it there is (RfbScreen::entered).
         QByteArray authorization;
+        // Where set, the one address the line goes to, in place of whatever the address's name is found at (an
+        // engine whose card was found at an address of its own: H1 of docs/amt-design.md section 9). The line is
+        // still to the name in every other way: its Host, the name its TLS says (SNI), the name its certificate is
+        // judged by, and the certificate it is known by. One with a zone, or one that is not an address, is never
+        // gone to (End::NotAsked); none (null) goes by the name, as ever.
+        QHostAddress at;
     };
 
     // What a line is held to. A test makes the times short.
@@ -136,6 +144,7 @@ public:
         CertificateUnread,          // what is saved as its certificate is none
         CertificateChanged,         // it is known by a certificate, and showed another
         CertificateUntrusted,       // it is known by none, and Windows does not trust what it showed
+        CertificateChainNotSent,    // known by none, and its chain as sent stops short (kvm::Objected::ChainNotSent)
         CertificateOfUnknownSigner, // it showed the one it is known by, with a signer's that Windows does not know
         Silent,                     // it took the asking for the line and did not answer in time
         SignedOut,                  // it answered that whoever asks is not signed in (HTTP 401)
@@ -209,6 +218,10 @@ public:
     void holdBack(bool held);
     // The KVM has let it in, and the line has not ended since.
     bool isIn() const { return m_in; }
+    // The address its socket reached (the one its name was found at, where it went by a name), from the moment that
+    // socket was up; null before that. For a question that may go once on a line made anew only to where an answer on
+    // this one came from, and not to wherever its name is found then (DeviceAsker::Ask::anewToItsPeer).
+    const QHostAddress& reached() const { return m_reached; }
     // The KVM said WebSocket's goodbye on it (of its own accord, or in answer to one from here): a line that ended so
     // (End::Fell) was closed by the KVM, and did not fall without a word. For whoever tells the two apart (a Proxmox
     // guest's console, whose line that falls is a failure of contact, and whose goodbye is none: review cx3-3, L3).
@@ -445,6 +458,7 @@ private:
     bool m_gone = false;
     bool m_saidGoodbye = false; // saidGoodbye
     bool m_fellUnread = false;  // fellUnread
+    QHostAddress m_reached;     // reached
     qint64 m_toSkip = 0;        // what is left of the message under way, which is thrown away unread
     bool m_heldBack = false;    // holdBack
     // The second that is being counted in, and the messages and bytes that came in it.

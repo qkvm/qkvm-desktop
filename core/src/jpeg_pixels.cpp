@@ -62,7 +62,9 @@ struct Scanned {
     int height = 0;
 };
 
-// Markers a JPEG may hold in all: a stream of far more is no picture a server has reason to send.
+// Markers a JPEG may hold in all, each quantisation or Huffman table counted as one whether its segment holds it alone
+// or with others (a server's JPEG has some ten, its two quantisation and four Huffman tables among them): a stream of
+// far more is no picture a server has reason to send.
 constexpr int mostMarkers = 64;
 // The longest a single baseline decode may take: a 2048x8192 one is tens of milliseconds, so this is generous and
 // catches only a decoder gone astray.
@@ -115,36 +117,40 @@ std::size_t pastEntropy(std::span<const std::uint8_t> jpeg, std::size_t at, bool
     return at;
 }
 
-// A quantisation table segment's body (DQT), held to its exact shape: a run of tables, each a byte (Pq, Tq) then
-// 64*(1+Pq) bytes, that exactly fills the body. FFmpeg reads whole tables and then looks for markers from where it
-// stopped, so a tail left over by a claimed length could hide a marker (round-3 finding 2).
-bool wholeDqt(std::span<const std::uint8_t> body)
+// How many tables a quantisation table segment's body (DQT) holds, held to its exact shape: a run of tables, each a
+// byte (Pq, Tq) then 64*(1+Pq) bytes, that exactly fills the body; -1 where it is not that. FFmpeg reads whole tables
+// and then looks for markers from where it stopped, so a tail left over by a claimed length could hide a marker
+// (round-3 finding 2).
+int dqtTables(std::span<const std::uint8_t> body)
 {
+    int tables = 0;
     std::size_t at = 0;
     while (at < body.size()) {
         const int pq = body[at] >> 4;
         const int tq = body[at] & 0x0F;
         if (pq > 1 || tq > 3) {
-            return false;
+            return -1;
         }
         at += std::size_t{1} + std::size_t{64} * static_cast<std::size_t>(1 + pq);
         if (at > body.size()) {
-            return false;
+            return -1;
         }
+        ++tables;
     }
-    return at == body.size();
+    return tables;
 }
 
-// A Huffman table segment's body (DHT), the same way: a run of tables, each a byte (Tc, Th), sixteen counts, then the
-// sum of the counts in symbols.
-bool wholeDht(std::span<const std::uint8_t> body)
+// How many tables a Huffman table segment's body (DHT) holds, the same way: a run of tables, each a byte (Tc, Th),
+// sixteen counts, then the sum of the counts in symbols.
+int dhtTables(std::span<const std::uint8_t> body)
 {
+    int tables = 0;
     std::size_t at = 0;
     while (at < body.size()) {
         const int tc = body[at] >> 4;
         const int th = body[at] & 0x0F;
         if (tc > 1 || th > 3 || at + 17 > body.size()) {
-            return false;
+            return -1;
         }
         std::size_t sum = 0;
         for (std::size_t one = 0; one < 16; ++one) {
@@ -152,10 +158,11 @@ bool wholeDht(std::span<const std::uint8_t> body)
         }
         at += 17 + sum;
         if (at > body.size()) {
-            return false;
+            return -1;
         }
+        ++tables;
     }
-    return at == body.size();
+    return tables;
 }
 
 // Each marker held to its exact length rule (confirm review's round-2 finding 3): a marker skipped only by the length
@@ -235,13 +242,17 @@ Scanned scan(std::span<const std::uint8_t> jpeg)
                 return {};
             }
             at = markerAt + 2 + length;
-        } else if (marker == 0xDB) {
-            if (!wholeDqt(jpeg.subspan(body, length - 2))) { // a quantisation table read whole, not by claimed length
+        } else if (marker == 0xDB || marker == 0xC4) {
+            // Quantisation or Huffman tables, read whole and not by the segment's claimed length; each counted as a
+            // marker of its own, as FFmpeg builds each anew whether its segment holds it alone or with hundreds of
+            // others (the second security review of 0.3.0).
+            const std::span<const std::uint8_t> segment = jpeg.subspan(body, length - 2);
+            const int tables = marker == 0xDB ? dqtTables(segment) : dhtTables(segment);
+            if (tables < 0) {
                 return {};
             }
-            at = markerAt + 2 + length;
-        } else if (marker == 0xC4) {
-            if (!wholeDht(jpeg.subspan(body, length - 2))) { // a Huffman table read whole
+            markers += std::max(tables, 1) - 1;
+            if (markers > mostMarkers) {
                 return {};
             }
             at = markerAt + 2 + length;

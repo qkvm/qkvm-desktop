@@ -47,3 +47,13 @@ target_compile_definitions(qkvm-jetkvm-stand-in PRIVATE QKVM_TESTDATA="${CMAKE_S
 # be tried on.
 qt_add_executable(qkvm-exchange-rig exchange_rig.cpp)
 target_link_libraries(qkvm-exchange-rig PRIVATE qkvm_build qkvm_core)
+
+# The soak (0.3.0): the real program (the release qkvm-desktop.exe) against a wall of stand-ins on the loopback of a
+# builder VM, read every minute for hours (soak_wall.cpp says what, and where it runs: a VM only). A test tool, never in
+# a package.
+qt_add_executable(qkvm-soak-wall soak_wall.cpp)
+target_include_directories(qkvm-soak-wall PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests" "${CMAKE_SOURCE_DIR}/ui/tests")
+target_link_libraries(qkvm-soak-wall PRIVATE qkvm_build qkvm_test_quiet qkvm_ui qkvm_core qkvm_core_stand_in
+    qkvm_webrtc qkvm_clips Qt6::Gui Qt6::Test psapi iphlpapi)
+target_compile_definitions(qkvm-soak-wall PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata"
+    QKVM_DESKTOP_VERSION="${PROJECT_VERSION}")

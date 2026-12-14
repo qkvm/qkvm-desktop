@@ -181,8 +181,9 @@ target_link_libraries(qkvm_ui
     PUBLIC Qt6::Core Qt6::Gui Qt6::Qml Qt6::Quick qkvm_base qkvm_core qkvm_engine qkvm_input
     # (powrprof: Windows' own, for asking whether the display is being kept awake. wtsapi32:
     # Windows' own, for being told that the session was locked while a machine is controlled. shell32 and ole32:
-    # Windows' own, for showing a verified update in its folder.)
-    PRIVATE qkvm_build Qt6::Svg powrprof wtsapi32 shell32 ole32
+    # Windows' own, for showing a verified update in its folder. qkvm_still_shape: what a KVM's snapshot or an alert's
+    # picture is held to before Qt's decoders see a byte of it, base/still_shape.h.)
+    PRIVATE qkvm_build qkvm_still_shape Qt6::Svg powrprof wtsapi32 shell32 ole32
 )
 
 # A wall of made-up machines, for the tests of the screens and for the rig. The program never links it.
@@ -251,6 +252,9 @@ qkvm_add_test(test_ui_bulk_run SOURCES tests/test_bulk_run.cpp LIBRARIES qkvm_ui
 qkvm_add_test(test_ui_control SOURCES tests/test_control.cpp
     LIBRARIES qkvm_ui qkvm_core_stand_in qkvm_webrtc qkvm_clips TIMEOUT 300)
 target_compile_definitions(test_ui_control PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# (More tests than the sections an object file holds by default in Debug, C1128: the review of the eighth re-check's
+# fixes added one.)
+target_compile_options(test_ui_control PRIVATE /bigobj)
 # How large a machine's picture is in its enlarged view, and where the pointer is in it, in numbers (b10).
 qkvm_add_test(test_ui_picture_scale SOURCES tests/test_picture_scale.cpp LIBRARIES qkvm_ui)
 # And a machine shown large at a scale as a person sees it and points at it: laid out by the pictures that come, its
@@ -379,6 +383,17 @@ qkvm_add_test(test_ui_settings_screens SOURCES tests/test_settings_screens.cpp
 # (And VNC servers by hand, over TLS with the tests' own certificates.)
 target_include_directories(test_ui_settings_screens PRIVATE ../core/tests ../rfb/tests)
 target_compile_definitions(test_ui_settings_screens PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# The screens of a PC with Intel AMT in every state, in the program's own window over this PC's wall, against stand-in
+# engines at loopback addresses of their own on the engine's ports (16993, 16992); each in both looks, its pictures
+# kept where QKVM_SCREENSHOTS says, or beside the results' file. Its limit is measured on a builder VM: 81 and 88 s in
+# Debug, 79 s under the address sanitizer (2026-12-11); 240, nearly three times the worst, as the screens programs have
+# taken up to two and a half times their quiet time on cores busy with other builders.
+qkvm_add_test(test_ui_amt_screens SOURCES tests/test_amt_screens.cpp tests/screens_test.h
+    LIBRARIES qkvm_ui qkvm_uiplugin qkvm_ui_pretend qkvm_core_stand_in TIMEOUT 240)
+target_include_directories(test_ui_amt_screens PRIVATE ../core/tests ../rfb/tests)
+target_compile_definitions(test_ui_amt_screens PRIVATE
+    QKVM_EXPORT_EXAMPLES="${CMAKE_SOURCE_DIR}/core/tests/data/export"
+    QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # (It speaks to stand-in servers through whole sessions, eighty times over: four minutes now, 238.52 to
 # 243.93 s in all three presets of 2026-10-26, which was 80% of the 300 it had: 420.)
 qkvm_add_test(test_ui_server_session SOURCES tests/test_server_session.cpp

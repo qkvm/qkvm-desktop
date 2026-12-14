@@ -257,7 +257,7 @@ struct Device {
     QString address;  // "https://host", "http://host:port": written the one way (kvm::addressFrom)
     QString user;     // never empty: "admin" where the file names nobody
     QString password; // as it stands in the file, whatever is in it; empty: none
-    QString kind;     // "kvmd", "jetkvm", "redfish" or "proxmox"
+    QString kind;     // "kvmd", "jetkvm", "redfish", "amt", "vnc" or "proxmox"
     QString group;
     QString tls; // how its certificate is checked: "pinned", "system" or "insecure"
     // Over HTTPS and "pinned": the certificate it is known by, as the server keeps one (PEM, one
@@ -273,7 +273,8 @@ struct Device {
     // The machine its card was added for, by the numbers it gave for itself (OwnKvm::machine; the web's `machine`),
     // as a driver gives them (isADevicesOwnNumber); empty: none kept. A file that has another shape there leaves the
     // device out: no "none", which would have its card take whatever answers first. A server's from a file of
-    // 0.1.x, which has no `machine` and kept the number its computer gives as its `ident`: that.
+    // 0.1.x, which has no `machine` and kept the number its computer gives as its `ident`: that. A PC's with Intel AMT
+    // ("amt"), one of its own family's shape (amt::isOwnNumber) or none: one of another shape leaves it out.
     QString machine;
     bool keepBoth = false; // somebody said it is to have a tile of its own beside its twin
     // Of a Proxmox guest ("proxmox"): its node and its number, which the file's `url` carries as the web keeps a guest
@@ -281,6 +282,10 @@ struct Device {
     // that names no node and number of a guest leaves the device out. Of anything else, empty and 0.
     QString node;
     qint64 vmid = 0;
+    // Of a PC with Intel AMT ("amt"): which of its three views its card is in (the web's `amt_view`): "stills",
+    // "health" or "live"; "stills" where the file says none. A file that says another word leaves the device out,
+    // whatever its kind (the web's rule). Of anything else, "stills", and not written.
+    QString amtView = QStringLiteral("stills");
     // Where it stood in the file it was read from (PlaceInAFile, above): nothing a file holds.
     PlaceInAFile place;
 
@@ -306,6 +311,9 @@ std::optional<KeptCertificate> certificateFrom(const QString& written);
 // OwnKvm::number): two to twelve small letters, a colon, and sixteen to sixty-four digits to the base
 // of sixteen; and not one of the marks a QKVM makes itself ("own:", "cert:").
 bool isADevicesOwnNumber(QStringView text) noexcept;
+// Whether a text is a kind of device this reader takes from a file (Device::kind), by the one list it judges each
+// device's kind by.
+bool isAKindOfDevice(QStringView kind) noexcept;
 // The same of a certificate's bytes as a KVM showed them on a line (DER): what a file would hold
 // of it. Nothing where a file would hold none of it: it is too long for one, or Windows does
 // not read these bytes as a certificate.

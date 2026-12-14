@@ -234,10 +234,15 @@ void ServerLive::answered(const base::Result<ServerConsole::Turn>& turn)
     } else if (turn) {
         still = m_screen->inTurn(turn.value());
     }
-    // (And not while whoever made this says no: asked now, as the turn would be this one's, whenever it was asked.)
-    if (turn && still && !givenBack && m_refused) {
-        if (const std::optional<base::Error> refused = m_refused()) {
-            still = *refused;
+    // (And not while whoever made this says no, or holds keyboard and mouse: asked now, as the turn would be this
+    // one's, whenever it was asked.)
+    if (turn && still && !givenBack) {
+        if (const std::optional<base::Error> why = held()) {
+            still = *why;
+        } else if (m_refused) {
+            if (const std::optional<base::Error> refused = m_refused()) {
+                still = *refused;
+            }
         }
     }
     if (!turn) {
@@ -270,9 +275,28 @@ void ServerLive::keep(const base::Result<void>& said)
     }
 }
 
+std::optional<base::Error> ServerLive::held() const
+{
+    return m_held ? m_held() : std::nullopt;
+}
+
+bool ServerLive::mayGo()
+{
+    if (!m_turn || m_screen == nullptr) {
+        return false;
+    }
+    // Held (another server found at its address, say): nothing goes, and the turn is over in those words (the outside
+    // security review of 0.3.0, 6-F2: keys and the pointer went to the console with nothing asked).
+    if (const std::optional<base::Error> why = held()) {
+        lose(QString::fromStdString(why->code), QString::fromStdString(why->message));
+        return false;
+    }
+    return true;
+}
+
 void ServerLive::key(int usage, bool down)
 {
-    if (!m_turn || m_screen == nullptr || !m_keyboard.take(usage, down)) {
+    if (!mayGo() || !m_keyboard.take(usage, down)) {
         return;
     }
     keep(m_screen->keyboard(m_keyboard.now(), *m_turn));
@@ -280,7 +304,7 @@ void ServerLive::key(int usage, bool down)
 
 void ServerLive::sayMouse(int wheel)
 {
-    if (!m_turn || m_screen == nullptr) {
+    if (!mayGo()) {
         return;
     }
     keep(m_screen->mouse(m_buttons, m_place.first, m_place.second, wheel, *m_turn));
@@ -329,7 +353,8 @@ void ServerLive::releaseAll()
     const bool buttons = m_buttons != 0;
     m_keyboard.clear();
     m_buttons = 0;
-    if (!m_turn || m_screen == nullptr) {
+    // (Held: no letting go either. The session it was down in is let go of by whoever holds them.)
+    if (!m_turn || m_screen == nullptr || held()) {
         return;
     }
     m_lettingGo = m_lettingGo || keys || buttons;

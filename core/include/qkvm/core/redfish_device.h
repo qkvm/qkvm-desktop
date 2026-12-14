@@ -11,6 +11,7 @@
 #include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QHash>
+#include <QHostAddress>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QList>
@@ -85,9 +86,10 @@ public:
     std::shared_ptr<Door> door() const { return m_door; }
 
     // Gives back the session `token` at `place` (a path on the controller at `where`), within
-    // `withinMs` in all.
+    // `withinMs` in all. `at`: the address of its address's name it goes to, and no other, where the driver whose
+    // session it is was held to one (RedfishDevice::Where::at, T30); where it cannot be held to it, it does not go.
     void giveBack(const DeviceAsker::Where& where, int connectWithinMs, const QString& place, const QByteArray& token,
-                  int withinMs);
+                  int withinMs, const QHostAddress& at = QHostAddress());
     // ...and a session of its own web page (AMI's: DELETE /api/session), its cookies and the token beside them as
     // DeviceAsker::Carried::In::CookiesAndHeader has them.
     void leaveWebPage(const DeviceAsker::Where& where, int connectWithinMs, const QByteArray& session, int withinMs);
@@ -129,9 +131,11 @@ public:
         // of the outside review of 0.2.1, t1.2).
         bool anotherSeen = false;
         // Where the controller lists its computers, as the driver found it: where it is known by its controller alone
-        // (its computer gives no number), the goodbyes read that list anew under the session, and clear only where it
-        // still lists this computer alone, as the driver's own judgement requires (the seventh re-check of the outside
-        // review of 0.2.1, x1.4). Empty where the driver found none: then nothing is sent to such a computer.
+        // (its computer gives no number), or by nothing (`machine` empty), the goodbyes read that list anew under the
+        // session, before the first read of the computer, after each refusal for its mark and after a read-back that
+        // shows it off, and clear, or see it off, only where it still lists this computer alone, as the driver's own
+        // judgement requires (the seventh re-check of the outside review of 0.2.1, x1.4; the eighth, y1.1; the outside
+        // review of 0.3.0, part B, z1.6). Empty where the driver found none: then nothing is sent to such a computer.
         QString systemsPlace;
         std::function<void(bool off, bool oursFirst)> then;
     };
@@ -164,8 +168,13 @@ private:
     // computer as an answer shows it, where it is the server the clearing is for.
     void readBeforeClearing(const std::shared_ptr<Clearing>& state);
     // A computer known by its controller alone: its controller's list read first, and the clearing goes on only where
-    // it lists that computer alone at its place (SetupClearing::systemsPlace).
-    void readTheList(const std::shared_ptr<Clearing>& state);
+    // it lists that computer alone at its place (SetupClearing::systemsPlace). `back`: read after a read-back that
+    // showed it off, which stands only where the list has it alone so (the outside review of 0.3.0, part B, z1.6).
+    void readTheList(const std::shared_ptr<Clearing>& state, bool back = false);
+    // ...that, where the computer is known by no number of its own (its controller's alone, or none at all), before the
+    // first read and again before each read after a refusal for its mark; readBeforeClearing straight away otherwise
+    // (the eighth re-check of the outside review of 0.2.1, y1.1).
+    void readTheListWhereItIsUnnumbered(const std::shared_ptr<Clearing>& state);
     void sendClearing(const std::shared_ptr<Clearing>& state, const QByteArray& mark, bool meant);
     void readClearingBack(const std::shared_ptr<Clearing>& state);
     void clearingOver(const std::shared_ptr<Clearing>& state, bool off);
@@ -279,6 +288,14 @@ public:
         // ...and where its controller keeps that server's computer, as a driver of it found it (ServerPlace, foundAt;
         // OwnKvm::serverPlace): none kept, as from a card of before 0.2.0.
         ServerPlace serverPlace;
+        // Of a driver made for an addition's one sign-in (OneSignIn): the address of `address`'s name where the
+        // controller answered the probe (KvmProbe::Found::at). Its sign-ins, the questions on its own line, and the
+        // goodbye of a session it was given (ControllerGoodbyes::giveBack), also of one that came after it went, go
+        // there and to no other address of the name, as to the name in every other way (DeviceAsker::onlyTo; T30);
+        // where they cannot be held to it, nothing of them goes. Nothing else of it is held to it (its screens and
+        // consoles, a BIOS setup's clearing): such a driver is asked what the server is, and nothing more. Null: where
+        // the name is found, as ever.
+        QHostAddress at = {};
     };
 
     // What it is given, made short in a test: the web's times for a controller (redfish.py).
@@ -459,6 +476,8 @@ public:
     static base::Error noControllerNumber();
     // ...and where its controller lists several computers and the card's was known by its controller alone.
     static base::Error severalComputers();
+    // ...and where its controller's list of computers says neither that it has one alone nor several (N1).
+    static base::Error unclearComputerList();
     // ...and where one that gives no number is listed alone, but not where the card's computer was found, or by a
     // controller that was seen to list several (outside review of 0.2.0's Redfish fixes, M1).
     static base::Error notWhereItsComputerIs();
@@ -528,8 +547,19 @@ private:
         // where the controller refused it with a 401, that read is made under the new session before it is asked again
         // (a restart into BIOS setup: the server's power and its boot override, as the read right before the first
         // try; the second re-check of the outside review of 0.2.1, r1.1; and the change of the override and its
-        // clearing, as the read before theirs showed it: the seventh re-check, x1.7). None: as ever.
-        std::function<std::optional<base::Error>(const QJsonObject& computer)> stillAsDecided;
+        // clearing, as the read before theirs showed it: the seventh re-check, x1.7). Told whether that read is the one
+        // made after such a 401 (`afterARefusal`), or one made before its first try (eighth re-check, N2). None: as
+        // ever.
+        std::function<std::optional<base::Error>(const QJsonObject& computer, bool afterARefusal)> stillAsDecided;
+        // A command held to what its computer still shows: the If-Match it goes with (empty: none), where that is the
+        // mark of the read it was decided on. Where it was refused with a 401, and its computer is read anew and looked
+        // at again before it is asked again, the mark that read gave goes in its place, and is kept here, so that
+        // whoever counts what a 412 or 428 refused counts the mark that went; "*" stays, and so does a mark where that
+        // read gave none (the outside review of 0.3.0, part B, z1.4: the first read's mark, or none, went after a read
+        // that gave one). A read made before its first try leaves the mark it was decided on: that read may be looked
+        // at less strictly (`afterARefusal` false), and only that mark holds it to what was decided on since (Z2).
+        // None: its headers go as they are.
+        std::shared_ptr<QByteArray> markOfItsRead;
         // Answered by then (this driver's clock), or not at all (0: whenever). Never sent at or after it; where it is
         // no command, its answer held to what is left of it when it goes; and where a sign-in, the read of which
         // server answers before a command, or the same question asked again after a 401 would take it past that, it
@@ -578,6 +608,8 @@ private:
         // Its controller lists this computer alone (one member, and no more said of the list): only then does one that
         // gives no number pass for the card's (judge; outside review of 0.2.0, 5.2).
         bool alone = false;
+        // ...and it says it lists several (redfish::listsSeveral): only then is that kept of it (judge; z1.2).
+        bool several = false;
     };
     // The computer the card is for as its controller lists it (whichComputer): its place, whether it is listed alone,
     // and when that list was read (this driver's clock: what a command's Ask::listedFrom is held to, outside review 2,
@@ -586,6 +618,7 @@ private:
         QString place;
         bool alone = false;
         qint64 at = 0;
+        bool several = false; // (the list says it has several: redfish::listsSeveral)
     };
     struct ComputerSearch;
     // A fan of the newer shape as last read: when (this driver's clock), and the fan (none: what is there is
@@ -681,7 +714,7 @@ private:
     void whichComputer(const QJsonObject& root, std::function<void(base::Result<Listed>)> done);
     void nextComputer(const std::shared_ptr<ComputerSearch>& search);
     // (`listedAt`: when its controller's list of computers was read, which stamps what is found: m_placesAt.)
-    void placesOf(const QJsonObject& root, const QString& system, bool alone, qint64 listedAt,
+    void placesOf(const QJsonObject& root, const QString& system, bool alone, bool several, qint64 listedAt,
                   std::function<void(base::Result<Places>)> done);
     void sensorPlaces(const std::shared_ptr<Places>& places, std::function<void()> done);
     // Every temperature and every fan, in whichever shape this controller has them: a detail of how it is.
@@ -726,7 +759,8 @@ private:
     // manager, read under that session, names the same; and whether that could be asked under it. `by`: as judge's.
     void controllerUnder(const QByteArray& token, std::function<void(const QString& found, bool asked)> done,
                          qint64 by = 0);
-    // Another server answers at its address: said from now on, until this one answers again.
+    // Another server answers at its address: said from now on, until this one answers again; its console let go of
+    // (letGoOfTheScreen).
     base::Error another(const base::Error& why);
     // Its server was found to answer under `token`, its computer at `place`; `alone`: by its being the only computer
     // its controller listed, as it gave no number (m_checkedPlace and the rest).
@@ -986,10 +1020,11 @@ private:
     // What keeps its screen, its keys and its texts from it, whatever its console could do: another server at its
     // address, or a computer its card asks about (review cx2-2 of outside review 2, M1); none where nothing does. And
     // where its card begins to ask: its console let go of, a turn of the loop later, with every live and typing of it;
-    // and so where it is told No (letGoOfTheScreen, wherever something keeps the screen from it then).
+    // and so where it is told No, or another server is found at its address (letGoOfTheScreen, in `why`, whatever is
+    // judged before that turn). A live's keys and mouse are held by it meanwhile (openLive).
     std::optional<base::Error> keptFromTheScreen() const;
     void askingFromNow();
-    void letGoOfTheScreen();
+    void letGoOfTheScreen(const base::Error& why);
     void typeOnTheScreen(const Action& what, std::function<void(base::Result<Done>)> done);
     std::unique_ptr<ServerConsole> m_screen;
     bool m_screenIsRfb = false;

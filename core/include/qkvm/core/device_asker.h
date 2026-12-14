@@ -125,6 +125,18 @@ public:
         // password on a connection that the root was never compared on (the fifth re-check of the outside review of
         // 0.2.1, 1.3).
         bool onItsLine = false;
+        // Of one that goes only on its line, over plain HTTP: it answers what the answer right before it on that line
+        // asked for (an Intel AMT engine's 401 and its challenge: AmtAsker, the one that asks so). Where that answer's
+        // line ended with it (it said so: "Connection: close") or after it, before any of this went, it goes once on a
+        // line made anew to the address that line reached (DeviceLine::reached; the one this asker is held to, where it
+        // is: onlyTo) and its port, never to wherever its name is found then (one with a zone is gone to by no line:
+        // DeviceLine::Where::at); where that address is not known (that answer did not come to its end), nowhere
+        // (lineMadeAnew), as ever. Only right behind that answer: with any other question asked between the two, or
+        // asked while another is out (it waits behind that one), it goes on its line or nowhere, as ever. Its answer
+        // comes on the line made anew, which is kept for the next question as any. (A real engine said "Connection:
+        // close" with every 401 and closed its line some 9 ms later, step 6: what is signed with its challenge had no
+        // line to go on.) Over HTTPS it changes nothing.
+        bool anewToItsPeer = false;
         // This question is the one read and compared before a password goes on its line (a sign-in's root): what goes
         // only on its line (onItsLine) is allowed behind its answer, and behind no other question's. It arms that only
         // once it is on its way: one refused here (not fit to be sent, too large for a line, its certificate not read)
@@ -194,9 +206,11 @@ public:
     // "X-Auth-Token"), with no cookie at all; or, a controller's own web page's (AMI's), in the cookies
     // it handed out and a header of its own beside them (`name`: its "X-CSRFTOKEN"), the session handed
     // to send() then being those cookies as a Cookie header says them and that header's value, on two
-    // lines (each one that prints, or nothing is sent).
+    // lines (each one that prints, or nothing is sent). Or, an Intel AMT engine's (Digest), in the Authorization header
+    // its driver makes anew for each question (AmtAsker): the session handed to send() being that header's value, one
+    // line that begins "Digest " (or nothing is sent), and `name` not used. Of no other asker does Authorization go.
     struct Carried {
-        enum class In { Cookie, Header, CookiesAndHeader };
+        enum class In { Cookie, Header, CookiesAndHeader, Digest };
         In in = In::Cookie;
         QByteArray name;
     };
@@ -214,11 +228,14 @@ public:
     // From now on every question of this asker goes to `at` and to no other address (one its address's name was found
     // at), whatever Windows would find that name at for a line of its own: its Host header is its address's name and
     // port as ever, and over HTTPS the certificate is held to that name and the name said to it (SNI), as by its name.
-    // Whether it can be: false for an address no address of the web can be written with (an IPv6 one with a zone), and
-    // then nothing changes; and false once a question was asked of it, and nothing changes either: Qt may keep a line
-    // to the address before, and a question after would go on that one (the outside review of 0.2.1, 1.4). Said
-    // before its first question, as by the one who makes it (JetKvmUpload).
-    bool onlyTo(const QHostAddress& at);
+    // Where it cannot be, said as an error that whoever holds it must handle (heldToNone), and from then on every
+    // question of this asker is refused the same way, nothing sent: an address no address of the web can be written
+    // with (none, or an IPv6 one with a zone), and any once a question was asked of it (Qt may keep a line to the
+    // address before, and a question after would go on that one: the outside review of 0.2.1, 1.4). So a driver that
+    // goes on asking after a refusal asks nothing, rather than its question going to whatever the name is found at
+    // (H1 of docs/amt-design.md section 9). Said before its first question, as by the one who makes it (JetKvmUpload,
+    // AmtAsker).
+    base::Result<void> onlyTo(const QHostAddress& at);
     // Every question of this asker on one connection at a time (Qt's manager of HTTP keeps up to six to a device):
     // what goes only on its line (Ask::onItsLine) then never finds another connection open that a question before
     // made, and nobody asked anything on. From the first question on. Over plain HTTP that connection is a line of
@@ -281,6 +298,8 @@ public:
     static base::Error certificateChanged();
     static base::Error certificateNotTrusted();
     static base::Error certificateOfAnUnknownSigner();
+    // Known by Windows' word, and its chain as sent stops short (kvm::Objected::ChainNotSent).
+    static base::Error certificateChainNotSent();
     static base::Error certificateNotRead();
     // A question this program does not ask: another way of asking than its four, or a header that
     // is not one of the few it sends. Nothing went.
@@ -299,6 +318,9 @@ public:
     // ...or the device said something on the line made for it before it was asked: nothing of it went there either.
     static base::Error spokeFirst();
     static constexpr const char* spokeFirstCode = "spoke_first";
+    // It was to be held to one address (onlyTo), and could not be: nothing of it goes, nor of any question after.
+    static base::Error heldToNone();
+    static constexpr const char* heldToNoneCode = "held_to_none";
 
 signals:
     // The KVM has shown, on a line of this asker's, the certificate it is known by: the certificate
@@ -313,9 +335,10 @@ private:
     // question goes, `request` with every header it carries.
     base::Result<QNetworkReply*> onALineOfItsOwn(const QUrl& url, const QNetworkRequest& request, int quietMs);
     // A question of an asker of one connection over plain HTTP (keepToOneConnection), on the line kept from the answer
-    // before (m_keptLine) where it still stands, or on a new one but where it goes only on its line: then nowhere.
+    // before (m_keptLine) where it still stands, or on a new one but where it goes only on its line: then nowhere, or
+    // once to `answeredFrom` (where the answer before it came from) where it may (Ask::anewToItsPeer).
     base::Result<QNetworkReply*> onTheKeptLine(const Ask& question, const QUrl& url, const QNetworkRequest& request,
-                                               int quietMs);
+                                               int quietMs, const QHostAddress& answeredFrom);
     // A line an answer came whole on, kept for the next question, and its number; none: nothing kept.
     void keep(std::unique_ptr<DeviceLine> line, quint64 number);
     // Of an asker of one connection over plain HTTP: the line kept, and its number, where it still stands (its
@@ -333,7 +356,8 @@ private:
     Carried m_session;
     // Where every question goes (onlyTo), in the place of its address's host; empty: its address as it is.
     QString m_onlyTo;
-    bool m_asked = false; // a question was asked of it (sendOut): onlyTo is refused from then on
+    bool m_asked = false;      // a question was asked of it (sendOut): onlyTo is refused from then on
+    bool m_heldToNone = false; // onlyTo was refused: every question is (heldToNone)
     // Windows' own TLS, as for a QKVM server (ServerClient): the same trust on every PC. Chosen before
     // anything of Qt's that speaks is made, which is why it stands before that here; and where it is
     // not what is in use, nothing goes out to an HTTPS address (sendOut, tls.h).
@@ -361,6 +385,9 @@ private:
     quint64 m_keptNumber = 0;
     QPointer<QNetworkReply> m_onTheLine;
     QList<Waiting> m_waiting;
+    // ...and the address the last answer came from (OwnLineReply::answeredFrom): where the question right behind it may
+    // go on a line made anew (Ask::anewToItsPeer). Null otherwise; let go of by every question asked.
+    QHostAddress m_answeredFrom;
 };
 
 } // namespace qkvm::core

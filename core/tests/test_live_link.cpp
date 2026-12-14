@@ -700,6 +700,7 @@ private slots:
         // No pings (askEvery 60 s); silence and lateness after 1.5 s; room enough that nothing ends for size.
         Line line(server.address(), {}, LiveLink::Watch{5000, 60'000, 1500, qsizetype{16} * 1024 * 1024, 1500});
         QTRY_COMPARE(line.opened->count(), 1);
+        line.link->askControl(true);
         const QByteArray grant = "{\"t\":\"control\",\"on\":true}";
         server.sendWire(QByteArray(1, '\x81') + QByteArray(1, static_cast<char>(grant.size())) + grant);
         QTRY_VERIFY(line.link->hasControl());
@@ -763,6 +764,7 @@ private slots:
         // The controller acknowledges a refusal by giving back. That acknowledgement says
         // nothing about the other holder, and must not erase the takeover offer.
         QCOMPARE(line.link->controlOwner().reference, u"Second operator"_s);
+        line.link->askControl(true);
         server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
         QTRY_VERIFY(line.link->controlOwner().name.isEmpty());
         server.say({{u"t"_s, u"control"_s},
@@ -782,6 +784,7 @@ private slots:
         const Line line(server.address());
         QTRY_COMPARE(line.opened->count(), 1);
         server.say({{u"t"_s, u"state"_s}, {u"state"_s, u"online"_s}, {u"pointer"_s, u"relative"_s}});
+        line.link->askControl(true);
         server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
         QTRY_VERIFY(line.link->hasControl());
         line.link->pointerAt(100, 200);
@@ -1214,6 +1217,9 @@ private slots:
         LiveStandIn server;
         const Line line(server.address());
         QTRY_COMPARE(line.opened->count(), 1);
+        // (Once the hello is heard: nothing of the program's waits to go then, so the line's late limit, a quarter of a
+        // second, cannot end it first on a loaded machine and say it as unreachable. W7.)
+        QTRY_VERIFY(!server.saidOf(u"hello"_s).isEmpty());
         QJsonObject bye{{u"t"_s, u"bye"_s}, {u"message"_s, u"said"_s}};
         if (!code.isUndefined())
             bye.insert(u"code"_s, code);
@@ -1228,6 +1234,8 @@ private slots:
         LiveStandIn server;
         const Line line(server.address());
         QTRY_COMPARE(line.opened->count(), 1);
+        QTRY_VERIFY(!server.saidOf(u"hello"_s).isEmpty()); // (W7, as above)
+        line.link->askControl(true);
         server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
         QTRY_VERIFY(line.link->hasControl());
         server.hangUp(u"busy"_s, u"The machine's own console is in use by somebody at the machine"_s);
@@ -1259,6 +1267,7 @@ private slots:
             LiveStandIn server;
             const Line line(server.address());
             QTRY_COMPARE(line.opened->count(), 1);
+            QTRY_VERIFY(!server.saidOf(u"hello"_s).isEmpty()); // (W7, as above)
             server.say({{u"t"_s, u"state"_s}, {u"state"_s, u"online"_s}});
             server.hangUp(u"busy"_s, u"The machine's own console is in use by somebody at the machine"_s);
             QThread::msleep(100);
@@ -1266,6 +1275,90 @@ private slots:
             QCOMPARE(line.closed->at(0).at(0).toString(), u"busy"_s);
             QCOMPARE(line.state->count(), 1);
         }
+    }
+
+    // The second security review of 0.3.0, 8-C1: a server's word that the line holds keyboard and mouse was taken
+    // whether or not this program had asked for them, and what was typed then went to the machine.
+    void keyboardAndMouseThatWereNotAskedForAreNotTakenAndAreGivenBack()
+    {
+        LiveStandIn server;
+        const Line line(server.address());
+        QTRY_COMPARE(line.opened->count(), 1);
+        QTRY_VERIFY(!server.saidOf(u"hello"_s).isEmpty()); // (W7, as above)
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        // Given back at once, and nothing of a key goes out under it.
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 1);
+        QCOMPARE(server.saidOf(u"control"_s).at(0), (QJsonObject{{u"t"_s, u"control"_s}, {u"on"_s, false}}));
+        line.link->key(4, true);
+        QVERIFY(!line.link->hasControl());
+        QCOMPARE(line.control->count(), 0);
+        // (The server's answer to that, and the answer to a giving back that was asked for, give nothing either.)
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, false}});
+        line.link->askControl(false);
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 2);
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 3);
+        line.link->key(4, true);
+        QTest::qWait(100);
+        QVERIFY(server.saidOf(u"k"_s).isEmpty());
+        QVERIFY(!line.link->hasControl());
+        // Asked for and given: the key goes out, once.
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, false}});
+        line.link->askControl(true);
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_VERIFY(line.link->hasControl());
+        line.link->key(4, true);
+        QTRY_COMPARE(server.saidOf(u"k"_s).size(), 1);
+        QTest::qWait(100);
+        QCOMPARE(server.saidOf(u"k"_s).size(), 1);
+        QCOMPARE(server.saidOf(u"control"_s).size(), 4);
+        // Taken by somebody else, and taken over from them as asked: given.
+        server.say({{u"t"_s, u"control"_s},
+                    {u"on"_s, false},
+                    {u"code"_s, u"taken"_s},
+                    {u"by"_s, u"Operator"_s},
+                    {u"from"_s, u"opaque-reference"_s}});
+        QTRY_COMPARE(line.link->controlOwner().reference, u"opaque-reference"_s);
+        QVERIFY(!line.link->hasControl());
+        line.link->takeOver(u"opaque-reference"_s);
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_VERIFY(line.link->hasControl());
+    }
+
+    // The second security review of 0.3.0, 8-C1, as its fix was checked: the answer to a giving back of the line's own
+    // went on to the windows that share the line (shared_live.cpp) as the answer to one's asking, which was told it was
+    // refused, and the grant after it then ended the line. Each answer passed on is one to an asking of a window's.
+    void theAnswerToAGivingBackOfTheLinesOwnGoesToNoWindow()
+    {
+        LiveStandIn server;
+        const Line line(server.address());
+        QTRY_COMPARE(line.opened->count(), 1);
+        QTRY_VERIFY(!server.saidOf(u"hello"_s).isEmpty()); // (W7, as above)
+        // Control nobody asked for, given back; and a window asks before the server has answered that.
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 1);
+        line.link->askControl(true);
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 2);
+        // The server answers both, in turn: the giving back's answer is told to nobody, and the window has its grant.
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, false}});
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_VERIFY(line.link->hasControl());
+        QTest::qWait(100);
+        QCOMPARE(line.control->count(), 1);
+        QCOMPARE(line.control->at(0).at(0).toBool(), true);
+        // Given back as asked; then, while a window's asking waits, control that comes is the answer to it, and the
+        // server's own answer after it changes nothing: one grant, and nothing given back.
+        line.link->askControl(false);
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, false}});
+        QTRY_COMPARE(line.control->count(), 2);
+        line.link->askControl(true);
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_COMPARE(line.control->count(), 3);
+        QTest::qWait(100);
+        QCOMPARE(line.control->count(), 3);
+        QVERIFY(line.link->hasControl());
+        QCOMPARE(server.saidOf(u"control"_s).size(), 4);
     }
 
     void whatMayStillBeDownWhenAServersLineFallsIsNotSaidHere()
@@ -1294,6 +1387,7 @@ private slots:
         LiveStandIn server;
         const Line line(server.address());
         QTRY_COMPARE(line.opened->count(), 1);
+        QTRY_VERIFY(!server.saidOf(u"hello"_s).isEmpty()); // (W7, as above)
         // "The server could not be reached" is this program's own finding, and much hangs on it.
         server.say({{u"t"_s, u"control"_s},
                     {u"on"_s, false},
@@ -1451,6 +1545,7 @@ private slots:
         SilentServer server(SilentServer::Does::TakesTheLine);
         const Line line(server.address(), {}, LiveLink::Watch{5000, 100, 60'000, qsizetype{64} * 1024 * 1024});
         QTRY_COMPARE(line.opened->count(), 1);
+        line.link->askControl(true);
         server.giveControl();
         QTRY_VERIFY(line.link->hasControl());
         server.stopReading();
@@ -1521,36 +1616,39 @@ private slots:
             LiveStandIn server;
             const Line line(server.address());
             QTRY_COMPARE(line.opened->count(), 1);
+            line.link->askControl(true);
             server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
             QTRY_VERIFY(line.link->hasControl());
             line.link->key(0xe1, true); // the left Shift key, held
             line.link->askControl(false);
-            QTRY_COMPARE(server.said.size(), 4);
-            QCOMPARE(kinds(server), (QStringList{u"hello"_s, u"k"_s, u"up"_s, u"control"_s}));
+            QTRY_COMPARE(server.said.size(), 5);
+            QCOMPARE(kinds(server), (QStringList{u"hello"_s, u"control"_s, u"k"_s, u"up"_s, u"control"_s}));
         }
         // Ended from here.
         {
             LiveStandIn server;
             const Line line(server.address());
             QTRY_COMPARE(line.opened->count(), 1);
+            line.link->askControl(true);
             server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
             QTRY_VERIFY(line.link->hasControl());
             line.link->key(0xe1, true);
             line.link->close();
             QTRY_VERIFY(!server.isConnected());
-            QCOMPARE(kinds(server), (QStringList{u"hello"_s, u"k"_s, u"up"_s}));
+            QCOMPARE(kinds(server), (QStringList{u"hello"_s, u"control"_s, u"k"_s, u"up"_s}));
         }
         // Thrown away while it holds them, by whoever had it: as much as can still be said is.
         {
             LiveStandIn server;
             Line line(server.address());
             QTRY_COMPARE(line.opened->count(), 1);
+            line.link->askControl(true);
             server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
             QTRY_VERIFY(line.link->hasControl());
             line.link->key(0xe1, true);
             line.link.reset();
             QTRY_VERIFY(!server.isConnected());
-            QCOMPARE(kinds(server), (QStringList{u"hello"_s, u"k"_s, u"up"_s}));
+            QCOMPARE(kinds(server), (QStringList{u"hello"_s, u"control"_s, u"k"_s, u"up"_s}));
         }
         // A line that never held them says nothing of the kind.
         {

@@ -2,6 +2,10 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
+#include <span>
+
+#include <qkvm/base/still_shape.h>
 
 #include <QBuffer>
 #include <QCoreApplication>
@@ -479,6 +483,16 @@ void DetailsView::show(const core::DeviceActivity& activity)
 
 QImage DetailsView::pictureFrom(const QByteArray& bytes, qint64 mostPixels)
 {
+    // Only a JPEG or a PNG of the shape a KVM or a server sends, before Qt sees a byte of it: its reader reads every
+    // marker up to the first scan only to say a JPEG's size (base/still_shape.h, as the engine holds its stills: the
+    // second security review of 0.3.0, 9-C1). Qt's decoders cannot be stopped once they decode either, and do
+    // whatever work a picture asks of them.
+    const std::span<const std::byte> still =
+        std::as_bytes(std::span(bytes.constData(), static_cast<std::size_t>(bytes.size())));
+    const bool png = bytes.startsWith("\x89PNG\r\n\x1a\n");
+    if (!(png ? base::pngRefused(still) : base::jpegShape(still).refused).empty()) {
+        return {};
+    }
     QBuffer buffer;
     buffer.setData(bytes);
     if (!buffer.open(QIODevice::ReadOnly)) {
@@ -489,7 +503,7 @@ QImage DetailsView::pictureFrom(const QByteArray& bytes, qint64 mostPixels)
     reader.setDecideFormatFromContent(true);
     const QByteArray format = reader.format();
     const QSize size = reader.size();
-    if ((format != "jpeg" && format != "png") || !size.isValid() || size.width() > 16384 || size.height() > 16384 ||
+    if (format != (png ? "png" : "jpeg") || !size.isValid() || size.width() > 16384 || size.height() > 16384 ||
         qint64{size.width()} * size.height() > mostPixels) {
         return {};
     }

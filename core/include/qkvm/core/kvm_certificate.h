@@ -24,11 +24,22 @@ enum class Objected {
     BySigner,   // it showed the one it is known by, and an objection names another: its signer's, sent along
     Changed,    // it is known by a certificate, and showed another, or none
     Untrusted,  // it is known by none: Windows has to trust what it shows, and does not
+    // It is known by none, and what it sent stops short of any root: the signer of the last certificate it sent is
+    // neither sent nor on this PC, and Windows fetches it from nowhere (certificate_fetches.h, 2-C1).
+    ChainNotSent,
 };
+
+// What is said of a KVM refused for ChainNotSent, with the code of every certificate Windows does not trust
+// ("cert_invalid"): what it is to do, or what whoever keeps it can.
+inline constexpr const char* chainNotSentSentence =
+    "Windows cannot complete this device's certificate chain from what it sends, and no part of it is fetched from "
+    "elsewhere. Have the device send its whole chain, or know it by its certificate.";
 
 // Decides that, from what the KVM showed, what Windows objects to in it, and what the KVM is known
 // by (`certificate`: the SHA-256 of the one it is known by). Only `PassedOver` lets a line go on,
-// and whoever asks then tells Qt to pass over exactly these objections.
+// and whoever asks then tells Qt to pass over exactly these objections. Of one known by none: ChainNotSent
+// where Windows objects that it found no signer for a certificate of the chain (Qt's
+// UnableToGetIssuerCertificate: the chain stops short), Untrusted otherwise.
 //
 // Passed over only where every objection names the shown certificate itself. A certificate that
 // somebody else signed is objected to by its signer's name where the signer's is sent along, and

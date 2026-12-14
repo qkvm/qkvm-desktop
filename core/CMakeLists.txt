@@ -18,6 +18,11 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/update_cache.h src/update_cache.cpp
     include/qkvm/core/data_folder.h src/data_folder.cpp
     include/qkvm/core/profile.h src/profile.cpp
+    include/qkvm/core/amt_answers.h src/amt_answers.cpp
+    include/qkvm/core/amt_asker.h src/amt_asker.cpp
+    include/qkvm/core/amt_device.h src/amt_device.cpp src/amt_setup.cpp src/amt_inside.h
+    include/qkvm/core/amt_identity.h src/amt_identity.cpp
+    include/qkvm/core/amt_screen.h src/amt_screen.cpp
     include/qkvm/core/auto_start.h
     include/qkvm/core/awake_line.h
     include/qkvm/core/connection.h
@@ -79,6 +84,7 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/several_inputs_seen.h
     include/qkvm/core/strict_json.h
     include/qkvm/core/tls.h
+    include/qkvm/core/certificate_fetches.h
     include/qkvm/core/vnc_auth.h
     include/qkvm/core/vnc_device.h
     include/qkvm/core/wall_exchange.h
@@ -158,6 +164,7 @@ qt_add_library(qkvm_core STATIC
     src/several_inputs_seen.cpp
     src/strict_json.cpp
     src/tls.cpp
+    src/certificate_fetches.cpp
     src/vnc_auth.cpp
     src/vnc_device.cpp
     src/wall_exchange.cpp
@@ -214,8 +221,9 @@ target_include_directories(qkvm_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 # (bcrypt and crypt32: Windows' own cryptography and its reader of certificates, for the wall as a
 # file. No library is added for either.)
 # (qkvm_bmc and qkvm_rfb: a server's own screen, read in the program's own process, AMI's console and OpenBMC's; and
-# FFmpeg's JPEG decoder, the engine's own, for the JPEGs of OpenBMC's console.)
-target_link_libraries(qkvm_core PUBLIC Qt6::Core Qt6::Network qkvm_base qkvm_bmc qkvm_rfb
+# FFmpeg's JPEG decoder, the engine's own, for the JPEGs of OpenBMC's console. qkvm_amt: Intel AMT's redirection
+# handshake, before the remote screen's RFB.)
+target_link_libraries(qkvm_core PUBLIC Qt6::Core Qt6::Network qkvm_base qkvm_bmc qkvm_amt qkvm_rfb
     PRIVATE qkvm_build qkvm_webrtc qkvm_ffmpeg ws2_32 bcrypt crypt32 windowsapp)
 # What a server's console says beside its frames is read in server_screen.cpp: that file is built with the standard
 # library's own checks in every build, as bmc/ is (bmc/CMakeLists.txt), and refuses a build without them. (The file
@@ -263,6 +271,8 @@ qkvm_add_test(test_core_secrets_wiped SOURCES tests/test_secrets_wiped.cpp tests
     tests/proxmox_by_hand.h tests/proxmox_console_by_hand.h LIBRARIES qkvm_core qkvm_core_stand_in Qt6::Gui)
 target_compile_definitions(test_core_secrets_wiped PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 target_include_directories(test_core_secrets_wiped PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+# (A qKVM server's client too, its answers made for its roads: more sections than an object file holds by default.)
+target_compile_options(test_core_secrets_wiped PRIVATE /bigobj)
 qkvm_add_test(test_core_server_details SOURCES tests/test_server_details.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 qkvm_add_test(test_core_discovery SOURCES tests/test_discovery.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 # The wall as a file, read and written by the program itself: against files a QKVM server's own
@@ -277,8 +287,9 @@ target_compile_definitions(test_core_exchange_written
     PRIVATE QKVM_EXPORT_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/export")
 # (43 s Debug, 71 s ASAN on 2026-10-26, about a fifth more since its probe has the program's own limits:
 # 240.)
-qkvm_add_test(test_core_kvm_adding SOURCES tests/test_kvm_adding.cpp LIBRARIES qkvm_core qkvm_core_stand_in
-    TIMEOUT 240)
+qkvm_add_test(test_core_kvm_adding
+    SOURCES tests/test_kvm_adding.cpp tests/held_in_the_clear.h tests/held_in_the_clear.cpp
+    LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 240)
 target_compile_definitions(test_core_kvm_adding PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # Some ninety changes of a KVM, each against made-up KVMs that are asked and signed in to: two
 # minutes where the PC is quick, and more under the address sanitizer. Measured there: 231.7 to 244.6 s in
@@ -292,8 +303,13 @@ qkvm_add_test(test_core_kvm_probe
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_compile_definitions(test_core_kvm_probe PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 qkvm_add_test(test_core_kvmd_answers SOURCES tests/test_kvmd_answers.cpp LIBRARIES qkvm_core)
+# A kvmd KVM's line for keys and mouse. Its limit is measured, as the gate's time margins ask (K1, gate int030m: a
+# line's silence and goodbye times in its cases made longer than a stall of a loaded PC, some 25 s more in all; its time
+# is waited, not worked): 77 to 87 s in the gate before, now 104 s in debug and 110 s under the sanitizer alone on vm16,
+# and in ten runs of each with the rest of the suite beside it, 101 to 107 s in debug and 108 to 113 s under the
+# sanitizer. 240, about twice the worst.
 qkvm_add_test(test_core_kvmd_console_line
-    SOURCES tests/test_kvmd_console_line.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+    SOURCES tests/test_kvmd_console_line.cpp LIBRARIES qkvm_core qkvm_core_stand_in TIMEOUT 240)
 target_compile_definitions(test_core_kvmd_console_line PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # Measured with all of 0.2.1's cases in it (2026-11-29, 206 of them; its time is waited, not worked; the outside review
 # of 0.2.1: the sum of its parts was never measured): on the build box 143 s in Debug beside other jobs and 145 s under
@@ -391,10 +407,13 @@ qkvm_add_test(test_core_kvmd_device SOURCES tests/test_kvmd_device.cpp LIBRARIES
 target_compile_definitions(test_core_kvmd_device PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # How soon keys follow the read of a KVM's switch, and on which connection (the outside review of 0.2.1): apart from
 # test_core_kvmd_device, which stood near its limit then. Winsock's own for a server in the clear that lets callers in late
-# (held_in_the_clear.h).
+# (held_in_the_clear.h). Its limit is measured, as the gate's time margins ask (F2: 102.2 s of the two minutes, 85%,
+# under the address sanitizer in gate int030l): 79.9 s in release, 85.9 in debug and 102.2 under the sanitizer there,
+# and 94 to 100 s under the sanitizer in six runs on the builder VMs, at 55 to 61 cases: most of it waited, not worked.
+# 200, about twice the worst.
 qkvm_add_test(test_core_kvmd_keys
     SOURCES tests/test_kvmd_keys.cpp tests/held_in_the_clear.h tests/held_in_the_clear.cpp
-    LIBRARIES qkvm_core qkvm_core_stand_in ws2_32)
+    LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 200)
 target_compile_definitions(test_core_kvmd_keys PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 target_include_directories(test_core_kvmd_keys PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src") # (line_threads.h)
 # What the wall keeps across its starts of the KVMs that showed several inputs (settings.json.several-inputs; the outside
@@ -403,12 +422,19 @@ qkvm_add_test(test_core_several_inputs SOURCES tests/test_several_inputs_seen.cp
     LIBRARIES qkvm_core qkvm_core_stand_in)
 # A kvmd KVM's power board, apart from the rest of its driver (whose program was at 59% of its limit, 148 s alone in
 # Debug on the slow cores, on 2026-11-05).
-qkvm_add_test(test_core_kvmd_board SOURCES tests/test_kvmd_board.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+qkvm_add_test(test_core_kvmd_board SOURCES tests/test_kvmd_board.cpp tests/holds_clock.h
+    LIBRARIES qkvm_core qkvm_core_stand_in)
 target_compile_definitions(test_core_kvmd_board PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
-# This PC's own screen watches (c7): pictures compared off the interface thread, alerts and their pictures kept.
-qkvm_add_test(test_core_screen_watch SOURCES tests/test_screen_watch.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+# This PC's own screen watches (c7): pictures compared off the interface thread, alerts and their pictures kept. Its
+# limit is measured, as the gate's time margins ask (F2: 100.4 s of the two minutes, 84%, under the address sanitizer
+# in gate int030l, among the last programs of its run): 33.7 s in release and 53.5 in debug there, and 68 to 122 s
+# under the sanitizer on the builder VMs, at 66 to 71 cases (122 while another VM of the same host fuzzed on 12 cores):
+# the sanitizer's work, some three times release's. 240, about twice the worst.
+qkvm_add_test(test_core_screen_watch SOURCES tests/test_screen_watch.cpp LIBRARIES qkvm_core qkvm_core_stand_in
+    TIMEOUT 240)
 # A Fingerbot paired with a Comet (rule 29): its presses in the board's hold, its word, its battery.
-qkvm_add_test(test_core_kvmd_fingerbot SOURCES tests/test_kvmd_fingerbot.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+qkvm_add_test(test_core_kvmd_fingerbot SOURCES tests/test_kvmd_fingerbot.cpp tests/holds_clock.h
+    LIBRARIES qkvm_core qkvm_core_stand_in)
 # A kvmd KVM's virtual media (A2): the state of its drive, kept as the web keeps it, and what is done to it.
 qkvm_add_test(test_core_kvmd_media SOURCES tests/test_kvmd_media.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 # And an image carried there from this PC (A2): streamed from its file, one at a time, and nothing left of a cut.
@@ -535,6 +561,71 @@ qkvm_add_test(test_core_vnc_adding
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_include_directories(test_core_vnc_adding PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 target_compile_definitions(test_core_vnc_adding PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# The stand-in Intel AMT engine the AMT driver is to be held to (docs/amt-design.md section 6), against itself: each
+# thing it does and each fault it can be told to have, on this PC's loopback address, its screen read by the program's
+# own RFB reader. (The program meets it in test_core_amt_asker, test_core_amt_adding and the wall's tests.)
+qkvm_add_test(test_core_amt_by_hand SOURCES tests/test_amt_by_hand.cpp tests/amt_by_hand.h
+    LIBRARIES qkvm_core qkvm_core_stand_in)
+target_include_directories(test_core_amt_by_hand PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+target_compile_definitions(test_core_amt_by_hand PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# A PC with Intel AMT on this PC's own wall: its card as the settings keep it, against a fixture of it as stored
+# (tests/data/amt), and what a version that does not read it makes of it.
+qkvm_add_test(test_core_local_wall_amt SOURCES tests/test_local_wall_amt.cpp tests/memory_secrets.h tests/amt_by_hand.h
+    LIBRARIES qkvm_core qkvm_core_stand_in)
+target_include_directories(test_core_local_wall_amt PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+target_compile_definitions(test_core_local_wall_amt PRIVATE QKVM_AMT_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/amt")
+# An engine's WS-Management questions and its Digest sign-ins, against the stand-in with each fault of the design's
+# step 2 (docs/amt-design.md section 5); and what an engine said, read (amt_answers.h).
+qkvm_add_test(test_core_amt_asker SOURCES tests/test_amt_asker.cpp tests/amt_by_hand.h tests/memory_secrets.h
+    LIBRARIES qkvm_core qkvm_core_stand_in)
+target_include_directories(test_core_amt_asker PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+target_compile_definitions(test_core_amt_asker PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# A PC's Intel AMT engine on this PC's own wall: its power and how it is, which PC answers before every command, and its
+# questions in order (docs/amt-design.md section 5, step 3), against the stand-in with each fault the step names. (Some
+# of it waits for a switch-on that never comes, or for a shutdown. Its limit is measured, as the gate's time margins
+# ask, F2: 181.8, 184.5 and 192.1 s of 240 in gate int030l's release, debug and address sanitizer runs, and 174 to 206 s
+# on the builder VMs at 90 to 97 cases, about the same in every preset: the time is waited, not worked. 400, about
+# twice the worst.)
+qkvm_add_test(test_core_amt_device SOURCES tests/test_amt_device.cpp tests/amt_by_hand.h TIMEOUT 400
+    LIBRARIES qkvm_core qkvm_core_stand_in)
+target_include_directories(test_core_amt_device PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+# A PC's Intel AMT engine started into its BIOS setup from this PC's own wall (docs/amt-design.md section 5, step 7), and
+# its note beside the settings (section 9, item 3), against the stand-in with each fault of the step. (Some 100 s on
+# vm16, in debug and under the address sanitizer alike; each function timed once, none past 14 s over all its rows,
+# the waits its cases make on purpose taken on the driver's own clock where they were seconds: 240.)
+qkvm_add_test(test_core_amt_setup SOURCES tests/test_amt_setup.cpp tests/amt_by_hand.h TIMEOUT 240
+    LIBRARIES qkvm_core qkvm_core_stand_in)
+target_include_directories(test_core_amt_setup PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+# The screen of a PC with Intel AMT on this PC's own wall: its stills, its live, keys, its three views and its KVM switch,
+# and no session where its PC would show a consent code (the design's step 5, and step 9's refusal), against the
+# stand-in with each fault of the step: each step of Intel's handshake held, late and cut, another viewer, another
+# engine, the PC starting, the engine's own time for a session.
+# (Some 330 s in debug on vm16.)
+qkvm_add_test(test_core_amt_screen SOURCES tests/test_amt_screen.cpp tests/amt_by_hand.h TIMEOUT 480
+    LIBRARIES qkvm_core qkvm_core_stand_in)
+target_include_directories(test_core_amt_screen PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+target_compile_definitions(test_core_amt_screen PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# A PC with Intel AMT added, changed and found by a search (the design's step 4, docs/amt-design.md section 5): its
+# engine asked with no password, at its TLS port or its plain one by the web's rule, and which PC it is told once
+# signed in; against the stand-in with each fault of the step, and a search's probes made up. (A refused line takes some
+# two seconds on Windows for each adding. Its limit is measured, as the gate's time margins ask, F2: 220.7, 226.4 and
+# 236.5 s of 300 in gate int030l's release, debug and address sanitizer runs, and 171 to 291 s on the builder VMs at 73
+# to 93 cases, about the same in every preset and growing with its cases: the time is waited, not worked. 600, about
+# twice the worst.)
+qkvm_add_test(test_core_amt_adding
+    SOURCES tests/test_amt_adding.cpp tests/amt_by_hand.h tests/memory_secrets.h tests/held_in_the_clear.h
+    tests/held_in_the_clear.cpp
+    LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 600)
+target_include_directories(test_core_amt_adding PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+target_compile_definitions(test_core_amt_adding PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# The step 6 kit (docs/amt-step6.md): the program's own AMT code against a real PC's engine, named by QKVM_AMT_REAL, and
+# what the engine does written down item by item; skipped where no PC is named. Proved against two stand-ins in every
+# run: every read, a trace without a secret, nothing done unasked, each act's one command. (900: a real run's longest
+# act, a start into BIOS setup watched five minutes, under CTest.)
+qkvm_add_test(test_core_amt_real SOURCES tests/test_amt_real.cpp tests/amt_by_hand.h
+    LIBRARIES qkvm_core qkvm_core_stand_in TIMEOUT 900)
+target_include_directories(test_core_amt_real PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+target_compile_definitions(test_core_amt_real PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 qkvm_add_test(test_core_sealing SOURCES tests/test_sealing.cpp tests/windows_gcm_by_hand.h LIBRARIES qkvm_core)
 qkvm_add_test(test_core_server_types SOURCES tests/test_server_types.cpp LIBRARIES qkvm_core)
 # A hundred and fifty questions to a made-up server, a good many of which wait out a time limit of
@@ -598,6 +689,9 @@ qkvm_add_test(test_core_wall_exchange
 target_compile_definitions(test_core_wall_exchange PRIVATE
     QKVM_EXPORT_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/export"
     QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# (Its cases make more sections than an object file holds by default, since the guests of one Proxmox known one way,
+# 7-C1, and a PC both ways, 3-V1.)
+target_compile_options(test_core_wall_exchange PRIVATE /bigobj)
 qkvm_add_test(test_core_wall_feed_local SOURCES tests/test_wall_feed_local.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 qkvm_add_test(test_core_wall_feed SOURCES tests/test_wall_feed.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 
@@ -674,9 +768,15 @@ add_dependencies(test_core_updates qkvm-test-stand-in-setup)
 qkvm_add_test(test_core_incidents SOURCES tests/test_incidents.cpp LIBRARIES qkvm_core)
 
 # What the fuzz targets ever found (a crash, a hang, a promise broken), each input as bytes in the source, run through
-# the very harness that found it (core/fuzz, rfb/fuzz, bmc/fuzz), in every preset; and the input with which each found
-# its canary, held to reaching that state still (DESIGN.md section 8).
-qkvm_add_test(test_core_fuzz_found SOURCES tests/test_fuzz_found.cpp LIBRARIES qkvm_core Qt6::Network)
+# the very harness that found it (core/fuzz, rfb/fuzz, bmc/fuzz, base/fuzz), in every preset; and the input with which
+# each found its canary, held to reaching that state still (DESIGN.md section 8).
+qkvm_add_test(test_core_fuzz_found SOURCES tests/test_fuzz_found.cpp LIBRARIES qkvm_core qkvm_still_shape Qt6::Network)
+# What an Intel AMT engine answers over WS-Management, and what its 401s say, made by chance and damaged every which
+# way, the same at every run, through fuzz_amt's own harness (fuzz/fuzz_amt.h), which holds each read to its readers'
+# promises and to a time of its own; built of the very sources that fuzz target is built of (L7).
+qkvm_add_test(test_core_amt_fuzz SOURCES tests/test_amt_fuzz.cpp fuzz/fuzz_amt.h fuzz/fuzz_status.h src/amt_answers.cpp
+    src/wiped.cpp LIBRARIES qkvm_base Qt6::Core bcrypt)
+target_include_directories(test_core_amt_fuzz PRIVATE include src)
 target_include_directories(test_core_fuzz_found PRIVATE src "${CMAKE_SOURCE_DIR}/bmc/include")
 
 # libFuzzer's targets of the readers here of what a device or a server sends that DESIGN.md section 8 names (the fuzz
@@ -684,7 +784,9 @@ target_include_directories(test_core_fuzz_found PRIVATE src "${CMAKE_SOURCE_DIR}
 # CMakeLists.txt, qkvm_add_fuzzer), each with the readers it reads with compiled into it again; and the seed maker,
 # which makes every target's first inputs at build time (fuzz_seeds). The JetKVM's words, as its connection and its
 # driver read them (src/jetkvm_words.cpp), by fuzz_jetkvm, with the program's own JSON reader (strict_json alone too)
-# and its answer's description and addresses (rtc_sdp alone too); its pictures by h264_rtp.
+# and its answer's description and addresses (rtc_sdp alone too); its pictures by h264_rtp. What an Intel AMT engine
+# answers over WS-Management, and what its 401s say of how it is to be signed in to (src/amt_answers.cpp), by fuzz_amt,
+# each read held to a time of its own (docs/amt-design.md, L7).
 if(QKVM_FUZZ)
     set(qkvm_rfb_readers ../rfb/src/rfb.cpp ../rfb/src/inflate.cpp ../rfb/src/keysyms.cpp ../rfb/src/vnc_key.cpp)
     set(qkvm_fuzz_includes include src ../rfb/include ../bmc/include)
@@ -698,17 +800,18 @@ if(QKVM_FUZZ)
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core qkvm_ffmpeg bcrypt MAX_LEN 16384 MALLOC_MB 1024 SEEDS vnc)
     qkvm_add_fuzzer(fuzz_redfish
         SOURCES fuzz/fuzz_redfish.cpp fuzz/fuzz_redfish.h src/redfish_answers.cpp src/kvmd_answers.cpp
-            src/server_types.cpp
+            src/server_types.cpp src/wiped.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS redfish)
-    qkvm_add_fuzzer(fuzz_kvmd SOURCES fuzz/fuzz_kvmd.cpp fuzz/fuzz_kvmd.h src/kvmd_answers.cpp src/server_types.cpp
+    qkvm_add_fuzzer(fuzz_kvmd
+        SOURCES fuzz/fuzz_kvmd.cpp fuzz/fuzz_kvmd.h src/kvmd_answers.cpp src/server_types.cpp src/wiped.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS kvmd)
     qkvm_add_fuzzer(fuzz_kvmd_media
         SOURCES fuzz/fuzz_kvmd_media.cpp fuzz/fuzz_kvmd_media.h src/kvmd_media_answers.cpp src/kvmd_answers.cpp
-            src/server_types.cpp
+            src/server_types.cpp src/wiped.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS kvmd_media)
     qkvm_add_fuzzer(fuzz_multipart
         SOURCES fuzz/fuzz_multipart.cpp fuzz/fuzz_multipart.h src/multipart_pictures.cpp src/kvmd_answers.cpp
-            src/server_types.cpp
+            src/server_types.cpp src/wiped.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS multipart)
     qkvm_add_fuzzer(fuzz_strict_json SOURCES fuzz/fuzz_strict_json.cpp fuzz/fuzz_strict_json.h src/strict_json.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core MAX_LEN 65536 MALLOC_MB 256 SEEDS strict_json)
@@ -718,8 +821,10 @@ if(QKVM_FUZZ)
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core MAX_LEN 65536 MALLOC_MB 256 SEEDS h264_rtp)
     qkvm_add_fuzzer(fuzz_jetkvm
         SOURCES fuzz/fuzz_jetkvm.cpp fuzz/fuzz_jetkvm.h src/jetkvm_words.cpp src/strict_json.cpp src/rtc_sdp.cpp
-            src/h264_rtp.cpp src/kvmd_answers.cpp src/server_types.cpp
+            src/h264_rtp.cpp src/kvmd_answers.cpp src/server_types.cpp src/wiped.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS jetkvm)
+    qkvm_add_fuzzer(fuzz_amt SOURCES fuzz/fuzz_amt.cpp fuzz/fuzz_amt.h src/amt_answers.cpp src/wiped.cpp
+        INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core bcrypt MAX_LEN 135168 MALLOC_MB 256 SEEDS amt)
 endif()
 # (The fuzz targets' ways in are compiled, not linked, in the other presets, and the seed maker is built in every preset
 # and run only by the fuzz preset's fuzz_seeds: so the gate's clang-tidy reads each with the flags it is built with, as
@@ -727,7 +832,7 @@ endif()
 if(NOT QKVM_FUZZ)
     add_library(qkvm_core_fuzz_ways_in OBJECT fuzz/fuzz_rfb.cpp fuzz/fuzz_jpeg.cpp fuzz/fuzz_vnc.cpp fuzz/fuzz_redfish.cpp
         fuzz/fuzz_kvmd.cpp fuzz/fuzz_kvmd_media.cpp fuzz/fuzz_multipart.cpp fuzz/fuzz_strict_json.cpp
-        fuzz/fuzz_rtc_sdp.cpp fuzz/fuzz_h264_rtp.cpp fuzz/fuzz_jetkvm.cpp)
+        fuzz/fuzz_rtc_sdp.cpp fuzz/fuzz_h264_rtp.cpp fuzz/fuzz_jetkvm.cpp fuzz/fuzz_amt.cpp)
     target_include_directories(qkvm_core_fuzz_ways_in PRIVATE include src ../rfb/include ../bmc/include)
     target_link_libraries(qkvm_core_fuzz_ways_in PRIVATE qkvm_build qkvm_base qkvm_core qkvm_rfb qkvm_bmc qkvm_ffmpeg
         Qt6::Core Qt6::Network)
@@ -735,6 +840,7 @@ if(NOT QKVM_FUZZ)
 endif()
 add_executable(qkvm-fuzz-seeds fuzz/make_seeds.cpp tests/rfb_screen_sweep_inputs.h)
 target_include_directories(qkvm-fuzz-seeds PRIVATE include src ../rfb/include ../bmc/include ../rfb/tests ../bmc/tests)
-target_compile_definitions(qkvm-fuzz-seeds PRIVATE QKVM_EXPORT_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/export")
-target_link_libraries(qkvm-fuzz-seeds PRIVATE qkvm_build qkvm_base qkvm_bmc Qt6::Core Qt6::Gui)
+target_compile_definitions(qkvm-fuzz-seeds PRIVATE QKVM_EXPORT_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/export"
+    QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+target_link_libraries(qkvm-fuzz-seeds PRIVATE qkvm_build qkvm_base qkvm_bmc qkvm_amt Qt6::Core Qt6::Gui)
 set_target_properties(qkvm-fuzz-seeds PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)

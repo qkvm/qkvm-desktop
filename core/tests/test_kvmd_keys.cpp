@@ -118,6 +118,11 @@ private:
     {
         return done.ok() ? u"(done)"_s : QString::fromStdString(done.error().code + ": " + done.error().message);
     }
+    static QString said(const base::Result<core::Snapshot>& picture)
+    {
+        return picture.ok() ? u"(a picture)"_s
+                            : QString::fromStdString(picture.error().code + ": " + picture.error().message);
+    }
     // What its switch says of two inputs, one of them on screen; what its streamer says of the video on screen.
     static Answered twoInputsWith(int shown)
     {
@@ -148,6 +153,23 @@ private:
         pace.quietMs = 20'000;
         pace.transferMs = 20'000;
         return pace;
+    }
+    // A short press of a KVM that has shown several inputs, whose board says off, once a look has said the video of the
+    // computer on screen: refused for the board, whatever that video is (test_kvmd_board's; the second security review
+    // of 0.3.0). In other words than those of the video not known: a refusal in these says that a look has said it.
+    static void refusedForItsBoard(KvmdDevice& device, const MadeUpKvm& kvm)
+    {
+        const base::Result<core::Done> refused = doneBy(device, core::Action::plain(u"atx_power"_s));
+        QVERIFY(!refused);
+        QCOMPARE(refused.error().code, std::string("power_unknown"));
+        QCOMPARE(refused.error().message,
+                 std::string("Nothing was pressed: whether this machine is on is not known. Its KVM's board says the "
+                             "power light is off, and on a KVM with several inputs the board may be wired to another "
+                             "computer than the one on screen, and what the screen shows says nothing of that "
+                             "computer's power, so a press of the power button could shut a running machine down. A "
+                             "hold of the power button still goes; to switch on the computer the board is wired to, "
+                             "press the power button on the KVM's own page."));
+        QVERIFY2(!kvm.did.contains("atx power"), kvm.did.join(", ").constData());
     }
 
 private slots:
@@ -192,7 +214,7 @@ private slots:
         const bool kept = lines == u"kept"_s;
         if (kept) {
             kvm.stand->keepsLines = true;
-        } else {
+        } else if (https) {
             kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
         }
         if (several) {
@@ -200,6 +222,10 @@ private slots:
         }
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, quick());
         QCOMPARE(lookedAt(device).state, u"online"_s);
+        if (!kept && !https) {
+            // (Over plain HTTP signed in first: no password goes to a KVM closing its check's line, 2-C2.)
+            kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
+        }
         core::Action keys = core::Action::press(u"ShiftLeft"_s);
         core::Action text = core::Action::type(u"ls"_s, true);
         if (several) {
@@ -281,7 +307,9 @@ private slots:
             https ? std::make_unique<MadeUpKvm>(tls("first")) : std::make_unique<MadeUpKvm>(heldInTheClear());
         MadeUpKvm& kvm = *made;
         QVERIFY(kvm.stand->isListening());
-        kvm.closesAfterEachAnswer(silently);
+        if (https) {
+            kvm.closesAfterEachAnswer(silently);
+        }
         if (several) {
             kvm.ports = {true, true};
         }
@@ -289,6 +317,9 @@ private slots:
         pace.keysAfterReadMs = 600;
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
+        if (!https) {
+            kvm.closesAfterEachAnswer(silently); // (over plain HTTP signed in first, 2-C2)
+        }
         // From the read of its switch on, the next connection is let in late.
         QElapsedTimer read;
         bool letLate = true;
@@ -367,7 +398,7 @@ private slots:
         MadeUpKvm& kvm = *made;
         if (kept) {
             kvm.stand->keepsLines = true;
-        } else {
+        } else if (https) {
             kvm.closesAfterEachAnswer(false);
         }
         kvm.ports = {true, true};
@@ -378,6 +409,9 @@ private slots:
         QCOMPARE(pace.keysAfterReadMs * 3, busyMs);
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
+        if (!kept && !https) {
+            kvm.closesAfterEachAnswer(false); // (over plain HTTP signed in first, 2-C2)
+        }
         bool busy = true;
         kvm.stand->afterAnswer = [&] {
             if (!busy || kvm.stand->asked.constLast().path != "/api/switch") {
@@ -430,7 +464,7 @@ private slots:
         MadeUpKvm& kvm = *made;
         if (lines == u"kept"_s) {
             kvm.stand->keepsLines = true;
-        } else {
+        } else if (https) {
             kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
         }
         kvm.ports = {true, true};
@@ -441,6 +475,10 @@ private slots:
         QVERIFY(answersAfterMs > pace.keysAfterReadMs);
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
+        if (lines != u"kept"_s && !https) {
+            // (Over plain HTTP signed in first: no password goes to a KVM closing its check's line, 2-C2.)
+            kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
+        }
         kvm.switchAfterMs = answersAfterMs;
         QElapsedTimer clock;
         clock.start();
@@ -476,11 +514,11 @@ private slots:
         QTcpServer* const server = held.get(); // (its words first: held_in_the_clear.h)
         MadeUpKvm kvm(std::move(held));
         QVERIFY(kvm.stand->isListening());
-        kvm.closesAfterEachAnswer(false);
         KvmdDevice::Pace pace = quick();
         pace.keysAfterReadMs = 10'000; // (room on a busy PC)
         KvmdDevice device(whereOf(kvm, false), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
+        kvm.closesAfterEachAnswer(false); // (over plain HTTP signed in first, 2-C2)
         std::atomic<bool> notThere{false};
         kvm.stand->beforeAnswer = [&kvm, server, &notThere] {
             if (kvm.stand->asked.constLast().path == "/api/switch") {
@@ -740,10 +778,10 @@ private slots:
     // whose video no look has said, is no witness of its power, and a short press of the power button (its board's or
     // its Fingerbot's) is refused in that look, as it is beside a picture, with nothing pressed. Only a look that began
     // after the other computer came onto the screen says its video (the look under way when it came may have asked its
-    // streamer before; one that failed says nothing); a machine that is off there is switched on as ever. (Planted, in
-    // turn: no refusal for the unknown video, red at the press; a look that began before taken as one that has said
-    // it, red at the status after it; one that failed taken as one that has, red at the failed look; no clearing, red
-    // at the press of a machine that is off.)
+    // streamer before; one that failed says nothing); the press is refused for its board alone from there, as on any
+    // KVM that has shown several inputs (the second security review of 0.3.0). (Planted, in turn: no refusal for the
+    // unknown video, red at the press; a look that began before taken as one that has said it, red at the status after
+    // it; one that failed taken as one that has, red at the failed look; no clearing, red at the last press's words.)
     void aShortPressIsRefusedWhileNoLookHasSaidTheVideoOfTheInputThatCameOnScreen()
     {
         MadeUpKvm kvm;
@@ -813,14 +851,14 @@ private slots:
         QVERIFY2(!failed.errorCode.isEmpty(), "the look was to fail");
         QVERIFY(failed.videoUnsure);
         kvm.instead.remove("/api/streamer"_ba);
-        // A look that began after: no picture there, a machine that is off, whose board's word is believed.
+        // A look that began after: no picture there, and the video said. (Its board's word is no witness all the same,
+        // on a KVM of several inputs: the press is refused for that, in its own words.)
         kvm.instead.remove("/api/info"_ba);
         kvm.signal = false;
         const core::Status after = lookedAt(device);
         QCOMPARE(after.signal, std::optional<bool>(false));
         QVERIFY(!after.videoUnsure);
-        QVERIFY2(doneBy(device, core::Action::plain(u"atx_power"_s)), "a press of a machine that is off");
-        QCOMPARE(kvm.did.constLast(), QByteArray("atx power"));
+        refusedForItsBoard(device, kvm);
     }
 
     // The fourth re-check of the outside review of 0.2.1, t2.1 (the part that was left): a look that began after the
@@ -863,7 +901,7 @@ private slots:
         QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
         QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
         // A picture of the computer on screen says there is none (the answer to its snapshot says it), and the look
-        // that follows has said the video, by that picture: a machine that is off, whose board's word is believed.
+        // that follows has said the video, by that picture (the press is refused for its board alone then).
         kvm.signal = false;
         std::optional<base::Result<core::Snapshot>> picture;
         device.askSnapshot(400, [&picture](const base::Result<core::Snapshot>& answer) { picture = answer; });
@@ -873,8 +911,7 @@ private slots:
         QVERIFY2(said.errorCode.isEmpty(), qPrintable(said.errorCode));
         QCOMPARE(said.signal, std::optional<bool>(false));
         QVERIFY(!said.videoUnsure);
-        QVERIFY2(doneBy(device, core::Action::plain(u"atx_power"_s)), "a press of a machine that is off");
-        QCOMPARE(kvm.did.constLast(), QByteArray("atx power"));
+        refusedForItsBoard(device, kvm);
     }
 
     // The same where the program itself put the other computer on screen (act, "port"): the video said before is of the
@@ -1037,15 +1074,64 @@ private slots:
         QVERIFY2(!kvm.did.contains("atx power"), kvm.did.join(", ").constData());
         QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
         // Its switch answers again: the look that reads it finds the input on screen, and says nothing of the video yet
-        // (as every first sight of the input does); the look after it says it, and the machine that is off is switched
-        // on as ever.
+        // (as every first sight of the input does); the look after it says it, and the press is refused for its board
+        // alone, as on any KVM that has shown several inputs.
         kvm.instead.remove("/api/switch"_ba);
         QVERIFY(lookedAt(after).videoUnsure);
         const core::Status said = lookedAt(after);
         QVERIFY(!said.videoUnsure);
         QCOMPARE(said.signal, std::optional<bool>(false));
-        QVERIFY2(doneBy(after, core::Action::plain(u"atx_power"_s)), "a press of a machine that is off");
-        QCOMPARE(kvm.did.constLast(), QByteArray("atx power"));
+        refusedForItsBoard(after, kvm);
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, of v2.6: and a later look of such a driver, after one whose
+    // read of the switch found the input on screen, whose own read of it fails: the input found then may not be the one
+    // on screen any more, and what its streamer says ("no picture", beside a board that says off) is no witness of the
+    // power either. The guard stays until a look whose read of the switch says the input on screen says the video.
+    // (Planted: the input found before taken for the one on screen, red at the card and at the first press.)
+    void aLookWhoseSwitchIsNotReadLeavesTheGuardAfterOneThatFoundTheInputOnScreen()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.powerLight = false;
+        kvm.fingerbot = true;
+        kvm.ports = {true, true};
+        kvm.signal = false;
+        const auto kept = std::make_shared<core::KvmdKept>();
+        {
+            KvmdDevice before(kvm.where(), u"secret"_s, pressing());
+            before.keepWith(kept);
+            QVERIFY(lookedAt(before).videoUnsure);
+            QVERIFY(!lookedAt(before).videoUnsure);
+            QVERIFY2(doneBy(before, core::Action::show(1)), "the other computer on screen");
+            QVERIFY(!kept->videoUnknownBy.isEmpty());
+        }
+        KvmdDevice after(kvm.where(), u"secret"_s, pressing());
+        after.keepWith(kept);
+        // Its first look reads its switch, and finds the input on screen: it says nothing of the video yet.
+        const core::Status first = lookedAt(after);
+        QCOMPARE(first.shownPort, 1);
+        QVERIFY(first.videoUnsure);
+        // Its switch does not answer from here (kvmd's, while it restarts).
+        kvm.instead["/api/switch"_ba] = Answered{502, "502 Bad Gateway"_ba};
+        const core::Status found = lookedAt(after);
+        QVERIFY2(found.errorCode.isEmpty(), qPrintable(found.errorCode));
+        QCOMPARE(found.power, std::optional<bool>(false));
+        QVERIFY(found.videoUnsure);
+        for (const char* kind : {"atx_power", "fingerbot_power"}) {
+            const base::Result<core::Done> refused = doneBy(after, core::Action::plain(QString::fromLatin1(kind)));
+            QVERIFY2(!refused, kind);
+            QCOMPARE(refused.error().code, std::string("power_unknown"));
+        }
+        QVERIFY2(!kvm.did.contains("atx power"), kvm.did.join(", ").constData());
+        QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        // Its switch answers again, with the same input on screen: that look says the video (and the press is refused
+        // for its board alone).
+        kvm.instead.remove("/api/switch"_ba);
+        const core::Status said = lookedAt(after);
+        QVERIFY(!said.videoUnsure);
+        QCOMPARE(said.signal, std::optional<bool>(false));
+        refusedForItsBoard(after, kvm);
     }
 
     // The sixth re-check of the outside review of 0.2.1, u2.7 (the part that was left): the first look of a driver
@@ -1176,6 +1262,317 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(picture.has_value(), 60'000);
         QVERIFY2(picture.has_value() && picture->ok(), "the picture was to be had");
         QCOMPARE(kvm.asked(snapshot), 2);
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, y2.2: and one on its way then that fails is no word of the
+    // computer on screen now: its failure is not held against the pictures asked of that one (before: the next asking
+    // was answered with it, unasked, until the hold was over; planted: the failure held whatever screen it was of, red
+    // at the second picture).
+    void aPictureOnItsWayWhenTheFirstLookFindsTheInputOnScreenThatFailsIsNotHeldAgainstTheNext()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.shown = 1;
+        // (Its switch does not answer at first: nothing says which computer the picture is of.)
+        kvm.instead["/api/switch"_ba] = Answered{502, "502 Bad Gateway"_ba};
+        const auto gate = shut();
+        kvm.instead["/api/streamer/snapshot"_ba] = heldBy(Answered{500, "500 Internal Server Error"_ba}, gate);
+        KvmdDevice::Pace pace = pressing();
+        pace.patienceMs = 60'000; // (it waits for the picture while the case holds it)
+        pace.holdMs = 30'000;     // (a failure that is held would be held for the rest of the case)
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        struct Opens {
+            std::shared_ptr<std::atomic<bool>> gate;
+            ~Opens() { gate->store(false); }
+        } opensAtTheEnd{gate};
+        std::optional<base::Result<core::Snapshot>> picture;
+        device.askSnapshot(400, [&picture](const base::Result<core::Snapshot>& answer) { picture = answer; });
+        const QByteArray snapshot = "/api/streamer/snapshot"_ba;
+        QTRY_VERIFY_WITH_TIMEOUT(kvm.asked(snapshot) == 1, 60'000);
+        // Its switch answers, and says which computer is on screen: a first sight of it, with the picture on its way.
+        kvm.instead.remove("/api/switch"_ba);
+        const QSignalSpy over(&device, &KvmdDevice::looked);
+        device.look();
+        QTRY_VERIFY_WITH_TIMEOUT(over.count() == 1, 60'000);
+        QCOMPARE(device.status().shownPort, 1);
+        QVERIFY(!picture.has_value());
+        // The picture of the screen as it was fails.
+        gate->store(false);
+        QTRY_VERIFY_WITH_TIMEOUT(picture.has_value(), 60'000);
+        QVERIFY(picture.has_value() && !picture->ok());
+        // The next asking asks the KVM, and has the picture of the computer on screen now.
+        kvm.instead.remove(snapshot);
+        picture.reset();
+        device.askSnapshot(400, [&picture](const base::Result<core::Snapshot>& answer) { picture = answer; });
+        QTRY_VERIFY_WITH_TIMEOUT(picture.has_value(), 60'000);
+        QVERIFY2(picture.has_value() && picture->ok(),
+                 picture.has_value() && !picture->ok() ? picture->error().message.c_str() : "");
+        QCOMPARE(kvm.asked(snapshot), 2);
+    }
+
+    // ...and one that failed before another computer came onto the screen, and is held: no word of that computer
+    // either, and let go of with what was seen of the screen (y2.2; planted: what failed kept through the change, red
+    // at the picture after it).
+    void aPictureThatFailedBeforeAnotherComputerCameOntoTheScreenIsNotHeldAgainstItsPictures()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.shown = 0;
+        const QByteArray snapshot = "/api/streamer/snapshot"_ba;
+        kvm.instead[snapshot] = Answered{500, "500 Internal Server Error"_ba};
+        KvmdDevice::Pace pace = pressing();
+        pace.holdMs = 30'000; // (a failure that is held would be held for the rest of the case)
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        const auto pictureNow = [&device] {
+            const auto picture = std::make_shared<std::optional<base::Result<core::Snapshot>>>();
+            device.askSnapshot(400, [picture](const base::Result<core::Snapshot>& answer) { *picture = answer; });
+            if (!QTest::qWaitFor([&picture] { return picture->has_value(); }, 60'000)) {
+                return base::Result<core::Snapshot>(base::Error{"(test)", "no answer"});
+            }
+            return **picture;
+        };
+        QVERIFY(!pictureNow().ok());
+        // (Held: the next asking is told the same, and the KVM is not asked.)
+        QVERIFY(!pictureNow().ok());
+        QCOMPARE(kvm.asked(snapshot), 1);
+        // Somebody pressed the KVM's button: the other computer is on screen, and sends a picture.
+        kvm.instead.remove(snapshot);
+        kvm.shown = 1;
+        QCOMPARE(lookedAt(device).shownPort, 1);
+        const base::Result<core::Snapshot> picture = pictureNow();
+        QVERIFY2(picture.ok(), picture.ok() ? "" : picture.error().message.c_str());
+        QCOMPARE(kvm.asked(snapshot), 2);
+    }
+
+    // The outside review of 0.3.0, part B, z2.7: a picture of the screen as it was when it was to be handed out, where
+    // another computer comes onto the screen in the turn it is handed in, is handed to nobody: whoever asked is handed
+    // one picture, of the computer on screen now (Pace::handBy holds that turn). (Planted: the screen not looked at in
+    // that turn, red at the picture handed.)
+    void aPictureOfTheScreenBeforeIsNotHandedOutInTheTurnAnotherComputerComes()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.shown = 0;
+        const QByteArray before = core::testing::jpeg(1920, 1080, 100);
+        const QByteArray now = core::testing::jpeg(1920, 1080, 200);
+        kvm.picture = before;
+        const auto held = std::make_shared<QList<std::function<void()>>>();
+        KvmdDevice::Pace pace = patient();
+        pace.patienceMs = 60'000; // (it waits for the picture while the case holds its turn)
+        pace.handBy = [held](std::function<void()> hand) { held->append(std::move(hand)); };
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        QList<base::Result<core::Snapshot>> pictures;
+        device.askSnapshot(400, [&pictures](const base::Result<core::Snapshot>& answer) { pictures.append(answer); });
+        QTRY_COMPARE_WITH_TIMEOUT(held->size(), 1, 30'000);
+        const QByteArray snapshot = "/api/streamer/snapshot"_ba;
+        QCOMPARE(kvm.asked(snapshot), 1);
+        // In the turn it is to be handed in, the other computer comes onto the screen, and a look finds it.
+        kvm.shown = 1;
+        kvm.picture = now;
+        QCOMPARE(lookedAt(device).shownPort, 1);
+        held->takeFirst()();
+        QTRY_VERIFY_WITH_TIMEOUT(held->size() == 1 || !pictures.isEmpty(), 30'000);
+        QVERIFY2(pictures.isEmpty(), "the picture of the computer before was handed out");
+        // Asked anew, of the computer on screen now, and that one is handed out.
+        QCOMPARE(kvm.asked(snapshot), 2);
+        held->takeFirst()();
+        QTRY_COMPARE_WITH_TIMEOUT(pictures.size(), 1, 30'000);
+        QVERIFY2(pictures.constFirst().ok(), qPrintable(said(pictures.constFirst())));
+        QVERIFY(pictures.constFirst().value().picture == now);
+        QTest::qWait(200);
+        QCOMPARE(pictures.size(), 1);
+        QVERIFY(held->isEmpty());
+    }
+
+    // The outside review of 0.3.0, part B, z2.6: and where the patience of whoever asked is spent by that turn, they
+    // are told it is slow, at once, and the KVM is not asked for another picture nobody waits for. (Red before: asked
+    // anew, and the KVM asked for a second picture, before the patience was looked at.)
+    void aPictureAskedAnewInItsTurnAfterThePatienceIsSpentIsNotFetched()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.shown = 0;
+        const auto held = std::make_shared<QList<std::function<void()>>>();
+        const auto clockMs = std::make_shared<qint64>(1'000'000);
+        KvmdDevice::Pace pace = patient();
+        pace.patienceMs = 60'000; // (by the drivers' clock, which the case moves)
+        pace.clockBy = [clockMs] { return *clockMs; };
+        pace.handBy = [held](std::function<void()> hand) { held->append(std::move(hand)); };
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        QList<base::Result<core::Snapshot>> pictures;
+        device.askSnapshot(400, [&pictures](const base::Result<core::Snapshot>& answer) { pictures.append(answer); });
+        QTRY_COMPARE_WITH_TIMEOUT(held->size(), 1, 30'000);
+        const QByteArray snapshot = "/api/streamer/snapshot"_ba;
+        QCOMPARE(kvm.asked(snapshot), 1);
+        kvm.shown = 1;
+        QCOMPARE(lookedAt(device).shownPort, 1);
+        // The patience of whoever asked is over by the time its turn comes.
+        *clockMs += pace.patienceMs + 1;
+        held->takeFirst()();
+        // (Whatever is to be handed in a turn of its own after that is let be handed.)
+        QTRY_VERIFY_WITH_TIMEOUT(!pictures.isEmpty() || !held->isEmpty(), 30'000);
+        while (!held->isEmpty()) {
+            held->takeFirst()();
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(pictures.size(), 1, 30'000);
+        QCOMPARE(said(pictures.constFirst()), u"no_stream: The KVM is slow to answer"_s);
+        QTest::qWait(300);
+        QCOMPARE(pictures.size(), 1);
+        QCOMPARE(kvm.asked(snapshot), 1);
+        QVERIFY(held->isEmpty());
+    }
+
+    // The outside review of 0.3.0, part B, z2.9: a picture of the screen before another computer came onto it that the
+    // KVM answers as resting (503) says nothing of the video on screen now: the line that keeps that one awake is left
+    // as it is. (Red before: a line older than an answer may be waited for was let go of, and another asked for.)
+    void aLateRestingAnswerOfTheScreenBeforeLeavesTheLineThatKeepsItAwake()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        kvm.shown = 0;
+        const QByteArray snapshot = "/api/streamer/snapshot"_ba;
+        kvm.instead[snapshot] = refusal(503, u"UnavailableError"_s);
+        const auto clockMs = std::make_shared<qint64>(1'000'000);
+        KvmdDevice::Pace pace = patient();
+        pace.patienceMs = 60'000; // (it waits for the picture while the case holds it)
+        pace.clockBy = [clockMs] { return *clockMs; };
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        // A picture it answers as resting: the line that keeps it awake is asked for.
+        std::optional<base::Result<core::Snapshot>> picture;
+        device.askSnapshot(400, [&picture](const base::Result<core::Snapshot>& answer) { picture = answer; });
+        QTRY_VERIFY_WITH_TIMEOUT(picture.has_value(), 30'000);
+        QTRY_COMPARE_WITH_TIMEOUT(kvm.stand->live.lines, 1, 30'000);
+        QVERIFY(device.isKeptAwake());
+        // Longer than an answer may be waited for after, the next picture is asked for, and its answer is held.
+        const auto gate = shut();
+        struct Opens {
+            std::shared_ptr<std::atomic<bool>> gate;
+            ~Opens() { gate->store(false); }
+        } opensAtTheEnd{gate};
+        kvm.instead[snapshot] = heldBy(refusal(503, u"UnavailableError"_s), gate);
+        const int asked = kvm.asked(snapshot);
+        *clockMs += pace.quietMs + 1000;
+        picture.reset();
+        device.askSnapshot(400, [&picture](const base::Result<core::Snapshot>& answer) { picture = answer; });
+        QTRY_COMPARE_WITH_TIMEOUT(kvm.asked(snapshot), asked + 1, 30'000);
+        // The other computer comes onto its screen, and a look finds it; then the held answer comes.
+        kvm.shown = 1;
+        QCOMPARE(lookedAt(device).shownPort, 1);
+        QVERIFY(!picture.has_value());
+        gate->store(false);
+        QTRY_VERIFY_WITH_TIMEOUT(picture.has_value(), 30'000);
+        QVERIFY(picture.has_value() && !picture->ok());
+        QTest::qWait(1000);
+        QCOMPARE(kvm.stand->live.lines, 1);
+        QVERIFY(device.isKeptAwake());
+    }
+
+    // The outside review of 0.3.0, part B, z2.1: a read of its switch for keys, answered after another read asked after
+    // it was shown that did not say which computer is on screen (it failed, as kvmd's does while it restarts): the
+    // older answer is superseded by one that knows less, and the keys go nowhere. (Red before: only a newer read that
+    // named another computer stopped them, and they went on the older word.)
+    void keysWhoseReadOfTheSwitchWasOvertakenByANewerOneSayingNothingOfTheInputAreNotSent()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice::Pace pace = patient();
+        pace.inputReadWithinMs = 20'000; // (room for its answer, held below)
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        // Its answer to the read for keys is held until the look below has ended, and says the first computer is on
+        // screen. (By the stand-in's gate, not by a 2.5 s answer and a look within 2 s, which a loaded PC could hold
+        // past it: L6.)
+        const auto gate = shut();
+        struct Opens {
+            std::shared_ptr<std::atomic<bool>> gate;
+            ~Opens() { gate->store(false); }
+        } opensAtTheEnd{gate};
+        kvm.first["/api/switch"_ba].append(heldBy(twoInputsWith(0), gate));
+        const int reads = kvm.asked("/api/switch");
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        std::optional<base::Result<core::Done>> answer;
+        device.act(keys, [&answer](base::Result<core::Done> came) { answer = std::move(came); });
+        QTRY_COMPARE_WITH_TIMEOUT(kvm.asked("/api/switch"), reads + 1, 30'000);
+        // A look's read of its switch, asked after the keys' and answered first, fails.
+        kvm.instead["/api/switch"_ba] = Answered{502, "502 Bad Gateway"_ba};
+        const QSignalSpy over(&device, &KvmdDevice::looked);
+        device.look();
+        QTRY_VERIFY_WITH_TIMEOUT(over.count() == 1, 30'000);
+        QVERIFY(!answer.has_value());
+        gate->store(false);
+        QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 30'000);
+        const base::Result<core::Done> refused = answer.value_or(core::Done{});
+        QCOMPARE(said(refused),
+                 u"input_changed: qKVM could not tell which computer it shows now (a newer read of its switch does not "
+                 "say which input is on screen), and keys and text go to the one on screen. Nothing was sent: look at "
+                 "it again."_s);
+        QVERIFY(!KvmdDevice::mayHaveBeenDone(refused.error()));
+        QTest::qWait(300);
+        QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+        QCOMPARE(kvm.asked("/api/hid/events/send_shortcut"), 0);
+    }
+
+    // The outside review of 0.3.0, part B, z2.3: a switch this program asked for, and the KVM confirmed, is a word of
+    // the computer on screen newer than any read of its switch asked before it: a look under way whose own read said
+    // the computer before does not put that one back when it ends. (Red before: the input before came back on the card,
+    // and what was seen was let go of, until the next look.)
+    void aLookUnderWayDoesNotPutBackTheInputBeforeASwitchConfirmedMeanwhile()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice device(kvm.where(), u"secret"_s, patient());
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        // The next look reads its switch (the first computer), and the rest of it is held.
+        const auto gate = shut();
+        struct Opens {
+            std::shared_ptr<std::atomic<bool>> gate;
+            ~Opens() { gate->store(false); }
+        } opensAtTheEnd{gate};
+        kvm.instead["/api/info"_ba] = heldBy(good({{u"health"_s, QJsonObject{}}}), gate);
+        const QSignalSpy read(&device, &KvmdDevice::switchReadCame);
+        const QSignalSpy over(&device, &KvmdDevice::looked);
+        device.look();
+        QTRY_VERIFY_WITH_TIMEOUT(read.count() == 1, 30'000);
+        QCOMPARE(device.status().shownPort, 0);
+        QVERIFY(over.isEmpty());
+        // Meanwhile the other computer is put on screen, as asked here, and the KVM says it is.
+        QVERIFY2(doneBy(device, core::Action::show(1)), "the other computer on screen");
+        QCOMPARE(device.status().shownPort, 1);
+        gate->store(false);
+        QTRY_VERIFY_WITH_TIMEOUT(over.count() == 1, 30'000);
+        QCOMPARE(device.status().shownPort, 1);
+    }
+
+    // The outside review of 0.3.0, part B, z2.4: a stop said by whoever is told of the read of its switch for keys, as
+    // it is told (switchReadCame, statusChanged), answers the keys "stopped", and nothing of them goes. (Red before:
+    // answered "stopped", and the keys went all the same.)
+    void keysStoppedAsTheReadOfTheirSwitchIsToldAreNotSent()
+    {
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        QMetaObject::Connection stops;
+        stops = connect(
+            &device, &KvmdDevice::switchReadCame, &device,
+            [&device, &stops] {
+                QObject::disconnect(stops);
+                device.stopTyping();
+            },
+            Qt::DirectConnection);
+        core::Action keys = core::Action::press(u"ShiftLeft"_s);
+        keys.input = 0;
+        const base::Result<core::Done> stopped = doneBy(device, keys);
+        QObject::disconnect(stops);
+        QCOMPARE(said(stopped), u"stopped: It was not done: whoever asked for it may no longer do that"_s);
+        QTest::qWait(300);
+        QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+        QCOMPARE(kvm.asked("/api/hid/events/send_shortcut"), 0);
     }
 
     // The sixth re-check of the outside review of 0.2.1, w2.3: a driver that is let go of (the wall makes another in

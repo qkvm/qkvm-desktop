@@ -149,17 +149,17 @@ public:
     QString nameAndAddressOf(qsizetype place) const;
 
     // Whether a device is ticked when it is first shown: it can be taken, and nothing about it
-    // wants a second look. Not ticked, and ticked only by whoever wants it: one whose password
-    // goes in the clear, one whose address is a name in its "xn--" form, and one whose address
+    // wants a second look. Not ticked, and ticked only by whoever wants it: one that is spoken
+    // to in the clear, one whose address is a name in its "xn--" form, and one whose address
     // is this PC itself or of the kind no router passes on. So what is taken by somebody who
     // reads nothing below the first screen is only what is known by a certificate or by
     // Windows' word, at an address somewhere else.
     static bool tickedToBeginWith(const core::WallExchange::Offered& device);
     // The one thing that matters of a device, in a few words, made of its plain values:
     // * of one that cannot be taken: that it cannot, and why;
-    // * of one that can and is not ticked to begin with: every reason for that (its password
-    //   goes in the clear; its address is a name in its "xn--" form, this PC itself, or of the
-    //   kind no router passes on);
+    // * of one that can and is not ticked to begin with: every reason for that (it is spoken to
+    //   in the clear, in its family's words; its address is a name in its "xn--" form, this PC
+    //   itself, or of the kind no router passes on);
     // * of one that is ticked to begin with: what it will be known by (its certificate, with
     //   the first and the last of its SHA-256, the middle left out here and nowhere else; or
     //   Windows' word, and where the file would have had it known by what it shows first, that

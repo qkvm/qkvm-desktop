@@ -1569,9 +1569,14 @@ private slots:
             QVERIFY(reference.read(frame.header(), frame.data()).ok());
         }
         wall.console.screen = frames;
-        wall.console.frameEveryMs = 150;
+        // (Each frame once the one before was shown. Frames read before the screen is shown are handed over as one
+        // picture, with what all of them changed, by design: aBusyInterfaceThreadIsHandedTheNewestPicture. They came
+        // 150 ms apart, and under the final gate of 0.3.0's load the last two were read before the interface thread's
+        // next turn: three pictures, never four, the last one's change two blocks.)
+        wall.console.sendsFrameWhen = [&wall](std::size_t frame) { return wall.shown >= static_cast<int>(frame); };
         QVERIFY(wall.shownWithin(5000));
-        QTRY_VERIFY(wall.shown >= 4);
+        QVERIFY2(QTest::qWaitFor([&wall] { return wall.shown >= 4; }, 20'000),
+                 qPrintable(u"%1 pictures of 4 frames: one not shown by itself, or it hung"_s.arg(wall.shown)));
         QCOMPARE(wall.rects, (std::vector<aspeed::Rect>{{40, 0, 8, 8}}));
         QVERIFY(wall.screen->picture().rgb == reference.picture().rgb);
     }
@@ -1607,8 +1612,10 @@ private slots:
         }
         wall.console.says.push_back(both);
         QTRY_VERIFY(wall.shown >= 3 && wall.screen->framesWaiting() == 0);
-        QTest::qWait(200);
-        QVERIFY(wall.screen->picture().rgb == reference.picture().rgb);
+        // (Waited for, not looked at 200 ms later: the second of the two may still be under way when nothing waits any
+        // more, and load can hold its handing over past a fixed wait, as the final gate of 0.3.0 found of a case of
+        // this shape.)
+        QTRY_VERIFY(wall.screen->picture().rgb == reference.picture().rgb);
     }
 
     void aScreenOnAThreadOfItsOwnClosesItsLineThere()

@@ -14,6 +14,7 @@
 #include <QWinEventNotifier>
 
 #include <qkvm/core/settings.h>
+#include <qkvm/core/tls.h>
 #include <qkvm/core/update_release.h>
 
 namespace qkvm::core {
@@ -134,6 +135,10 @@ private:
     void letGoOfSetupsTemp();
     void tellAfterSetup(const QString& text, bool wrong, bool offerAgain);
 
+    // Whether what the program speaks over TLS is Windows' own, Windows fetching nothing a certificate names from
+    // inside the program (tls.h): where not, nothing is asked over HTTPS (request), as no speaker of the program's asks
+    // there.
+    const bool m_windowsOwnTls = useWindowsOwnTls();
     UpdateChannel m_channel;
     Settings& m_settings;
     QNetworkAccessManager& m_network;

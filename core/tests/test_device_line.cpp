@@ -714,6 +714,27 @@ DeviceLine::End endOf(const QSignalSpy& ended)
     return ended.first().first().value<DeviceLine::End>();
 }
 
+// The name a TLS ClientHello says it is for (its server_name, RFC 6066 section 3); none where it says none.
+QByteArray serverNameIn(const QByteArray& hello)
+{
+    const auto oneAt = [&hello](qsizetype at) {
+        return at < hello.size() ? static_cast<qsizetype>(static_cast<quint8>(hello.at(at))) : qsizetype{0};
+    };
+    const auto twoAt = [&oneAt](qsizetype at) { return oneAt(at) * 256 + oneAt(at + 1); };
+    qsizetype at = 5 + 4 + 2 + 32; // (the record's head, the handshake's, the version, the random)
+    at += 1 + oneAt(at);           // the session
+    at += 2 + twoAt(at);           // the cipher suites
+    at += 1 + oneAt(at);           // the compressions
+    const qsizetype end = std::min(hello.size(), at + 2 + twoAt(at));
+    for (at += 2; at + 4 <= end; at += 4 + twoAt(at + 2)) {
+        if (twoAt(at) == 0) {
+            // (Its list's length, the kind of the name, host_name 0, and the name's length.)
+            return oneAt(at + 6) == 0 ? hello.mid(at + 9, twoAt(at + 7)) : QByteArray();
+        }
+    }
+    return {};
+}
+
 } // namespace
 
 class TestDeviceLine : public QObject {
@@ -1252,6 +1273,140 @@ private slots:
         line.open();
         QTRY_COMPARE(ended.size(), 1);
         QCOMPARE(endOf(ended), DeviceLine::End::NotReached);
+    }
+
+    // --- a line held to one address (Where::at: H1 of docs/amt-design.md) ------------------------------------------
+
+    // It goes to that address alone, and is to its address's name in every other way (its Host here). The name is
+    // "localhost", which both of this PC's loopback addresses answer to: another at ::1, at the very port, hears
+    // nothing.
+    void aLineHeldToOneAddressGoesThereAloneUnderItsName_data()
+    {
+        QTest::addColumn<bool>("overTls");
+        QTest::newRow("in the clear") << false;
+        QTest::newRow("over TLS") << true;
+    }
+    void aLineHeldToOneAddressGoesThereAloneUnderItsName()
+    {
+        QFETCH(bool, overTls);
+        HandMadeLine device(overTls);
+        const auto port = static_cast<quint16>(device.address().port());
+        QTcpServer beside;
+        QVERIFY(beside.listen(QHostAddress::LocalHostIPv6, port));
+        int besideHeard = 0;
+        connect(&beside, &QTcpServer::newConnection, this, [&besideHeard] { ++besideHeard; });
+        QUrl named = device.address();
+        named.setHost(u"localhost"_s);
+        DeviceLine::Where where = signalling(named);
+        where.at = QHostAddress(QHostAddress::LocalHost);
+        if (overTls) {
+            where.knownByCertificate = true;
+            where.certificate = firstsSha256();
+        }
+        DeviceLine line(where, {});
+        line.receiveText();
+        const QSignalSpy in(&line, &DeviceLine::letIn);
+        line.open();
+        QTRY_COMPARE(in.size(), 1);
+        const QByteArray host = QByteArray("\r\nHost: localhost:") + QByteArray::number(port) + QByteArray("\r\n");
+        QVERIFY(device.asking.contains(host));
+        QCOMPARE(besideHeard, 0);
+        // A raw line too.
+        RawPeer raw;
+        QUrl rawNamed = raw.address();
+        rawNamed.setHost(u"localhost"_s);
+        QTcpServer rawBeside;
+        QVERIFY(rawBeside.listen(QHostAddress::LocalHostIPv6, static_cast<quint16>(rawNamed.port())));
+        connect(&rawBeside, &QTcpServer::newConnection, this, [&besideHeard] { ++besideHeard; });
+        DeviceLine::Where rawWhere;
+        rawWhere.address = rawNamed;
+        rawWhere.at = QHostAddress(QHostAddress::LocalHost);
+        DeviceLine rawLine(rawWhere, {});
+        rawLine.receiveRaw();
+        const QSignalSpy rawIn(&rawLine, &DeviceLine::letIn);
+        rawLine.open();
+        QTRY_COMPARE(rawIn.size(), 1);
+        QVERIFY(rawLine.sayBytes("RFB 003.008\n"_ba));
+        QTRY_COMPARE(raw.heard, "RFB 003.008\n"_ba);
+        QCOMPARE(besideHeard, 0);
+    }
+
+    // Over TLS it says the address's name (SNI), not the address it goes to (which TLS never says).
+    void aLineHeldToOneAddressSaysItsNameToItsTls()
+    {
+        QTcpServer silent; // (takes the TLS's first words, and answers nothing)
+        QVERIFY(silent.listen(QHostAddress::LocalHost));
+        QByteArray heard;
+        connect(&silent, &QTcpServer::newConnection, this, [&silent, &heard] {
+            while (QTcpSocket* const one = silent.nextPendingConnection()) {
+                connect(one, &QTcpSocket::readyRead, one, [one, &heard] { heard += one->readAll(); });
+            }
+        });
+        DeviceLine::Where where = signalling(QUrl(u"https://localhost:%1"_s.arg(silent.serverPort())));
+        where.knownByCertificate = true;
+        where.certificate = firstsSha256();
+        where.at = QHostAddress(QHostAddress::LocalHost);
+        DeviceLine::Limits limits;
+        limits.letInWithinMs = 1500;
+        DeviceLine line(where, limits);
+        line.receiveText();
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        line.open();
+        // (A ClientHello: a record of the handshake's, 0x16, whole by its stated length.)
+        const auto whole = [&heard] {
+            return heard.size() >= 5 &&
+                   heard.size() >= 5 + (static_cast<quint8>(heard.at(3)) * 256 + static_cast<quint8>(heard.at(4)));
+        };
+        QTRY_VERIFY(whole());
+        QCOMPARE(heard.at(0), '\x16');
+        QCOMPARE(serverNameIn(heard), "localhost"_ba);
+        QTRY_COMPARE(ended.size(), 1);
+    }
+
+    // Held to an address where something shows a certificate other than the one its name is known by, or where its
+    // name is known by none: refused there, and its asking never goes.
+    void aLineHeldToOneAddressRefusesAnotherCertificateThere_data()
+    {
+        QTest::addColumn<bool>("known");
+        QTest::addColumn<DeviceLine::End>("expected");
+        QTest::newRow("known by another") << true << DeviceLine::End::CertificateChanged;
+        QTest::newRow("known by none") << false << DeviceLine::End::CertificateUntrusted;
+    }
+    void aLineHeldToOneAddressRefusesAnotherCertificateThere()
+    {
+        QFETCH(bool, known);
+        QFETCH(DeviceLine::End, expected);
+        HandMadeLine device(true); // (it shows "first")
+        QUrl named = device.address();
+        named.setHost(u"localhost"_s);
+        DeviceLine::Where where = signalling(named);
+        where.knownByCertificate = known;
+        where.certificate = known ? QCryptographicHash::hash("another PC's", QCryptographicHash::Sha256) : QByteArray();
+        where.at = QHostAddress(QHostAddress::LocalHost);
+        DeviceLine line(where, {});
+        line.receiveText();
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        line.open();
+        QTRY_COMPARE(ended.size(), 1);
+        QCOMPARE(endOf(ended), expected);
+        QTest::qWait(100);
+        QVERIFY(device.asking.isEmpty());
+    }
+
+    // An address with a zone is none a line is held to: it is not asked for (on this PC's own address here).
+    void aLineHeldToAnAddressWithAZoneIsNotAsked()
+    {
+        RawPeer peer;
+        DeviceLine::Where where;
+        where.address = peer.address();
+        where.at = QHostAddress(QHostAddress::LocalHostIPv6);
+        where.at.setScopeId(u"1"_s);
+        DeviceLine line(where, {});
+        line.receiveRaw();
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        line.open();
+        QTRY_COMPARE(ended.size(), 1);
+        QCOMPARE(endOf(ended), DeviceLine::End::NotAsked);
     }
 
     void aRawLineNotLetInInItsTimeIsSilent()

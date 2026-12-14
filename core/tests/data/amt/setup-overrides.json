@@ -1,0 +1,11 @@
+{
+    "servers": [
+        {
+            "address": "https://192.0.2.31:16993",
+            "doubtUntil": "2026-12-08T10:05:00.000Z",
+            "machine": "amt:a9cb0a06b098ed28c40ac5d008ea80c6",
+            "since": "2026-12-08T10:00:00.000Z"
+        }
+    ],
+    "version": 1
+}

@@ -289,21 +289,22 @@ void RedfishDevice::askingFromNow()
 {
     // A console open from before goes, with every live of it and whatever is being typed (review cx2-2, M1: it went on
     // while the card asked).
-    letGoOfTheScreen();
+    letGoOfTheScreen(asksFirst());
 }
 
-void RedfishDevice::letGoOfTheScreen()
+void RedfishDevice::letGoOfTheScreen(const base::Error& why)
 {
     // A turn of the loop later: the judge that turned to asking may run inside the console's own asking for its way in.
-    // And only where something keeps the screen from it still: the card asks, or was told No (notItsServer: review
-    // cx2-4, L1).
-    later([this] {
-        const std::optional<base::Error> why = keptFromTheScreen();
-        if (!why) {
-            return;
-        }
+    // And whatever is judged meanwhile: once the card asks, was told No (notItsServer: review cx2-4, L1), or another
+    // server was found at its address (another(): the outside security review of 0.3.0, 6-F2), the console it has then
+    // goes, every live of it ends in `why`, and its typing stops. A judgment of its own server before that turn keeps
+    // none of it (6-F2 again: a live whose key came meanwhile had lost its turn and let go of what it had down without
+    // a word to the console, which stayed open). Until then the lives' keys and mouse are held (openLive), and a typing
+    // at its next asking (typeOnTheScreen); a console is made anew only where nothing keeps the screen from it.
+    // NOLINTNEXTLINE(bugprone-exception-escape)
+    later([this, why] {
         stopTyping();
-        endLives(*why);
+        endLives(why);
         m_screen.reset();
         m_still.reset();
     });
@@ -377,6 +378,11 @@ std::unique_ptr<Live> RedfishDevice::openLive(Live::Need need)
     }
     auto live = std::make_unique<ServerLive>(&screen(), m_pace.live);
     live->setNeed(need);
+    // Its keys and mouse go only while nothing keeps the screen from it, asked as each would go, as a typing from the
+    // menu is (the outside security review of 0.3.0, 6-F2): in the turn of the loop before its lives are ended, too.
+    live->holdInputWhile([driver = QPointer<RedfishDevice>(this)]() -> std::optional<base::Error> {
+        return driver != nullptr ? driver->keptFromTheScreen() : std::nullopt;
+    });
     m_lives.append(live.get());
     return live;
 }
@@ -420,9 +426,12 @@ void RedfishDevice::typeOnTheScreen(const Action& what, std::function<void(base:
     // (Nor does a text typed go on once its card asks, or once anything else keeps the screen from it: another server
     // found at its address meanwhile, or a No its card was told: review cx2-2, M1; cx2-4, L1 and L3.)
     const ServerConsole::Still still = [here] { return here != nullptr && !here->keptFromTheScreen(); };
-    const auto said = [done](const base::Result<void>& how) {
+    // A typing that came to nothing while something keeps the screen from it is answered in the card's words: it was
+    // stopped for that (letGoOfTheScreen), whatever the console said first.
+    const auto said = [here, done](const base::Result<void>& how) {
         if (!how) {
-            done(how.error());
+            const std::optional<base::Error> kept = here != nullptr ? here->keptFromTheScreen() : std::nullopt;
+            done(kept ? *kept : how.error());
             return;
         }
         done(Done{});

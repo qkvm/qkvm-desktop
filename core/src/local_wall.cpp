@@ -16,6 +16,8 @@
 #include <QStringDecoder>
 #include <QUrl>
 
+#include <qkvm/core/amt_asker.h>
+#include <qkvm/core/amt_device.h>
 #include <qkvm/core/jetkvm_device.h>
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_editing.h>
@@ -46,6 +48,13 @@ QString words(const char* text)
 base::Error unknown()
 {
     return {"not_found", "Unknown device"};
+}
+
+// Whether the twin a hold is for is a KVM of the settings this version does not show, kept as it stands (T34), as
+// LocalWall::heldFor hands one out: no family of its own, which no KVM of the wall is without (X1).
+bool standsForOneKeptAside(const OwnKvm& twin)
+{
+    return twin.kind.isEmpty();
 }
 
 // The server's words for all of these: a card and a notice show them as they are. (Which KVM, as
@@ -128,10 +137,20 @@ base::Error onTheWall()
     return {"duplicate", "This device is already on the wall"};
 }
 
+// A KVM taken off the wall whose password record Windows did not let go of (T41): off the wall all the same, and said
+// plainly, with the name the record stands under in Windows Credential Manager (never the password).
+base::Error passwordStayed(const QString& called, const QString& id)
+{
+    return {"password_stayed", u"%1 is off the wall, but Windows did not let go of its saved password: it stays in "
+                               "Windows Credential Manager (Windows Credentials) as \"%2\" until it is removed there."_s
+                                   .arg(called, windowsTargetOf(LocalWall::secretOf(id)))
+                                   .toStdString()};
+}
+
 base::Error keptThere()
 {
-    return {"duplicate", "A KVM that another version of qKVM added is kept at this address. This version does not "
-                         "show it, and puts no other there."};
+    return {"duplicate", "A KVM in the settings that this version does not show is kept at this address. This "
+                         "version puts no other there."};
 }
 
 // An address as the program writes one (kvm::addressFrom), which is the only kind the settings
@@ -175,6 +194,50 @@ base::Error passwordNeeded()
             "There is nothing to know this device by at another address. Type its password to use it there."};
 }
 
+// A Proxmox guest handed over as from a file, known otherwise than `guest`, a guest of its Proxmox on the wall or
+// taken just before it, knows that Proxmox (takeFromAFile; the second security review of 0.3.0, 7-C1).
+base::Error knownOtherwiseThanItsGuests(const OwnKvm& guest)
+{
+    return {"cert_mismatch",
+            u"A guest of its Proxmox (%1) is on the wall, or was taken just before it, and knows that Proxmox "
+            "otherwise than this one would: by another certificate, or the one by a certificate and the other by "
+            "Windows' word. It is not taken: it would be one more way in to that Proxmox."_s
+                .arg(LocalWall::calledInASentence(guest))
+                .toStdString()};
+}
+
+// ...and a guest's card moved with its token's secret that is kept to a Proxmox whose guests on the wall know it
+// otherwise than the card does (keptPasswordStaysBehind, change; 7-C1).
+base::Error tokenStaysBehind(const OwnKvm& guest)
+{
+    return {"password_needed",
+            u"A guest of the Proxmox at that address (%1) is on the wall and knows that Proxmox otherwise than this "
+            "card does: the secret of its token that is kept does not go there. Type it to move this guest there, and "
+            "look at what that Proxmox shows."_s.arg(LocalWall::calledInASentence(guest))
+                .toStdString()};
+}
+
+// The guest of the Proxmox at `there` on this wall, beside the card `known` (all but it), that knows that Proxmox
+// otherwise than `known` does, where `known` is a guest moved there: nothing, where none does or it stays where it is
+// (LocalWall::waysOfItsProxmox; 7-C1).
+std::optional<OwnKvm> knownOtherwiseByItsGuests(const QList<OwnKvm>& wall, const QUrl& there, const OwnKvm& known)
+{
+    if (known.kind != "proxmox"_L1 || QUrl(known.address) == there) {
+        return std::nullopt;
+    }
+    OwnKvm moved = known;
+    moved.address = there.toString(QUrl::FullyEncoded);
+    QList<OwnKvm> besides = wall;
+    besides.removeIf([&known](const OwnKvm& kvm) { return kvm.id == known.id; });
+    const QList<qsizetype> ways = LocalWall::waysOfItsProxmox(besides, moved);
+    if (ways.isEmpty() || std::ranges::any_of(ways, [&besides, &known](qsizetype way) {
+            return LocalWall::knownTheSameWay(besides.at(way), known);
+        })) {
+        return std::nullopt;
+    }
+    return besides.at(ways.first());
+}
+
 // A KVM's driver says this of one it has no password for (kvmd_device.cpp), before it makes a
 // line. Said for it where a kept password was to go along with a KVM, and there is none.
 base::Error noPassword()
@@ -200,6 +263,14 @@ base::Error stopped()
 constexpr QLatin1StringView oneCardOfAServer{" A server has one card on this PC's wall."};
 // ...and a Proxmox guest (the web refuses one guest twice: same_device).
 constexpr QLatin1StringView oneCardOfAGuest{" A guest has one card on this PC's wall."};
+// ...and a PC with Intel AMT the other way, where that one is over TLS or over plain HTTP (the second security review
+// of 0.3.0, 3-V1; the web has no words for it).
+constexpr QLatin1StringView besideItsTls{" That card is over TLS, and a PC with Intel AMT has no card over plain HTTP "
+                                         "beside one over TLS. Use that card, or remove it first to use this PC over "
+                                         "plain HTTP."};
+constexpr QLatin1StringView besideItsPlain{" That card is over plain HTTP, and a PC with Intel AMT has no card over "
+                                           "plain HTTP beside one over TLS. To use this PC over TLS, change that "
+                                           "card's address, or remove it first."};
 
 // And this program's own, where the server has no words: there a certificate is looked at only
 // where a device has one.
@@ -248,6 +319,17 @@ base::Error certificateNotTrustedAndNothingSent()
                                 .toStdString()};
 }
 
+// And of one known by Windows' word whose chain, as it sends it, stops short (kvm::Objected::ChainNotSent): the same,
+// with what it is to do.
+base::Error chainNotSentAndNothingSent()
+{
+    return {"cert_invalid",
+            words("Windows cannot complete this device's certificate chain from what it sends, and no "
+                  "part of it is fetched from elsewhere. Nothing was sent to it. Have it send its whole "
+                  "chain, or review its certificate and trust it; no password goes to it before that.")
+                .toStdString()};
+}
+
 // The times an asking of what answers keeps: what the KVMs' drivers are given, step for step,
 // and never less (a test makes those short): of the two families, the longer each time. An
 // asking that gave up sooner than the driver would said "nothing answers" of a KVM the driver
@@ -291,6 +373,16 @@ base::Error vncNotInTheClear()
             "that way, remove it from the wall and add it again."};
 }
 
+// ...and of a PC's Intel AMT engine: its password does not travel (it signs in by Digest), but whatever is on the way
+// could send any question under a signed one (the second security review of 0.3.0, 3-C1).
+base::Error amtNotInTheClear()
+{
+    return {"not_in_the_clear",
+            "This PC is on the wall over TLS. It is not changed to plain HTTP at the same address, where anything on "
+            "the way could make its engine do whatever its account may and work out a weak password from what it "
+            "sees. To use it that way, remove it from the wall and add it again."};
+}
+
 // A certificate's SHA-256 is this long. What is said to be one and is not that long is none.
 constexpr qsizetype sha256Bytes = 32;
 
@@ -311,8 +403,11 @@ bool keptPasswordMayGoTo(const OwnKvm& there, const OwnKvm& known)
     }
     // A server's controller: to its own address, and to no other, whatever certificate shows there. Its maker may
     // have put one certificate, and one key, on every board: what shows it is not known to be this server (the
-    // web's known_again leaves out "redfish").
-    if (there.kind == "redfish"_L1 || known.kind == "redfish"_L1) {
+    // web's known_again leaves out "redfish"). A PC's management engine with Intel AMT likewise (T26, the owner's
+    // choice): one certificate and key may be on several engines (a fleet tool's, a TLS front before them), and which
+    // PC answers is read only once signed in, so a card moved takes its password typed.
+    const auto keptAtItsAddress = [](const OwnKvm& kvm) { return kvm.kind == "redfish"_L1 || kvm.kind == "amt"_L1; };
+    if (keptAtItsAddress(there) || keptAtItsAddress(known)) {
         return false;
     }
     // Somewhere else, the KVM is the one that shows the certificate it is known by, and nothing
@@ -635,7 +730,8 @@ KvmdDevice::Where kvmdWhereOf(const OwnKvm& kvm)
 // Whether a KVM of the wall runs kvmd: of none of the other families (driverFor's last).
 bool runsKvmd(const OwnKvm& kvm)
 {
-    return kvm.kind != "jetkvm"_L1 && kvm.kind != "vnc"_L1 && kvm.kind != "redfish"_L1 && kvm.kind != "proxmox"_L1;
+    return kvm.kind != "jetkvm"_L1 && kvm.kind != "vnc"_L1 && kvm.kind != "redfish"_L1 && kvm.kind != "proxmox"_L1 &&
+           kvm.kind != "amt"_L1;
 }
 
 } // namespace
@@ -715,7 +811,7 @@ LocalWall::LocalWall(Settings& settings, SecretStore& secrets, DriverPaces paces
         // (A Proxmox guest is asked by its driver alone, right before every sign-in, on the very line its token is to
         // go on: so it is one that was asked, over HTTPS, whatever the list says. Review c9b-1, M2;
         // keepsThatItWasAsked.)
-        const bool asked = !twin && (kvm.askedWhatItIs || kvm.kind == "proxmox"_L1) && keepsThatItWasAsked(kvm);
+        const bool asked = !twin && ((kvm.askedWhatItIs && keepsThatItWasAsked(kvm)) || askedByItsDriver(kvm));
         // (With the password that was saved for it as it is. One for which there is none is on
         // the wall all the same, and its driver says that it has none. Of one that was not
         // asked yet what it is, nothing of what the store holds goes to its driver: it is read
@@ -788,6 +884,11 @@ bool LocalWall::keepsThatItWasAsked(const OwnKvm& kvm)
     return kvm.address.startsWith("https://"_L1) || kvm.address.startsWith("vncs://"_L1);
 }
 
+bool LocalWall::askedByItsDriver(const OwnKvm& kvm)
+{
+    return (kvm.kind == "proxmox"_L1 && keepsThatItWasAsked(kvm)) || kvm.kind == "amt"_L1;
+}
+
 void LocalWall::noteByItself(const QList<OwnKvm>& kvms, const QHash<QString, QString>& certificates)
 {
     countServerChanges(this->kvms(), kvms);
@@ -836,8 +937,9 @@ LocalWall::Held* LocalWall::held(const QString& id)
 
 std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, const QString& password) const
 {
-    // Of its family: a JetKVM's, a server's controller's, or a kvmd's. (Those three are the only ones a KVM of
-    // the wall is ever of, add(), takeFromAFile() and the settings' file seeing to that: OwnKvm::namesAFamily.)
+    // Of its family: a JetKVM's, a VNC server's, a server's controller's, a Proxmox guest's, a PC's with Intel AMT, or
+    // a kvmd's. (Those are the only ones a KVM of the wall is ever of, add(), takeFromAFile() and the settings' file
+    // seeing to that: OwnKvm::namesAFamily.)
     if (kvm.kind == "jetkvm"_L1) {
         // (A JetKVM has a password and no user name. And none of its password where it is said to be
         // known by what is no certificate, whoever hands one over, as for a kvmd's: and a JetKVM's
@@ -863,6 +965,18 @@ std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, co
         RedfishDevice::Where where{QUrl(kvm.address), kvm.user,    kvm.knownByCertificate,
                                    kvm.certificate,   kvm.machine, kvm.serverPlace};
         return std::make_unique<RedfishDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.redfish);
+    }
+    if (kvm.kind == "amt"_L1) {
+        // (A PC with Intel AMT's: held to the PC it is kept by, which PC answers asked before every command; and none
+        // of its password where it is said to be known by what is no certificate. docs/amt-design.md, section 5.)
+        AmtDevice::Where where{QUrl(kvm.address), kvm.user,    kvm.knownByCertificate,
+                               kvm.certificate,   kvm.machine, kvm.amtView};
+        // (Its start into BIOS setup noted where the wall's servers' are, and nowhere else: one note of what may be
+        // left armed, the one its card's removal forgets.)
+        AmtDevice::Times times = m_paces.amtTimes;
+        times.overrides = m_paces.redfish.overrides;
+        return std::make_unique<AmtDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.amt,
+                                           std::move(times));
     }
     if (kvm.kind == "proxmox"_L1) {
         // (Held to the guest it was added for: which virtual machine has its number is asked by that before anything
@@ -1007,6 +1121,14 @@ void LocalWall::listenTo(const Held& one)
             return wall != nullptr ? wall->actedOn(id) : std::nullopt;
         });
     }
+    // An engine's driver took the PC that answered for its own (its card kept none): noted with the card as a
+    // controller's server is, a turn of the loop later (docs/amt-design.md, section 1).
+    if (const auto* pc = qobject_cast<const AmtDevice*>(one.device.get())) {
+        connect(pc, &AmtDevice::knownAs, this,
+                [this, id = one.id, by = QPointer<const AmtDevice>(pc)](const QString& before, const QString& now) {
+                    later([this, id, by, before, now] { knowsItsServer(id, by.data(), before, now); });
+                });
+    }
     // A controller's driver took the server that answered for its own: noted with the KVM, a turn of the loop later
     // (the driver is in the middle of its look, and what is kept is written to a file).
     if (const auto* server = qobject_cast<const RedfishDevice*>(one.device.get())) {
@@ -1054,7 +1176,14 @@ void LocalWall::knowsItsServer(const QString& id, const OwnDevice* by, const QSt
         return;
     }
     QList<OwnKvm> asTheyAre = kvms();
-    asTheyAre[known - kvms().begin()].machine = now;
+    OwnKvm& taken = asTheyAre[known - kvms().begin()];
+    taken.machine = now;
+    if (taken.kind == "amt"_L1) {
+        // A PC with Intel AMT is known by that number as well, as its adding notes it (number and machine alike),
+        // whatever number stood beside the machine before (T31): a card added beside it is told by it to be its twin
+        // (the outside review of AMT steps 1 to 4, L4).
+        taken.number = now;
+    }
     noteByItself(asTheyAre, m_settings.remembered().kvmCertificates);
 }
 
@@ -1130,6 +1259,11 @@ std::optional<OwnKvm> LocalWall::twinBehind(const QString& id, const KvmProbe::F
     if (std::optional<OwnKvm> twin = anotherKnownBy(id, found.shown)) {
         return twin;
     }
+    // Held for a KVM of the settings this version does not show, and showing the certificate the hold was made for:
+    // that one, as one of the wall would be (X1).
+    if (std::optional<OwnKvm> kept = heldForOneKeptAside(id, found.shown)) {
+        return kept;
+    }
     // Held back already: let go of only where a look showed a certificate no other KVM of the wall is known by, or
     // nothing listens there. In doubt (something listens, and showed nothing), it stays held, as kvm::wayOf takes what
     // listens for something (from the second reading of the twins, MEDIUM), for as long as a KVM of the wall is known
@@ -1158,7 +1292,8 @@ std::optional<base::Error> LocalWall::judgeItsHttps(const QString& id, const QUr
         known->address.startsWith("http://"_L1) && known->address == from.toString(QUrl::FullyEncoded)) {
         heldBackOnALook(*one, *twin);
     }
-    return shown ? sameDevice(*twin) : heldBackFor(*twin);
+    // (One kept as it stands is on no wall to be the same device as: in doubt, as the hold for it says, X1.)
+    return shown && !standsForOneKeptAside(*twin) ? sameDevice(*twin) : heldBackFor(*twin);
 }
 
 void LocalWall::heldBackOnALook(Held& one, const OwnKvm& twin)
@@ -1211,7 +1346,35 @@ std::optional<OwnKvm> LocalWall::heldFor(const QString& id) const
         return std::nullopt;
     }
     const auto there = std::ranges::find_if(kvms(), [&twin](const OwnKvm& other) { return other.id == twin; });
-    return there == kvms().end() ? std::nullopt : std::optional<OwnKvm>(*there);
+    if (there != kvms().end()) {
+        return *there;
+    }
+    // One of the settings this version does not show (a later version's, kept as it stands, T34), whose hold the
+    // settings keep with the certificate it was made for: held for it as for one of the wall, from the start on, and
+    // known by that certificate alone (X1). It stands here with no family (standsForOneKeptAside), and nothing of its
+    // entry.
+    const QJsonArray& kept = m_settings.remembered().kvmsItDoesNotRead;
+    if (std::ranges::none_of(
+            kept, [&twin](const QJsonValue& entry) { return entry.toObject()["id"_L1].toString() == twin; })) {
+        return std::nullopt;
+    }
+    OwnKvm standIn;
+    standIn.id = twin;
+    standIn.kind.clear();
+    standIn.certificate = m_settings.remembered().kvmsHeldForATwinShown.value(id);
+    standIn.knownByCertificate = !standIn.certificate.isEmpty();
+    return standIn;
+}
+
+std::optional<OwnKvm> LocalWall::heldForOneKeptAside(const QString& id, const QByteArray& shown) const
+{
+    if (shown.isEmpty()) {
+        return std::nullopt;
+    }
+    std::optional<OwnKvm> kept = heldFor(id);
+    return kept && standsForOneKeptAside(*kept) && kept->knownByCertificate && kept->certificate == shown
+               ? kept
+               : std::nullopt;
 }
 
 void LocalWall::markWhatTheHoldWasShown(const QString& id, const QByteArray& shown)
@@ -1298,16 +1461,39 @@ base::Result<bool> LocalWall::followOntoHttps(const QString& id, const QUrl& fro
     if (const std::optional<OwnKvm> twin = anotherKnownBy(id, found.shown)) {
         return sameDevice(*twin);
     }
+    // Nor where it is held for a KVM of the settings this version does not show, and that one's certificate shows
+    // there: its password would go to that one (X1).
+    if (const std::optional<OwnKvm> kept = heldForOneKeptAside(id, found.shown)) {
+        return heldBackFor(*kept);
+    }
+    // Not followed there by itself where a password kept for there would go along (alter): its card says so, and
+    // nothing is tried again (the store read, the follow noted and taken back) while it is where it was, its secret
+    // what it was (the eighth re-check of the outside review of 0.2.1, N3), and its HTTPS shows what it showed then
+    // (the outside review of 0.3.0, part B, z2.5).
+    const Held::HttpsNeedsItsPassword asItIs{known->address, onto->address, one->secretWrites, onto->knownByCertificate,
+                                             onto->certificate};
+    if (one->httpsNeedsItsPassword == asItIs) {
+        return false;
+    }
     // Said in its details until whoever sits here has seen it, also after a start: noted here, and written
     // with the move itself (which writes all that is remembered), or not at all.
     Remembered marked = m_settings.remembered();
     marked.kvmsFollowedOntoHttps.insert(id, onto->address);
     m_settings.note(marked);
-    if (!alter(id, *onto, std::nullopt, "Following this device onto HTTPS", false, found)) {
+    const base::Result<void> taken = alter(id, *onto, std::nullopt, "Following this device onto HTTPS", false, found);
+    if (!taken) {
         Remembered unmarked = m_settings.remembered();
         unmarked.kvmsFollowedOntoHttps.remove(id);
         m_settings.note(unmarked);
+        if (Held* still = held(id); still != nullptr && taken.error().code == passwordNeeded().code) {
+            still->httpsNeedsItsPassword = asItIs;
+            // (Its details say another thing from here on: whoever shows the wall asks for it anew, a turn later.)
+            later([this] { emit changed(); });
+        }
         return false;
+    }
+    if (Held* still = held(id)) {
+        still->httpsNeedsItsPassword.reset();
     }
     return true;
 }
@@ -1456,6 +1642,12 @@ base::Result<void> LocalWall::remember(const QList<OwnKvm>& kvms, const QHash<QS
         const auto there = std::ranges::find_if(kvms, [&id](const OwnKvm& kvm) { return kvm.id == id; });
         return there == kvms.end() ? nullptr : &*there;
     };
+    // (Held for a KVM of the settings this build does not read, kept as it stands: that one is neither taken off nor
+    // changed by this build, and the hold stays as it is, T34.)
+    const auto keptAsItStands = [&after](const QString& id) {
+        return std::ranges::any_of(after.kvmsItDoesNotRead,
+                                   [&id](const QJsonValue& one) { return one.toObject()["id"_L1].toString() == id; });
+    };
     for (auto held = after.kvmsHeldForATwin.begin(); held != after.kvmsHeldForATwin.end();) {
         const OwnKvm* kvm = ofTheList(held.key());
         if (kvm == nullptr || kvm->kind != "jetkvm"_L1 || !kvm->address.startsWith("http://"_L1) ||
@@ -1464,7 +1656,7 @@ base::Result<void> LocalWall::remember(const QList<OwnKvm>& kvms, const QHash<QS
             held = after.kvmsHeldForATwin.erase(held);
             continue;
         }
-        if (ofTheList(held.value()) == nullptr) {
+        if (ofTheList(held.value()) == nullptr && !keptAsItStands(held.value())) {
             const std::optional<OwnKvm> still =
                 knownBy(kvms, held.key(), after.kvmsHeldForATwinShown.value(held.key()));
             if (!still) {
@@ -1518,8 +1710,10 @@ void LocalWall::askWall(std::function<void(base::Result<Wall>)> done)
         machine.name = kvm.name.isEmpty() ? machine.host : kvm.name;
         machine.kind = kvm.kind;
         // (A server's controller hands out no picture of its screen here: its card shows how it is. Its screen comes
-        // in M7 part 3d.)
-        machine.hasPicture = kvm.kind != "redfish"_L1;
+        // in M7 part 3d. Nor does a PC's Intel AMT engine, as the web's says none: its status says whether its screen
+        // can be had, hasScreen, and its view which of its three ways, as the web's amt_view.)
+        machine.hasPicture = kvm.kind != "redfish"_L1 && kvm.kind != "amt"_L1;
+        machine.amtView = kvm.kind == "amt"_L1 ? kvm.amtView : QString();
         machine.group = kvm.group;
         // (A VNC server's address is no web page: it has none to open, as the web shows one only where it was typed.
         // Outside review M4.)
@@ -1535,6 +1729,14 @@ void LocalWall::askWall(std::function<void(base::Result<Wall>)> done)
                 kvm.knownByCertificate
                     ? words("Over HTTPS now, known by its certificate %1").arg(kvm::fingerprint(kvm.certificate))
                     : words("Over HTTPS now, on Windows' word for its certificate");
+        }
+        // (Its HTTPS not followed for want of its password typed, for as long as that stands: N3.)
+        if (const Held* one = held(kvm.id); one != nullptr && one->httpsNeedsItsPassword &&
+                                            one->httpsNeedsItsPassword->from == kvm.address &&
+                                            one->httpsNeedsItsPassword->secretWrites == one->secretWrites) {
+            machine.note = words("It answers over HTTPS too (%1), and was not moved there by itself: a password kept "
+                                 "from before for there would go with it. Type its password to move it.")
+                               .arg(one->httpsNeedsItsPassword->at);
         }
         wall.machines.append(machine);
     }
@@ -1894,7 +2096,10 @@ bool LocalWall::mayHaveBeenDone(const QString& machine, const base::Error& error
     if (known == kvms().end()) {
         return KvmdDevice::mayHaveBeenDone(error) || JetKvmDevice::mayHaveBeenDone(error) ||
                RedfishDevice::mayHaveBeenDone(error) || VncDevice::mayHaveBeenDone(error) ||
-               ProxmoxDevice::mayHaveBeenDone(error);
+               ProxmoxDevice::mayHaveBeenDone(error) || AmtDevice::mayHaveBeenDone(error);
+    }
+    if (known->kind == "amt"_L1) {
+        return AmtDevice::mayHaveBeenDone(error);
     }
     if (known->kind == "redfish"_L1) {
         return RedfishDevice::mayHaveBeenDone(error);
@@ -2092,7 +2297,7 @@ QList<OwnKvm> LocalWall::keptAside() const
                            ? static_cast<qint64>(number)
                            : -1;
         }
-        kvm.name = words("a KVM that another version of qKVM added, which this one does not show");
+        kvm.name = words("a KVM in the settings that this version does not show");
         all.append(kvm);
     }
     return all;
@@ -2139,7 +2344,40 @@ std::optional<base::Error> LocalWall::intoTheClear(const OwnKvm& from, const Own
         return intoIt ? std::optional<base::Error>(vncNotInTheClear()) : std::nullopt;
     }
     const bool lessGuarded = QUrl(from.address).scheme() == "https"_L1 && QUrl(to.address).scheme() == "http"_L1;
-    return lessGuarded && atOnePlace(from, to) ? std::optional<base::Error>(notInTheClear()) : std::nullopt;
+    if (!lessGuarded || !atOnePlace(from, to)) {
+        return std::nullopt;
+    }
+    return from.kind == "amt"_L1 ? amtNotInTheClear() : notInTheClear();
+}
+
+std::optional<QString> LocalWall::overTlsAtAnEngine(const QString& address)
+{
+    const QUrl at(address);
+    if (at.scheme() != "https"_L1 || at.port() != kvm::EnginePorts{}.tls || at.host().isEmpty()) {
+        return std::nullopt;
+    }
+    return at.host();
+}
+
+std::optional<QString> LocalWall::engineInTheClear(const OwnKvm& kvm)
+{
+    const QUrl at(kvm.address);
+    if (kvm.kind != "amt"_L1 || at.scheme() != "http"_L1 || at.host().isEmpty()) {
+        return std::nullopt;
+    }
+    return at.host();
+}
+
+base::Error LocalWall::notTakenBesideTls()
+{
+    return {"not_in_the_clear",
+            // (What to do, true of both: the one over TLS that came with it may not be on the wall, N2. What the plain
+            // way gives away, as every sentence of it says that: 3-C1.)
+            words("A PC at this address is on the wall over TLS, or comes over TLS with this one. It is not taken over "
+                  "plain HTTP beside that, where anything on the way could make its engine do whatever its account "
+                  "may and work out a weak password from what it sees. Use it over TLS; or, to use it over plain "
+                  "HTTP, add it by hand once the wall has no card of it over TLS.")
+                .toStdString()};
 }
 
 bool LocalWall::sameCertificate(const OwnKvm& one, const OwnKvm& other)
@@ -2170,6 +2408,37 @@ std::optional<OwnKvm> LocalWall::knownByTheSameCertificate(const QList<OwnKvm>& 
     const auto known = std::ranges::find_if(
         there, [&kvm](const OwnKvm& other) { return sameCertificate(other, kvm) || certificateSaysSo(other, kvm); });
     return known == there.end() ? std::nullopt : std::optional<OwnKvm>(*known);
+}
+
+QList<qsizetype> LocalWall::waysOfItsProxmox(const QList<OwnKvm>& there, const OwnKvm& kvm)
+{
+    QList<qsizetype> ways;
+    if (kvm.kind != "proxmox"_L1) {
+        return ways;
+    }
+    // (Its Proxmox's place: its host and port, whichever guest.)
+    Place itsProxmox = placeOf(kvm);
+    itsProxmox.guest = 0;
+    for (qsizetype index = 0; index < there.size(); ++index) {
+        const OwnKvm& card = there.at(index);
+        if (card.kind != "proxmox"_L1) {
+            continue;
+        }
+        Place place = placeOf(card);
+        place.guest = 0;
+        if (atOnePlace(place, itsProxmox) && std::ranges::none_of(ways, [&there, &card](qsizetype way) {
+                return knownTheSameWay(there.at(way), card);
+            })) {
+            ways.append(index);
+        }
+    }
+    return ways;
+}
+
+bool LocalWall::knownTheSameWay(const OwnKvm& one, const OwnKvm& other)
+{
+    return one.knownByCertificate == other.knownByCertificate &&
+           (!one.knownByCertificate || one.certificate == other.certificate);
 }
 
 std::optional<OwnKvm> LocalWall::twinOf(const QList<OwnKvm>& there, const OwnKvm& kvm)
@@ -2231,7 +2500,35 @@ bool LocalWall::saysItIsTheSame(const base::Error& refusal)
     // (sameDevice's own sentence, built in that one place: its `saidSo`.)
     const QString said = QString::fromStdString(refusal.message);
     return refusal.code == "same_device" && said.startsWith(u"This says it is the same device as "_s) &&
-           !said.endsWith(oneCardOfAServer) && !said.endsWith(oneCardOfAGuest);
+           !said.endsWith(oneCardOfAServer) && !said.endsWith(oneCardOfAGuest) && !said.endsWith(besideItsTls) &&
+           !said.endsWith(besideItsPlain);
+}
+
+std::optional<bool> LocalWall::overTlsAsAPc(const OwnKvm& kvm)
+{
+    if (kvm.kind != "amt"_L1 || kvm.number.isEmpty()) {
+        return std::nullopt;
+    }
+    return QUrl(kvm.address).scheme() == "https"_L1;
+}
+
+std::optional<OwnKvm> LocalWall::otherWayOfTheSamePc(const QList<OwnKvm>& there, const OwnKvm& kvm)
+{
+    const std::optional<bool> overTls = overTlsAsAPc(kvm);
+    if (!overTls) {
+        return std::nullopt;
+    }
+    const auto other = std::ranges::find_if(there, [&kvm, &overTls](const OwnKvm& known) {
+        return known.number == kvm.number && overTlsAsAPc(known) == !*overTls;
+    });
+    return other == there.end() ? std::nullopt : std::optional<OwnKvm>(*other);
+}
+
+base::Error LocalWall::notBothWays(const OwnKvm& twin)
+{
+    QString said = QString::fromStdString(sameDevice(twin, true).message) + u'.';
+    said += overTlsAsAPc(twin) == true ? besideItsTls : besideItsPlain;
+    return {"same_device", said.toStdString()};
 }
 
 base::Error LocalWall::sameDevice(const OwnKvm& twin, bool saidSo)
@@ -2262,6 +2559,15 @@ base::Error LocalWall::heldBackFor(const OwnKvm& twin)
     // is that device, one of the two goes; where it is another (a port 443 that is forwarded elsewhere, an HTTPS that
     // hangs), it is taken off and added again (the Add box looks anew), or moved onto its own HTTPS. No act sends a
     // password in the clear beside that doubt (from the third reading of the twins).
+    if (standsForOneKeptAside(twin)) {
+        // (Held for a KVM of the settings this version does not show: not on the wall to be taken off here, X1.)
+        return {"same_device",
+                words("This may be the same device as a KVM in the settings that this version does not show: its "
+                      "HTTPS showed the certificate that one was known by, and no password is sent here while that "
+                      "lasts. If it is that device, remove this one. If it is another device, remove this one and add "
+                      "it again, or turn on HTTPS on the JetKVM and change its address here to https://.")
+                    .toStdString()};
+    }
     const QString host = hostOf(twin);
     const QString called = calledInASentence(twin);
     const QString there = called != host ? u" ("_s + host + u')' : QString();
@@ -2369,7 +2675,7 @@ base::Result<void> LocalWall::remove(QString id)
     }
     const QString name = calledInASentence(*kvm);
     const QUrl address(kvm->address);
-    const bool aServer = kvm->kind == "redfish"_L1;
+    const bool noted = kvm->kind == "redfish"_L1 || kvm->kind == "amt"_L1; // (SetupOverrides: below)
     const QString machine = kvm->machine;
     QList<OwnKvm> without = kvms();
     without.removeIf([&id](const OwnKvm& known) { return known.id == id; });
@@ -2384,7 +2690,9 @@ base::Result<void> LocalWall::remove(QString id)
         !kept) {
         return kept.error();
     }
-    m_secrets.forget(secretOf(id));
+    // Its password goes with it. Where Windows did not let go of the record, the KVM is off the wall all the same, and
+    // that is said once the rest is done (T41).
+    const bool recordStayed = !m_secrets.forgetAndSay(secretOf(id)).ok();
     // And what was kept of its sign-ins (its wrong-password counts and their waits, in memory and on disk: a9), but a
     // sign-in to it that is out still, which its line's end settles.
     forgetSignInsAt(address);
@@ -2395,13 +2703,17 @@ base::Result<void> LocalWall::remove(QString id)
     if (m_several) {
         m_several->note(id, {});
     }
-    // (And what its screen watches knew of it, and its picture; and, a server's, what stood for it of a start into BIOS
-    // setup that may have left its override set, one the controller only queued too: it goes with its card, D1.)
+    // (And what its screen watches knew of it, and its picture; and, a server's or a PC's with Intel AMT, what stood
+    // for it of a start into BIOS setup that may have left its override set or its boot armed, one the controller
+    // only queued too: it goes with its card, D1.)
     m_screens.forget(id);
-    if (aServer) {
+    if (noted) {
         (m_paces.redfish.overrides ? *m_paces.redfish.overrides : SetupOverrides::program()).forget(address, machine);
     }
     emit changed();
+    if (recordStayed) {
+        return passwordStayed(name, id);
+    }
     return {};
 }
 
@@ -2413,6 +2725,8 @@ void LocalWall::forgetSignInsAt(const QUrl& address)
     if (&jetKvms != &kvmds) {
         jetKvms.forgetPlace(address);
     }
+    // (An engine's, both of its ports: its pacing, and what it took, kept in memory beside that. M2 of the AMT design.)
+    AmtAsker::forgetPlace(address, m_paces.amt);
 }
 
 // NOLINTNEXTLINE(performance-unnecessary-value-param): its own copy of the id, as the header says
@@ -2503,6 +2817,11 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
         // 2, L1 c: what was learnt was lost, and another node put in the card's own slot passed for it).
         kvm.serverPlace.amongSeveral = kvm.serverPlace.amongSeveral || known->serverPlace.amongSeveral;
     }
+    // A PC with Intel AMT is known by one number, the PC it is held to: its number follows its machine, whatever a
+    // sign-in with the kept password handed in beside the machine kept (T31: the two named two PCs).
+    if (kvm.kind == "amt"_L1) {
+        kvm.number = kvm.machine;
+    }
     // The boot order a driver of it replaced and has not put back yet is the wall's own to keep, whatever a change
     // hands in: it goes along with every change (and is of no other guest than its own: ProxmoxDevice::Where).
     kvm.bootOrderWas = known->bootOrderWas;
@@ -2517,8 +2836,7 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     // (A Proxmox guest is asked by its driver alone, on lines held to the certificate said yes to: right before its
     // sign-in, what shows it is asked whether it is a Proxmox, and nothing of the token goes before it said so
     // (keepsThatItWasAsked). It stays one that was asked. Review c9b-1, M2.)
-    const bool askedFromNowOn =
-        (kvm.kind == "proxmox"_L1 && keepsThatItWasAsked(kvm)) || (one->asked && !(saidYesTo && byAnotherCertificate));
+    const bool askedFromNowOn = askedByItsDriver(kvm) || (one->asked && !(saidYesTo && byAnotherCertificate));
     kvm.askedWhatItIs = askedFromNowOn && keepsThatItWasAsked(kvm);
     if (const std::optional<base::Error> refusal = notAnAddressOf(kvm)) {
         return *refusal;
@@ -2584,6 +2902,13 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     if (!password && !saidYesTo && !keptPasswordMayGoTo(kvm, *known) && !ontoItsHttps) {
         return passwordNeeded();
     }
+    // ...nor a guest's token to a Proxmox whose guests on the wall know it otherwise than the card does (the second
+    // security review of 0.3.0, 7-C1: keptPasswordStaysBehind).
+    if (!password && !saidYesTo) {
+        if (const std::optional<OwnKvm> guest = knownOtherwiseByItsGuests(kvms(), QUrl(kvm.address), *known)) {
+            return tokenStaysBehind(*guest);
+        }
+    }
     // What its driver is made of. A new name or group is none of it.
     const bool anew = password.has_value() || kvm.address != known->address || kvm.user != known->user ||
                       kvm.knownByCertificate != known->knownByCertificate || kvm.certificate != known->certificate;
@@ -2630,6 +2955,13 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     // (the seventh re-check of the outside review of 0.2.1, x2.4).
     QString storedForIt = !password && goesAlong && fromNowOn.isEmpty() ? passwordIn(keptBefore, kvm) : QString();
     const WipedOnLeaving overStoredForIt(storedForIt);
+    // But a JetKVM is not taken onto its HTTPS by the exception alone where such a record would be its password from
+    // then on: it was kept for what answered there once, and what answers there now may be another JetKVM put in its
+    // place (one whose certificate Windows trusts, with no number of its own on the card to tell the two apart).
+    // Whoever sits here types its password for that move (the eighth re-check of the outside review of 0.2.1, y2.1).
+    if (ontoItsHttps && !storedForIt.isEmpty()) {
+        return passwordNeeded();
+    }
     // (A JetKVM that runs without one, taken onto HTTPS, has none to take along, and needs none: one that has
     // none kept by the wall's mark. One whose password is kept, and was not read back this once, is not moved
     // without it.)
@@ -2783,6 +3115,13 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     } else if (written || !storedForIt.isEmpty()) {
         marks.insert(id);
     }
+    // A card held to no server or PC, bound to one by this change with its password typed: another to what was shown
+    // for it before (Machine::ownMark), as one bound to another is (countServerChanges, which counts no number learnt
+    // by a driver where none was kept). Counted before anything hears of the list, as there (T32).
+    if (password && (kvm.kind == "amt"_L1 || kvm.kind == "redfish"_L1) && known->machine.isEmpty() &&
+        !kvm.machine.isEmpty()) {
+        ++m_serverChanges[id];
+    }
     // Where the list goes first, what stood for a server on no card of it (SetupOverrides::prune) goes after the new
     // password is kept, and not before: the list put back where that is refused is the card's as it was, with its
     // server and the note of its start into setup (the sixth re-check of the outside review of 0.2.1, w2.1).
@@ -2881,6 +3220,13 @@ base::Result<std::unique_ptr<OneSignIn>> LocalWall::signerIn(const QString& id, 
     if (!wasAskedWhatItIs(id)) {
         return notAskedYet();
     }
+    // Nor to a PC with Intel AMT whose card knows no number for its PC and would not be held there to its engine's own
+    // certificate: nothing tells its PC from another that answers there, and it is sent nothing, whoever asks (T24,
+    // N1). In Add's words, as an edit refuses such a card (KvmEditing).
+    if (known->kind == "amt"_L1 && known->machine.isEmpty() &&
+        !AmtDevice::heldToItsOwnCertificate(address, known->knownByCertificate, known->certificate)) {
+        return base::Error{"invalid", AmtDevice::notAddedUnheld().toStdString()};
+    }
     // Every sign-in of it held to what the wall's own driver is held to before its password goes in the clear: its
     // HTTPS looked at first, where that shows another KVM of the wall nothing goes (from the third reading of the
     // twins, MEDIUM 1). (Over HTTPS the line itself is held to what the KVM is known by, and the driver looks no
@@ -2920,7 +3266,7 @@ base::Result<std::unique_ptr<OneSignIn>> LocalWall::signerIn(const QString& id, 
 
 QString LocalWall::markHeldTo(const OwnKvm& kvm)
 {
-    return kvm.kind == "redfish"_L1 || kvm.kind == "proxmox"_L1 ? kvm.machine : kvm.number;
+    return kvm.kind == "redfish"_L1 || kvm.kind == "proxmox"_L1 || kvm.kind == "amt"_L1 ? kvm.machine : kvm.number;
 }
 
 std::optional<base::Error> LocalWall::keptPasswordStaysBehind(const QString& id, const QUrl& address) const
@@ -2933,7 +3279,14 @@ std::optional<base::Error> LocalWall::keptPasswordStaysBehind(const QString& id,
     // the same text it is: kvm::addressFrom.)
     OwnKvm there = *known;
     there.address = address.toString(QUrl::FullyEncoded);
-    return keptPasswordMayGoTo(there, *known) ? std::nullopt : std::optional<base::Error>(passwordNeeded());
+    if (!keptPasswordMayGoTo(there, *known)) {
+        return passwordNeeded();
+    }
+    // Nor a guest's token to a Proxmox whose guests on the wall know it otherwise (7-C1).
+    if (const std::optional<OwnKvm> guest = knownOtherwiseByItsGuests(kvms(), address, *known)) {
+        return tokenStaysBehind(*guest);
+    }
+    return std::nullopt;
 }
 
 bool LocalWall::ask(Held& one)
@@ -3285,6 +3638,39 @@ bool LocalWall::followedOntoHttps(const QString& id) const
     return known != kvms().end() && !followedTo.isEmpty() && followedTo == known->address;
 }
 
+void LocalWall::setView(const QString& machine, const QString& view, const QString& /*target*/,
+                        std::function<void(base::Result<QString>)> done)
+{
+    // A PC with Intel AMT put in another of its three views (the web's PUT .../view): kept with its card (amt_view, in
+    // the file only where it is not "stills": settings.cpp), and its driver told at once, which lets go of a session
+    // the view holds no more. (A wall that names no machine has no use for the `target` of a window.)
+    const auto kvm = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+    Held* one = held(machine);
+    if (kvm == kvms().end() || one == nullptr || kvm->kind != "amt"_L1) {
+        later([done = std::move(done)] { done(base::Error{"not_found", "No PC with Intel AMT is on this wall."}); });
+        return;
+    }
+    if (!isAmtView(view)) {
+        later([done = std::move(done)] {
+            done(base::Error{"invalid", "A PC with Intel AMT is shown as health only, stills or live KVM"});
+        });
+        return;
+    }
+    if (kvm->amtView != view) {
+        QList<OwnKvm> with = kvms();
+        with[kvm - kvms().begin()].amtView = view;
+        if (const base::Result<void> kept = remember(with, "Its view"); !kept) {
+            later([done = std::move(done), error = kept.error()] { done(error); });
+            return;
+        }
+    }
+    if (auto* const pc = qobject_cast<AmtDevice*>(one->device.get())) {
+        pc->setView(view);
+    }
+    emit changed();
+    later([done = std::move(done), view] { done(view); });
+}
+
 void LocalWall::sawNote(const QString& machine)
 {
     Remembered with = m_settings.remembered();
@@ -3330,6 +3716,8 @@ base::Error LocalWall::notTheKvm(const KvmProbe::Found& found, const QString& fa
             return certificateOfAnUnknownSigner();
         case kvm::Objected::Untrusted:
             return certificateNotTrustedAndNothingSent();
+        case kvm::Objected::ChainNotSent:
+            return chainNotSentAndNothingSent();
         case kvm::Objected::PassedOver:
             break;
         }
@@ -3405,6 +3793,9 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
     // to stay beside a twin: the VNC servers, and the others.
     QHash<QByteArray, qsizetype> saidByAVncServer;
     QHash<QByteArray, qsizetype> saidByAnother;
+    // And the PCs with Intel AMT by their number, of each way, whatever they were kept beside (otherWayOfTheSamePc).
+    QHash<QString, qsizetype> pcOverTls;
+    QHash<QString, qsizetype> pcInTheClear;
     // (A server's controller is no twin by a certificate, whichever of the two, nor a Proxmox guest, whose Proxmox's
     // certificate is every guest's of it, nor a VNC server, whose certificate says it: sameCertificate. Review c9b-1,
     // M1; 6.5.)
@@ -3414,10 +3805,32 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
     const auto twinByCertificate = [&byCertificate](const OwnKvm& kvm) {
         return byCertificate(kvm) && kvm.kind != "vnc"_L1;
     };
-    const auto note = [&atHost, &knownBy, &givesNumber, &saidByAVncServer, &saidByAnother, &byCertificate,
-                       &twinByCertificate](const OwnKvm& kvm, qsizetype index) {
+    // And how the Proxmox guests at each host know their Proxmox, each Proxmox each way once (waysOfItsProxmox): the
+    // first guest known so. Of a guest, the first of its Proxmox's that knows it otherwise, where none knows it so.
+    QHash<QString, QList<OwnKvm>> guestsAt;
+    const auto knownOtherwiseThere = [&guestsAt](const OwnKvm& kvm) -> std::optional<OwnKvm> {
+        const auto there = guestsAt.constFind(placeOf(kvm).host);
+        if (there == guestsAt.constEnd()) {
+            return std::nullopt;
+        }
+        const QList<qsizetype> ways = waysOfItsProxmox(*there, kvm);
+        if (ways.isEmpty() ||
+            std::ranges::any_of(ways, [&there, &kvm](qsizetype way) { return knownTheSameWay(there->at(way), kvm); })) {
+            return std::nullopt;
+        }
+        return there->at(ways.first());
+    };
+    const auto note = [&atHost, &knownBy, &givesNumber, &saidByAVncServer, &saidByAnother, &pcOverTls, &pcInTheClear,
+                       &byCertificate, &twinByCertificate, &guestsAt](const OwnKvm& kvm, qsizetype index) {
         const Place place = placeOf(kvm);
         atHost[place.host].append(place);
+        if (kvm.kind == "proxmox"_L1) {
+            QList<OwnKvm>& guests = guestsAt[place.host];
+            const auto knownSo = [&guests, &kvm](qsizetype way) { return knownTheSameWay(guests.at(way), kvm); };
+            if (std::ranges::none_of(waysOfItsProxmox(guests, kvm), knownSo)) {
+                guests.append(kvm);
+            }
+        }
         if (twinByCertificate(kvm) && !knownBy.contains(kvm.certificate)) {
             knownBy.insert(kvm.certificate, index);
         }
@@ -3430,6 +3843,12 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
         if (!kvm.number.isEmpty() && !isKeptBeside(kvm) && !givesNumber.contains(kvm.number)) {
             givesNumber.insert(kvm.number, index);
         }
+        if (const std::optional<bool> overTls = overTlsAsAPc(kvm)) {
+            QHash<QString, qsizetype>& ofItsWay = *overTls ? pcOverTls : pcInTheClear;
+            if (!ofItsWay.contains(kvm.number)) {
+                ofItsWay.insert(kvm.number, index);
+            }
+        }
     };
     for (qsizetype index = 0; index < with.size(); ++index) {
         note(with.at(index), index);
@@ -3439,12 +3858,25 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
     for (const OwnKvm& kept : keptAside()) {
         keptPlaces.append(placeOf(kept));
     }
+    // And the hosts with a card over TLS at an engine's TLS port, of the wall and of all that is handed over, wherever
+    // among it: a PC with Intel AMT over plain HTTP is not taken at one (X2, T27 as Add holds it).
+    QSet<QString> overTls;
+    for (const OwnKvm& kvm : std::as_const(with)) {
+        if (const std::optional<QString> host = overTlsAtAnEngine(kvm.address)) {
+            overTls.insert(*host);
+        }
+    }
+    for (const FromAFile& one : those) {
+        if (const std::optional<QString> host = overTlsAtAnEngine(one.kvm.address)) {
+            overTls.insert(*host);
+        }
+    }
     for (const FromAFile& one : those) {
         OwnKvm kvm = one.kvm;
         // Nothing was asked at its address, whatever stands in what was handed in. (A Proxmox guest is asked by its
         // driver, before its first sign-in and every one after: keepsThatItWasAsked says how; it is taken as one
         // asked, over HTTPS alone.)
-        kvm.askedWhatItIs = kvm.kind == "proxmox"_L1 && keepsThatItWasAsked(kvm);
+        kvm.askedWhatItIs = askedByItsDriver(kvm) && keepsThatItWasAsked(kvm);
         // (Nor did a driver of it replace a boot order here: that is the wall's own to note.)
         kvm.bootOrderWas.reset();
         // (Only of a family this build speaks to: one of another would be written and not read back.)
@@ -3460,6 +3892,18 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
         if (const std::optional<base::Error> refusal = notAnAddressOf(kvm)) {
             came.append(base::Result<QString>(*refusal));
             continue;
+        }
+        // A PC with Intel AMT is known by one number, the PC its card is held to (T31). One that would know none and
+        // not be held to its engine's own certificate is not taken, whoever hands it over: nothing would tell its PC
+        // from another that answers there, and its driver would send it nothing (T24). In words of its own: the file
+        // names no number for it, and nothing was asked (X3).
+        if (kvm.kind == "amt"_L1) {
+            kvm.number = kvm.machine;
+            if (kvm.machine.isEmpty() &&
+                !AmtDevice::heldToItsOwnCertificate(QUrl(kvm.address), kvm.knownByCertificate, kvm.certificate)) {
+                came.append(base::Result<QString>(base::Error{"invalid", AmtDevice::notTakenUnheld().toStdString()}));
+                continue;
+            }
         }
         // Never twice: not where a KVM of the wall is, or one that was just taken from this
         // list; and not as the twin of one of those, which is that KVM under another address.
@@ -3478,6 +3922,15 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
             came.append(base::Result<QString>(sameDevice(with.at(*twin))));
             continue;
         }
+        // A PC with Intel AMT whose card of the other way is there, over TLS beside over plain HTTP: whatever the file
+        // says of keeping both (3-V1).
+        if (const std::optional<bool> itsWay = overTlsAsAPc(kvm)) {
+            const QHash<QString, qsizetype>& ofTheOther = *itsWay ? pcInTheClear : pcOverTls;
+            if (const auto other = ofTheOther.constFind(kvm.number); other != ofTheOther.constEnd()) {
+                came.append(base::Result<QString>(notBothWays(with.at(*other))));
+                continue;
+            }
+        }
         // (By what a certificate says, where one of the two is a VNC server and neither is to stay beside its twin: as
         // twinOf, 6.5.)
         if (byCertificate(kvm) && !isKeptBeside(kvm)) {
@@ -3493,6 +3946,20 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
         if (const auto twin = givesNumber.constFind(kvm.number);
             !kvm.number.isEmpty() && !isKeptBeside(kvm) && twin != givesNumber.constEnd()) {
             came.append(base::Result<QString>(sameDevice(with.at(*twin), true)));
+            continue;
+        }
+        // A guest of a Proxmox the wall knows, or one just taken knows, known otherwise than its guests there know it:
+        // one more way in to that Proxmox, which every listing of its guests would try, and its token would go to what
+        // shows that there. Only a yes to what shows there adds a way. (Held to the wall as it grows, whatever it was
+        // when the file was laid out: WallExchange. The second security review of 0.3.0, 7-C1.)
+        if (const std::optional<OwnKvm> guest = knownOtherwiseThere(kvm)) {
+            came.append(base::Result<QString>(knownOtherwiseThanItsGuests(*guest)));
+            continue;
+        }
+        // A PC with Intel AMT over plain HTTP at a host whose PC is over TLS, on the wall or among what is handed over:
+        // not taken, before anything of it is kept (X2).
+        if (const std::optional<QString> host = engineInTheClear(kvm); host && overTls.contains(*host)) {
+            came.append(base::Result<QString>(notTakenBesideTls()));
             continue;
         }
         const std::optional<QByteArray> lines = savedFor(kvm);
@@ -3557,7 +4024,7 @@ QList<base::Result<QString>> LocalWall::takeFromAFile(const QList<FromAFile>& th
         // the wall (asAFile); and for a sign-in of somebody's change, once it was asked
         // (signerIn). Whoever lists the KVMs is told by the mark, and reads nothing. (A Proxmox guest's driver has its
         // token at once: keepsThatItWasAsked.)
-        if (kvm.askedWhatItIs) {
+        if (kvm.askedWhatItIs || askedByItsDriver(kvm)) {
             QString kept = keptPasswordOf(m_secrets, kvm);
             const WipedOnLeaving overKept(kept);
             hold(kvm, true, kept);
@@ -3586,10 +4053,12 @@ LocalWall::AsAFile LocalWall::asAFile(bool withPasswords)
         device.ident = kvm.number;
         device.keepBoth = isKeptBeside(kvm);
         // (And the machine its card was added for: a server's, by the numbers it gave for itself; a guest's, by its
-        // own.)
+        // own; a PC's with Intel AMT, by its PC's, the one number it is known by. And such a PC's view, the web's
+        // amt_view.)
         device.machine = kvm.machine;
         device.node = kvm.node;
         device.vmid = kvm.vmid;
+        device.amtView = kvm.amtView;
         const bool encrypted = kvm.address.startsWith("https://"_L1) || kvm.address.startsWith("vncs://"_L1);
         // Over HTTPS (or vncs://) by its certificate, or by Windows' word. (Over plain HTTP there is nothing
         // to check, and a file says "pinned" of that.)

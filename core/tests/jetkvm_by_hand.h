@@ -27,7 +27,8 @@ namespace qkvm::core::testing {
 //   its making and its one session once the answer goes (the one before is no longer taken then, unless a test says
 //   `keepsEverySession`); 401 for another password; 400 where it runs without one ("no password" refuses a sign-in).
 // * GET /device/status: {"isSetup": ...} and nothing else, to anybody.
-// * GET /device: {"deviceId": ...}, to whoever holds its session (anybody where it runs without a password).
+// * GET /device: {"deviceId": ...}, to whoever holds its session (anybody where it runs without a password); to
+//   anybody else 401 with {"error":"Unauthorized"} and nothing else, as every one of its pages that needs a session.
 // * /webrtc/signaling/client: let in with its session (anybody where it runs without a password), 401
 //   otherwise; once in, its first word there is `device-metadata` with its version (its `otaState` is said
 //   on a data channel, as the real one's). A JetKVM never set up lets nobody in (401) until it is.
@@ -102,8 +103,12 @@ public:
     int refuseLines = 0;
     // What a refused asking for its signalling line is answered: 401, or 403 (the session may not have one).
     int lineRefusedWith = 401;
-    // Its own number not handed out this once: GET /device answered 500.
+    // Its own number not handed out this once: GET /device answered 500 to whoever it lets in (with no session, its own
+    // 401 comes first, as a real one's sign-in check comes before its page).
     bool deviceFails = false;
+    // What GET /device asked with no session is answered instead, where set: as something that is no JetKVM with a
+    // password answers it (a gateway, a page, a 401 of another shape).
+    std::optional<Answered> deviceToAnybody;
     // The first GET /device asked under its session is answered only after this long, once: whoever asked it asks for
     // its signalling line that much later (a driver held up on a loaded PC).
     int firstNumberAfterMs = 0;
@@ -113,6 +118,10 @@ public:
     bool keepsEverySession = false;
     // An older one, which has no GET /device: answered 404, and gives no number.
     bool hasNoDevicePage = false;
+    // As a real one, it keeps the line its number was asked on with no session (HTTP/1.1), whatever the stand-in keeps
+    // of lines otherwise: a sign-in over plain HTTP sends its password on that line alone (JetKvmDevice::signInNow; the
+    // second security review of 0.3.0, 5-C1). Unless this: then it closes that line with its answer.
+    bool closesTheLineOfItsNumber = false;
     // Each asking for its signalling line that is refused, in turn, is answered so many milliseconds late.
     QList<int> lineRefusedAfterMs;
     // Its own image storage (jetkvm_storage_by_hand.h), which takes POST /storage/upload; none: it has no such route.
@@ -353,6 +362,15 @@ private:
 
     Answered answered(const Asked& asked)
     {
+        Answered said = answerOf(asked);
+        if (asked.path == "/device" && !asked.headers.contains("cookie") && !said.keepsItsLine.has_value()) {
+            said.keepsItsLine = !closesTheLineOfItsNumber; // (closesTheLineOfItsNumber)
+        }
+        return said;
+    }
+
+    Answered answerOf(const Asked& asked)
+    {
         if (asked.path == "/auth/login-local" && asked.method == "POST") {
             ++signIns;
             signInBodies.append(asked.body);
@@ -377,7 +395,10 @@ private:
             status.afterMs = statusAfterMs;
             return status;
         }
-        if (asked.path == "/device" && deviceFails) {
+        if (asked.path == "/device" && !asked.headers.contains("cookie") && deviceToAnybody) {
+            return *deviceToAnybody;
+        }
+        if (asked.path == "/device" && deviceFails && holdsTheSession(asked.headers.value("cookie"))) {
             return {500, R"({"error":"Internal Server Error"})"};
         }
         if (asked.path == "/device" && hasNoDevicePage) {

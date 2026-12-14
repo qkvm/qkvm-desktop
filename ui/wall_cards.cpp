@@ -165,8 +165,9 @@ QVariantMap reading(const QString& label, const QString& value, const QString& t
     return {{u"label"_s, label}, {u"value"_s, value}, {u"tone"_s, tone}};
 }
 
-// What a server's card shows where a KVM's shows the screen.
-QVariantMap panelOf(const core::Status& status)
+// What a server's card shows where a KVM's shows the screen. (Also of a PC with Intel AMT, or a guest of Proxmox,
+// which are said as a server is and are no server: its kind, for its tag to say what it is, as the page's does.)
+QVariantMap panelOf(const core::Machine& machine, const core::Status& status)
 {
     const core::ServerReadings& server = *status.server;
     const QString tone = server.health == "OK"_L1         ? u"ok"_s
@@ -194,6 +195,7 @@ QVariantMap panelOf(const core::Status& status)
     return {
         // Only a controller that says the server is off makes it "Off".
         {u"power"_s, status.power == std::optional<bool>(false) ? u"off"_s : u"on"_s},
+        {u"kind"_s, machine.kind},
         {u"tone"_s, tone},
         {u"locating"_s, server.locator.value_or(false)},
         {u"readings"_s, readings},
@@ -202,6 +204,10 @@ QVariantMap panelOf(const core::Status& status)
         {u"why"_s, server.noScreen.isEmpty() ? QString() : words("Its screen is not shown: %1").arg(server.noScreen)},
         // A start into BIOS setup that did not end may have left its boot override set (review 4's MEDIUM 1).
         {u"setupLeft"_s, server.setupLeft},
+        // A PC with Intel AMT of this PC's own wall: its power where "On" or "Off" is not all of it ("Shutting down",
+        // "Resetting"), and what to make of a shutdown that is late, as the web's tile says them.
+        {u"powerWord"_s, server.powerWord},
+        {u"powerLate"_s, server.powerLate},
     };
 }
 
@@ -388,12 +394,14 @@ WallTile cardFor(const core::Machine& machine, const core::Status* status, quint
     // Why its power is unknown, in the wall's words, for its Details (app.js, powerNote): of a machine with a picture.
     tile.powerNote = status->hasPicture ? status->powerNote : QString();
     if (status->server) {
+        // (What a start into BIOS setup may have left, for its line: whatever the card shows, its panel or a picture.)
+        tile.setupLeft = status->server->setupLeft;
         const bool runs = status->state == "online"_L1 || status->state == "error"_L1;
         // (Never the picture of a PC with Intel AMT in health only, whatever was handed over.)
         if (stream != 0 && hasFrame && runs && core::hasAScreenToShow(machine, status)) {
             tile.stream = stream;
         } else {
-            tile.server = panelOf(*status);
+            tile.server = panelOf(machine, *status);
         }
         return tile;
     }

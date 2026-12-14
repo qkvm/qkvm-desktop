@@ -63,10 +63,15 @@ class DeviceLine;
 //   look from then on, until the one it is known by answers again. Where it could not be asked and one is
 //   known: the asking's error. Where none is known, the first one seen is taken (trust on first use, as a
 //   certificate is) and said (knownAs); identify, which is the taking of an addition or of an edit with
-//   the password typed, never takes one it could not read. Over plain HTTP its number is asked once more before its
+//   the password typed, never takes one it could not read. The asking and the line go to one address, and to no other:
+//   where its address is a name and it is held to none (Where::at), the one that name is found at once for both
+//   (Pace::lookUp); found at no address a line can be held to, neither goes (the second security review of 0.3.0,
+//   5-C1). Its sign-in is not held so (SPEC section 8). Over plain HTTP its number is asked once more before its
 //   password goes, with no session (the web's _number_to_anybody): a JetKVM without a password says it to anybody, and
-//   is judged so before anything is sent (another one gets no password in the clear); one with a password answers 401
-//   there, and is signed in to as before.
+//   is judged so before anything is sent (another one gets no password in the clear); one with a password answers its
+//   own 401 there ({"error":"Unauthorized"}, and nothing else), and is signed in to on the connection that answer came
+//   on. Anything else that answers there (a page, a 401 of another shape, an older one with no /device, a gateway
+//   alone) is sent no password, and said (the check of the second security review's fixes, 5-C1).
 // * A look never connects and never counts as somebody watching: `GET /device/status`, which anybody
 //   may ask. It answers: "online"; it does not: "offline"; a certificate that is not the one: "error".
 //   It holds to its own count of looks that found the JetKVM away, which its own answer ends: nothing of
@@ -103,6 +108,13 @@ public:
         QByteArray certificate; // its SHA-256
         // The mark of the number it gave for itself (OwnKvm::number: "jetkvm:" and a digest); empty: none is known.
         QString machine;
+        // Of a driver made for an addition's one sign-in (OneSignIn): the address of `address`'s name where the JetKVM
+        // answered the probe (KvmProbe::Found::at). The look at its HTTPS before a sign-in, its sign-ins, the questions
+        // on its own line and its signalling lines (identify's) go there and to no other address of the name, as to
+        // the name in every other way (DeviceAsker::onlyTo, DeviceLine::Where::at; T30); where they cannot be held to
+        // it, nothing of them goes. Nothing else of it is held to it (its viewer's connection, its looks at its other
+        // way): such a driver is asked who the JetKVM is, and nothing more. Null: where the name is found, as ever.
+        QHostAddress at = {};
     };
 
     // What it is given, made short in a test.
@@ -151,10 +163,12 @@ public:
         int uploadQuietMs = 300'000;
         int uploadMostMs = 86'400'000;
         // How the name of its address is found for an upload (jetkvm_upload.cpp), whose asking of which JetKVM it is
-        // and whose bytes then go to the one address it was found at, and to no other: the addresses it was found at,
-        // handed to `found` on `context`'s thread, and not at all once `context` has ended (it ends with the driver, or
-        // once `found` was called). `found` holds only `context`'s pointer: it may be let go of on any thread. None: as
-        // Windows finds it (QHostInfo). A test has it found at another address each time.
+        // and whose bytes then go to the one address it was found at, and to no other; and, where it is held to none
+        // (Where::at), for the road to its signalling line, whose asking of which JetKVM it is and whose line go so
+        // too (askWhichItIs): the addresses it was found at, handed to `found` on `context`'s thread, and not at all
+        // once `context` has ended (it ends with the driver, or once `found` was called). `found` holds only
+        // `context`'s pointer: it may be let go of on any thread. None: as Windows finds it (QHostInfo). A test has it
+        // found at another address each time.
         using LookUp =
             std::function<void(const QString& name, QObject* context, std::function<void(QList<QHostAddress>)> found)>;
         LookUp lookUp;
@@ -352,9 +366,17 @@ private:
 
     void openRoad(const std::shared_ptr<Road>& road);
     void askForTheLine(const std::shared_ptr<Road>& road);
-    // Which JetKVM answers, asked under `token` (the session the line is then asked with) and judged; then the line.
+    // Which JetKVM answers, asked under `token` (the session the line is then asked with) and judged; then the line, to
+    // the address it was asked at. Where its address is a name and it is held to none (Where::at), at the first of
+    // the addresses the name is found at now (foundAt) that a line can be held to and something answers at
+    // (askWhichItIsAt), and at none where there is none such.
     void askWhichItIs(const std::shared_ptr<Road>& road, const QByteArray& token);
-    void openTheLine(const std::shared_ptr<Road>& road, const QByteArray& token);
+    void askWhichItIsAt(const std::shared_ptr<Road>& road, const QByteArray& token, QList<QHostAddress> at);
+    // What it said to that asking (`reply`, at `at`; null: by its address), judged: the line, or why not.
+    void itSaidWhichItIs(const std::shared_ptr<Road>& road, const QByteArray& token, const base::Result<Reply>& reply,
+                         const QHostAddress& at);
+    // Its signalling line, to `at` and to no other address (null: its address, which is an address then).
+    void openTheLine(const std::shared_ptr<Road>& road, const QByteArray& token, const QHostAddress& at);
     // The session `used` was refused (by its line, or by the question of which it is): signed in to once more, or why
     // not.
     void sessionRefused(const std::shared_ptr<Road>& road, const QByteArray& used);
@@ -463,9 +485,10 @@ private:
     void carry(const std::shared_ptr<Upload>& upload, const QString& id);
     // The addresses the name of its address is found at now (Pace::lookUp; an address that is one already: itself).
     void foundAt(std::function<void(QList<QHostAddress>)> then);
-    // A line of an upload's own, held to `at` alone (DeviceAsker::onlyTo) and to the certificate the JetKVM is known
-    // by, a child of this driver until it is let go of; none where `at` can be gone to by no address of the web.
-    DeviceAsker* uploadLine(const QHostAddress& at);
+    // A line of its own (an upload's, or the asking of which JetKVM it is at an address its name was found at:
+    // askWhichItIsAt), held to `at` alone (DeviceAsker::onlyTo) and to the certificate the JetKVM is known by, a child
+    // of this driver until it is let go of; none where `at` can be gone to by no address of the web.
+    DeviceAsker* lineHeldTo(const QHostAddress& at);
     // Which JetKVM answers at the first of `at` that a line goes to, asked under `token` and judged; the next where
     // none answers at one; then the bytes, to that very address.
     void askWhichAt(const std::shared_ptr<Upload>& upload, const QString& id, const QByteArray& token,

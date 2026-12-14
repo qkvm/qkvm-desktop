@@ -6,6 +6,7 @@
 #include <QCoreApplication>
 #include <QThread>
 
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/tls.h>
 #include <qkvm/rfb/rfb.h>
 
@@ -95,6 +96,7 @@ std::pair<QString, QString> saidOfTheLine(DeviceLine::End why, bool ready, const
         case DeviceLine::End::CertificateUnread:
         case DeviceLine::End::CertificateChanged:
         case DeviceLine::End::CertificateUntrusted:
+        case DeviceLine::End::CertificateChainNotSent:
         case DeviceLine::End::CertificateOfUnknownSigner:
             break;
         }
@@ -112,6 +114,8 @@ std::pair<QString, QString> saidOfTheLine(DeviceLine::End why, bool ready, const
     case DeviceLine::End::CertificateUntrusted:
     case DeviceLine::End::CertificateOfUnknownSigner:
         return {u"cert_invalid"_s, u"The device's certificate is not trusted"_s};
+    case DeviceLine::End::CertificateChainNotSent:
+        return {u"cert_invalid"_s, QString::fromLatin1(kvm::chainNotSentSentence)};
     case DeviceLine::End::Silent:
         return {u"timeout"_s, u"The controller's console did not answer in time"_s};
     case DeviceLine::End::SignedOut:
@@ -265,9 +269,15 @@ struct RfbScreen::Session : QObject {
     bool fedSinceTake = false;
     std::optional<DeviceLine::End> fell;
     qint64 fellAt = -1;
-    bool held = false;      // nothing more is taken off the line (the reader has its fill, or the share is spent)
-    qint64 inAt = -1;       // let in
-    qint64 readyAt = -1;    // the handshake over
+    bool held = false;   // nothing more is taken off the line (the reader has its fill, or the share is spent)
+    qint64 inAt = -1;    // let in
+    qint64 rfbAt = -1;   // RFB begun (let in; or a handshake before it over: WayIn::before)
+    qint64 readyAt = -1; // the handshake over
+    // A handshake before RFB, while it is under way (WayIn::before): its answers read so far, and when the last came
+    // (or it was begun).
+    std::shared_ptr<Before> before;
+    int beforeAnswers = 0;
+    qint64 beforeStepAt = -1;
     qint64 shareUntil = -1; // over its share: the line is held back and nothing is asked until now() reaches this
     // The time this program was away from the server's bytes, holding its line back of its own accord: not the
     // server's, so taken out of its deadlines, as the web's _now and _away (rfb.py:1108-1122). The held spans that have
@@ -287,7 +297,8 @@ struct RfbScreen::Session : QObject {
     int width = 0;
     int height = 0;
     std::uint64_t updates = 0;
-    int shown = 0; // frames that showed the screen
+    std::uint64_t frames = 0; // ...of them that drew something, read whole (the first: firstFrameRead)
+    int shown = 0;            // frames that showed the screen
     std::optional<std::int64_t> messageSince;
     qint64 messageAt = 0;
     qint64 messageAway = 0;
@@ -356,6 +367,11 @@ base::Result<void> RfbScreen::keep()
 bool RfbScreen::letIn() const
 {
     return m_session != nullptr && m_session->readyAt >= 0;
+}
+
+bool RfbScreen::firstFrameRead() const
+{
+    return m_session != nullptr && m_session->shown > 0 && m_session->frames > 0;
 }
 
 int RfbScreen::width() const
@@ -447,7 +463,7 @@ base::Result<void> RfbScreen::want(bool watching)
         return error(u"no_stream"_s, opening);
     }
     if (m_session != nullptr) {
-        if (watching ? m_session->shown > 0 : m_session->readyAt >= 0) {
+        if (watching ? firstFrameRead() : m_session->readyAt >= 0) {
             return {};
         }
         // (Watched: its screen is waited for, as ever; kept: its handshake.)
@@ -467,10 +483,14 @@ base::Result<void> RfbScreen::want(bool watching)
 void RfbScreen::open()
 {
     m_asking = true;
+    // Each way its own number: one let go of is never waited for again, whatever was asked for since (its Wanted says
+    // no from then on, so whoever makes it stops; and if it comes all the same, it is given back).
+    const std::uint64_t mine = ++m_openings;
     const QPointer<RfbScreen> self(this);
+    const auto waited = [self, mine] { return self != nullptr && self->m_asking && self->m_openings == mine; };
     m_asker(
-        [self](base::Result<WayIn> way) {
-            if (self == nullptr || !self->m_asking) {
+        [self, waited](base::Result<WayIn> way) {
+            if (!waited()) {
                 // Nobody waits for it any more: its session is given back at once.
                 if (way && way.value().done) {
                     way.value().done();
@@ -484,7 +504,7 @@ void RfbScreen::open()
             }
             self->entered(std::move(way).value());
         },
-        [self] { return self != nullptr && self->m_asking; });
+        waited);
 }
 
 void RfbScreen::entered(WayIn way)
@@ -498,6 +518,7 @@ void RfbScreen::entered(WayIn way)
     where.authorization = QByteArray(way.authorization.view().data(), way.authorization.view().size());
     where.knownByCertificate = way.knownByCertificate;
     where.certificate = way.certificate;
+    where.at = way.at;
     DeviceLine::Limits limits;
     limits.letInWithinMs = m_limits.openingMs;
     limits.goodbyeWithinMs = m_limits.goodbyeWithinMs;
@@ -509,12 +530,21 @@ void RfbScreen::entered(WayIn way)
     Session& session = *m_session;
     session.done = std::move(way.done);
     session.passwordSent = std::move(way.passwordSent);
+    session.before = std::move(way.before);
     session.hear(now());
     // The reader: VNC authentication only where the way lets the server ask for it, with the password the way handed
-    // in (or none), Tight's JPEGs decoded by FFmpeg's decoder, one of its own for the session.
+    // in (or none), Tight's JPEGs decoded by FFmpeg's decoder, one of its own for the session; RFB as the way says
+    // this server speaks it.
     rfb::Options options;
     options.signsIn = way.vncAuthentication ? std::vector<std::uint8_t>{rfb::securityNone, rfb::securityVnc}
                                             : std::vector<std::uint8_t>{rfb::securityNone};
+    if (!way.encodings.empty()) {
+        options.encodings = std::move(way.encodings);
+    }
+    if (way.rgb565) {
+        options.pixels = rfb::Pixels::Rgb565;
+    }
+    options.greetedAs38 = std::move(way.greetedAs38);
     options.sharePerMil = m_limits.drawingSharePerMil;
     options.burstMs = m_limits.drawingBurstMs;
     auto jpeg = std::make_shared<JpegPixels>();
@@ -534,9 +564,25 @@ void RfbScreen::entered(WayIn way)
         session.line.receiveBytes(way.protocol);
     }
     connect(&session.line, &DeviceLine::letIn, this, [this] {
-        if (m_session != nullptr) {
-            m_session->inAt = now();
-            m_session->hear(now());
+        if (m_session == nullptr) {
+            return;
+        }
+        Session* const session = m_session.get();
+        session->inAt = now();
+        session->hear(now());
+        if (session->before == nullptr) {
+            session->rfbAt = session->inAt;
+            return;
+        }
+        // (A handshake before RFB says the first word.)
+        session->beforeStepAt = session->inAt;
+        const QByteArray first = session->before->takeOutgoing();
+        if (const std::optional<base::Error> failed = session->before->failed()) {
+            finish(QString::fromStdString(failed->code), QString::fromStdString(failed->message));
+            return;
+        }
+        if (!first.isEmpty()) {
+            static_cast<void>(say(first));
         }
     });
     connect(&session.line, &DeviceLine::bytesCame, this, [this](const QByteArray& bytes) { heard(bytes); });
@@ -553,10 +599,47 @@ void RfbScreen::heard(const QByteArray& bytes)
     }
     Session& session = *m_session;
     session.hear(now());
+    if (session.before != nullptr) {
+        beforeHeard(bytes);
+        return;
+    }
     session.fedSinceTake = true;
     session.reader->feed(bytes);
     if (session.reader->waiting() > m_limits.heldBackFromBytes) {
         session.holdBack(now()); // (let go when the reader has read its fill: takeReads)
+    }
+}
+
+void RfbScreen::beforeHeard(const QByteArray& bytes)
+{
+    const QPointer<RfbScreen> self(this);
+    Session* const session = m_session.get();
+    const std::shared_ptr<Before> before = session->before; // (held while it is fed: a failure may end the session)
+    before->feed(bytes);
+    if (self == nullptr || m_session.get() != session) {
+        return;
+    }
+    if (const std::optional<base::Error> failed = before->failed()) {
+        finish(QString::fromStdString(failed->code), QString::fromStdString(failed->message));
+        return;
+    }
+    const QByteArray out = before->takeOutgoing();
+    if (!out.isEmpty() && !say(out)) {
+        return;
+    }
+    if (before->answersRead() != session->beforeAnswers) {
+        session->beforeAnswers = before->answersRead();
+        session->beforeStepAt = now();
+    }
+    if (!before->over()) {
+        return;
+    }
+    // Over: RFB from here on, its first bytes what came after it.
+    session->before.reset();
+    session->rfbAt = now();
+    const QByteArray left = before->takeLeftover();
+    if (!left.isEmpty()) {
+        heard(left);
     }
 }
 
@@ -598,6 +681,8 @@ void RfbScreen::takeReads()
     }
     session->width = taken.width;
     session->height = taken.height;
+    const bool firstFrame = session->frames == 0 && taken.frames > 0;
+    session->frames = taken.frames;
     if (taken.messageSince != session->messageSince) {
         session->messageSince = taken.messageSince;
         if (taken.messageSince) {
@@ -657,7 +742,9 @@ void RfbScreen::takeReads()
             return;
         }
     }
-    if (!taken.changed.empty()) {
+    // (Told too where this read ended the first frame and changed nothing: an update's last rectangle, an empty one,
+    // read apart. Whoever waits for that frame, a still, hears it then.)
+    if (!taken.changed.empty() || firstFrame) {
         ++session->shown;
         m_shown(m_picture, taken.changed);
         if (self == nullptr || m_session.get() != session) {
@@ -756,7 +843,14 @@ void RfbScreen::tick()
     if (session.shareUntil >= 0 && at >= session.shareUntil) {
         resumeShare(); // (the single-shot usually does this first; this is its safety net)
     }
-    if (session.inAt >= 0 && session.readyAt < 0 && at - session.inAt > m_limits.handshakeMs) {
+    if (session.before != nullptr && session.inAt >= 0 &&
+        ((session.before->awaitsServer() && at - session.beforeStepAt > m_limits.beforeStepMs) ||
+         at - session.inAt > m_limits.beforeWithinMs)) {
+        const base::Error late = session.before->tooLate();
+        finish(QString::fromStdString(late.code), QString::fromStdString(late.message));
+        return;
+    }
+    if (session.rfbAt >= 0 && session.readyAt < 0 && at - session.rfbAt > m_limits.handshakeMs) {
         finish(u"timeout"_s, said(u"The server's console did not finish the handshake in time"_s,
                                   u"the server did not finish the handshake in time"_s));
         return;
@@ -809,6 +903,16 @@ void RfbScreen::lineEnded(DeviceLine::End why)
         return;
     }
     m_session->over = true;
+    if (m_session->before != nullptr) {
+        // (Cut in a handshake before RFB, which may say it in words of its own: another viewer's, say.)
+        const std::shared_ptr<Before> before = m_session->before;
+        if (const std::optional<base::Error> instead = before->cut(why)) {
+            finish(QString::fromStdString(instead->code), QString::fromStdString(instead->message));
+            return;
+        }
+        finishForTheLine(why);
+        return;
+    }
     // A server that says why it ends a connection and then ends it (a rejected password, a refusal, with its reason):
     // what it said is read before the end of the line is taken for the reason.
     if (why == DeviceLine::End::Fell && m_session->fedSinceTake) {
@@ -908,7 +1012,8 @@ void RfbScreen::finish(const QString& code, const QString& message)
 
 void RfbScreen::still(int width, StillAnswer done)
 {
-    if (m_session == nullptr || m_session->shown == 0) {
+    // (Never of the part of the first frame read so far: S1.)
+    if (!firstFrameRead()) {
         QTimer::singleShot(
             0, this, [done = std::move(done)] { done(error(u"no_stream"_s, u"Waiting for the server's screen"_s)); });
         return;
@@ -916,6 +1021,22 @@ void RfbScreen::still(int width, StillAnswer done)
     const std::uint64_t number = ++m_stillsMade;
     m_stillsAsked.push_back({number, std::move(done)});
     m_session->reader->still(width, number);
+}
+
+bool RfbScreen::letGo(bool whoeverHasIt)
+{
+    if (!whoeverHasIt && (live() || !m_askings.empty() || !m_typings.empty())) {
+        return false;
+    }
+    if (whoeverHasIt) {
+        m_liveAt = -1;
+        stopTyping();
+    }
+    m_asking = false; // (a way that comes after this finds nobody waiting for it, and is given back at once)
+    if (m_session != nullptr) {
+        finish({}, u"Nobody looks at the server's screen: its console was given back"_s);
+    }
+    return true;
 }
 
 void RfbScreen::close()

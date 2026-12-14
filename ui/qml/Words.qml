@@ -36,6 +36,7 @@ QtObject {
     readonly property string notEncrypted: qsTr("What you type goes to this qKVM unencrypted: the address is not an https:// one. Sign in this way only on a network you trust.")
     readonly property string isThisYourQkvm: qsTr("Is this your qKVM?")
     readonly property string certificateNotKnown: qsTr("%1 shows a certificate that Windows does not know, as a qKVM does that made its own. Nothing has been sent to it yet.")
+    readonly property string certificateChainNotSent: qsTr("Windows cannot complete this qKVM server's certificate chain from what %1 sends, and no part of it is fetched from elsewhere. Have the server send its whole chain, or trust this certificate to know it by that. Nothing has been sent to it yet.")
     readonly property string itsCertificate: qsTr("Its certificate's SHA-256")
     readonly property string compareWithQkvm: qsTr("qKVM prints this when it starts, after \"certificate SHA-256:\". Where the two are alike, this is your qKVM.")
     readonly property string trustThisCertificate: qsTr("Trust this certificate")
@@ -58,8 +59,9 @@ QtObject {
     readonly property string notEncryptedShort: qsTr("Not encrypted")
     readonly property string notEncryptedHint: qsTr("What is seen and typed here goes to this qKVM unencrypted: its address is not an https:// one.")
     // (Of a KVM over plain HTTP, and of a VNC server over vnc://, whose VNC answer is worked out from what goes: outside
-    // review c9a-4, M1.)
-    readonly property string notEncryptedHintOwnWall: qsTr("A KVM or VNC server of this wall is spoken to unencrypted: what is seen and typed there can be read on the way, and its password read or worked out from what goes. Its card says which, with http:// or vnc:// before its address.")
+    // review c9a-4, M1. And of a PC's Intel AMT engine over http://, whose signed questions anything on the way can use
+    // for questions of its own: the second security review of 0.3.0, 3-C1.)
+    readonly property string notEncryptedHintOwnWall: qsTr("A KVM or VNC server of this wall is spoken to unencrypted: what is seen and typed there can be read on the way, and its password read or worked out from what goes. Anything on the way can make a PC's Intel AMT engine over http:// do whatever its account may, and work out a weak password from what it sees. Its card says which, with http:// or vnc:// before its address.")
     readonly property string restartedLocked: qsTr("This qKVM was restarted locked, and reaches no machine until somebody has signed in.")
     readonly property string tryingAgainByItsLink: qsTr("This screen opens by its display link, and asks again by itself until its qKVM answers.")
 
@@ -123,12 +125,17 @@ QtObject {
     readonly property string discoveryKvmd: qsTr("PiKVM / Comet (kvmd)")
     readonly property string discoveryJetKvm: qsTr("JetKVM")
     readonly property string discoveryRedfish: qsTr("Server controller (Redfish)")
+    readonly property string discoveryAmt: qsTr("PC with Intel AMT")
     readonly property string discoveryCheckAgain: qsTr("Sign-in and certificate will be checked when adding.")
     readonly property string discoveryPlainHttp: qsTr("HTTP connection; traffic is unencrypted.")
+    // (A PC's Intel AMT engine found over plain HTTP: what that gives away, 3-C1.)
+    readonly property string discoveryAmtPlainHttp: qsTr("Plain HTTP, unencrypted: anything on the way could make this PC's engine do whatever its account may, type into its screen, and work out a weak password from what it sees. Use TLS where the PC has it.")
     readonly property string discoveryServerNeeded: qsTr("Use a qKVM server for this device family.")
     readonly property string discoveryUseAddress: qsTr("Use address")
     readonly property string discoveryProgress: qsTr("Checked %1 of %2 addresses · %3 devices found")
+    readonly property string discoveryProgressOne: qsTr("Checked %1 of %2 addresses · 1 device found")
     readonly property string discoveryComplete: qsTr("Search complete · %1 devices found")
+    readonly property string discoveryCompleteOne: qsTr("Search complete · 1 device found")
     readonly property string discoveryFailed: qsTr("Search ended before all addresses could be checked.")
     readonly property string discoveryStopped: qsTr("Search stopped after %1 of %2 addresses")
     readonly property string discoveryReady: qsTr("Select a network or enter an address, then start the search.")
@@ -145,7 +152,7 @@ QtObject {
     readonly property string vncServers: qsTr("VNC servers")
     readonly property string proxmoxGuests: qsTr("Virtual machines on Proxmox VE")
     readonly property string addressOfAVncServerHint: qsTr("IP address or name of the VNC server, with its port after a colon where it is not 5900 (192.168.1.20:5901). The password below is the VNC password; the user name is not used.")
-    readonly property string addressOfAKvmHint: qsTr("IP address or name of the KVM, or of a server's management controller (BMC). GL.iNet Comet, PiKVM, JetKVM and Redfish controllers are spoken to by this program itself.")
+    readonly property string addressOfAKvmHint: qsTr("IP address or name of the KVM, of a server's management controller (BMC), or of a PC with Intel AMT. GL.iNet Comet, PiKVM, JetKVM, Redfish controllers and Intel AMT are spoken to by this program itself.")
     readonly property string none: qsTr("None")
     readonly property string groupHint: qsTr("Optional: a rack, a room, a customer. The wall can show one group at a time.")
     readonly property string itsCertificateIsRemembered: qsTr("It is contacted to check the login. Over HTTPS its certificate is remembered, so qKVM will refuse to send the password to anything else at that address.")
@@ -171,6 +178,7 @@ QtObject {
     readonly property string typeOfAJetKvm: qsTr("Type: JetKVM")
     readonly property string typeOfAServer: qsTr("Type: Server (Redfish)")
     readonly property string typeOfAVncServer: qsTr("Type: VNC server")
+    readonly property string typeOfAnAmtPc: qsTr("Type: PC with Intel AMT")
     readonly property string unchanged: qsTr("Unchanged")
     readonly property string leaveEmptyToKeep: qsTr("Leave empty to keep the saved one.")
     // A KVM's screen watches, as the page's Edit box has them (app.js).
@@ -187,6 +195,11 @@ QtObject {
     readonly property string useInstead: qsTr("Use %1")
     readonly property string spokenToOverPlainHttp: qsTr("This KVM is spoken to over plain HTTP: its password, and what is seen and typed there, can be read on the way.")
     // (And a VNC server's over vnc://, which is no HTTP: VNC authentication sends no password, but an answer it can be worked out from.)
+    // (And a PC's Intel AMT engine on its plain port, 16992: its password does not travel, but its Digest covers no
+    // question's body, so whatever is on the way can send any question under a signed one, as this card's account; and
+    // its screen's session is in the clear; and a weak password can be worked out from a Digest seen on the way. The
+    // second security review of 0.3.0, 3-C1.)
+    readonly property string amtSpokenToOverPlainHttp: qsTr("This PC's Intel AMT engine is spoken to over plain HTTP, unencrypted: anything on the way can make it do whatever this card's account may (switch the PC on or off, change how it starts, change the engine's own accounts), type into its screen while that is open, and work out a weak password from what it sees. Use its TLS port where the PC has one.")
     readonly property string vncSpokenToInTheClear: qsTr("This VNC server is spoken to unencrypted (vnc://): what is seen and typed there can be read on the way, and its password worked out from what goes.")
     readonly property string remove: qsTr("Remove")
     readonly property string reviewCertificate: qsTr("Review certificate")
@@ -223,6 +236,8 @@ QtObject {
     readonly property string showsTheCertificateItSaysOf: qsTr("What answers at this address shows the certificate of %1, which is on this wall. Either that one answers here now, or the two are behind one certificate (a TLS proxy before both, or a PiKVM's VNC server and its page): then remove this card and add it again, with Keep both.")
     readonly property string oneThenAnother: qsTr("%1. %2")
     readonly property string plainHttpThereShowsNothing: qsTr("Plain HTTP at %1: nothing shows who answers there, and its password, and what is seen and typed, can be read on the way")
+    // (The same of a PC's Intel AMT engine, whose password does not travel: what does go, 3-C1.)
+    readonly property string amtPlainHttpThereShowsNothing: qsTr("Plain HTTP at %1: nothing shows who answers there, and anything on the way could make this PC's engine do whatever its account may, type into its screen, and work out a weak password from what it sees")
     readonly property string usePlainHttp: qsTr("Use plain HTTP")
     // (The same of a VNC server going from vncs:// to vnc:// at another address, in its family's words: %1 is that
     // address whole.)
@@ -327,6 +342,9 @@ QtObject {
     readonly property string nextKvm: qsTr("Next KVM")
     readonly property string server: qsTr("Server")
     readonly property string locatorLightOn: qsTr("Locator light on")
+    // A card's line where a start into BIOS setup that did not end may have left the boot set (its panel says it
+    // whole).
+    readonly property string nextBootMayLandInSetup: qsTr("Next boot may land in the BIOS setup")
     readonly property string powerOn: qsTr("On")
     readonly property string powerOff: qsTr("Off")
     readonly property string nothingToShow: qsTr("Nothing to show")
@@ -400,12 +418,16 @@ QtObject {
     readonly property string jetKvmKind: qsTr("JetKVM")
     readonly property string proxmoxGuestKind: qsTr("Virtual machine (Proxmox VE)")
     readonly property string serverControllerKind: qsTr("Server (Redfish)")
+    readonly property string amtPcKind: qsTr("PC with Intel AMT")
     readonly property string vncServerKind: qsTr("VNC server")
     readonly property string knownByItsCertificate: qsTr("Known by its certificate")
     readonly property string knownByWindowsWord: qsTr("Known by Windows' word")
     readonly property string plainHttpInTheClear: qsTr("Plain HTTP: its password goes in the clear")
     // (The page's words for a VNC server spoken to over vnc://.)
     readonly property string plainVncUnencrypted: qsTr("Unencrypted (vnc)")
+    // (The page's words for a PC's Intel AMT engine on its plain port, as for any device over http:// (app.js, the
+    // list of devices): the connection is unencrypted.)
+    readonly property string plainAmtUnencrypted: qsTr("Unencrypted (http)")
     readonly property string sameDeviceAs: qsTr("Same device as %1")
     readonly property string noPasswordSaved: qsTr("No password saved")
     // (A JetKVM out of its box runs without one: nothing is wrong with that.)

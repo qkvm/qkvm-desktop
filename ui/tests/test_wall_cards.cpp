@@ -633,6 +633,87 @@ private slots:
                  u"Its BIOS setup boot override may be set."_s);
     }
 
+    void anAmtPcsCardSaysItsPowerInItsOwnWord()
+    {
+        // This PC's own PC with Intel AMT (AmtDevice): where "On" or "Off" is not all of it ("Shutting down",
+        // "Resetting"), the word its driver says; and a shutdown that is late, what to make of it. Nothing of either
+        // where there is nothing to say.
+        core::Machine machine = kvm();
+        machine.kind = u"amt"_s;
+        machine.hasPicture = false;
+        core::Status status;
+        status.state = u"online"_s;
+        status.hasPicture = false;
+        status.powerIsKnown = true;
+        status.power = true;
+        status.server = core::ServerReadings{};
+        WallTile card = ui::cardFor(machine, &status, 0, false);
+        QCOMPARE(card.server[u"power"_s].toString(), u"on"_s);
+        QCOMPARE(card.server[u"powerWord"_s].toString(), QString());
+        QCOMPARE(card.server[u"powerLate"_s].toString(), QString());
+        status.server->powerWord = u"Shutting down"_s;
+        status.server->powerLate = u"It was asked to shut down more than 3 minutes ago and is still on."_s;
+        card = ui::cardFor(machine, &status, 0, false);
+        QCOMPARE(card.server[u"power"_s].toString(), u"on"_s);
+        QCOMPARE(card.server[u"powerWord"_s].toString(), u"Shutting down"_s);
+        QCOMPARE(card.server[u"powerLate"_s].toString(),
+                 u"It was asked to shut down more than 3 minutes ago and is still on."_s);
+    }
+
+    void anAmtPcsPanelSaysWhatItIs()
+    {
+        // As the page's panel says it (app.js, the panel's tag): a PC with Intel AMT is said as a server is, and is no
+        // server: its panel says its kind, which a server's controller's does not.
+        core::Machine machine = kvm();
+        machine.kind = u"amt"_s;
+        machine.hasPicture = false;
+        core::Status status;
+        status.state = u"online"_s;
+        status.hasPicture = false;
+        status.power = true;
+        status.server = core::ServerReadings{};
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).server[u"kind"_s].toString(), u"amt"_s);
+        machine.kind = u"redfish"_s;
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).server[u"kind"_s].toString(), u"redfish"_s);
+    }
+
+    // What a start into BIOS setup that did not end may have left is carried on the card whatever it shows: its panel
+    // says it, and where a picture stands in its stead, its line does (WallTile::setupLeft).
+    void aCardCarriesWhatAStartIntoSetupMayHaveLeftWhateverItShows()
+    {
+        core::Machine machine = kvm();
+        machine.kind = u"redfish"_s;
+        machine.hasPicture = false;
+        core::Status status;
+        status.state = u"online"_s;
+        status.hasPicture = false;
+        status.hasScreen = true;
+        status.power = true;
+        status.width = 1024;
+        status.height = 768;
+        core::ServerReadings readings;
+        readings.setupLeft = u"Its next boot may land in the BIOS setup."_s;
+        status.server = readings;
+        WallTile card = ui::cardFor(machine, &status, 0, false);
+        QVERIFY(!card.server.isEmpty());
+        QCOMPARE(card.server.value(u"setupLeft"_s).toString(), u"Its next boot may land in the BIOS setup."_s);
+        QCOMPARE(card.setupLeft, u"Its next boot may land in the BIOS setup."_s);
+        // Its screen shown: no panel, and the note still carried, for its line.
+        card = ui::cardFor(machine, &status, 7, true);
+        QCOMPARE(card.stream, 7U);
+        QVERIFY(card.server.isEmpty());
+        QCOMPARE(card.setupLeft, u"Its next boot may land in the BIOS setup."_s);
+        // And the model gives it to the card.
+        ui::WallModel model;
+        model.setTiles({card});
+        QCOMPARE(model.index(0, 0).data(ui::WallModel::SetupLeftRole).toString(),
+                 u"Its next boot may land in the BIOS setup."_s);
+        QCOMPARE(model.roleNames().value(ui::WallModel::SetupLeftRole), QByteArray("setupLeft"));
+        // Read off: nothing.
+        status.server->setupLeft.clear();
+        QCOMPARE(ui::cardFor(machine, &status, 7, true).setupLeft, QString());
+    }
+
     void aServerThatRunsShowsItsOwnScreenOnceAPictureOfItHasCome()
     {
         core::Machine machine = kvm();

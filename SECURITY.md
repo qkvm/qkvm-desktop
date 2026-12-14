@@ -36,8 +36,13 @@ reproduce it helps most.
 - Whoever is signed in to Windows as you, and every program that runs as you, is trusted.
   Windows keeps the program's secrets for that account, and another program running as the
   same person can ask Windows for them.
-- **The app lock on a shared Windows account.** A passer-by has no control through qKVM's
-  interface alone; with the Windows account, a Credential Manager Restore can replace the app
+- **The app lock on a shared Windows account.** A passer-by gets no device's control through
+  qKVM's interface alone, but anyone at the lock, or at a wall screen's sign-out box, can choose
+  Forgot password. It erases every secret (the KVMs' and servers' passwords, the saved actions'
+  texts, the sessions with qKVM servers and the display links, so a wall screen stops being one)
+  and closes qKVM. The cards, the layouts, the alert history and the alert pictures stay, and
+  whoever then sets a new password has the devices that ask for none (a JetKVM or a VNC server
+  without a password). With the Windows account, a Credential Manager Restore can replace the app
   password record and its retry count. Also, restoring an older backup resets the wrong-try
   count. Windows Credential Manager's *Back up Credentials* can export the program's secrets
   without the app password. Sealing the secrets under the app password is planned, not built.
@@ -53,9 +58,34 @@ reproduce it helps most.
   that connection is gone, none of them is sent. Over plain HTTP that is all that holds them to
   the controller: anything on the way can read them, or answer in the controller's place on that
   connection. The pass itself then goes, with the web page's session, on the console's own
-  connection, and over plain HTTP nothing holds that one to the controller. In 0.2.0, over plain
+  connection, and over plain HTTP nothing holds that one to the controller. The session that the
+  sign-in opens, and the web page's session, go with every later question on whatever connection
+  there is: over plain HTTP, anything that answers in the controller's place for a moment can keep
+  them and use them at the real controller while the wall keeps them alive. In 0.2.0, over plain
   HTTP, the passwords and the question for the pass could also go on a new connection. Use HTTPS
   where the controller offers it: there the controller's certificate holds all of them.
+- **A KVM over plain HTTP.** From 0.3.0, a PiKVM's or GL.iNet KVM's password goes only on the
+  connection where it just answered kvmd's sign-in check as kvmd does, and a JetKVM's only on the
+  connection where it was just asked, with no session, for its page of itself and refused that as
+  a JetKVM with a password does; where that connection is gone, none is sent. Over plain HTTP that
+  is all that holds it to the KVM: anything on the way can read it, or copy that answer in the
+  KVM's place on that connection, and the session the sign-in opens goes to whatever answers at
+  that address later. A KVM added by a name is asked what it is, and signed in to, at the address
+  that answered when it is added; later, a JetKVM's number and its line go to one address of its
+  name, and other connections look the name up anew. Use HTTPS where the KVM offers it.
+- **A PC with Intel AMT over plain HTTP.** Its password never goes, only a Digest answer, and that
+  signs who asks and where, not what is asked. So anything on the way can hold back one of qKVM's
+  questions and send another in its place: whatever the card's account may do, the PC's power, how
+  it starts next and the engine's own accounts among them, at any look of the wall, with nobody
+  pressing anything. A screen open over plain HTTP can be typed into on the way too, and a weak
+  password can be worked out from a Digest answer seen on the way. qKVM speaks plain HTTP to a PC
+  only where you typed http:// or picked such an address, says so there, and keeps no plain card
+  beside a card over TLS of the same PC where both know the PC's number. Use the TLS port where
+  the PC has it: there the engine's certificate holds every question.
+- **Revocation.** From 0.3.0 qKVM lets Windows fetch nothing that a certificate names (below), so a
+  certificate taken on Windows' word is not looked up for revocation: one that was revoked is let
+  in unless Windows already holds that answer. A device or server known by its own certificate is
+  held to that certificate, revoked or not.
 - **A BIOS setup boot override that a server's controller only queued.** Where a controller
   answers Start into BIOS setup by queueing the change (a 202, or a task), the change may be
   made at any time later, and the server's next boot may then land in its BIOS setup. qKVM marks
@@ -107,9 +137,10 @@ reproduce it helps most.
 - Known limit, which remains: Start into BIOS setup on a machine of a qKVM server. The program
   asks the server for the machine's power again when you say Yes, and sends nothing where it has
   changed since the question. The server answers from its own look, up to four seconds old, and
-  then switches the machine on or restarts it by its own reading of the power. So within those
-  seconds before the Yes it works both ways: a machine switched on is still restarted, and one shut
-  down may be switched on by the server's restart. Closing that needs the server to be told what
+  the program takes that answer for up to four seconds after asking, so the power it goes by may
+  be up to about eight seconds old; the server then switches the machine on or restarts it by its
+  own reading of the power. So within those seconds before the Yes it works both ways: a machine
+  switched on is still restarted, and one shut down may be switched on by the server's restart. Closing that needs the server to be told what
   the question saw, and the server's API does not take that yet.
 
 ## What is kept, and where
@@ -122,6 +153,16 @@ reproduce it helps most.
   `settings.json` in `%LOCALAPPDATA%\QKVM Desktop`. **Crash summaries, video diagnostics and
   update downloads** are under `%LOCALAPPDATA%\qKVM\Cache`. Nothing in them is a secret, and
   nothing is uploaded.
+- **Alert pictures and the alert history**: the last alert's picture of each watched KVM, a JPEG
+  of its screen, in `alert-pictures` beside the settings, deleted after 30 days or when the KVM
+  leaves the wall; and the alerts, in `settings.json.incidents`. A screen can show anything, so
+  they are as private as the screens were: they are not sealed, nothing is uploaded, and Forgot
+  password leaves them.
+- **A secret Windows would not remove** (a saved action's text that was changed or taken off, a
+  server's session or a display link): qKVM says so, with the name it stands under in Credential
+  Manager. From 0.3.0 a server's session or display link that Windows kept is named in
+  `settings.json` (`secrets_left`) and never used again; nothing uses an action's old text. Take
+  them out of Credential Manager yourself.
 - **What is typed is never written down**: not keys, not pasted text, not passwords. The logs
   say that something was done, not what.
 - **A file of the wall** exported with a passphrase holds the KVMs' passwords, sealed with a
@@ -129,8 +170,14 @@ reproduce it helps most.
 
 ## What qKVM Desktop connects to
 
-- The KVMs and servers added in it, directly, at the addresses saved for them.
+- The KVMs and servers added in it, directly, at the addresses saved for them; for a PC with
+  Intel AMT, also its engine's screen port beside that address (16994, or 16995 over TLS).
 - The qKVM servers it is signed in to.
+- Nothing that a device's or a server's certificate names (0.3.0): Windows is not let fetch a
+  missing part of a certificate's chain, or a revocation list, for qKVM, which could carry your
+  Windows sign-in to an address a device chose. A device or server taken on Windows' word that
+  does not send its whole chain is refused, and says so. Only Windows' own list of trusted roots
+  may still come from `ctldl.windowsupdate.com`, with no sign-in.
 - While somebody searches for devices: the addresses of the private or link-local network
   chosen for the search (at most a /20), on the ports KVMs answer on. Only when asked.
 - `download.qkvm.com`, to ask whether a newer release exists, and to fetch one when you ask
@@ -145,7 +192,11 @@ network connection.
 
 - A second start of the program, which can only ask the running copy to show its window, over
   a pipe that only your Windows account may open, named with your account's SID. It says so
-  only to a copy that Windows says runs as you, and lets only that copy come to the front.
+  only to a copy that Windows says runs as you, and lets only that copy come to the front. From
+  0.3.0 a start ends without a word there only where a copy that runs as you, on a pipe your
+  account owns, took its request; where none does within two seconds (the name taken first by
+  another account's program, or a copy of yours that does not answer) it says so. A start still
+  ends at once while a setup seems at work, which another account's program can feign (below).
 - One copy for each Windows account (0.2.0): which copy is the first in a Windows session is a
   mutex named with your account's SID, which only your account may use; which copy writes your
   settings, in whatever session of your account it runs (signed in at the PC and by Remote
@@ -162,7 +213,10 @@ network connection.
   otherwise it stays, and says what holds it in the title of a
   hidden window of its own, which nothing else may set. A copy from the ZIP listens for no such
   request. Any program running as you could ask qKVM to close this way, as it could end qKVM in
-  any case.
+  any case. The event's name is the Windows session's: where another account's copy started
+  first in the same session (Run as different user), the name is that copy's, yours hears no
+  such request, and the setup says it cannot ask it and offers End it now (a silent setup ends
+  with its code for that, or, given `/FORCECLOSE=1`, ends it by force).
 - The setup ends qKVM by force only when you choose End it now, or when a silent setup is
   given `/FORCECLOSE=1`.
 - While a setup or the uninstall works, a start of qKVM ends at once: the setup's mutex is
@@ -207,9 +261,9 @@ network connection.
 - Each release lists the SHA-256 of its files in `SHA256SUMS`, on its GitHub release page.
   Check the setup before you run it, or the ZIP before you unpack it:
 
-      Get-FileHash .\qKVM-Desktop-0.2.1-windows-setup.exe -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.2.1-windows-x64.zip -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.2.1-windows-arm64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.3.0-windows-setup.exe -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.3.0-windows-x64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.3.0-windows-arm64.zip -Algorithm SHA256
 
   A different value means: do not run it.
 - The program checks for updates against a feed signed with a key that is built into it, and
@@ -218,6 +272,9 @@ network connection.
   to GitHub's own file host. A copy the
   setup installed takes only a setup from its own feed, and runs that verified setup with its
   own rights when you choose Install and restart; the setup never asks for an administrator's.
+  From 0.3.0 a copy that runs as an administrator, or that cannot tell, refuses Install and
+  restart and says to start qKVM normally; where UAC is off, so that every program of the
+  account runs as an administrator, it says to run qKVM Setup from the release page.
   A copy from the ZIP shows you the verified file; it runs nothing it downloaded.
 - An update never leaves the program a mix of two versions (0.2.0). Before it copies, the setup
   writes a marker in the program's folder (`qkvm-desktop.update-unfinished`) holding its record of

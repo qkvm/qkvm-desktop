@@ -201,6 +201,16 @@ private slots:
         done = mount(jetkvm, u"Rack JetKVM"_s);
         QCOMPARE(codeOf(done), std::string("no_virtual_media"));
         QCOMPARE(saidOf(done), u"Rack JetKVM has no virtual media"_s);
+        // (The second security review of 0.3.0, 4-C2.) A mount that names an input on screen goes only to a driver that
+        // reads which is on screen right before it connects (a kvmd's), as keys that name one do: of another family,
+        // nothing is done.
+        core::MediaMount aimed = mountOf(u"debian.iso"_s, u"Rack JetKVM"_s);
+        aimed.input = 0;
+        done = answerTo<MediaDone>([&](auto then) { place.mountMedia(jetkvm, aimed, std::move(then)); });
+        QCOMPARE(codeOf(done), std::string("input_changed"));
+        QCOMPARE(saidOf(done),
+                 u"qKVM could not tell which computer it shows now (it has no inputs to choose from), and "
+                 u"its drive goes to the computer on screen. Nothing was done: look at it again."_s);
         done = mount(none, u"Old KVM"_s);
         QCOMPARE(codeOf(done), std::string("no_virtual_media"));
         QCOMPARE(saidOf(done), u"Old KVM has no virtual media"_s);

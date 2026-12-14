@@ -74,6 +74,8 @@ public:
         return inMemory.kept(name);
     }
     void forget(const QString& name) override { inMemory.forget(name); }
+    // (Windows' word on a delete: where it took nothing out, that it did not.)
+    base::Result<void> forgetAndSay(const QString& name) override { return inMemory.forgetAndSay(name); }
 
     MemorySecrets inMemory;
     int reads = 0;
@@ -811,6 +813,39 @@ private slots:
         QCOMPARE(inLines(actions.handedOut()), QStringList{inOneLine(stays)});
         QCOMPARE(kept.entries.keys(), QStringList{OwnActions::secretOf(stays.id, u'a', 1)});
         QCOMPARE(core::Settings(kept.file).remembered().actions, actions.all());
+    }
+
+    // The second security review of 0.3.0, 1-C3: a text Windows does not let go of, as its action is removed or as a
+    // change leaves it behind, is said, with where it stands, as a KVM's password is (T41). It was forgotten without a
+    // look at Windows' answer, and the removal told as done.
+    void aTextWindowsDoesNotLetGoOfIsSaidWithWhereItStands()
+    {
+        Kept kept;
+        OwnActions actions(kept.settings, kept.secrets);
+        const SavedAction removed = actions.add(typing(u"Sign in"_s, u"the text it has"_s)).value();
+        const SavedAction changed = actions.add(typing(u"Presses"_s, u"its own text"_s)).value();
+        kept.secrets.inMemory.forgetsNothing = true;
+        const QSignalSpy told(&actions, &OwnActions::changed);
+        QCOMPARE(refusalOf(actions.remove(removed.id, removed.changed)),
+                 u"text_stayed: \"Sign in\" is removed, but Windows did not let go of its saved text: it stays in "
+                 "Windows Credential Manager (Windows Credentials) as \"QKVM Desktop: action:%1:a1\" until it is "
+                 "removed there."_s.arg(removed.id));
+        // (Off the list all the same, in memory and in the file.)
+        QCOMPARE(told.count(), 1);
+        QCOMPARE(inLines(actions.handedOut()), QStringList{inOneLine(changed)});
+        QCOMPARE(core::Settings(kept.file).remembered().actions, actions.all());
+        // A change that leaves its text behind (it presses from now on) stands, and says so.
+        QCOMPARE(refusalOf(actions.change(changed.id, changed.changed, pressing(u"Presses"_s, u"Enter"_s))),
+                 u"text_stayed: The change to \"Presses\" is saved, but Windows did not let go of its saved text: it "
+                 "stays in Windows Credential Manager (Windows Credentials) as \"QKVM Desktop: action:%1:a1\" until "
+                 "it is removed there."_s.arg(changed.id));
+        QCOMPARE(told.count(), 2);
+        QVERIFY(!actions.all().constFirst().types);
+        QCOMPARE(core::Settings(kept.file).remembered().actions, actions.all());
+        // Where Windows lets go of it, nothing more is said.
+        kept.secrets.inMemory.forgetsNothing = false;
+        QVERIFY(actions.remove(changed.id, changed.changed + 1).ok());
+        QVERIFY(actions.all().isEmpty());
     }
 
     void whatCannotBeWrittenDownIsNotAdded()

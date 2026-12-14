@@ -288,7 +288,8 @@ if ($top -cnotmatch $asGate) {
 }
 foreach ($name in 'README.md','SPEC.md') {
     $doc = (Get-Content -LiteralPath "$root/$name" -Raw) -replace '\s+', ' '
-    if ($doc -notmatch "no control through qKVM.s interface alone; with the Windows account, a Credential Manager Restore can replace the app password record and its retry count") {
+    # Forgot password at the lock stands between the two since the check of the fixes of 0.3.0 (7d45d9af9).
+    if ($doc -notmatch "control through qKVM.s interface alone, but .{0,300}?Forgot password.{0,300}?with the Windows account, a Credential Manager Restore can replace the app password record and its retry count") {
         $problems.Add("N-1: $name does not name the Restore boundary precisely.")
     }
     if ($doc -notmatch 'restoring an older backup resets the wrong-try count') {
@@ -584,6 +585,35 @@ if ($stallTable.Count -lt 10 -or $fixturePorts.Count -ne 2) {
 } elseif (@($stallPorts | Where-Object { $fixturePorts -contains $_ }).Count) {
     $problems.Add("L7: a stall case takes a port of the profile fixtures' stand-in servers: $(@($stallPorts | Where-Object { $fixturePorts -contains $_ }) -join ', ').")
 }
+# And the same of the cases of what is fetched for a certificate (Fetches, 2-C1): tools/make_testdata.ps1's table, name
+# for name and port for port, and no port of theirs is another case's, a stall case's or the fixtures' servers'.
+$fetchTable = [ordered]@{}
+foreach ($found in [regex]::Matches((Get-Content -LiteralPath "$root/core/tests/signer_far_away.h" -Raw),
+        'inline constexpr Fetches \w+\{"fetches-([a-z0-9-]+)", (\d+), (\d+)\};')) {
+    $fetchTable[$found.Groups[1].Value] = @(2..3 | ForEach-Object { [int] $found.Groups[$_].Value })
+}
+$madeFetches = [ordered]@{}
+$madeText = [regex]::Match((Get-Content -LiteralPath "$root/tools/make_testdata.ps1" -Raw), '(?s)\$fetches = \[ordered\] @\{(.*?)\}\r?\n').Groups[1].Value
+foreach ($found in [regex]::Matches($madeText, "'([a-z0-9-]+)' = (\d+), (\d+)")) {
+    $madeFetches[$found.Groups[1].Value] = @(2..3 | ForEach-Object { [int] $found.Groups[$_].Value })
+}
+$fetchPorts = @($fetchTable.Values | ForEach-Object { $_ })
+if ($fetchTable.Count -lt 5) {
+    $problems.Add('2-C1: the cases of what is fetched (Fetches, signer_far_away.h) are no longer where this guard reads them.')
+} elseif (($fetchTable.Keys -join ',') -cne ($madeFetches.Keys -join ',') -or
+    @($fetchTable.Keys | Where-Object { ($fetchTable[$_] -join ',') -cne ($madeFetches[$_] -join ',') }).Count) {
+    $problems.Add('2-C1: the cases of what is fetched of core/tests/signer_far_away.h are not tools/make_testdata.ps1''s, name for name and port for port.')
+} elseif (@(@($fetchPorts + $stallPorts + $fixturePorts) | Group-Object | Where-Object Count -gt 1).Count) {
+    $problems.Add("2-C1: a port of a case of what is fetched is another's: $(@(@($fetchPorts + $stallPorts + $fixturePorts) | Group-Object | Where-Object Count -gt 1 | ForEach-Object Name) -join ', ').")
+}
+# And the program's own fetcher of what a certificate names is put before Windows' own first of all, in the program's
+# main, before anything that could speak to anything is made (2-C1, certificate_fetches.h): main's first statement,
+# comments aside. (Every speaker of TLS has it done again, useWindowsOwnTls, which test_core_tls tries; the program's
+# main runs in no test.)
+if ((Get-Content -LiteralPath "$root/ui/main.cpp" -Raw) -notmatch
+    '(?s)\bint main\(int argc, char\* argv\[\]\)\s*\{(\s*//[^\n]*)*\s*static_cast<void>\(qkvm::core::refuseCertificateFetches\(\)\);') {
+    $problems.Add('2-C1: the program''s main (ui/main.cpp) does not put its fetcher of what a certificate names in place first of all: its first statement is to be static_cast<void>(qkvm::core::refuseCertificateFetches());.')
+}
 
 # The tests' seams of the 0.2.1 round (outside review of 0.2.1) are in the program's own code, where a test must
 # reach them, and so in every build, the one that is handed out too: each is a function or a clock that the program
@@ -619,6 +649,10 @@ $seams = [ordered]@{
     'ForTests'           = @('core/include/qkvm/core/video_diagnostics.h', 'core/src/video_diagnostics.cpp', 'core/src/screen_reader.h', 'core/src/screen_reader.cpp', 'core/src/server_screen.cpp', 'core/src/watched_lock.h')
     'beforeWriting'      = @('core/include/qkvm/core/video_diagnostics.h', 'core/src/video_diagnostics.cpp')
     'beforeStarting'     = @('core/include/qkvm/core/video_diagnostics.h', 'core/src/video_diagnostics.cpp')
+    # (The program's fetcher's, 2-C1: a refused asking is said to it, and a test holds it there; and a stand-in for
+    # Windows' own fetcher where Windows' list of roots goes on.)
+    'whileRefusing'      = @('core/include/qkvm/core/certificate_fetches.h', 'core/src/certificate_fetches.cpp')
+    'insteadOfWindows'   = @('core/include/qkvm/core/certificate_fetches.h', 'core/src/certificate_fetches.cpp')
 }
 # (A seam is handed on by its own name: what holds seams, ForTests, and a lock, WatchedLock, are not.)
 $anySeam = ($seams.Keys | Where-Object { $_ -cnotin 'ForTests', 'WatchedLock' } | ForEach-Object { [regex]::Escape($_) }) -join '|'
@@ -731,7 +765,7 @@ foreach ($placed in $filledByPlace) {
         $problems.Add("L5: $($placed.Header): the place of the first seam ($($names -join ', ')) among the members of $($placed.Owner)::$($placed.Struct) is not read.")
     }
 }
-foreach ($part in 'base', 'bmc', 'core', 'engine', 'input', 'rfb', 'ui') {
+foreach ($part in 'base', 'bmc', 'amt', 'core', 'engine', 'input', 'rfb', 'ui') {
     foreach ($file in Get-ChildItem -LiteralPath "$root/$part" -Recurse -File -Include *.cpp, *.h, *.qml) {
         $relative = $file.FullName.Substring($root.Length + 1) -replace '\\', '/'
         if ($relative -match '(^|/)tests/') { continue }
@@ -820,6 +854,7 @@ $keptAs = [ordered]@{
     'core/include/qkvm/core/kvmd_stream.h' = '\b(m_quietBy|m_pictureBy|m_clockBy)\b'
     'core/src/kvmd_stream.cpp'             = '\b(m_quietBy|m_pictureBy|m_clockBy)\b'
     'core/src/line_threads.cpp'            = '\b(theClocksAhead|theGivingHook)\b'
+    'core/src/certificate_fetches.cpp'     = '\btheHook\b'
     'core/src/screen_reader.h'             = '\b(m_whileReading|m_beforeMakingAScreen|m_betweenTheLocks)\b|\b(m_in|m_out)\s*[({]'
     'core/src/screen_reader.cpp'           = '\b(m_whileReading|m_beforeMakingAScreen|m_betweenTheLocks)\b|\b(m_in|m_out)\s*[({]'
     'core/src/server_screen.cpp'           = '\breadersSeams\b'
@@ -827,6 +862,18 @@ $keptAs = [ordered]@{
     'core/src/watched_lock.h'              = '\bm_told\b'
 }
 $knownLines = [ordered]@{
+    'core/include/qkvm/core/certificate_fetches.h' = @(
+        'void whileRefusing(std::function<void(const QString& address)> hook);'
+        'void insteadOfWindows(std::function<void(const QString& address, unsigned long flags, const void* credentials)> hook);'
+    )
+    'core/src/certificate_fetches.cpp' = @(
+        'Hook& theHook()'
+        'Hook& hook = theHook();'
+        'void whileRefusing(std::function<void(const QString& address)> hook)'
+        'Hook& one = theHook();'
+        'void insteadOfWindows(std::function<void(const QString& address, unsigned long flags, const void* credentials)> hook)'
+        'Hook& one = theHook();'
+    )
     'bmc/include/qkvm/bmc/aspeed.h' = @(
         'void whileReading(std::function<void()> atBlocks) { m_whileReading = std::move(atBlocks); }'
         'std::function<void()> m_whileReading;'

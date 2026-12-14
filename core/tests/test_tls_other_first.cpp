@@ -3,6 +3,7 @@
 #include <string>
 #include <utility>
 
+#include <QNetworkAccessManager>
 #include <QNetworkRequest>
 #include <QRegularExpression>
 #include <QSignalSpy>
@@ -24,6 +25,7 @@
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/settings.h>
 #include <qkvm/core/tls.h>
+#include <qkvm/core/updates.h>
 
 #include "made_up_kvm.h"
 #include "memory_secrets.h"
@@ -329,6 +331,33 @@ private slots:
         QCOMPARE(closed.constFirst(),
                  (QStringList{QString::fromLatin1(core::tlsDamaged), QString::fromLatin1(core::tlsDamagedSentence)}));
         QVERIFY(!link.isOpen());
+        QVERIFY(listener.heardNothing());
+    }
+
+    void theUpdaterAsksNothingAtAnHttpsAddress()
+    {
+        // (The second security review of 0.3.0, 2-C1.) The updater's feed is at an HTTPS address alone; where TLS is
+        // not Windows' own, or Windows would fetch what a certificate names from inside the program, it is not asked:
+        // the check ends at once, nothing goes out, and the person is told in the one sentence there is for that.
+        const Listener listener;
+        QTemporaryDir folder;
+        QVERIFY(folder.isValid());
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        QNetworkAccessManager network;
+        QUrl feed = listener.encrypted();
+        feed.setPath(u"/stable.json"_s);
+        // (A key of the right size: nothing is asked that it would be needed for.)
+        core::Updates updates({feed, QByteArray(64, '\x01'), u"0.1.0"_s}, settings, network,
+                              folder.filePath(u"downloads"_s));
+        QVERIFY(updates.configured());
+        updates.check();
+        QTRY_COMPARE(updates.state(), core::Updates::State::Error);
+        QCOMPARE(updates.problem(), QString::fromLatin1(core::tlsDamagedSentence));
+        QVERIFY(listener.heardNothing());
+        // Nor at a second asking.
+        updates.check();
+        QTRY_COMPARE(updates.state(), core::Updates::State::Error);
+        QCOMPARE(updates.problem(), QString::fromLatin1(core::tlsDamagedSentence));
         QVERIFY(listener.heardNothing());
     }
 };

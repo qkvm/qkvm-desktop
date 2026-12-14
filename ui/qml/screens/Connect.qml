@@ -141,7 +141,7 @@ Item {
                 textFormat: Text.PlainText
                 width: parent.width
                 visible: screen.trusting
-                text: (screen.session.certificateBefore === "" ? Words.certificateNotKnown : Words.certificateNotTheSame).arg(screen.session.address)
+                text: (screen.session.certificateBefore !== "" ? Words.certificateNotTheSame : screen.session.chainNotSent ? Words.certificateChainNotSent : Words.certificateNotKnown).arg(screen.session.address)
                 color: screen.session.certificateBefore === "" ? Theme.text : Theme.warn
                 font.pixelSize: Theme.textSize
                 wrapMode: Text.WordWrap

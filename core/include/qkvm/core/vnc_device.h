@@ -65,10 +65,10 @@ QUrl lineAddress(const QString& address);
 // nothing listens, "no_certificate" for an address that is no vncs:// one, tls.h's damaged TLS where TLS is not
 // Windows' own. Handed to `done` later, once, on `context`'s thread; never where `context` is gone by then.
 // The handshake is spoken on a thread of the asking's own, never on `context`'s (outside review 2.2): Windows
-// judges what is shown on the thread that speaks TLS, and where the certificate names a signer to be fetched from an
-// address that does not answer (an AIA fetch on a PC without internet), it waits there for as long as it gives that.
-// The asker is answered in `withinMs` all the same; what that thread still waits for ends by itself, and the program's
-// end does not wait for it (line_threads.h).
+// judges what is shown on the thread that speaks TLS, and where it fetches from an address that does not answer (an
+// AIA fetch on a PC without internet, before certificate_fetches.h; Microsoft's list of roots now), it waits there for
+// as long as it gives that. The asker is answered in `withinMs` all the same; what that thread still waits for ends by
+// itself, and the program's end does not wait for it (line_threads.h).
 inline constexpr int certificateWithinMs = 5000; // (CONNECT_WAIT, TLS included)
 struct Certificate {
     QByteArray sha256;

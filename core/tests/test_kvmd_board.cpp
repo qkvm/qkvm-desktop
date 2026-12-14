@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -18,6 +19,7 @@
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/sign_in_pacing.h>
 
+#include "holds_clock.h"
 #include "made_up_kvm.h"
 #include "stand_in.h"
 
@@ -27,6 +29,7 @@ using core::BoardHolds;
 using core::KvmdDevice;
 using core::testing::Answered;
 using core::testing::good;
+using core::testing::HoldsClock;
 using core::testing::MadeUpKvm;
 using core::testing::NobodyThere;
 using core::testing::refusal;
@@ -78,10 +81,36 @@ private:
         return StandIn::certificateIn(tls(name).certificateFile).digest(QCryptographicHash::Sha256);
     }
 
+    // Why a short press of a KVM that has shown several inputs is refused where its board says off and the video of the
+    // computer on screen is known: whatever that video is (the second security review of 0.3.0).
+    static std::string severalInputsWhy()
+    {
+        return "Nothing was pressed: whether this machine is on is not known. Its KVM's board says the power light is "
+               "off, and on a KVM with several inputs the board may be wired to another computer than the one on "
+               "screen, and what the screen shows says nothing of that computer's power, so a press of the power "
+               "button could shut a running machine down. A hold of the power button still goes; to switch on the "
+               "computer the board is wired to, press the power button on the KVM's own page.";
+    }
+
     static base::Result<core::Done> doneBy(KvmdDevice& device, const QString& kind)
     {
         std::optional<base::Result<core::Done>> answer;
         device.act(core::Action::plain(kind), [&](base::Result<core::Done> came) { answer = std::move(came); });
+        if (!QTest::qWaitFor([&] { return answer.has_value(); }, 20000)) {
+            return base::Error{"never", "The call was never answered."};
+        }
+        return *answer;
+    }
+    // The same, and the holds' clock stopped as the answer comes: in the same breath as the driver takes the hold that
+    // a press with no clear answer leaves (kvmd_board.cpp's sendTheClick holds the board, then answers), so that the
+    // case looks at that hold from the moment it began, as late as it likes (K2).
+    static base::Result<core::Done> doneBy(KvmdDevice& device, const QString& kind, HoldsClock& clock)
+    {
+        std::optional<base::Result<core::Done>> answer;
+        device.act(core::Action::plain(kind), [&](base::Result<core::Done> came) {
+            clock.stop();
+            answer = std::move(came);
+        });
         if (!QTest::qWaitFor([&] { return answer.has_value(); }, 20000)) {
             return base::Error{"never", "The call was never answered."};
         }
@@ -338,7 +367,9 @@ private slots:
         // a witness of the power than an unwired light. Its short press is refused all the same, with nothing pressed
         // and the reason said, by its board and by its Fingerbot; also where its switch did not answer the last look
         // (its card says nothing of the power then), and where the board says off at the press itself. A hold and a
-        // reset go as before, and with its picture gone it is switched on as ever.
+        // reset go as before. And with no picture on its screen (the second security review of 0.3.0): that is the
+        // computer on screen's, which may be another than the board's, a running one, so the board's off is no witness
+        // then either, and the short press is refused in the same words. (Red before: it was pressed.)
         MadeUpKvm kvm;
         kvm.atx = true;
         kvm.powerLight = false;
@@ -354,12 +385,7 @@ private slots:
         QCOMPARE(status.ports.size(), 2);
         QCOMPARE(status.power, std::optional<bool>(false));
         QVERIFY(status.powerNoteCode.isEmpty());
-        const std::string why = "Nothing was pressed: whether this machine is on is not known. Its KVM's board says "
-                                "the power light is off while the screen shows a picture, and on a KVM with several "
-                                "inputs the board may be wired to another computer than the one on screen, so a press "
-                                "of the power button could shut a running machine down. A hold of the power button "
-                                "still goes; to switch on the computer the board is wired to, show its input first "
-                                "and press again.";
+        const std::string why = severalInputsWhy();
         for (const char* kind : {"atx_power", "fingerbot_power"}) {
             const base::Result<core::Done> refused = doneBy(device, QString::fromLatin1(kind));
             QVERIFY2(!refused, kind);
@@ -377,29 +403,166 @@ private slots:
         QCOMPARE(unsaid.error().message, why);
         QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
         QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
-        // Where the board says it so at the press itself (the look before it found the light lit): refused there.
-        MadeUpKvm turned;
-        turned.atx = true;
-        turned.signal = true;
-        turned.ports = {true, true};
-        KvmdDevice later(turned.where(), u"secret"_s, quick());
-        QCOMPARE(lookedAt(later).power, std::optional<bool>(true));
-        turned.powerLight = false;
-        const base::Result<core::Done> atThePress = doneBy(later, u"atx_power"_s);
-        QVERIFY(!atThePress);
-        QCOMPARE(atThePress.error().code, std::string("power_unknown"));
-        QCOMPARE(turned.asked("/api/atx/click"_ba), 0);
+        // Where the board says it so at the press itself (the look before it found the light lit): refused there,
+        // beside a picture and beside none.
+        for (const bool picture : {true, false}) {
+            MadeUpKvm turned;
+            turned.atx = true;
+            turned.signal = picture;
+            turned.ports = {true, true};
+            KvmdDevice later(turned.where(), u"secret"_s, quick());
+            static_cast<void>(lookedAt(later));
+            QCOMPARE(lookedAt(later).power, std::optional<bool>(true));
+            turned.powerLight = false;
+            const base::Result<core::Done> atThePress = doneBy(later, u"atx_power"_s);
+            QVERIFY2(!atThePress, picture ? "beside a picture" : "beside none");
+            QCOMPARE(atThePress.error().code, std::string("power_unknown"));
+            QCOMPARE(atThePress.error().message, why);
+            QCOMPARE(turned.asked("/api/atx/click"_ba), 0);
+        }
         // A hold and a reset are no such press: they go.
         QVERIFY2(doneBy(device, u"atx_reset"_s), "a reset");
         QTest::qWait(quick().pressHeldMs + 100);
         QVERIFY2(doneBy(device, u"atx_power_long"_s), "a hold");
         QCOMPARE(kvm.did, (QList<QByteArray>{"atx reset", "atx power_long"}));
-        // Its picture gone, a board that says off is a machine that is off: switched on as ever.
+        // Its picture gone, the board's off is no witness either: the computer on screen may be another than the
+        // board's. Refused, by its board and by its Fingerbot, with nothing pressed.
         kvm.signal = false;
+        kvm.instead.remove("/api/switch"_ba);
         QTest::qWait(quick().longPressHeldMs + 100);
         static_cast<void>(lookedAt(device));
-        QVERIFY2(doneBy(device, u"atx_power"_s), "a press of a machine that is off");
-        QCOMPARE(kvm.did.constLast(), QByteArray("atx power"));
+        status = lookedAt(device);
+        QCOMPARE(status.signal, std::optional<bool>(false));
+        QVERIFY(!status.videoUnsure);
+        QCOMPARE(status.power, std::optional<bool>(false));
+        for (const char* kind : {"atx_power", "fingerbot_power"}) {
+            const base::Result<core::Done> dark = doneBy(device, QString::fromLatin1(kind));
+            QVERIFY2(!dark, kind);
+            QCOMPARE(dark.error().code, std::string("power_unknown"));
+            QCOMPARE(dark.error().message, why);
+        }
+        QCOMPARE(kvm.did, (QList<QByteArray>{"atx reset", "atx power_long"}));
+    }
+
+    // The outside review of 0.3.0, part B, z2.2: a KVM kept across a start as one that showed several inputs (the wall
+    // hands its first driver KvmdKept::shownSeveralBy alone, SeveralInputsSeen: nothing of its video is kept) starts
+    // with its video not known, as at a first sight of its input. Where its switch does not answer its first
+    // look (kvmd's, while it restarts), what its streamer says ("no picture") may be of any of its computers, and the
+    // board's "off" is no witness of the power: a short press, its board's or its Fingerbot's, is refused with nothing
+    // pressed, as it is before the first look of a driver made anew for it (an edit, or another start), until a look
+    // that began after the input on screen was known has said the picture. Then it is refused for its board alone, as
+    // on any KVM that has shown several inputs (the second security review of 0.3.0). (Red before: only a first sight
+    // of the input armed the guard, which a failed read never gives, and the press went.)
+    void aKvmKeptAsOneOfSeveralInputsStartsWithItsVideoUnknown()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.powerLight = false;
+        kvm.signal = false;
+        kvm.ports = {true, true};
+        kvm.fingerbot = true;
+        kvm.instead.insert("/api/switch"_ba, Answered{502, "<html>502 Bad Gateway</html>"_ba, "text/html"_ba});
+        const auto kept = std::make_shared<core::KvmdKept>();
+        {
+            KvmdDevice device(kvm.where(), u"secret"_s, quick());
+            kept->shownSeveralBy = device.keptKey();
+            device.keepWith(kept);
+            const core::Status first = lookedAt(device);
+            QVERIFY2(first.errorCode.isEmpty(), qPrintable(first.errorCode));
+            QVERIFY(first.ports.isEmpty());
+            QCOMPARE(first.power, std::optional<bool>(false));
+            for (const char* kind : {"atx_power", "fingerbot_power"}) {
+                const base::Result<core::Done> refused = doneBy(device, QString::fromLatin1(kind));
+                QVERIFY2(!refused, kind);
+                QCOMPARE(refused.error().code, std::string("power_unknown"));
+            }
+            QVERIFY(first.videoUnsure);
+            QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+            QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        }
+        // A driver made anew for it, before it has looked at all.
+        KvmdDevice anew(kvm.where(), u"secret"_s, quick());
+        anew.keepWith(kept);
+        QVERIFY(anew.status().videoUnsure);
+        for (const char* kind : {"atx_power", "fingerbot_power"}) {
+            const base::Result<core::Done> early = doneBy(anew, QString::fromLatin1(kind));
+            QVERIFY2(!early, kind);
+            QCOMPARE(early.error().code, std::string("power_unknown"));
+        }
+        QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+        QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        // Its switch answers again: the look that reads it finds the input on screen and says nothing of the video yet
+        // (as every first sight of the input does); the look after it says it.
+        kvm.instead.remove("/api/switch"_ba);
+        QVERIFY(lookedAt(anew).videoUnsure);
+        const core::Status said = lookedAt(anew);
+        QCOMPARE(said.ports.size(), 2);
+        QVERIFY(!said.videoUnsure);
+        QCOMPARE(said.signal, std::optional<bool>(false));
+        const base::Result<core::Done> board = doneBy(anew, u"atx_power"_s);
+        QVERIFY(!board);
+        QCOMPARE(board.error().message, severalInputsWhy());
+        QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+    }
+
+    // The release review of 0.3.0, part B, B2 (ea N4): where the switch of a KVM kept as one of several inputs keeps
+    // failing, or keeps saying it has none, no look says which input is on screen, so none clears its video guard and a
+    // short press stays refused for as long as that lasts (the logic is as it was). Its words stay true then: the first
+    // look's refusal speaks of a computer put there a moment ago, as a switch that restarts gives; from the third look
+    // in a row that names no input, the refusal says that the switch does not say which input is on screen and that
+    // this stays so while it says nothing, with no "a moment ago" and no "press again". By its board and by its
+    // Fingerbot, nothing pressed. (Red before: the words of a moment ago stood after any number of looks.)
+    void aShortPressRefusedWhileTheSwitchStaysUnreadSaysSo()
+    {
+        const std::string why = "Nothing was pressed: whether this machine is on is not known. Its KVM's switch does "
+                                "not say which of its inputs is on screen (it did not answer, or said it has none, at "
+                                "its last looks), so the picture there may be another computer's, and a press of the "
+                                "power button could shut a running machine down. That stays so for as long as the "
+                                "switch says nothing: check the KVM's switch, or press the power button on the KVM's "
+                                "own page.";
+        for (const bool failing : {true, false}) {
+            MadeUpKvm kvm;
+            kvm.atx = true;
+            kvm.powerLight = false;
+            kvm.signal = false;
+            kvm.fingerbot = true;
+            if (failing) {
+                kvm.ports = {true, true};
+                kvm.instead.insert("/api/switch"_ba, Answered{502, "<html>502 Bad Gateway</html>"_ba, "text/html"_ba});
+            } // (else it says it has no switch: unplugged, or starting)
+            const auto kept = std::make_shared<core::KvmdKept>();
+            KvmdDevice device(kvm.where(), u"secret"_s, quick());
+            kept->shownSeveralBy = device.keptKey();
+            device.keepWith(kept);
+            core::Status status = lookedAt(device);
+            QVERIFY2(status.errorCode.isEmpty(), qPrintable(status.errorCode));
+            QVERIFY(status.ports.isEmpty());
+            QVERIFY(status.videoUnsure);
+            const base::Result<core::Done> first = doneBy(device, u"atx_power"_s);
+            QVERIFY(!first);
+            QCOMPARE(first.error().code, std::string("power_unknown"));
+            QVERIFY2(first.error().message.find("a moment ago") != std::string::npos, first.error().message.c_str());
+            for (int look = 2; look <= 6; ++look) {
+                status = lookedAt(device);
+                QVERIFY2(status.errorCode.isEmpty(), qPrintable(status.errorCode));
+                QVERIFY(status.ports.isEmpty());
+                QVERIFY(status.severalInputs);
+                QVERIFY(status.videoUnsure);
+                if (look < 3) {
+                    continue;
+                }
+                for (const char* kind : {"atx_power", "fingerbot_power"}) {
+                    const base::Result<core::Done> refused = doneBy(device, QString::fromLatin1(kind));
+                    QVERIFY2(!refused, kind);
+                    QCOMPARE(refused.error().code, std::string("power_unknown"));
+                    QCOMPARE(refused.error().message, why);
+                }
+            }
+            QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+            QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
+        }
+        QVERIFY(why.find("moment") == std::string::npos);
+        QVERIFY(why.find("again") == std::string::npos);
     }
 
     void aBoardThatSaysOnceItIsNotThereIsNotTakenAway()
@@ -534,23 +697,29 @@ private slots:
         // goes.
         MadeUpKvm kvm;
         kvm.atx = true;
-        const KvmdDevice::Pace pace = quick();
+        KvmdDevice::Pace pace = quick();
+        // (Its board's held answer is given room past the steps below.)
+        pace.quietMs = 4000;
         KvmdDevice first(kvm.where(), u"secret"_s, pace);
         KvmdDevice second(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(first).state, u"online"_s);
         QCOMPARE(lookedAt(second).state, u"online"_s);
-        // (Its board answers the first one's question slowly.)
+        // (Its board answers the first one's question once the second driver has been refused: held by the test, where
+        // an answer 600 ms late left some 400 beside the steps below, less than a stall gate int030m saw.)
         Answered slowly = good({{u"enabled"_s, true},
                                 {u"busy"_s, false},
                                 {u"leds"_s, QJsonObject{{u"power"_s, true}, {u"hdd"_s, false}}}});
-        slowly.afterMs = 600;
+        slowly.held = std::make_shared<std::atomic<bool>>(true);
         kvm.first["/api/atx"_ba].append(slowly);
+        const int looks = kvm.asked("/api/atx");
         std::optional<base::Result<core::Done>> pressed;
         first.act(core::Action::plain(u"atx_power"_s),
                   [&pressed](base::Result<core::Done> came) { pressed = std::move(came); });
-        QTest::qWait(200);
+        QTRY_COMPARE(kvm.asked("/api/atx"), looks + 1);
         QCOMPARE(kvm.asked("/api/atx/click"), 0);
         QCOMPARE(code(doneBy(second, u"atx_reset"_s)), std::string("busy"));
+        QCOMPARE(kvm.asked("/api/atx/click"), 0);
+        slowly.held->store(false);
         QVERIFY(QTest::qWaitFor([&pressed] { return pressed.has_value(); }, 20000));
         QCOMPARE(code(*pressed), std::string("(ok)"));
         QCOMPARE(kvm.asked("/api/atx/click"), 1);
@@ -612,7 +781,9 @@ private slots:
     {
         MadeUpKvm kvm;
         kvm.atx = true; // its light says the computer is on, and it sends a picture
-        const KvmdDevice::Pace pace = quick();
+        const auto clock = std::make_shared<HoldsClock>();
+        KvmdDevice::Pace pace = quick();
+        pace.boards = HoldsClock::holdsBy(clock);
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).power, std::optional<bool>(true));
         QElapsedTimer took;
@@ -622,7 +793,9 @@ private slots:
         QCOMPARE(code(first), std::string("(ok)"));
         QVERIFY(took.elapsed() >= pace.pressHeldMs);
         // Meanwhile the machine is one thing: a second press, of the board's other button too, is refused, and the KVM
-        // is not asked.
+        // is not asked. (The holds' clock stopped before the reset, so that its button's hold of 250 ms stands until
+        // the case lets the clock go on, where a loaded PC could pass it before the second press: K3's shape.)
+        clock->stop();
         std::optional<base::Result<core::Done>> reset;
         device.act(core::Action::plain(u"atx_reset"_s),
                    [&](base::Result<core::Done> came) { reset = std::move(came); });
@@ -630,6 +803,8 @@ private slots:
         const auto meanwhile = doneBy(device, u"atx_power"_s);
         QCOMPARE(code(meanwhile), std::string("busy"));
         QCOMPARE(kvm.asked("/api/atx/click"), 2);
+        QVERIFY(!reset.has_value());
+        clock->go();
         QTRY_VERIFY(reset.has_value());
         QCOMPARE(code(*reset), std::string("(ok)"));
         QCOMPARE(kvm.did, (QList<QByteArray>{"atx power"_ba, "atx reset"_ba}));
@@ -644,10 +819,13 @@ private slots:
         kvm.powerWord = u"off"_s;
         kvm.powerLight = false;
         kvm.signal = false;
-        const KvmdDevice::Pace pace = quick();
+        KvmdDevice::Pace pace = quick();
+        // (The change comes 1200 ms after the button's hold, where 400 left some 300 beside the look below that the
+        // press is still waited for, less than a stall gate int030m saw; and is waited for long enough to be seen.)
+        pace.seenWithinMs = 3000;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).power, std::optional<bool>(false));
-        const int late = pace.pressHeldMs + 400;
+        const int late = pace.pressHeldMs + 1200;
         kvm.whenPressed = [&kvm, late](const QByteArray&) {
             QTimer::singleShot(late, [&kvm] { kvm.powerWord = u"on"_s; });
         };
@@ -738,20 +916,23 @@ private slots:
     {
         // The board may take such a click as late as its answer is given up on, and hold the button: it is left alone,
         // whoever asks, for as long as the answer may take and the hold (the web's BOARD_ANSWER and HELD), from then.
+        // (By the holds' own clock, stopped as the answer came, `heldFrom`: K2, gate int030m's first run, where a check
+        // 150 ms before the hold's end, measured from after the call returned, came after it on the loaded PC.)
         QFETCH(int, row);
         QFETCH(std::string, said);
         MadeUpKvm kvm;
         kvm.atx = true;
-        const KvmdDevice::Pace pace = quick();
+        const auto clock = std::make_shared<HoldsClock>();
+        KvmdDevice::Pace pace = quick();
+        pace.boards = HoldsClock::holdsBy(clock);
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         Answered answer = row >= 500 ? Answered{row, "<html>gateway</html>"_ba, "text/html"_ba} : Answered{};
         answer.never = row == 0;
         answer.hangUp = row == 1;
         kvm.instead.insert("/api/atx/click"_ba, answer);
-        const auto first = doneBy(device, u"atx_power"_s);
-        QElapsedTimer since;
-        since.start();
+        const auto first = doneBy(device, u"atx_power"_s, *clock);
+        const qint64 heldFrom = clock->now();
         QCOMPARE(code(first), said);
         QVERIFY(KvmdDevice::mayHaveBeenDone(first.error()));
         QVERIFY2(first.error().message.find("look at the machine before pressing again") != std::string::npos,
@@ -765,11 +946,12 @@ private slots:
                      again.error().message.c_str());
         }
         QCOMPARE(kvm.asked("/api/atx/click"), 1);
-        QTest::qWait(
-            static_cast<int>(std::max<qint64>(0, pace.boardAnswerMs + pace.pressHeldMs - 150 - since.elapsed())));
+        const qint64 heldFor = qint64{pace.boardAnswerMs} + pace.pressHeldMs;
+        clock->stopAt(heldFrom + heldFor - 150);
         QCOMPARE(code(doneBy(device, u"atx_power"_s)), std::string("busy"));
-        QTest::qWait(
-            static_cast<int>(std::max<qint64>(0, pace.boardAnswerMs + pace.pressHeldMs + 100 - since.elapsed())));
+        // Free from the moment its time is up (and the next press held for its button's hold as the clock goes on).
+        clock->stopAt(heldFrom + heldFor);
+        clock->go();
         QCOMPARE(code(doneBy(device, u"atx_power"_s)), std::string("(ok)"));
         QCOMPARE(kvm.asked("/api/atx/click"), 2);
     }
@@ -805,15 +987,18 @@ private slots:
         KvmdDevice::Where there = elsewhere.where();
         there.knownByCertificate = true;
         there.certificate = sha256Of("first");
-        const KvmdDevice::Pace pace = quick();
+        // (By the holds' own clock, stopped as the answer came, as in whatSaysNeitherYesNorNoHoldsTheBoard: here too a
+        // check 250 ms before the hold's end was measured from after the call returned, K2's shape.)
+        const auto clock = std::make_shared<HoldsClock>();
+        KvmdDevice::Pace pace = quick();
+        pace.boards = HoldsClock::holdsBy(clock);
         auto first = std::make_unique<KvmdDevice>(where, u"secret"_s, pace);
         QCOMPARE(lookedAt(*first).state, u"online"_s);
         Answered gone;
         gone.hangUp = true;
         kvm.instead.insert("/api/atx/click"_ba, gone);
-        QCOMPARE(code(doneBy(*first, u"atx_power_long"_s)), std::string("dropped"));
-        QElapsedTimer since;
-        since.start();
+        QCOMPARE(code(doneBy(*first, u"atx_power_long"_s, *clock)), std::string("dropped"));
+        const qint64 heldFrom = clock->now();
         first.reset();
         kvm.instead.remove("/api/atx/click"_ba);
         KvmdDevice again(where, u"secret"_s, pace);
@@ -821,46 +1006,64 @@ private slots:
         KvmdDevice atAnother(there, u"secret"_s, pace);
         QCOMPARE(code(doneBy(atAnother, u"atx_reset"_s)), std::string("busy"));
         QCOMPARE(kvm.asked("/api/atx/click") + elsewhere.asked("/api/atx/click"), 1);
+        // Another KVM's press goes meanwhile (answered once its own button's hold is over, as the clock goes on).
         KvmdDevice beside(other.where(), u"secret"_s, pace);
-        QCOMPARE(code(doneBy(beside, u"atx_power"_s)), std::string("(ok)"));
+        std::optional<base::Result<core::Done>> besides;
+        beside.act(core::Action::plain(u"atx_power"_s),
+                   [&besides](base::Result<core::Done> came) { besides = std::move(came); });
+        QTRY_COMPARE(other.did, QList<QByteArray>{"atx power"_ba});
         // (Held for the long press's own hold.)
-        const qint64 heldFor = pace.boardAnswerMs + pace.longPressHeldMs;
-        QTest::qWait(static_cast<int>(std::max<qint64>(0, heldFor - 250 - since.elapsed())));
+        const qint64 heldFor = qint64{pace.boardAnswerMs} + pace.longPressHeldMs;
+        clock->stopAt(heldFrom + heldFor - 250);
         QCOMPARE(code(doneBy(again, u"atx_power"_s)), std::string("busy"));
-        QTest::qWait(static_cast<int>(std::max<qint64>(0, heldFor + 100 - since.elapsed())));
+        clock->stopAt(heldFrom + heldFor);
+        clock->go();
         QCOMPARE(code(doneBy(again, u"atx_power"_s)), std::string("(ok)"));
+        QTRY_VERIFY(besides.has_value());
+        QCOMPARE(code(*besides), std::string("(ok)"));
     }
 
     void aDriverMadeAnewWhileTheBoardHoldsTheButtonWaitsForIt()
     {
-        // The board said yes and holds the button on: a driver made anew meanwhile does not press beside it.
+        // The board said yes and holds the button on: a driver made anew meanwhile does not press beside it. (By the
+        // holds' own clock, stopped before the press: its hold of 700 ms stands until the case lets the clock go on,
+        // where a loaded PC could pass it before the driver made anew had asked, K3's shape.)
         MadeUpKvm kvm;
         kvm.atx = true;
-        const KvmdDevice::Pace pace = quick();
+        const auto clock = std::make_shared<HoldsClock>();
+        KvmdDevice::Pace pace = quick();
+        pace.boards = HoldsClock::holdsBy(clock);
+        clock->stop();
+        const qint64 yesAt = clock->now();
         auto first = std::make_unique<KvmdDevice>(kvm.where(), u"secret"_s, pace);
         first->act(core::Action::plain(u"atx_power_long"_s), [](const base::Result<core::Done>&) {});
         QTRY_COMPARE(kvm.did, QList<QByteArray>{"atx power_long"_ba});
-        QElapsedTimer since;
-        since.start();
-        QTest::qWait(100); // (its yes heard by the driver: answered at once, on this PC's own address)
+        // (Its yes heard by the driver: the button's own hold, and no doubt.)
+        const BoardHolds::Of of{kvm.address(), {}};
+        QTRY_VERIFY(pace.boards->heldMs(of) > 0 && !pace.boards->unclear(of));
         first.reset();
         KvmdDevice again(kvm.where(), u"secret"_s, pace);
         const auto meanwhile = doneBy(again, u"atx_reset"_s);
         QCOMPARE(code(meanwhile), std::string("busy"));
         QVERIFY2(meanwhile.error().message.starts_with("Its power board is still holding a button"),
                  meanwhile.error().message.c_str());
-        QVERIFY(since.elapsed() < pace.longPressHeldMs); // (else the PC was too slow for what is tried here)
-        QTest::qWait(static_cast<int>(std::max<qint64>(0, pace.longPressHeldMs + 100 - since.elapsed())));
+        // Free once the hold is over.
+        clock->stopAt(yesAt + pace.longPressHeldMs);
+        clock->go();
         QCOMPARE(code(doneBy(again, u"atx_reset"_s)), std::string("(ok)"));
         QCOMPARE(kvm.asked("/api/atx/click"), 2);
     }
 
     void aDriverLetGoOfWhileItsPressIsOutLeavesTheHoldBehind()
     {
-        // From when it was let go of: the KVM may go on with a question whose asker has gone.
+        // From when it was let go of: the KVM may go on with a question whose asker has gone. (By the holds' own clock,
+        // stopped as it is let go of: a check 200 ms before the hold's end, measured from after the letting go, was
+        // K2's shape.)
         MadeUpKvm kvm;
         kvm.atx = true;
-        const KvmdDevice::Pace pace = quick();
+        const auto clock = std::make_shared<HoldsClock>();
+        KvmdDevice::Pace pace = quick();
+        pace.boards = HoldsClock::holdsBy(clock);
         auto first = std::make_unique<KvmdDevice>(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(*first).state, u"online"_s);
         Answered silent;
@@ -871,17 +1074,17 @@ private slots:
                    [&answered](const base::Result<core::Done>&) { answered = true; });
         QTRY_COMPARE(kvm.asked("/api/atx/click"), 1);
         QTest::qWait(400);
+        clock->stop();
+        const qint64 letGoAt = clock->now();
         first.reset();
-        QElapsedTimer since;
-        since.start();
         kvm.instead.remove("/api/atx/click"_ba);
         KvmdDevice again(kvm.where(), u"secret"_s, pace);
         QCOMPARE(code(doneBy(again, u"atx_power"_s)), std::string("busy"));
-        QTest::qWait(
-            static_cast<int>(std::max<qint64>(0, pace.boardAnswerMs + pace.pressHeldMs - 200 - since.elapsed())));
+        const qint64 heldFor = qint64{pace.boardAnswerMs} + pace.pressHeldMs;
+        clock->stopAt(letGoAt + heldFor - 200);
         QCOMPARE(code(doneBy(again, u"atx_power"_s)), std::string("busy"));
-        QTest::qWait(
-            static_cast<int>(std::max<qint64>(0, pace.boardAnswerMs + pace.pressHeldMs + 100 - since.elapsed())));
+        clock->stopAt(letGoAt + heldFor);
+        clock->go();
         QCOMPARE(code(doneBy(again, u"atx_power"_s)), std::string("(ok)"));
         QVERIFY(!answered); // (its answer reached nobody: the driver had gone)
     }

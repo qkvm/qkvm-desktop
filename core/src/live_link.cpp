@@ -1,6 +1,7 @@
 #include <qkvm/core/live_link.h>
 
 #include <algorithm>
+#include <optional>
 #include <utility>
 
 #include <QJsonArray>
@@ -60,10 +61,16 @@ DeviceLine::Where liveWhere(const QNetworkRequest& request, const QByteArray& ce
     if (address.scheme() != "ws"_L1 && address.scheme() != "wss"_L1)
         return {};
     address.setScheme(address.scheme() == "wss"_L1 ? u"https"_s : u"http"_s);
-    QByteArray path = address.path(QUrl::FullyEncoded).toLatin1();
+    // Its fields named one by one, as every other line's Where is made: a field Where gains later keeps its own default
+    // here (nobody named as who asks, and the address's name gone to, `at` none).
+    DeviceLine::Where where;
+    where.address = address;
+    where.asking = address.path(QUrl::FullyEncoded).toLatin1();
     if (address.hasQuery())
-        path += '?' + address.query(QUrl::FullyEncoded).toLatin1();
-    return {address, path, {}, !certificate.isEmpty(), certificate, false, {}, {}};
+        where.asking += '?' + address.query(QUrl::FullyEncoded).toLatin1();
+    where.knownByCertificate = !certificate.isEmpty();
+    where.certificate = certificate;
+    return where;
 }
 
 DeviceLine::Limits liveLimits(const LiveLink::Watch& watch)
@@ -132,6 +139,10 @@ LiveLink::LiveLink(const QNetworkRequest& request, QByteArray pass, Need need, c
         case DeviceLine::End::CertificateUntrusted:
             end(QString::fromLatin1(ServerClient::certificateUnknown),
                 u"The server showed a certificate that Windows does not trust."_s);
+            return;
+        case DeviceLine::End::CertificateChainNotSent:
+            end(QString::fromLatin1(ServerClient::certificateUnknown),
+                QString::fromLatin1(ServerClient::chainNotSentSentence));
             return;
         case DeviceLine::End::CertificateOfUnknownSigner:
             end(QString::fromLatin1(ServerClient::certificateSignerUnknown),
@@ -261,6 +272,9 @@ void LiveLink::askControl(bool on)
         // Given back: what is down is let go first, while the line still holds it.
         releaseAll();
     }
+    if (m_open && !m_ended) {
+        m_asked.append(on ? Asked::on : Asked::off);
+    }
     say({{u"t"_s, u"control"_s}, {u"on"_s, on}});
 }
 
@@ -269,6 +283,7 @@ void LiveLink::takeOver(const QString& expectedOwner)
     if (!m_open || m_control || expectedOwner.isEmpty() || expectedOwner != m_owner.reference) {
         return;
     }
+    m_asked.append(Asked::on);
     say({{u"t"_s, u"control"_s}, {u"on"_s, true}, {u"take"_s, true}, {u"from"_s, expectedOwner}});
 }
 
@@ -362,6 +377,22 @@ void LiveLink::take(const QString& text)
         if (!said["on"_L1].isBool())
             return;
         const bool on = said["on"_L1].toBool();
+        // Each word is the answer to the one that was sent first and is not answered yet, as the windows that share a
+        // line take them (shared_live.cpp). Control that was not asked for is not taken: nothing goes to the machine
+        // under it, and it is given back (the second security review of 0.3.0, 8-C1). Where it is held already, the
+        // word changes nothing. The answer to that giving back is the line's own, and is told to nobody.
+        const std::optional<Asked> asked =
+            m_asked.isEmpty() ? std::optional<Asked>() : std::optional<Asked>(m_asked.takeFirst());
+        if (asked == Asked::givenBackByItself) {
+            return;
+        }
+        if (on && asked != Asked::on) {
+            if (!m_control) {
+                m_asked.append(Asked::givenBackByItself);
+                say({{u"t"_s, u"control"_s}, {u"on"_s, false}});
+            }
+            return;
+        }
         ControlOwner owner;
         if (!on && said["code"_L1].toString() == "taken"_L1) {
             const QString name = said["by"_L1].toString();

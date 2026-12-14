@@ -34,6 +34,13 @@ public:
         return std::optional<QByteArray>(std::move(bytes));
     }
     virtual void forget(const QString& name) = 0;
+    // The same, and whether the record went (T41): Windows' word on its delete, a record that was not there gone too.
+    // A store that cannot tell says it went, as forget() says nothing.
+    virtual base::Result<void> forgetAndSay(const QString& name)
+    {
+        forget(name);
+        return {};
+    }
     // Recovery must distinguish an empty store from an unreadable one, and erase even
     // orphaned entries. Unsupported stores fail closed; ordinary callers keep the old API.
     virtual base::Result<QStringList> names()

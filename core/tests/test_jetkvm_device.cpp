@@ -7,10 +7,14 @@
 
 #include <QCryptographicHash>
 #include <QElapsedTimer>
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSignalSpy>
+#include <QStringList>
+#include <QTcpSocket>
 #include <QTest>
+#include <QTimer>
 
 #include <qkvm/core/device_line.h>
 #include <qkvm/core/jetkvm_device.h>
@@ -73,6 +77,25 @@ QString digestOf(const QString& number)
            QString::fromLatin1(QCryptographicHash::hash(number.toUtf8(), QCryptographicHash::Sha256).toHex().first(32));
 }
 
+// A JetKVM over HTTPS, known by the certificate of that name.
+JetKvmDevice::Where knownAt(const JetKvmByHand& jet, const char* name)
+{
+    JetKvmDevice::Where where = at(jet);
+    where.knownByCertificate = true;
+    where.certificate = sha256Of(name);
+    return where;
+}
+
+// Times short, with room for a TLS handshake under the address sanitizer on a busy PC, and as long to be quiet (Qt's
+// quiet runs from the asking on, through the handshake): as overHttpsItIsKnownByItsCertificateAndHearsNothingElse.
+JetKvmDevice::Pace quickOverTls()
+{
+    JetKvmDevice::Pace pace = quick();
+    pace.connectWithinMs = 5000;
+    pace.quietMs = pace.connectWithinMs;
+    return pace;
+}
+
 template <typename Answer>
 base::Result<Answer> answerTo(const std::function<void(std::function<void(base::Result<Answer>)>)>& ask)
 {
@@ -132,13 +155,15 @@ private slots:
                                                    "JetKVM did not say which it is (HTTP 500)"));
         QCOMPARE(jet.lineAskings, 0);
         QVERIFY(device.machine().isEmpty());
-        // An older one, which has no GET /device, gives none: it is what it is, with no number.
-        jet.deviceFails = false;
-        jet.hasNoDevicePage = true;
-        const auto older = identified(device);
+        // An older one, which has no GET /device, gives none: it is what it is, with no number. (Over HTTPS: over plain
+        // HTTP its 404 there, asked before a sign-in, is no JetKVM's with a password, and it is sent nothing.)
+        JetKvmByHand old(tls("first"));
+        old.hasNoDevicePage = true;
+        JetKvmDevice itself(knownAt(old, "first"), u"secret"_s, quickOverTls());
+        const auto older = identified(itself);
         QVERIFY2(older, older ? "" : older.error().message.c_str());
         QCOMPARE(older.value().number, std::optional<QString>(QString()));
-        QVERIFY(device.machine().isEmpty());
+        QVERIFY(itself.machine().isEmpty());
     }
 
     // --- which JetKVM answers (J5, the web's _same_jetkvm and _judge) --------------------------------------------
@@ -158,8 +183,11 @@ private slots:
         // web's words; its signalling line is not asked for, so no offer goes and no viewer is taken; a look says so;
         // and nothing is taken in place of what is known.
         QFETCH(int, instead);
-        JetKvmByHand jet;
-        JetKvmDevice::Where where = at(jet);
+        // (An older one over HTTPS: over plain HTTP its 404, asked before a sign-in, is no JetKVM's with a password,
+        // and it is sent nothing.)
+        const bool overTls = instead == 2;
+        JetKvmByHand jet(overTls ? std::optional<Tls>(tls("first")) : std::nullopt);
+        JetKvmDevice::Where where = overTls ? knownAt(jet, "first") : at(jet);
         where.machine = digestOf(jet.deviceId.toString());
         if (instead == 0) {
             jet.deviceId = u"another-one-0001"_s;
@@ -168,7 +196,7 @@ private slots:
         } else {
             jet.hasNoDevicePage = true;
         }
-        JetKvmDevice device(where, u"secret"_s, quick());
+        JetKvmDevice device(where, u"secret"_s, overTls ? quickOverTls() : quick());
         QSignalSpy known(&device, &JetKvmDevice::knownAs);
         const auto what = identified(device);
         QCOMPARE(codeOf(what), std::string("another_machine"));
@@ -176,8 +204,8 @@ private slots:
                  (instead == 0 ? JetKvmDevice::anotherJetKvm() : JetKvmDevice::noJetKvmNumber()).message);
         QCOMPARE(jet.signIns, 1);
         // (Asked first with no session over plain HTTP, and refused there by one with a password: the merged
-        // review, 4.)
-        QCOMPARE(jet.asked("/device"), 2);
+        // review, 4. Over HTTPS under the session alone.)
+        QCOMPARE(jet.asked("/device"), overTls ? 1 : 2);
         QCOMPARE(jet.lineAskings, 0);
         QVERIFY(device.another().has_value());
         const qkvm::core::Status looked = lookedAt(device);
@@ -355,6 +383,76 @@ private slots:
         }
         QCOMPARE(numberCookies, (QList<QByteArray>{QByteArray(), "authToken=jet.1"_ba}));
         QCOMPARE(jet.stand->asked.first().path, QByteArray("/device"));
+    }
+
+    void aPlainJetKvmsPasswordGoesOnlyWhereOneWithAPasswordAnswers_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        QTest::addColumn<QByteArray>("type");
+        QTest::addColumn<QString>("code"); // what the asking comes to: "ok" where the password went
+        const QByteArray json = "application/json"_ba;
+        const QByteArray page = "text/html"_ba;
+        const QByteArray itsOwn = R"({"error":"Unauthorized"})"_ba;
+        const QByteArray spaced = "{ \"error\": \"Unauthorized\" }\n"_ba;
+        const QByteArray utf8 = "application/json; charset=utf-8"_ba;
+        const QByteArray gateway = "<html><body><h1>502 Bad Gateway</h1></body></html>"_ba;
+        const QByteArray signIn = "<!doctype html><html><body><h1>Sign in</h1></body></html>"_ba;
+        const QByteArray required = "<html><body>401 Authorization Required</body></html>"_ba;
+        const QByteArray kvmds = R"({"ok":false,"result":{"error":"UnauthorizedError"}})"_ba;
+        const QByteArray more = R"({"error":"Unauthorized","ok":false})"_ba;
+        QTest::newRow("its own 401") << 401 << itsOwn << json << u"ok"_s;
+        QTest::newRow("its own 401, written otherwise") << 401 << spaced << utf8 << u"ok"_s;
+        QTest::newRow("a gateway's 502") << 502 << gateway << page << u"unreachable"_s;
+        QTest::newRow("a gateway's 504, empty") << 504 << QByteArray() << page << u"unreachable"_s;
+        QTest::newRow("a page") << 200 << signIn << page << u"not_a_kvm"_s;
+        QTest::newRow("a page's 401") << 401 << required << page << u"not_a_kvm"_s;
+        QTest::newRow("a 401 of kvmd's") << 401 << kvmds << json << u"not_a_kvm"_s;
+        QTest::newRow("a 401 that says more") << 401 << more << json << u"not_a_kvm"_s;
+        QTest::newRow("a 401 in other words") << 401 << R"({"error":"unauthorized"})"_ba << json << u"not_a_kvm"_s;
+        QTest::newRow("a 401 of nothing") << 401 << QByteArray() << json << u"not_a_kvm"_s;
+        QTest::newRow("its words with a 403") << 403 << R"({"error":"Unauthorized"})"_ba << json << u"not_a_kvm"_s;
+        QTest::newRow("its words with a 200") << 200 << R"({"error":"Unauthorized"})"_ba << json << u"not_a_kvm"_s;
+        QTest::newRow("an older one's 404") << 404 << R"({"error":"Not Found"})"_ba << json << u"not_a_kvm"_s;
+        QTest::newRow("a 500") << 500 << R"({"error":"Internal Server Error"})"_ba << json << u"not_a_kvm"_s;
+        QTest::newRow("no number fit to be one") << 200 << R"({"deviceId":"short"})"_ba << json << u"not_a_kvm"_s;
+    }
+
+    void aPlainJetKvmsPasswordGoesOnlyWhereOneWithAPasswordAnswers()
+    {
+        // The check of the second security review's fixes (5-C1), as 2-C2 holds a kvmd's: over plain HTTP the password
+        // goes only where GET /device, asked with no session right before, is answered as a JetKVM with a password
+        // answers it, 401 with {"error":"Unauthorized"} and nothing else (its sign-in check; the web's fake_jetkvm.py).
+        // Whatever else answers there is sent no password, at the first sign-in and at a later one, and said: a gateway
+        // alone as a JetKVM that is away, anything else as what is no KVM.
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        QFETCH(QByteArray, type);
+        QFETCH(QString, code);
+        JetKvmByHand jet;
+        jet.deviceToAnybody = Answered(status, body, type);
+        JetKvmDevice::Where where = at(jet);
+        where.machine = digestOf(jet.deviceId.toString());
+        JetKvmDevice device(where, u"secret"_s, quick());
+        for (int time = 1; time <= 2; ++time) {
+            const auto what = identified(device);
+            QCOMPARE(codeOf(what), code.toStdString());
+            if (code == u"ok"_s) {
+                QCOMPARE(jet.signIns, 1);
+                return;
+            }
+            QVERIFY2(what.error().message.find("No password was sent") != std::string::npos,
+                     what.error().message.c_str());
+            QCOMPARE(jet.asked("/device"), time);
+        }
+        QCOMPARE(jet.signIns, 0);
+        QVERIFY(jet.signInBodies.isEmpty());
+        QCOMPARE(jet.lineAskings, 0);
+        for (const auto& one : jet.stand->asked) {
+            QCOMPARE(one.method, "GET"_ba);
+            QVERIFY(one.body.isEmpty());
+            QVERIFY(!one.headers.contains("cookie"));
+        }
     }
 
     // --- its other way (M6 1b-iii) -----------------------------------------------------------------------
@@ -835,6 +933,128 @@ private slots:
         JetKvmDevice plainly(at(jet), u"secret"_s, pace);
         QVERIFY(identified(plainly));
         QCOMPARE(jet.signIns, 2);
+    }
+
+    void aDriverHeldToOneAddressOfItsNameAsksEverythingThere()
+    {
+        // T30: a driver made for an addition's one sign-in is held to the address of its name where the JetKVM answered
+        // the probe (Where::at): the look at its HTTPS before its sign-in, its sign-in, every question after it, and
+        // its signalling line go there, and to no other address of the name, as to the name in every other way.
+        // "localhost" here (::1 and 127.0.0.1), held to 127.0.0.2, where both its ways answer as well.
+        const QHostAddress held(u"127.0.0.2"_s);
+        QList<QHostAddress> linesAt; // where each asking for its signalling line came
+        JetKvmByHand jet;
+        JetKvmByHand secure(tls("first"));
+        QVERIFY(jet.stand->alsoAt(held));
+        QVERIFY(secure.stand->alsoAt(held));
+        // (Every asking's beginning is shown to it; its signalling line's is the one it takes.)
+        jet.stand->upgrade = [taken = jet.stand->upgrade, &linesAt](QTcpSocket* line, const QByteArray& asking) {
+            const QHostAddress cameAt = line->localAddress(); // (before the line is handed over)
+            const bool itsLine = taken(line, asking);
+            if (itsLine) {
+                linesAt.append(cameAt);
+            }
+            return itsLine;
+        };
+        const auto named = [](QUrl address) {
+            address.setHost(u"localhost"_s);
+            return address;
+        };
+        const QUrl plainly = named(jet.address());
+        JetKvmDevice::Pace pace = quick();
+        pace.otherWay = [plainly, overHttps = named(secure.address())](const QUrl& address) {
+            return address == plainly ? std::optional<QUrl>(overHttps) : std::nullopt;
+        };
+        JetKvmDevice::Where where;
+        where.address = plainly;
+        where.at = held;
+        JetKvmDevice device(where, u"secret"_s, pace);
+        int looks = 0;
+        device.lookAtItsHttpsBeforeEverySignIn(
+            [&looks](const QUrl&, const qkvm::core::KvmProbe::Found&) -> std::optional<base::Error> {
+                ++looks;
+                return std::nullopt;
+            });
+        QVERIFY(identified(device));
+        QCOMPARE(looks, 1);
+        QCOMPARE(jet.signIns, 1);
+        QCOMPARE(linesAt.size(), 1);
+        QVERIFY(!secure.stand->asked.isEmpty());
+        QStringList elsewhere;
+        for (const QHostAddress& line : std::as_const(linesAt)) {
+            if (line != held) {
+                elsewhere.append(u"its signalling line at "_s + line.toString());
+            }
+        }
+        for (const JetKvmByHand* one : {&jet, &secure}) {
+            const QByteArray host = "localhost:" + QByteArray::number(one->stand->serverPort());
+            for (const qkvm::core::testing::Asked& asked : std::as_const(one->stand->asked)) {
+                if (asked.at != held || asked.headers.value("host") != host) {
+                    elsewhere.append(QString::fromLatin1(asked.method + ' ' + asked.path + " at ") +
+                                     asked.at.toString());
+                }
+            }
+        }
+        QVERIFY2(elsewhere.isEmpty(), qPrintable(elsewhere.join(u", "_s)));
+    }
+
+    // The second security review of 0.3.0, 5-C1: a driver held to no address, whose address is a name, asks which
+    // JetKVM answers, and asks for its signalling line, at one address the name is found at (Pace::lookUp), and at no
+    // other (test_core_jetkvm_keys has a key go so). Found at none a line can be held to (an IPv6 address with a zone):
+    // neither goes, and the name is not gone to in their place. (A JetKVM that runs without a password, a driver with
+    // none: nothing goes before.)
+    void aNameFoundAtNoAddressALineCanBeHeldToIsAskedNothing()
+    {
+        JetKvmByHand jet;
+        jet.password.clear();
+        auto names = std::make_shared<int>(0);
+        JetKvmDevice::Pace pace = quick();
+        pace.lookUp = [names](const QString& /*name*/, QObject* context,
+                              std::function<void(QList<QHostAddress>)> found) {
+            ++*names;
+            QTimer::singleShot(0, context, [found = std::move(found)] { found({QHostAddress(u"fe80::1%1"_s)}); });
+        };
+        JetKvmDevice::Where where = at(jet);
+        where.address.setHost(u"localhost"_s);
+        JetKvmDevice device(where, QString(), pace);
+        const auto what = identified(device);
+        QCOMPARE(codeOf(what), std::string("unreachable"));
+        QCOMPARE(*names, 1);
+        QCOMPARE(jet.lineAskings, 0);
+        QVERIFY(jet.stand->asked.isEmpty());
+    }
+
+    // ...and one it is found at that no line can be held to, or where nothing answers, is passed over to the next.
+    void anAddressOfItsNameNoLineGoesToIsPassedOver()
+    {
+        const QHostAddress itsOwn(u"127.0.0.3"_s);
+        JetKvmByHand jet;
+        jet.password.clear();
+        QVERIFY(jet.stand->alsoAt(itsOwn));
+        QList<QHostAddress> linesAt; // where each asking for its signalling line came
+        jet.stand->upgrade = [taken = jet.stand->upgrade, &linesAt](QTcpSocket* line, const QByteArray& asking) {
+            if (asking.startsWith("GET /webrtc/signaling/client ")) {
+                linesAt.append(line->localAddress());
+            }
+            return taken(line, asking);
+        };
+        JetKvmDevice::Pace pace = quick();
+        pace.lookUp = [itsOwn](const QString& /*name*/, QObject* context,
+                               std::function<void(QList<QHostAddress>)> found) {
+            // (Nothing listens at 127.0.0.5.)
+            const QList<QHostAddress> at{QHostAddress(u"fe80::1%1"_s), QHostAddress(u"127.0.0.5"_s), itsOwn};
+            QTimer::singleShot(0, context, [found = std::move(found), at] { found(at); });
+        };
+        JetKvmDevice::Where where = at(jet);
+        where.address.setHost(u"localhost"_s);
+        JetKvmDevice device(where, QString(), pace);
+        const auto what = identified(device);
+        QVERIFY2(what, what ? "" : what.error().message.c_str());
+        QCOMPARE(linesAt, QList<QHostAddress>{itsOwn});
+        QCOMPARE(jet.asked("/device"), 1);
+        for (const qkvm::core::testing::Asked& one : std::as_const(jet.stand->asked)) {
+            QCOMPARE(one.at, itsOwn);
+        }
     }
 
     void aLineRefusedToTheSessionIsSaidAndNoSecondSignInGoes()
@@ -1333,7 +1553,8 @@ private slots:
         QTest::addColumn<int>("line");
         // A line never let in: said not there within the guess, and nothing sent. The sign-in's own line let in only
         // after the guess, the question before it answered: sent once, and waited for. The line closed without a word
-        // after that question: sent once, on a line of its own, and never "not there".
+        // after that question (over plain HTTP): not sent, as the password goes on no other line than that question's
+        // (5-C1), and never "not there".
         QTest::newRow("never let in") << 0;
         QTest::newRow("its sign-in's line let in late") << 1;
         QTest::newRow("closed without a word") << 2;
@@ -1377,6 +1598,12 @@ private slots:
         if (line == 0) {
             QCOMPARE(codeOf(what), std::string("unreachable"));
             QVERIFY(watch.elapsed() < pace.connectWithinMs + pace.quietMs);
+            QCOMPARE(jet.signIns, 0);
+            QVERIFY(!pace.pacing->standing(SignInPacing::what(u"login", where.address, QString(), u"secret"_s)));
+            return;
+        }
+        if (line == 2) {
+            QCOMPARE(codeOf(what), std::string("line_made_anew"));
             QCOMPARE(jet.signIns, 0);
             QVERIFY(!pace.pacing->standing(SignInPacing::what(u"login", where.address, QString(), u"secret"_s)));
             return;
@@ -1465,6 +1692,27 @@ private slots:
         QVERIFY(!asked.at(0).headers.contains("cookie"));
         QCOMPARE(asked.at(1).path, "/auth/login-local"_ba);
         QCOMPARE(asked.at(1).line, asked.at(0).line);
+    }
+
+    // ...and on that line or on none: one the JetKVM closed with its answer to that question takes nothing of the
+    // password, which goes on no other (the second security review of 0.3.0, 5-C1; a name's other address could have
+    // answered on that other). Said, and asked anew by the next sign-in.
+    void thePasswordGoesOnTheLineTheQuestionWasAnsweredOnOrOnNone()
+    {
+        JetKvmByHand jet;
+        jet.closesTheLineOfItsNumber = true;
+        JetKvmDevice device(at(jet), u"secret"_s, quick());
+        const auto what = identified(device);
+        QCOMPARE(codeOf(what), std::string("line_made_anew"));
+        QCOMPARE(jet.asked("/device"), 1);
+        QCOMPARE(jet.signIns, 0);
+        // Asked anew: on a line that is kept, it goes.
+        jet.closesTheLineOfItsNumber = false;
+        QVERIFY(identified(device));
+        QCOMPARE(jet.signIns, 1);
+        const QList<qkvm::core::testing::Asked>& asked = jet.stand->asked;
+        QCOMPARE(asked.at(2).path, "/auth/login-local"_ba);
+        QCOMPARE(asked.at(2).line, asked.at(1).line);
     }
 };
 

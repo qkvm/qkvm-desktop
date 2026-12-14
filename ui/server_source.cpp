@@ -101,7 +101,7 @@ ServerSource::ServerSource(const QString& id, core::Settings& settings, core::Se
     });
     connect(&m_feed, &core::WallFeed::signedOut, this, [this] {
         // A session the server has ended is not worth keeping.
-        m_secrets.forget(sessionName());
+        letGoOf(sessionName());
         if (!m_displayKey.isEmpty()) {
             // A link that was taken, and whose session did not hold: no question that carried
             // it was answered before this one was refused. Such a taking counts as none. The
@@ -128,6 +128,7 @@ ServerSource::ServerSource(const QString& id, core::Settings& settings, core::Se
     });
     connect(&m_feed, &core::WallFeed::certificateRefused, this, [this] {
         m_trustAsked = m_client.shownCertificate();
+        m_trustAskedChainNotSent = m_client.shownChainNotSent();
         leaveWall(Event::CertificateShown, {});
     });
     // Contact was lost, and what answers at the server's address now is a QKVM that speaks
@@ -173,9 +174,23 @@ void ServerSource::signOut()
         return;
     }
     // Whatever the server says to it: here nobody is signed in any more, and nothing is kept
-    // that could sign in again, a display link no more than a session.
-    m_secrets.forget(sessionName());
-    forgetTheLink();
+    // that could sign in again, a display link no more than a session. What Windows does not let go of is used no more,
+    // and said, with where it stands (the second security review of 0.3.0, 1-C3).
+    const QString session = sessionName();
+    const QString link = displayName();
+    const bool sessionGone = letGoOf(session);
+    const bool linkGone = forgetTheLink();
+    const QString stayed =
+        sessionGone && linkGone ? QString()
+        : sessionGone || linkGone
+            ? words("You are signed out, but Windows did not let go of what this PC kept to sign in to this qKVM. qKVM "
+                    "uses it no more; it stays in Windows Credential Manager (Windows Credentials) as \"%1\" until it "
+                    "is removed there.")
+                  .arg(core::windowsTargetOf(sessionGone ? link : session))
+            : words("You are signed out, but Windows did not let go of what this PC kept to sign in to this qKVM. qKVM "
+                    "uses them no more; they stay in Windows Credential Manager (Windows Credentials) as \"%1\" and "
+                    "\"%2\" until they are removed there.")
+                  .arg(core::windowsTargetOf(session), core::windowsTargetOf(link));
     auto remembered = m_settings.remembered();
     remembered.servers.removeAll(m_client.address().toString());
     static_cast<void>(m_settings.remember(remembered));
@@ -185,7 +200,7 @@ void ServerSource::signOut()
         m_screen->signedOutAt(m_client.address().toString());
     }
     m_client.signOut([](const base::Result<void>&) {});
-    leaveWall(Event::SignedOut, {});
+    leaveWall(Event::SignedOut, stayed);
 }
 
 void ServerSource::leave()
@@ -340,6 +355,7 @@ SessionView::Shown ServerSource::shown() const
     case Connection::WantsTrust:
         shown.stage = u"trust"_s;
         shown.certificate = core::ServerClient::written(m_trustAsked);
+        shown.chainNotSent = m_trustAskedChainNotSent;
         // Only where it is another: a server that is known by none is seen for the first time.
         if (const QByteArray before = m_settings.remembered().certificates.value(m_client.address().authority());
             !before.isEmpty() && before != m_trustAsked) {
@@ -388,10 +404,52 @@ QString ServerSource::displayName() const
     return u"display link at "_s + m_client.address().toString();
 }
 
-void ServerSource::forgetTheLink()
+QByteArray ServerSource::keptFor(const QString& name) const
 {
-    m_secrets.forget(displayName());
+    return m_settings.remembered().secretsLeft.contains(name) ? QByteArray() : m_secrets.kept(name);
+}
+
+base::Result<std::optional<QByteArray>> ServerSource::readFor(const QString& name) const
+{
+    if (m_settings.remembered().secretsLeft.contains(name)) {
+        return std::optional<QByteArray>();
+    }
+    return m_secrets.read(name);
+}
+
+bool ServerSource::letGoOf(const QString& name)
+{
+    // (Windows' word on the delete is looked at, as for a KVM's password, T41.)
+    const bool gone = m_secrets.forgetAndSay(name).ok();
+    noteLeft(name, !gone);
+    return gone;
+}
+
+void ServerSource::keepFor(const QString& name, const QByteArray& secret)
+{
+    if (m_secrets.keep(name, secret)) {
+        noteLeft(name, false);
+    }
+}
+
+void ServerSource::noteLeft(const QString& name, bool left)
+{
+    auto remembered = m_settings.remembered();
+    remembered.secretsLeft.removeAll(name);
+    if (left) {
+        remembered.secretsLeft.append(name);
+        remembered.secretsLeft =
+            remembered.secretsLeft.last(std::min(remembered.secretsLeft.size(), core::Remembered::mostSecretsLeft));
+    }
+    if (remembered != m_settings.remembered()) {
+        static_cast<void>(m_settings.remember(remembered));
+    }
+}
+
+bool ServerSource::forgetTheLink()
+{
     m_displayKey.clear();
+    return letGoOf(displayName());
 }
 
 void ServerSource::openByTheLink()
@@ -409,8 +467,8 @@ void ServerSource::openByTheLink()
             // Windows does not keep it, the wall is shown all the same. And a person's session kept for this server
             // goes: this PC is a screen of it that nobody sits at now, which comes back by its link, and never with a
             // person's wall (the outside review of 0.2.1, 3.3; as the wall screen's sign-out forgets both).
-            static_cast<void>(m_secrets.keep(displayName(), m_displayKey));
-            m_secrets.forget(sessionName());
+            keepFor(displayName(), m_displayKey);
+            letGoOf(sessionName());
             // (Taken. Whether its session holds, the first look at the machines says.)
             m_linkTakenUnproven = true;
             enterWall(Event::SomebodySignedIn, screen.value());
@@ -577,14 +635,29 @@ void ServerSource::connectTo(const QString& address)
     // A link that is kept goes first as one that was pasted does: this PC is a screen of that server then, which a
     // person's session kept beside it (a crash between the two writes of the link's taking left both) must not turn
     // into that person's wall (the outside re-check of 0.2.1, n3.5).
+    // A kept link that Windows does not hand over is none of nobody's: this PC may be a screen of that server, which a
+    // person's session kept beside it must not turn into that person's wall. No session goes, nobody's wall is shown,
+    // and the screen waits, as the app lock's does where Windows hands over nothing (the second security review of
+    // 0.3.0, 1-C2: such a link was taken for none, and the person's session went).
+    const base::Result<std::optional<QByteArray>> kept =
+        pasted.isEmpty() && !m_background ? readFor(displayName())
+                                          : base::Result<std::optional<QByteArray>>(std::optional<QByteArray>());
+    if (!kept) {
+        m_displayKey.clear();
+        become(Event::Named);
+        notComeTo(words("Windows did not hand over the display link this PC keeps for this qKVM, so this screen waits "
+                        "and shows nobody's wall. Nothing was changed. Try again, or quit and open qKVM later."),
+                  false);
+        return;
+    }
     m_displayKey =
         !pasted.isEmpty()
             ? pasted
-            : core::ServerClient::displayKeyIn(u"#key="_s + QString::fromLatin1(m_secrets.kept(displayName())));
+            : core::ServerClient::displayKeyIn(u"#key="_s + QString::fromLatin1(kept.value().value_or(QByteArray())));
     if (m_background)
         m_displayKey.clear();
     if (m_displayKey.isEmpty()) {
-        m_client.setSession(m_secrets.kept(sessionName()));
+        m_client.setSession(keptFor(sessionName()));
     } else {
         m_client.letGoOfTheSession();
     }
@@ -606,6 +679,7 @@ bool ServerSource::stoppedForItsCertificate(const base::Error& error)
         return false;
     }
     m_trustAsked = m_client.shownCertificate();
+    m_trustAskedChainNotSent = m_client.shownChainNotSent();
     leaveWall(Event::CertificateShown, {});
     return true;
 }
@@ -662,7 +736,7 @@ void ServerSource::askWhoIsSignedIn()
         } else {
             // What was kept, if anything, is a session the server no longer knows: where it went with the question.
             if (carried) {
-                m_secrets.forget(sessionName());
+                letGoOf(sessionName());
             }
             if (m_displayKey.isEmpty()) {
                 become(Event::NobodySignedIn);
@@ -761,9 +835,9 @@ void ServerSource::sendSignIn(const QString& name, const QString& password, cons
                 if (keepSignedIn && !account.value().mustEnroll) {
                     // Where Windows does not keep it, the wall is shown all the same, and the
                     // password is asked for the next time.
-                    static_cast<void>(m_secrets.keep(sessionName(), m_client.session()));
+                    keepFor(sessionName(), m_client.session());
                 } else {
-                    m_secrets.forget(sessionName());
+                    letGoOf(sessionName());
                 }
                 enterWall(Event::SignInTaken, account.value());
                 return;
@@ -790,7 +864,7 @@ bool ServerSource::stopForEnrollment(const core::Account& account)
 {
     if (!account.mustEnroll)
         return false;
-    m_secrets.forget(sessionName());
+    letGoOf(sessionName());
     // (An empty one is no session to set: it is let go of.)
     m_client.letGoOfTheSession();
     leaveWall(Event::Left, words("This account must set up two-factor sign-in. Open this qKVM's page in a browser, "
@@ -809,7 +883,7 @@ void ServerSource::enterWall(Event event, const core::Account& account)
     if (!m_background && !account.isDisplay) {
         auto remembered = m_settings.remembered();
         const auto address = m_client.address().toString();
-        if (!m_secrets.kept(sessionName()).isEmpty()) {
+        if (!keptFor(sessionName()).isEmpty()) {
             remembered.servers.removeAll(address);
             remembered.servers.prepend(address);
             remembered.servers =
@@ -942,8 +1016,7 @@ bool ServerSource::cameByItsKeptLink() const
 {
     // (What is kept is read as what was pasted is: only a key of the server's making is one.)
     return !m_displayKey.isEmpty() &&
-           m_displayKey ==
-               core::ServerClient::displayKeyIn(u"#key="_s + QString::fromLatin1(m_secrets.kept(displayName())));
+           m_displayKey == core::ServerClient::displayKeyIn(u"#key="_s + QString::fromLatin1(keptFor(displayName())));
 }
 
 void ServerSource::stopTryingAgain()
@@ -954,8 +1027,10 @@ void ServerSource::stopTryingAgain()
     m_tryingAgain = false;
     m_again.stop();
     // What the server still answers to a question that was asked by itself is nobody's. Why it
-    // was not come to stays said.
+    // was not come to stays said. Nor to the client: a session a display link's yes gives is nobody's, as where the
+    // source stands aside (the eighth re-check of the outside review of 0.2.1, of v3.5).
     ++m_turn;
+    m_client.endTheVisit();
     if (m_state == Connection::Connecting) {
         become(Event::Left, m_problem);
     } else {

@@ -141,12 +141,16 @@ Dialog {
                         required property bool encrypted
 
                         width: results.width
-                        height: 76
+                        // (As high as its lines, where what is said of it takes more than one: a PC's Intel AMT
+                        // engine over plain HTTP, 3-C1.)
+                        height: Math.max(76, lines.implicitHeight + 20)
                         radius: Theme.radius
                         color: Theme.inset
                         border.color: Theme.line
 
                         Column {
+                            id: lines
+
                             x: 10
                             y: 10
                             width: parent.width - choose.width - 30
@@ -164,17 +168,22 @@ Dialog {
                             Text {
                                 textFormat: Text.PlainText
                                 width: parent.width
-                                text: result.family === "kvmd" ? Words.discoveryKvmd : result.family === "jetkvm" ? Words.discoveryJetKvm : Words.discoveryRedfish
+                                text: result.family === "kvmd" ? Words.discoveryKvmd : result.family === "jetkvm" ? Words.discoveryJetKvm : result.family === "amt" ? Words.discoveryAmt : Words.discoveryRedfish
                                 color: Theme.muted
                                 font.pixelSize: Theme.smallSize
                                 elide: Text.ElideRight
                             }
+                            // (Of a PC's Intel AMT engine over plain HTTP, what that gives away: 3-C1.)
                             Text {
                                 textFormat: Text.PlainText
+                                objectName: "discoverySaid"
                                 width: parent.width
-                                text: result.supported ? (result.encrypted ? Words.discoveryCheckAgain : Words.discoveryPlainHttp) : Words.discoveryServerNeeded
+                                text: result.supported ? (result.encrypted ? Words.discoveryCheckAgain : result.family === "amt" ? Words.discoveryAmtPlainHttp : Words.discoveryPlainHttp) : Words.discoveryServerNeeded
                                 color: Theme.muted
                                 font.pixelSize: Theme.smallSize
+                                wrapMode: Text.WordWrap
+                                // (Four: a PC's Intel AMT engine over plain HTTP is said whole, 3-C1.)
+                                maximumLineCount: 4
                                 elide: Text.ElideRight
                             }
                         }
@@ -200,7 +209,7 @@ Dialog {
             textFormat: Text.PlainText
             objectName: "discoveryStatus"
             width: parent.width
-            text: box.discovery.busy ? Words.discoveryProgress.arg(box.discovery.completed).arg(box.discovery.total).arg(box.discovery.count) : box.discovery.state === "complete" ? Words.discoveryComplete.arg(box.discovery.count) : box.discovery.state === "failed" ? Words.discoveryFailed : box.discovery.state === "stopped" ? Words.discoveryStopped.arg(box.discovery.completed).arg(box.discovery.total) : Words.discoveryReady
+            text: box.discovery.busy ? (box.discovery.count === 1 ? Words.discoveryProgressOne.arg(box.discovery.completed).arg(box.discovery.total) : Words.discoveryProgress.arg(box.discovery.completed).arg(box.discovery.total).arg(box.discovery.count)) : box.discovery.state === "complete" ? (box.discovery.count === 1 ? Words.discoveryCompleteOne : Words.discoveryComplete.arg(box.discovery.count)) : box.discovery.state === "failed" ? Words.discoveryFailed : box.discovery.state === "stopped" ? Words.discoveryStopped.arg(box.discovery.completed).arg(box.discovery.total) : Words.discoveryReady
             color: Theme.muted
             font.pixelSize: Theme.smallSize
             wrapMode: Text.WordWrap

@@ -10,6 +10,7 @@
 #include <QDeadlineTimer>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QList>
@@ -19,6 +20,7 @@
 #include <QSignalSpy>
 #include <QSslCertificate>
 #include <QSslConfiguration>
+#include <QStringList>
 #include <QTest>
 #include <QThread>
 #include <QTimer>
@@ -28,7 +30,6 @@
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/sign_in_pacing.h>
 
-#include "held_at.h"
 #include "redfish_by_hand.h"
 #include "redfish_device_tests.h"
 #include "stand_in.h"
@@ -753,6 +754,53 @@ private slots:
         QVERIFY(signsOnToNothing(bmc));
     }
 
+    void aDriverHeldToOneAddressOfItsNameAsksEverythingThere()
+    {
+        // T30: a driver made for an addition's one sign-in is held to the address of its name where the controller
+        // answered the probe (Where::at): its root, its sign-in, every question after it, and the goodbye of its
+        // session go there, and to no other address of the name, as to the name in every other way; a session that
+        // comes after its driver went is given back there as well. "localhost" here (::1 and 127.0.0.1), held to
+        // 127.0.0.2, where the controller answers as well.
+        const QHostAddress held(u"127.0.0.2"_s);
+        RedfishByHand bmc;
+        QVERIFY(bmc.stand->alsoAt(held));
+        const QByteArray host = "localhost:" + QByteArray::number(bmc.stand->serverPort());
+        RedfishDevice::Where where = at(bmc);
+        where.address.setHost(u"localhost"_s);
+        where.at = held;
+        // (With room for Windows to say that nothing listens at ::1, which it says of a line to this PC's own address
+        // only after trying again for some two seconds: a line that went by the name would go on to 127.0.0.1 then,
+        // and be told here, not be cut short first.)
+        RedfishDevice::Pace pace = quick();
+        pace.connectWithinMs = 5000;
+        pace.quietMs = 5000;
+        pace.transferMs = 5000;
+        pace.rootUnsignedMs = 6000;
+        pace.signOutWithinMs = 5000;
+        auto device = std::make_unique<RedfishDevice>(where, u"secret"_s, pace);
+        QVERIFY(identified(*device));
+        device.reset();
+        QTRY_COMPARE(bmc.signedOut, 1);
+        // (One still out when its driver goes: its answer held until then, 030c-3-F8.)
+        bmc.loginHeld = std::make_shared<std::atomic<bool>>(true);
+        device = std::make_unique<RedfishDevice>(where, u"secret"_s, pace);
+        device->identify([](const base::Result<RedfishDevice::Identity>&) {});
+        QTRY_COMPARE(bmc.logins, 2);
+        device.reset();
+        bmc.loginHeld->store(false);
+        QTRY_COMPARE(bmc.signedOut, 2);
+        QTRY_COMPARE(pace.goodbyes->underWay(), 0);
+        QCOMPARE(pace.goodbyes->given(), 2);
+        QVERIFY(bmc.sessions.isEmpty());
+        QStringList elsewhere;
+        for (const Asked& asked : std::as_const(bmc.stand->asked)) {
+            if (asked.at != held || asked.headers.value("host") != host) {
+                elsewhere.append(QString::fromLatin1(asked.method + ' ' + asked.path + " at ") + asked.at.toString());
+            }
+        }
+        QVERIFY2(elsewhere.isEmpty(), qPrintable(elsewhere.join(u", "_s)));
+    }
+
     void aSignInThatIsOutWhenItsDriverGoesIsCountedWhenItIsRefused()
     {
         // Refused after the driver went: nothing to give back, and the no is noted where every driver of the
@@ -811,7 +859,7 @@ private slots:
         QTest::addColumn<bool>("withItsRoot");
         QTest::newRow("closed with its root, heard before the password was said on it") << true << true;
         QTest::newRow("closed as the password was about to be said, and heard before it was") << true << false;
-        QTest::newRow("closed as the password was said, heard only after that") << false << false;
+        QTest::newRow("closed once the password came to it, heard only after that") << false << false;
     }
 
     void aLineTheControllerClosedWithoutAWordIsNoSignInThatCameToNothing()
@@ -821,21 +869,27 @@ private slots:
         // where the root came, the line found ended, it is not sent (as over TLS since the outside review of 0.2.0,
         // 5.4: thePasswordGoesOnlyOnTheConnectionItsRootWasReadOn), the root asked again on a new line, and that one
         // ends too: the controller "closes the connection after every answer". Nothing went, so nothing is held back.
-        // Where the line's end is heard only after the password was said on that very line, it may have gone there, and
-        // on no other: told that the controller closed the connection, and held back as a sign-in that came to neither
+        // Where the line ends only after the password went on that very line, it may have been taken there, and went on
+        // no other: told that the controller closed the connection, and held back as a sign-in that came to neither
         // yes nor no. (Until 0.2.1 the password went once on a line made anew, a session came, and this was the gap
         // SPEC section 8 named.)
         // Which of the two comes first is the case's to say, never the PC's: the end first by EndsHeardFirst; the
-        // password first by a controller that closes its lines the moment it was said, before anything of it can be
-        // read there (the stand-in is on this thread). Both are told "no_sign_in": the words, and what is kept of it,
-        // tell them apart. (The case had taken the second for "dropped", which no sign-in is told, and under a gate's
-        // load the second came: gate box33.) No time limit of the driver's matters here: a call that hangs is ended by
-        // `identified`, and that is said ("never").
+        // password first by a controller that takes it and closes the line without a word (loginHangsUp), so that the
+        // end comes only once the password has reached it, whatever the program's threads do meanwhile. The controller
+        // has it then: one sign-in, its body the account's, and no session made, which the program cannot know. Both
+        // are told "no_sign_in": the words, and what is kept of it, tell them apart. (The case had taken the second for
+        // "dropped", which no sign-in is told, and under a gate's load the second came: gate box33. It then closed the
+        // line from this thread as the password was said to the line here, and under a gate's load the line's own
+        // thread heard that end before it handed the password to its socket: nothing went, as the program rightly
+        // found, it asked again on a line made anew, which the case left open, and a session came: gate int030f.) No
+        // time limit of the driver's matters here: a call that hangs is ended by `identified`, and that is said
+        // ("never").
         QFETCH(const bool, endFirst);
         QFETCH(const bool, withItsRoot);
         RedfishByHand bmc;
         bmc.beServer(aSystem, aRoot);
         bmc.stand->closesSilently = withItsRoot;
+        bmc.loginHangsUp = !endFirst;
         RedfishDevice::Pace pace = quick();
         pace.connectWithinMs = 60'000;
         pace.quietMs = 60'000;
@@ -845,25 +899,24 @@ private slots:
         RedfishDevice::Where where = keptAs(bmc, markOf(aSystem) + digestOf(aRoot));
         RedfishDevice device(where, u"secret"_s, pace);
         std::optional<EndsHeardFirst> endsFirst;
-        std::optional<HeldAt> saidFirst;
         const auto closes = [&bmc] { bmc.stand->endLines(); };
         if (endFirst) {
             endsFirst.emplace(sessionsPlace, withItsRoot ? std::function<void()>() : closes);
-        } else {
-            saidFirst.emplace(QEvent::DynamicPropertyChange, sessionsPlace, 0, closes, "wentOut"_ba);
         }
         const auto what = identified(device);
         if (endFirst) {
             QVERIFY2(!endsFirst->hung, "the end of a line the controller had closed was not heard in 20 s: it hung");
-        } else {
-            QVERIFY2(saidFirst->held, "the password was not said on its line");
         }
         QCOMPARE(codeOf(what), std::string("no_sign_in"));
         const QString words = QString::fromStdString(what.error().message);
         QVERIFY2(words.contains(u"closes the connection after every answer"_s) == endFirst, qPrintable(words));
         QVERIFY2(words.contains(u"The device closed the connection"_s) == !endFirst, qPrintable(words));
-        QCOMPARE(bmc.logins, 0);
-        QVERIFY(bmc.loginBodies.isEmpty());
+        QCOMPARE(bmc.logins, endFirst ? 0 : 1);
+        QCOMPARE(bmc.loginBodies.size(), endFirst ? 0 : 1);
+        if (!endFirst) {
+            const QJsonObject sent = QJsonDocument::fromJson(bmc.loginBodies.value(0)).object();
+            QCOMPARE(sent, (QJsonObject{{u"UserName"_s, u"admin"_s}, {u"Password"_s, u"secret"_s}}));
+        }
         QCOMPARE(bmc.sessions.size(), 0);
         const SignInPacing::Mark mark = SignInPacing::what(u"login", bmc.address(), u"admin"_s, u"secret"_s);
         QCOMPARE(pace.pacing->standing(mark).has_value(), !endFirst);

@@ -11,9 +11,9 @@ namespace qkvm::core::lines {
 // A thread of its own for one line to a device: its socket, its TLS and every judgement of the certificate it is shown
 // (outside review 2.2). Windows judges what a TLS server shows on the thread that speaks TLS, at the handshake and
 // again after it (each session ticket of TLS 1.3, each key update, each renegotiation: Qt judges anew at every one),
-// and where the certificate names a signer to be fetched from an address that does not answer (an AIA fetch on a PC
-// without internet), it waits there for as long as it gives that. So each line has a thread of its own: one held by
-// Windows holds no other line, and never the thread its user lives on.
+// and where it fetches from an address that does not answer (an AIA fetch on a PC without internet, before
+// certificate_fetches.h; Microsoft's list of roots now), it waits there for as long as it gives that. So each line has
+// a thread of its own: one held by Windows holds no other line, and never the thread its user lives on.
 //
 // Started here, above normal priority (QThread::HighPriority): the watch that keeps a line to its limits runs there,
 // and a thread put aside by busier work at normal priority would let it come late. Ended by whoever made something on

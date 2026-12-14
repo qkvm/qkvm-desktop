@@ -7,9 +7,12 @@
 #include <functional>
 #include <span>
 
+#include "../../amt/fuzz/fuzz_redirection.h"
+#include "../../base/fuzz/fuzz_still_shape.h"
 #include "../../bmc/fuzz/fuzz_ami_console.h"
 #include "../../bmc/fuzz/fuzz_aspeed.h"
 #include "../../rfb/fuzz/fuzz_inflate.h"
+#include "../fuzz/fuzz_amt.h"
 #include "../fuzz/fuzz_h264_rtp.h"
 #include "../fuzz/fuzz_jetkvm.h"
 #include "../fuzz/fuzz_jpeg.h"
@@ -83,13 +86,23 @@ Harness harnessOf(const QByteArray& name)
     if (name == "jetkvm") {
         return fuzz::readJetKvm;
     }
+    if (name == "amt_redirection") {
+        return [](std::span<const std::uint8_t> input) { (void)fuzz::readRedirection(input); };
+    }
+    if (name == "amt") {
+        return [](std::span<const std::uint8_t> input) { (void)fuzz::readAmt(input); };
+    }
+    if (name == "still_shape") {
+        return fuzz::readStill;
+    }
     return {};
 }
 
 // Every harness, by the name its fuzz target's seeds go under.
 constexpr const char* harnesses[] = {"bmc_aspeed",  "bmc_ami_console", "rfb_inflate", "rfb",        "jpeg",
                                      "vnc",         "redfish",         "kvmd",        "kvmd_media", "multipart",
-                                     "strict_json", "rtc_sdp",         "h264_rtp",    "jetkvm"};
+                                     "strict_json", "rtc_sdp",         "h264_rtp",    "jetkvm",     "amt_redirection",
+                                     "amt",         "still_shape"};
 
 struct Found {
     const char* harness;
@@ -97,8 +110,9 @@ struct Found {
     const char* hex;  // the input
 };
 
-// What was found, oldest first. No reader fault has been found: each of these broke a promise of its harness's own that
-// was stricter than its reader is meant to be, and the promise was put right (the reader as the web's is).
+// What was found, oldest first. Each of the first five broke a promise of its harness's own that was stricter than its
+// reader is meant to be, and the promise was put right (the reader as the web's is). The AMT row is the first reader
+// fault found, and its reader was put right (F1).
 constexpr Found found[] = {
     // 2026-11-17, fuzz_jpeg: a frame header of a side of nought, which the walk takes and the decoder makes no pixels
     // of (the harness had a side of nought as "a JPEG of no size was taken").
@@ -135,6 +149,26 @@ constexpr Found found[] = {
      "223a7b22746172676574223a222f726564666973682f76312f4d616e61676572732f626d632f416374696f6e732f4d616e61"
      "6765722e5265736574222c2252657365745479706540526564666973682e416c6c6f7761626c6556616c756573223a5b2247"
      "7261636566756c52657374617274225d7d7d7d"},
+    // 2026-12-12, fuzz_amt, at gate int030l: a fault of status 500 without a subcode, whose reason held 112 bytes that
+    // are no UTF-8, each read as the sign that stands for one: 189 signs, within the reason's 200, but three bytes each
+    // as the words are handed on, and the fault said in 435 bytes of its line's 300. faultSaid held the reason to its
+    // signs and not to the bytes it is said in; it now cuts it short at a whole sign (F1).
+    {"amt", "a fault's reason in signs of three bytes, said past its line (2026-12-12)",
+     "0c003c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d225554462d38223f3e3c613a456e76656c6f706520786d"
+     "6c6e733a613d22687474703a2f2f7777772e77332e6f72672f323030332f30352f736f61702d656e76656c6f70652220786d6c6e733a"
+     "623d22687474703a2f2f736368656d61732e786d6c736f61702e6f72672f77732f323030342f30382f61646472657373696e67222078"
+     "6d6c6e733a653d22687474703a2f2f736368656d61732e786d6c736f61702e6f72672f77732f323030342f30392f656e756d65726174"
+     "696f6e223e3c613a4865616465723e3c623a416374696f6e20613a6d757374556e6465727374616e643d2274727565223e687474703a"
+     "2f2f736368656d61732e786d6c736f61702e6f72672f77732f323030342f30392f656e756d65726174696f6e2f50756c6c526573706f"
+     "6e73653c2f623a416374696f6e3e3c623a4d65737361676549443e757569643a30303030303030302d383038362d383038362d383038"
+     "362d3030303030303030303830313c2f623a4d65737361676549443e3c2f613a4865616465723e3c613a426f64793e3c613a4661756c"
+     "743e3c613a436f64653e3c613a56616c75653e613a52656365697665723c2f613a56616c75653e3e3c2f613a436f64653e3c613a5265"
+     "61736f6e3e3c613a5465787420786d6c3a6c616e673d22656e2d5553223e54686520736572766963652063616e6e6f7420636f6d706c"
+     "7920776974682074686520726571756573742064756520746f20696e7465726e616c2070726f63657373696e672065ffffffffffffff"
+     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+     "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff72726f"
+     "72732e3c2f613a546578743e3c2f613a526561736f6e3e3c2f613a4661756c743e3c2f613a426f64793e3c2f613a456e76656c6f7065"
+     "3e"},
 };
 
 // The input with which each target found its canary (tools/fuzz.ps1 -Canary), and the state it names.
@@ -303,6 +337,33 @@ constexpr Reached reached[] = {
      "426c496a6f695957357a64325679496e303d227d0000697b2274797065223a226e65772d6963652d63616e646964617465222c226461"
      "7461223a7b2263616e646964617465223a2263616e6469646174653a322031205544502032313232323630323233203232302e302e30"
      "2e352035343332312074797020686f7374227d7d"},
+    // (Made by hand, 2026-12-08: the handshake of an engine as one is, with one mark that the session is recorded, fed
+    // in parts of two bytes. No fuzz preset could be run where the target was made; tools/fuzz.ps1 -Canary is to find
+    // its own.)
+    {"amt_redirection",
+     "the KVM begun after a recorded mark, with RFB's first bytes left over, fed in parts of under three",
+     "0260001100000001000c00000000000014000000000300000001030414010000043e000000274469676573743a41314232433344344535"
+     "4636303731383239334134423543364437453846393010713258633446684b39704c6d307a52370461757468140000000400000000f041"
+     "00000000000000524642203030342e3030300a"},
+    // (Made by hand, 2026-12-11: a page of a listing as an engine writes one, of status 200 and SOAP's kind, its one
+    // instance saying its PC's number. No fuzz preset could be run where the target was made; tools/fuzz.ps1 -Canary
+    // is to find its own.)
+    {"amt", "a listing's page taken, a PlatformGUID in its Items read as a PC's own number",
+     "00003c3f786d6c2076657273696f6e3d22312e302220656e636f64696e673d225554462d38223f3e3c613a456e76656c6f706520786d"
+     "6c6e733a613d22687474703a2f2f7777772e77332e6f72672f323030332f30352f736f61702d656e76656c6f70652220786d6c6e733a"
+     "653d22687474703a2f2f736368656d61732e786d6c736f61702e6f72672f77732f323030342f30392f656e756d65726174696f6e223e"
+     "3c613a426f64793e3c653a50756c6c526573706f6e73653e3c653a4974656d733e3c673a43494d5f436f6d707574657253797374656d"
+     "5061636b61676520786d6c6e733a673d22687474703a2f2f736368656d61732e646d74662e6f72672f7762656d2f777363696d2f312f"
+     "63696d2d736368656d612f322f43494d5f436f6d707574657253797374656d5061636b616765223e3c673a506c6174666f726d475549"
+     "443e33433441354236433744384534463630413142324333443445354636303731383c2f673a506c6174666f726d475549443e3c2f67"
+     "3a43494d5f436f6d707574657253797374656d5061636b6167653e3c2f653a4974656d733e3c653a456e644f6653657175656e63652f"
+     "3e3c2f653a50756c6c526573706f6e73653e3c2f613a426f64793e3c2f613a456e76656c6f70653e"},
+    // (fuzz_still_shape, the second security review of 0.3.0: its canary proof's, from the seeds' baseline JPEG of 64
+    // by 48, in 149 runs: 0xFF fill bytes, then a stuffed 0xFF, as its scan's data begins.)
+    {"still_shape", "a JPEG taken with fill bytes in a scan's data, walked past them to its end",
+     "ffd8ffdb004300010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101010101"
+     "01010101010101010101010101010101ffc0000b080030004001011100ffc40014000100000000000000000000000000000000ffc40014"
+     "100100000000000000000000000000000000ffda000801ffffffc0ffffffff000000000000000000ffd9"},
 };
 
 QByteArray heard;

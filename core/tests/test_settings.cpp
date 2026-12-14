@@ -242,6 +242,52 @@ private slots:
         QVERIFY(!saved.servers.contains(u"https://host39.test/"_s));
     }
 
+    // From 0.3.0 (the second security review of 0.3.0, 1-C3): the names of the servers' sessions and display links that
+    // Windows did not let go of, read back as written, at most 200, each a session's or a link's of an address as the
+    // servers' are written; and none written where there is none, so that a profile without them is written as before.
+    void secretsLeftAreBoundedAndPersisted()
+    {
+        QTemporaryDir dir;
+        const auto path = dir.filePath(u"settings.json"_s);
+        const QStringList left{u"session at https://example.test/"_s, u"display link at http://127.0.0.1:8788/"_s};
+        {
+            core::Settings settings(path);
+            auto saved = settings.remembered();
+            saved.secretsLeft = left;
+            QVERIFY(settings.remember(saved));
+        }
+        QCOMPARE(core::Settings(path).remembered().secretsLeft, left);
+        {
+            core::Settings settings(path);
+            auto saved = settings.remembered();
+            saved.secretsLeft.clear();
+            QVERIFY(settings.remember(saved));
+        }
+        {
+            QFile written(path);
+            QVERIFY(written.open(QIODevice::ReadOnly));
+            QVERIFY(!QJsonDocument::fromJson(written.readAll()).object().contains(u"secrets_left"_s));
+        }
+        QJsonArray values;
+        values.append(u"session at https://example.test/"_s);
+        values.append(u"session at https://example.test/"_s);
+        values.append(u"session at file:///private"_s);
+        values.append(u"session at https://EXAMPLE.test"_s); // (not as a client writes it)
+        values.append(u"kvm:0a1b2c3d"_s);
+        values.append(42);
+        for (int i = 0; i < 210; ++i)
+            values.append(u"display link at https://host%1.test/"_s.arg(i));
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(QJsonDocument(QJsonObject{{u"secrets_left"_s, values}}).toJson());
+        file.close();
+        const auto saved = core::Settings(path).remembered();
+        QCOMPARE(saved.secretsLeft.size(), 195); // First 200 inputs, one twice and four of no name kept here.
+        QCOMPARE(saved.secretsLeft.constFirst(), u"session at https://example.test/"_s);
+        QCOMPARE(saved.secretsLeft.at(1), u"display link at https://host0.test/"_s);
+        QVERIFY(!saved.secretsLeft.contains(u"display link at https://host194.test/"_s));
+    }
+
     void releaseKeyValuesAreBoundedAndSurviveRestart()
     {
         QTemporaryDir folder;
@@ -1440,6 +1486,97 @@ private slots:
         QVERIFY(core::Settings(file).heldKvmsItDoesNotRead());
     }
 
+    void aPcWithIntelAmtIsReadWithItsNumberAndItsView()
+    {
+        // 0.3.0 (docs/amt-design.md section 3): "amt" is a family this build reads, in its own spelling, at a TLS
+        // address or a plain one; its number and the PC its card is held to are "amt:" and 32 of 0-9 and a-f (an
+        // engine's, amt::isOwnNumber, and no other family's); its view is written only where it is not "stills".
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::OwnKvm pc;
+        pc.id = u"0a1b2c3d"_s;
+        pc.kind = u"amt"_s;
+        pc.address = u"https://192.168.1.40:16993"_s;
+        pc.user = u"admin"_s;
+        pc.number = u"amt:0123456789abcdef0123456789abcdef"_s;
+        pc.machine = pc.number;
+        core::OwnKvm plain = pc;
+        plain.id = u"0a1b2c3e"_s;
+        plain.address = u"http://192.168.1.41:16992"_s;
+        plain.number.clear();
+        plain.machine.clear();
+        plain.amtView = u"health"_s;
+        core::Remembered what;
+        what.kvms = {pc, plain};
+        QVERIFY(core::Settings(file).remember(what).ok());
+        const QJsonArray written = QJsonDocument::fromJson(read(file)).object()[u"kvms"_s].toArray();
+        QCOMPARE(written.at(0).toObject().value(u"kind"_s), QJsonValue(u"amt"_s));
+        QCOMPARE(written.at(0).toObject().value(u"machine"_s), QJsonValue(pc.machine));
+        QVERIFY(!written.at(0).toObject().contains(u"amt_view"_s));
+        QCOMPARE(written.at(1).toObject().value(u"amt_view"_s), QJsonValue(u"health"_s));
+        const core::Settings back(file);
+        QCOMPARE(back.remembered().kvms, what.kvms);
+        QVERIFY(!back.heldKvmsItDoesNotRead());
+        QCOMPARE(back.remembered().kvms.constFirst().amtView, u"stills"_s);
+        // Every view this build knows, said as a text, is read; "stills" said in so many words too.
+        for (const QString& view : {u"stills"_s, u"health"_s, u"live"_s}) {
+            QJsonObject kvm = written.at(0).toObject();
+            kvm.insert(u"amt_view"_s, view);
+            write(file, QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{kvm}}}).toJson());
+            const core::Settings byHand(file);
+            QCOMPARE(byHand.remembered().kvms.size(), 1);
+            QCOMPARE(byHand.remembered().kvms.constFirst().amtView, view);
+        }
+        // A view this build does not know is no "stills" (the PC would show what the person turned off): the entry is
+        // kept as it stands. So is a PC held to a number of no engine's shape. A number of no engine's shape is none.
+        const auto keptAsItStands = [&](const QJsonObject& kvm, const QByteArray& why) {
+            write(file, QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{kvm}}}).toJson());
+            const core::Settings byHand(file);
+            QVERIFY2(!byHand.wasUnreadable(), why.constData());
+            QVERIFY2(byHand.remembered().kvms.isEmpty(), why.constData());
+            QCOMPARE(byHand.remembered().kvmsItDoesNotRead, QJsonArray{kvm});
+        };
+        for (const QJsonValue& view : {QJsonValue(u"split"_s), QJsonValue(u"STILLS"_s), QJsonValue(u""_s),
+                                       QJsonValue(2), QJsonValue(true), QJsonValue(QJsonValue::Null)}) {
+            QJsonObject kvm = written.at(0).toObject();
+            kvm.insert(u"amt_view"_s, view);
+            keptAsItStands(kvm, QJsonDocument(QJsonArray{view}).toJson());
+        }
+        for (const QJsonValue& machine :
+             {QJsonValue(u"proxmox:0123456789abcdef0123456789abcdef"_s),
+              QJsonValue(u"server:0123456789abcdef0123456789abcdef"_s),
+              QJsonValue(u"amt:0123456789ABCDEF0123456789ABCDEF"_s), QJsonValue(u"amt:0123"_s), QJsonValue(7)}) {
+            QJsonObject kvm = written.at(0).toObject();
+            kvm.insert(u"machine"_s, machine);
+            keptAsItStands(kvm, QJsonDocument(QJsonArray{machine}).toJson());
+        }
+        QJsonObject otherNumber = written.at(0).toObject();
+        otherNumber.insert(u"number"_s, u"own:0123456789abcdef"_s);
+        write(file, QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{otherNumber}}}).toJson());
+        QCOMPARE(core::Settings(file).remembered().kvms.size(), 1);
+        // (None: its number is the PC it is held to, as either alone stands for both, T31.)
+        QCOMPARE(core::Settings(file).remembered().kvms.constFirst().number, pc.machine);
+        // Of any other family, a view is neither read nor written.
+        core::OwnKvm kvm = pc;
+        kvm.kind = u"kvmd"_s;
+        kvm.address = u"https://192.168.1.42"_s;
+        kvm.number.clear();
+        kvm.machine.clear();
+        kvm.amtView = u"health"_s;
+        what.kvms = {kvm};
+        QVERIFY(core::Settings(file).remember(what).ok());
+        QVERIFY(!QJsonDocument::fromJson(read(file))
+                     .object()[u"kvms"_s]
+                     .toArray()
+                     .at(0)
+                     .toObject()
+                     .contains(u"amt_view"_s));
+        // Not in another spelling.
+        QJsonObject shouted = written.at(0).toObject();
+        shouted.insert(u"kind"_s, u"AMT"_s);
+        keptAsItStands(shouted, "AMT");
+    }
+
     void whereAServersControllerKeepsItsComputerIsKeptWithItsCard()
     {
         // From 0.2.0 (outside review of 0.2.0's Redfish fixes, M1): where its controller keeps the server's computer
@@ -1549,11 +1686,12 @@ private slots:
 
         // As somebody may have written it: only where it says a family this build speaks to by
         // itself, as a text and in its own spelling. A KVM of the program's shape that says none (an
-        // older build's), an Intel AMT machine's (not read), or a word that is no family, is one this
+        // older build's), a later family's, or a word that is no family, is one this
         // build does not read: kept as it stood, not on the wall, and written back as it stood, before
         // the wall's own (a build that is gone back to does not lose a wall it cannot read).
         const QList<QJsonValue> said{QJsonValue(QJsonValue::Undefined),
-                                     QJsonValue(u"amt"_s),
+                                     QJsonValue(u"a-later-family"_s),
+                                     QJsonValue(u"AMT"_s),
                                      QJsonValue(u"JETKVM"_s),
                                      QJsonValue(u"jetkvm "_s),
                                      QJsonValue(u"KVMD"_s),
@@ -1719,6 +1857,63 @@ private slots:
         kvms[1] = entry;
         document[u"kvms"_s] = kvms;
         write(file, QJsonDocument(document).toJson());
+        QVERIFY(core::Settings(file).remembered().kvmsHeldForATwinShown.isEmpty());
+    }
+
+    // T34: a JetKVM held for an entry this build does not read (kept as it stands: a later build's KVM of the list)
+    // keeps its hold, and the certificate it was made for, read and written back as they stand, whichever of the two
+    // comes first in the list; a hold without that certificate (as 0.2.0 writes one) is read without it.
+    void aHoldForAnEntryKeptAsItStandsIsKeptAsItStands_data()
+    {
+        QTest::addColumn<bool>("keptFirst");
+        QTest::addColumn<bool>("withItsCertificate");
+        QTest::newRow("held first") << false << true;
+        QTest::newRow("kept first") << true << true;
+        QTest::newRow("as 0.2.0 writes a hold") << false << false;
+    }
+    void aHoldForAnEntryKeptAsItStandsIsKeptAsItStands()
+    {
+        QFETCH(bool, keptFirst);
+        QFETCH(bool, withItsCertificate);
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        const QJsonObject later{
+            {u"id"_s, u"0a1b2c3d"_s}, {u"kind"_s, u"a-later-family"_s}, {u"address"_s, u"https://192.168.1.20"_s}};
+        const QByteArray madeFor(32, '\x5a');
+        QJsonObject held{{u"id"_s, u"0a1b2c3e"_s},
+                         {u"kind"_s, u"jetkvm"_s},
+                         {u"address"_s, u"http://192.168.1.21"_s},
+                         {u"held_for_twin"_s, u"0a1b2c3d"_s}};
+        if (withItsCertificate) {
+            held.insert(u"held_for_twin_shown"_s, QString::fromLatin1(madeFor.toHex()));
+        }
+        write(file,
+              QJsonDocument(QJsonObject{{u"kvms"_s, keptFirst ? QJsonArray{later, held} : QJsonArray{held, later}}})
+                  .toJson());
+        core::Remembered remembered;
+        {
+            core::Settings settings(file);
+            remembered = settings.remembered();
+            QCOMPARE(remembered.kvms.size(), 1);
+            QCOMPARE(remembered.kvmsItDoesNotRead, QJsonArray{later});
+            QCOMPARE(remembered.kvmsHeldForATwin.value(u"0a1b2c3e"_s), u"0a1b2c3d"_s);
+            QCOMPARE(remembered.kvmsHeldForATwinShown.value(u"0a1b2c3e"_s),
+                     withItsCertificate ? madeFor : QByteArray());
+            QVERIFY(settings.remember(remembered).ok());
+        }
+        const QJsonArray kvms = QJsonDocument::fromJson(read(file)).object()[u"kvms"_s].toArray();
+        QCOMPARE(kvms.size(), 2);
+        QCOMPARE(kvms.at(1).toObject(), later);
+        const QJsonObject entry = kvms.at(0).toObject();
+        QCOMPARE(entry.value(u"held_for_twin"_s).toString(), u"0a1b2c3d"_s);
+        QCOMPARE(entry.value(u"held_for_twin_shown"_s).toString(),
+                 withItsCertificate ? QString::fromLatin1(madeFor.toHex()) : QString());
+        QCOMPARE(core::Settings(file).remembered(), remembered);
+        // (A hold for an id that is neither of the list nor kept is none, as before.)
+        QJsonObject stray = held;
+        stray.insert(u"held_for_twin"_s, u"0a1b2c3f"_s);
+        write(file, QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{stray, later}}}).toJson());
+        QVERIFY(core::Settings(file).remembered().kvmsHeldForATwin.isEmpty());
         QVERIFY(core::Settings(file).remembered().kvmsHeldForATwinShown.isEmpty());
     }
 

@@ -206,10 +206,15 @@ public:
     //
     // (The id by value, here and below: whoever names an action by the list's own text for it
     // names something that is gone once the list is another.)
+    //
+    // A change that is saved, where Windows did not let go of the text the action no longer has, is answered
+    // "text_stayed", in words that say so and where that text stands (as a KVM's password's, T41; the second
+    // security review of 0.3.0, 1-C3): the change stands.
     base::Result<SavedAction> change(QString id, int lookedAt, const Typed& typed);
     // Takes an action off the list and forgets its text. Refused: "not_found" and "changed", as
     // for a change; "not_saved" where the list could not be written down, and then the action
-    // and its text are as they were.
+    // and its text are as they were. "text_stayed" where it is off the list and Windows did not
+    // let go of its text, as for a change.
     base::Result<void> remove(QString id, int lookedAt);
 
     // The action as it is now, where it is still in the state that was looked at: what whoever
@@ -292,8 +297,9 @@ private:
     // whole. Nothing: it has none (own_actions.h, above, says what is none). The one place
     // where a text is read, which the two doors go through.
     std::optional<SecretBytes> textOf(const OwnAction& action);
-    // Forgets whatever is kept in a place of an action's.
-    void forgetPlace(const QString& id, QChar place);
+    // Forgets whatever is kept in a place of an action's. The name of the first entry Windows did not let go of, where
+    // one stayed (T41's way; the second security review of 0.3.0, 1-C3); nothing where all of them went.
+    std::optional<QString> forgetPlace(const QString& id, QChar place);
     // Remembers these as the actions; where that cannot be written down, the ones before are
     // the actions again, and why is told.
     base::Result<void> remember(const QList<OwnAction>& actions, const char* what);

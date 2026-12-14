@@ -48,14 +48,20 @@ namespace qkvm::core {
 // * Room is made only of what protects nothing any more (from the outside review of the desktop, F3): a
 //   hold that has run out, with no sign-in out and no no that still counts (from the merged review, 6:
 //   the next no after it waits longer); the oldest of that first. A sign-in that is out, a hold that has
-//   not ended, and a count of noes are never let go of to make room: one dropped was a password offered
-//   again before its time, beside one on the wire, or offered as for the first time. Where all that is kept still
-//   protects, more than the most are kept, and a KVM new to this is let in as ever, with nothing standing against it
-//   (no "wrong password", no wait it did not earn); room is made of those holds once they have run out, but of a count
-//   of noes, which is kept. What can be kept so is bounded by what goes out: every one stands for a sign-in that went
-//   (or what it came to; a count of noes, for a password a KVM refused); the drivers pace each, and a new one comes
-//   only of a new KVM, a new address, a new user or password, and goes where its KVM is taken off the wall
-//   (forgetPlace).
+//   not ended, and a count of noes (but past four times the most: below) are never let go of to make room: one
+//   dropped was a password offered again before its time, beside one on the wire, or offered as for the first time.
+//   Where all that is kept still protects, more than the most are kept, and a KVM new to this is let in as ever, with
+//   nothing standing against it (no "wrong password", no wait it did not earn); room is made of those holds once they
+//   have run out, but of a count of noes, which is kept (up to four times the most). What can be kept so is bounded
+//   by what goes out: every one stands for a sign-in that went (or what it came to; a count of noes, for a password
+//   a KVM refused); the drivers pace each, and a new one comes only of a new KVM, a new address, a new user or
+//   password, and goes where its KVM is taken off the wall (forgetPlace).
+// * Past four times the most (`mostAtAllTimes`) room is made of the counts of noes too, the oldest of them whose hold
+//   has run out first (the outside security review of 0.3.0, 1-F3: kept for ever, a count of noes for each password
+//   refused had no bound, nor had the file they are written to). Such a password is paced still: it is offered no
+//   sooner than its hold ran out, and its next no waits again, a minute as at its first. A hold that has not run out
+//   and a sign-in that is out are never let go of, so only by those are more kept than four times the most: they
+//   stand for what went out within the longest hold.
 //
 // On the interface thread.
 class SignInPacing {
@@ -109,19 +115,25 @@ public:
         friend size_t qHash(const Mark& mark, size_t seed = 0) noexcept { return qHash(mark.digest, seed); }
     };
     // What is kept of one, as it is handed out to be written down and taken back at the next start (PacingFile): its
-    // mark, its noes and the sign-ins that came to nothing in a row, and for how long it may not be offered yet
-    // (milliseconds from now; 0: it may be).
+    // mark, its noes and the sign-ins that came to nothing in a row, for how long it may not be offered yet
+    // (milliseconds from now; 0: it may be), and whether a sign-in of it is out (never taken back: no line of the run
+    // before is there to end it).
     struct Saved {
         Mark mark;
         int noes = 0;
         int silent = 0;
         qint64 leftMs = 0;
+        bool out = false;
     };
 
     // As many as the program keeps of what protects nothing any more: for each KVM of a wall of the most
     // (Remembered::mostKvms) by every road a sign-in goes (a device's own; a controller's sessions and its web
     // page's), and room beside that for passwords changed meanwhile.
     static constexpr qsizetype mostKept = 8192;
+    // Past how many times the most room is made of the counts of noes too (above): 32,768 with the program's own most,
+    // room for the noes of many more passwords than a wall's KVMs are ever offered. No bound for all that is kept: a
+    // hold that has not run out and a sign-in that is out are never let go of, and only by those are more kept.
+    static constexpr qsizetype mostAtAllTimes = 4;
     // `most`: as many as are kept, room being made of the oldest of what protects nothing any more (above).
     // `clockMs`: milliseconds on a steady clock (a test's own); none: this program's.
     explicit SignInPacing(qsizetype most = mostKept, std::function<qint64()> clockMs = {});
@@ -207,7 +219,8 @@ private:
     static qint64 quiet(int silent, const Steps& steps);
     void drop(const Mark& what);
     // Where more than the most are kept: room made of what protects nothing any more, the oldest first, until no
-    // more are kept than the most, or nothing else is left that protects nothing.
+    // more are kept than the most, or nothing else is left that protects nothing; and past `mostAtAllTimes` the most,
+    // of the counts of noes whose hold has run out, the oldest first.
     void makeRoom();
     // Whether the sign-in `answering` is the one that is out still.
     bool stillOut(const Mark& what, const Sent& answering) const;

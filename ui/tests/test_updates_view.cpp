@@ -445,8 +445,45 @@ private slots:
         QVERIFY(!view.status().contains(u"qKVM closes now"_s));
         QTest::qWait(300);
         QVERIFY(!QFileInfo::exists(log));
-        // Asked, idle, and the program can end: Setup is started, and the program asked to close and end.
+        // Asked, idle, and the program can end, but it runs above the person (started as administrator): refused, and
+        // said how to update; nothing is run. Setup, started with that token, would install with it and then start
+        // qKVM no more (the second security review of 0.3.0, 10-C3).
+        //   PASS: refused, nothing started.  FAIL (0.3.0's candidate): Setup started, the program asked to end.
+        const QString handOverNote = folder.filePath(u"data/updates/setup-handover.json"_s);
         view.handOverWith([&] { ++handedOver; });
+        const QString startNormally = u"start it normally (not as administrator)"_s;
+        const QString releasePage = u"run qKVM Setup from the release page"_s;
+        view.aboveThePersonWith(
+            [] { return ui::standingOf(true, SECURITY_MANDATORY_HIGH_RID, static_cast<int>(TokenElevationTypeFull)); });
+        view.install();
+        QVERIFY2(view.problem().contains(startNormally), qPrintable(view.problem()));
+        QVERIFY(!view.problem().contains(releasePage));
+        QCOMPARE(handedOver, 0);
+        QVERIFY(!view.status().contains(u"qKVM closes now"_s));
+        QVERIFY(!QFileInfo::exists(handOverNote));
+        // (Where nothing says whether it does, it does.)
+        view.aboveThePersonWith({});
+        view.install();
+        QVERIFY2(view.problem().contains(startNormally), qPrintable(view.problem()));
+        QCOMPARE(handedOver, 0);
+        QVERIFY(!QFileInfo::exists(handOverNote));
+        // An administrator's account with UAC off runs every program as administrator (TokenElevationTypeDefault): no
+        // start of qKVM is a normal one there, so it says to run Setup from the release page; refused all the same.
+        //   PASS: the release page.  FAIL (0.3.0's first fix): "start it normally", which cannot be done there.
+        view.aboveThePersonWith([] {
+            return ui::standingOf(true, SECURITY_MANDATORY_HIGH_RID, static_cast<int>(TokenElevationTypeDefault));
+        });
+        view.install();
+        QVERIFY2(view.problem().contains(releasePage), qPrintable(view.problem()));
+        QVERIFY(!view.problem().contains(startNormally));
+        QCOMPARE(handedOver, 0);
+        QVERIFY(!QFileInfo::exists(handOverNote));
+        QTest::qWait(300);
+        QVERIFY(!QFileInfo::exists(log));
+        // As the person: Setup is started, and the program asked to close and end.
+        view.aboveThePersonWith([] {
+            return ui::standingOf(false, SECURITY_MANDATORY_MEDIUM_RID, static_cast<int>(TokenElevationTypeLimited));
+        });
         view.install();
         QCOMPARE(handedOver, 1);
         QCOMPARE(opened, 0);
@@ -828,6 +865,17 @@ private slots:
         QVERIFY(ui::aboveThePerson(false, SECURITY_MANDATORY_SYSTEM_RID));
         QVERIFY(!ui::aboveThePerson(false, SECURITY_MANDATORY_MEDIUM_RID));
         QVERIFY(!ui::aboveThePerson(false, SECURITY_MANDATORY_LOW_RID));
+        // And whether by a choice of this start, or at every start of the account (UAC off: no token of the person's;
+        // 10-C3 of the second security review of 0.3.0).
+        using ui::Standing;
+        const int full = TokenElevationTypeFull;
+        const int none = TokenElevationTypeDefault;
+        const int limited = TokenElevationTypeLimited;
+        QVERIFY(ui::standingOf(true, SECURITY_MANDATORY_HIGH_RID, full) == Standing::AboveByChoice);
+        QVERIFY(ui::standingOf(true, SECURITY_MANDATORY_HIGH_RID, none) == Standing::AboveAtEveryStart);
+        QVERIFY(ui::standingOf(false, SECURITY_MANDATORY_SYSTEM_RID, none) == Standing::AboveAtEveryStart);
+        QVERIFY(ui::standingOf(false, SECURITY_MANDATORY_MEDIUM_RID, none) == Standing::AsThePerson);
+        QVERIFY(ui::standingOf(false, SECURITY_MANDATORY_MEDIUM_RID, limited) == Standing::AsThePerson);
         HANDLE token = nullptr;
         QVERIFY(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != FALSE);
         TOKEN_ELEVATION elevation{};
@@ -839,6 +887,7 @@ private slots:
             QSKIP("This test program runs elevated: the person's own process is not what it is here.");
         }
         QVERIFY(!ui::runsAboveThePerson());
+        QVERIFY(ui::thisProcessStanding() == ui::Standing::AsThePerson);
         QVERIFY(ui::processIsThePersons(GetCurrentProcessId()));
         // (The system's own process, and a number of none.)
         QVERIFY(!ui::processIsThePersons(4));

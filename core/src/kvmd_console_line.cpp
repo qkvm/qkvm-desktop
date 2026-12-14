@@ -6,6 +6,7 @@
 
 #include <QCoreApplication>
 
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/kvmd_input.h>
 #include <qkvm/core/tls.h>
 
@@ -60,6 +61,8 @@ Said saidOf(DeviceLine::End why)
         return {"cert_mismatch", "Certificate does not match the one saved for this device"};
     case DeviceLine::End::CertificateUntrusted:
         return {"cert_invalid", "The device's certificate is not trusted"};
+    case DeviceLine::End::CertificateChainNotSent:
+        return {"cert_invalid", kvm::chainNotSentSentence};
     case DeviceLine::End::CertificateOfUnknownSigner:
         return {"cert_invalid", "The device's certificate was signed by a maker of certificates that Windows does not "
                                 "know. Have Windows trust that maker, and the device is let in by that."};

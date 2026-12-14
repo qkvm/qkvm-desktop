@@ -17,6 +17,7 @@
 #include <QThread>
 
 #include <qkvm/core/device_line.h>
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/tls.h>
 
 #include "screen_reader.h"
@@ -81,6 +82,8 @@ std::pair<QString, QString> saidOf(DeviceLine::End why)
         return {u"cert_mismatch"_s, u"Certificate does not match the one saved for this device"_s};
     case DeviceLine::End::CertificateUntrusted:
         return {u"cert_invalid"_s, u"The device's certificate is not trusted"_s};
+    case DeviceLine::End::CertificateChainNotSent:
+        return {u"cert_invalid"_s, QString::fromLatin1(kvm::chainNotSentSentence)};
     case DeviceLine::End::CertificateOfUnknownSigner:
         return {u"cert_invalid"_s, u"The device's certificate was signed by a maker of certificates that Windows does "
                                    "not know. Have Windows trust that maker, and the device is let in by that."_s};

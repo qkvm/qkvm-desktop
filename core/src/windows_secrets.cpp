@@ -74,6 +74,8 @@ public:
     }
 
     void forget(const QString& name) override { CredDeleteW(targetOf(name).c_str(), CRED_TYPE_GENERIC, 0); }
+    // (Windows' word on the delete, as erase() has it: gone, or never there.)
+    base::Result<void> forgetAndSay(const QString& name) override { return erase(name); }
 
     base::Result<void> erase(const QString& name) override
     {

@@ -4,6 +4,7 @@
 #include <memory>
 #include <optional>
 
+#include <QHostAddress>
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -77,8 +78,8 @@ QString nameWhereNoneWasTyped(const QString& hostname, const QUrl& address);
 base::Result<void> passwordFrom(const QString& typed);
 // Why what a probe found at an address is not signed in to: nothing ("unreachable"), something
 // that is no KVM this program speaks to ("not_a_kvm"). A device of a family this program speaks to
-// by itself (one that runs kvmd, a JetKVM, a server's management controller: familyOf) is signed in
-// to, and of one this is not asked.
+// by itself (one that runs kvmd, a JetKVM, a server's management controller, a PC's Intel AMT engine:
+// familyOf) is signed in to, and of one this is not asked.
 base::Error whyNotSignedInTo(KvmProbe::Kind kind);
 // The same of all that was found: where something else answered at a plain address that sends everybody on to HTTPS
 // at the same host (Found::sentOnTo), "https_only" with that address, which is offered (kvm::httpsOnly), as the web
@@ -89,7 +90,7 @@ base::Error whyNotSignedInTo(const KvmProbe::Found& found);
 // OwnKvm::namesAFamily names, something.
 std::optional<KvmProbe::Kind> foundAs(const QString& family);
 // And the other way round: the family (OwnKvm::kind) of what the asking found, where it is one this
-// program speaks to by itself ("kvmd", "jetkvm", "redfish"); empty for anything else, which is signed
+// program speaks to by itself ("kvmd", "jetkvm", "redfish", "amt"); empty for anything else, which is signed
 // in to by nobody (whyNotSignedInTo). What a KVM that is added is kept as.
 QString familyOf(KvmProbe::Kind kind);
 // Why what answers at a KVM's address is not that KVM, where it is a KVM of a family this program
@@ -140,6 +141,20 @@ struct Way {
 // the change box's (`changing`: the address of the KVM that is changed) keep it over plain HTTP, where
 // the plain address is the one it has, or move it there so.
 base::Result<Way> wayOf(const Ways& ways, const std::optional<QUrl>& changing = std::nullopt);
+// What was typed before the address a PC with Intel AMT is added at: neither http:// nor https://, or which of them.
+enum class SchemeTyped { Neither, Https, Http };
+// Which way a PC with Intel AMT is added, as the web decides it (amt.detect), where its engine was asked at `places`
+// (kvm::enginePlacesOf: TLS first) and `found` holds what each said, in the same order: the first that is an engine.
+// The plain one is taken beside the TLS one only where "http://" was typed and the TLS port refused the line as it was
+// called (nothing listens there). Otherwise "plain_only", with what to type to have it the plain way: where "https://"
+// was typed, or something on the TLS port did not answer in time or did not finish a TLS handshake, in the web's two
+// sentences; and where neither was typed and nothing listens on the TLS port, in one of this program's own, which says
+// why: the plain way is the person's to type, never the program's to choose (P1, the owner's decision of 2026-12-11,
+// stricter than the web). A TLS place that was not asked (TLS is not Windows' own) is that. None where no engine
+// answered at any of them. (A port typed: the one place asked, the address as it was typed, so plain only where
+// "http://" was.)
+base::Result<std::optional<Way>> engineWayOf(const QList<QUrl>& places, const QList<KvmProbe::Found>& found,
+                                             SchemeTyped typed);
 // What a KVM at `address` is known by from now on, by what it has just shown a probe (SPEC.md
 // section 8). Over plain HTTP that is nothing. Over HTTPS it is the certificate it showed; unless
 // Windows trusts that one for the address as it is, and then it is known by none, and by Windows'
@@ -152,7 +167,9 @@ void knowByWhatItShowed(OwnKvm& kvm, const QUrl& address, const KvmProbe::Found&
 // for it leaves it out.) `shown`: what the line to it showed (a certificate's SHA-256; empty:
 // nothing, or nothing asked yet): one of `there` that is known by that certificate is this KVM
 // too, also where Windows trusts that certificate at its address and this KVM would be known
-// there by Windows' word (from the third reading of the twins).
+// there by Windows' word (from the third reading of the twins). A PC with Intel AMT's card of the
+// other way, over TLS beside over plain HTTP, is "same_device" whatever was kept beside: never
+// kept both (LocalWall::notBothWays, 3-V1).
 std::optional<base::Error> inTheWay(const QList<OwnKvm>& there, const OwnKvm& kvm, const QByteArray& shown = {});
 
 } // namespace kvm
@@ -175,13 +192,23 @@ std::optional<base::Error> inTheWay(const QList<OwnKvm>& there, const OwnKvm& kv
 //    of a family this program speaks to by itself goes on: one that runs kvmd, a JetKVM, or a
 //    server's management controller (M7). It is kept as that family (kvm::familyOf), at that
 //    address. A controller's service root is waited for as its driver waits for it (Pace::probe).
+//    Where none of those answers, a PC's Intel AMT engine, asked its own question alone (KvmProbe::askForAnEngine)
+//    at its two ports of the host where no port was typed, at the same time as the rest, and at the way chosen
+//    where one was and no KVM answered there (whatever did, T37): added at the engine's TLS port, or at its plain
+//    port only where "http://" was typed, and there by the web's rule (kvm::engineWayOf, "plain_only"; P1), and never
+//    the plain way where a card of the wall is at that host over TLS at the engine's TLS port ("not_in_the_clear",
+//    T27).
+//    At a name, each question is asked at each of the name's addresses, the next beside one that lets no line in
+//    within a moment, and the first address where something answers is the one (KvmProbe::askAtEachAddress,
+//    Found::at; Y3). A name at no address a line can be held to is asked by the name, and signed in to so.
 // 4. What it is known by from now on (SPEC.md section 8). Over plain HTTP that is nothing. Over
 //    HTTPS it is the certificate it showed the probe; unless Windows trusts that one for the
 //    address as it is, and then it is known by none, and by Windows' word each time. A KVM of the
 //    wall that is known by the same certificate is this KVM under another address: "same_device",
 //    in the server's sentence, which names the one that is there.
 // 5. One sign-in, by a driver of its family that is made for it and ended after it (OneSignIn: a
-//    kvmd's KvmdDevice::identify, a JetKVM's JetKvmDevice::identify). What that driver says passes
+//    kvmd's KvmdDevice::identify, a JetKVM's JetKvmDevice::identify, an engine's AmtIdentity). What that
+//    driver says passes
 //    through as it is ("auth_failed", "unreachable", "cert_mismatch", "no_sign_in" for a KVM that is
 //    there and did not let it in, with what went wrong in its sentence, a JetKVM's "not_set_up", and
 //    the rest). With no password, a kvmd's says so ("no_password") before any line is made; a
@@ -189,6 +216,8 @@ std::optional<base::Error> inTheWay(const QList<OwnKvm>& there, const OwnKvm& kv
 //    only where the JetKVM then refuses. A JetKVM over plain HTTP has its HTTPS looked at on that
 //    sign-in first, as the wall's own driver has (LocalWall::twinCheckFor): where it shows the
 //    certificate a KVM of the wall is known by, whatever it answers, nothing goes ("same_device").
+//    At a name, the sign-in goes to the address of the name where the way chosen answered the probe, and to no other
+//    the name may be found at by then, as to the name in every other way (each family's Where::at, T30).
 // 6. Its name where none was typed (kvm::nameWhereNoneWasTyped). A JetKVM calls itself nothing, and
 //    is named by where it is.
 // 7. The wall (LocalWall::add), whose refusals pass through as they are ("not_saved", "too_many").
@@ -235,7 +264,8 @@ public:
         QString group; // empty: none
         // Where it says by its number that it is a KVM of the wall, it is to have a card of its own beside
         // that one all the same (the web's keep_both; LocalWall::saysItIsTheSame). Not by a certificate, and
-        // not of a server's controller: a server has one card on this PC's wall (the owner's word, M7 Q2).
+        // not of a server's controller: a server has one card on this PC's wall (the owner's word, M7 Q2). Nor of
+        // a PC with Intel AMT over plain HTTP beside its card over TLS (LocalWall::notBothWays, 3-V1).
         bool keepBoth = false;
     };
 
@@ -275,6 +305,13 @@ public:
         // Where a JetKVM's other way is (kvm::otherWayOf). A test has two stand-ins at two ports be
         // one JetKVM's two ways.
         std::function<std::optional<QUrl>(const QUrl&)> otherWay = kvm::otherWayOf;
+        // The ports a PC's Intel AMT engine is asked at where none was typed (16993, 16992). A test has stand-ins at
+        // ports of their own be one engine's two.
+        kvm::EnginePorts enginePorts;
+        // How long an engine's TLS port is given to let a line in when it is asked once more: where its plain port
+        // answered as an engine, and its TLS port's line was neither let in nor refused within the probe's let-in
+        // (P5; kvm::tlsRefusedWithinMs says why, and a search gives it as long: L1).
+        int tlsRefusedWithinMs = kvm::tlsRefusedWithinMs;
         // The drivers' of every family, as a wall and a sign-in are handed them.
         DriverPaces drivers() const;
     };
@@ -291,15 +328,20 @@ public:
     // Gives up the adding that is under way: a KVM that answers a byte at a time is not waited
     // for to the end. Nothing is on the wall and nothing is kept; whoever asked is told so
     // ("given_up"), later and once, as of any other end. What the KVM was asked up to then it was
-    // asked (it may have been signed in to); nothing more goes to it. Nothing where no adding is
-    // under way, or one whose result is on its way already, or one that the wall is being told of
-    // this moment: whoever hears the wall say that it has changed and gives up then is told that
-    // the KVM was added, which it was.
+    // asked (it may have been signed in to), and the driver that signs in is let go of. A question
+    // without the password that is out then may still go on (the next of a name's addresses asked
+    // in turn, an engine's TLS port asked once more), and what it answers goes nowhere (3-F10).
+    // Nothing where no adding is under way, or one whose result is on its way already, or one that
+    // the wall is being told of this moment: whoever hears the wall say that it has changed and
+    // gives up then is told that the KVM was added, which it was.
     void giveUp();
 
 private:
-    // One of the two ways has answered; once both have, the way is chosen (kvm::wayOf).
+    // One of the two ways has answered (or an engine's place); once all have, the way is chosen (kvm::wayOf, and
+    // kvm::engineWayOf where no KVM of a family this program speaks to answered).
     void askedOneWay();
+    // Asks an engine's question alone at each of the places in m_enginePlaces.
+    void askTheEngines();
     void probed(const KvmProbe::Found& found);
     // A vncs:// server's certificate, read with nothing sent: what it is known by from now on.
     void certificateShown(const base::Result<vnc::Certificate>& shown);
@@ -324,6 +366,9 @@ private:
     // adding is under way.
     OwnKvm m_kvm;
     QUrl m_address;
+    // The address of its name where it answered as its family (KvmProbe::Found::at), where its sign-in goes alone
+    // (T30); null: an address typed as a number, and a VNC server's.
+    QHostAddress m_answeredAt;
     // (Written over when it goes, or is given another: from the merged review, 3.)
     SecretText m_password;
     // It is to be kept beside a twin it says by its number that it is (Typed::keepBoth).
@@ -331,11 +376,21 @@ private:
     // What was asked both ways and what came of it, and how many of the two are still out.
     kvm::Ways m_ways;
     int m_waysOut = 0;
+    // Where a PC's Intel AMT engine was asked (kvm::enginePlacesOf), and what each said: at its own two ports beside
+    // the two ways, where no port was typed; where one was, at the way chosen once something there answered as no KVM.
+    QList<QUrl> m_enginePlaces;
+    QList<KvmProbe::Found> m_atEngines;
+    bool m_portTyped = false;
+    // The engine's TLS port has been asked once more in this adding (Pace::tlsRefusedWithinMs).
+    bool m_tlsAskedAgain = false;
+    kvm::SchemeTyped m_schemeTyped = kvm::SchemeTyped::Neither;
     // What the line to the way chosen showed (kvm::inTheWay's `shown`), for the look once more before it is added.
     QByteArray m_shown;
     // The driver that signs in once, of the KVM's family.
     std::unique_ptr<OneSignIn> m_device;
     KvmProbe m_probe;
+    // The probe that asks an engine's TLS port once more: m_probe's times, with Pace::tlsRefusedWithinMs to be let in.
+    KvmProbe m_tlsAgain;
 };
 
 } // namespace qkvm::core

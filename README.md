@@ -14,21 +14,21 @@ Open source. No server, no cloud, no account. Built in C++ and Qt 6 for video th
 <img src="https://img.shields.io/badge/Qt-6.12-0b6bff" alt="Qt 6.12">
 <a href="LICENSE"><img src="https://img.shields.io/badge/licence-AGPL--3.0-0b6bff" alt="Licence: AGPL-3.0"></a>
 
-[Website](https://qkvm.com) · [Download](https://github.com/qkvm/qkvm-desktop/releases/tag/v0.2.1) · [qKVM server](https://github.com/qkvm/qkvm) · [Live demo of the web app](https://demo.qkvm.com) · [Documentation](https://docs.qkvm.com) · [Security](SECURITY.md)
+[Website](https://qkvm.com) · [Download](https://github.com/qkvm/qkvm-desktop/releases/tag/v0.3.0) · [qKVM server](https://github.com/qkvm/qkvm) · [Live demo of the web app](https://demo.qkvm.com) · [Documentation](https://qkvm.com/docs/desktop) · [Security](SECURITY.md)
 
 <br>
 
-<a href="https://github.com/qkvm/qkvm-desktop/releases/tag/v0.2.1"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/qkvm/qkvm-desktop/main/docs/readme/hero-dark.svg"><img src="https://raw.githubusercontent.com/qkvm/qkvm-desktop/main/docs/readme/hero-light.svg" width="100%" alt="qKVM Desktop: a wall of nine machines with their live screens, names and state, one of them shown large and live with the real keyboard, and a server's power and sensors."></picture></a>
+<a href="https://github.com/qkvm/qkvm-desktop/releases/tag/v0.3.0"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/qkvm/qkvm-desktop/main/docs/readme/hero-dark.svg"><img src="https://raw.githubusercontent.com/qkvm/qkvm-desktop/main/docs/readme/hero-light.svg" width="100%" alt="qKVM Desktop: a wall of nine machines with their live screens, names and state, one of them shown large and live with the real keyboard, and a server's power and sensors."></picture></a>
 
 <sub>An illustration of the wall. The machines are made up.</sub>
 
 <br>
 
-<a href="https://github.com/qkvm/qkvm-desktop/releases/download/v0.2.1/qKVM-Desktop-0.2.1-windows-setup.exe"><img src="https://img.shields.io/badge/Download-the%20setup-0b6bff?style=for-the-badge" alt="Download the setup" height="38"></a>
+<a href="https://github.com/qkvm/qkvm-desktop/releases/download/v0.3.0/qKVM-Desktop-0.3.0-windows-setup.exe"><img src="https://img.shields.io/badge/Download-the%20setup-0b6bff?style=for-the-badge" alt="Download the setup" height="38"></a>
 &nbsp;
-<a href="https://github.com/qkvm/qkvm-desktop/releases/download/v0.2.1/qKVM-Desktop-0.2.1-windows-x64.zip"><img src="https://img.shields.io/badge/Download-the%20ZIP%2C%20no%20install-1f2937?style=for-the-badge" alt="Download the ZIP" height="38"></a>
+<a href="https://github.com/qkvm/qkvm-desktop/releases/download/v0.3.0/qKVM-Desktop-0.3.0-windows-x64.zip"><img src="https://img.shields.io/badge/Download-the%20ZIP%2C%20no%20install-1f2937?style=for-the-badge" alt="Download the ZIP" height="38"></a>
 
-<sub>Version 0.2.1, a beta. For Windows 10 (22H2) and Windows 11, x64, and Windows 11 on Arm. No administrator rights needed.</sub>
+<sub>Version 0.3.0, a beta. For Windows 10 (22H2) and Windows 11, x64, and Windows 11 on Arm. No administrator rights needed.</sub>
 
 </div>
 
@@ -88,10 +88,10 @@ They work together: the desktop can sign in to a qKVM server and show that serve
 </table>
 
 **Works with** GL.iNet Comet · PiKVM-style KVMs (kvmd) · JetKVM · servers with a Redfish management controller (BMC),
-including the console of AMI MegaRAC and OpenBMC · VNC servers · Proxmox VE guests · a
+including the console of AMI MegaRAC and OpenBMC · VNC servers · Proxmox VE guests · PCs with Intel AMT · a
 [qKVM server](https://github.com/qkvm/qkvm) 0.3 or later.
 
-<sub>qKVM is an independent project. It is not affiliated with GL.iNet, PiKVM, JetKVM, AMI or Proxmox.</sub>
+<sub>qKVM is an independent project. It is not affiliated with GL.iNet, PiKVM, JetKVM, AMI, Intel or Proxmox.</sub>
 
 ## Desktop or web?
 
@@ -111,7 +111,7 @@ Both are free and open source under the same licence. Pick by where you work; ma
 | **OpenBMC's console** | ✓ | ✓ |
 | **VNC servers** (`vnc://`, `vncs://`) | ✓ | ✓ |
 | **Proxmox VE guests:** power, screen, keys, the guest it was added for | ✓ | ✓ |
-| **PCs with Intel AMT** | Planned | ✓ |
+| **PCs with Intel AMT:** power, BIOS setup, screen, keys | ✓ | ✓ |
 | **Virtual media** (mount an ISO) | GL.iNet Comet, PiKVM, JetKVM and Proxmox VE guests directly; servers through a qKVM server | ✓ |
 | **Keyboard** | Taken in its window, the Windows key and Alt+Tab included | The keys the browser lets through |
 | **Video** | Decoded on your graphics card, in the program | Decoded in the browser |
@@ -120,7 +120,10 @@ Both are free and open source under the same licence. Pick by where you work; ma
 | **Updates** | Signed feed; Install and restart | In place, or by pip or Docker |
 | **Licence** | AGPL-3.0 | AGPL-3.0 |
 
-<sub>As of qKVM Desktop 0.2.1 and qKVM server 0.4. "Planned" has no date yet.</sub>
+<sub>As of qKVM Desktop 0.3.0 and qKVM server 0.4. The desktop adds a PC with Intel AMT whose engine gives no number
+for it only over TLS, held to the engine's own certificate; the web app takes it either way. And the desktop goes over
+plain HTTP to a PC with Intel AMT only where http:// is typed; the web app takes plain HTTP by itself where nothing
+listens for TLS.</sub>
 
 ## Why native C++, and not Electron?
 
@@ -151,7 +154,7 @@ but our own code and your graphics card.
 
 ## Get started in a minute
 
-1. **Download** the [setup](https://github.com/qkvm/qkvm-desktop/releases/download/v0.2.1/qKVM-Desktop-0.2.1-windows-setup.exe)
+1. **Download** the [setup](https://github.com/qkvm/qkvm-desktop/releases/download/v0.3.0/qKVM-Desktop-0.3.0-windows-setup.exe)
    (or the ZIP) and start it.
 2. **Choose an app password.** It guards the passwords of your devices. Leave "Sign in automatically on this PC"
    ticked only if the PC is yours alone.
@@ -166,15 +169,15 @@ your own.
 For Windows 10 (22H2) and Windows 11, x64, and for Windows 11 on Arm, the same program in two forms:
 
 - **The setup**,
-  [qKVM-Desktop-0.2.1-windows-setup.exe](https://github.com/qkvm/qkvm-desktop/releases/download/v0.2.1/qKVM-Desktop-0.2.1-windows-setup.exe),
+  [qKVM-Desktop-0.3.0-windows-setup.exe](https://github.com/qkvm/qkvm-desktop/releases/download/v0.3.0/qKVM-Desktop-0.3.0-windows-setup.exe),
   one for both kinds of PC: it installs the x64 program, or on Windows on Arm the ARM64 one, which
   runs natively. It installs the program for you alone, without asking for an administrator, into
   `%LOCALAPPDATA%\Programs\qKVM Desktop`, and adds it to the Start menu (to the desktop only if
   you tick that) and to Settings, Apps.
 - **The ZIP**,
-  [qKVM-Desktop-0.2.1-windows-x64.zip](https://github.com/qkvm/qkvm-desktop/releases/download/v0.2.1/qKVM-Desktop-0.2.1-windows-x64.zip),
+  [qKVM-Desktop-0.3.0-windows-x64.zip](https://github.com/qkvm/qkvm-desktop/releases/download/v0.3.0/qKVM-Desktop-0.3.0-windows-x64.zip),
   or for Windows on Arm
-  [qKVM-Desktop-0.2.1-windows-arm64.zip](https://github.com/qkvm/qkvm-desktop/releases/download/v0.2.1/qKVM-Desktop-0.2.1-windows-arm64.zip).
+  [qKVM-Desktop-0.3.0-windows-arm64.zip](https://github.com/qkvm/qkvm-desktop/releases/download/v0.3.0/qKVM-Desktop-0.3.0-windows-arm64.zip).
   Nothing is installed: unpack the whole ZIP into a folder of its own and start
   `qkvm-desktop.exe` in it.
 
@@ -182,7 +185,7 @@ On Windows on Arm, an x64 copy of 0.2.0 or later (which Windows runs under its e
 program of its own version too, and says that it is for Windows on Arm.
 
 The files, `SHA256SUMS` with its signature `SHA256SUMS.sig`, and the release notes are on the
-[release page](https://github.com/qkvm/qkvm-desktop/releases/tag/v0.2.1). Installed copies and ZIP
+[release page](https://github.com/qkvm/qkvm-desktop/releases/tag/v0.3.0). Installed copies and ZIP
 copies take their updates from `download.qkvm.com`. At the first start the program asks for a
 password of its own.
 
@@ -196,9 +199,9 @@ More info, then Run anyway.
 Before you run the setup or unpack the ZIP, compare its SHA-256 with the line for it in
 `SHA256SUMS` on the release page. In PowerShell, in the folder you downloaded it to:
 
-    Get-FileHash .\qKVM-Desktop-0.2.1-windows-setup.exe -Algorithm SHA256
-    Get-FileHash .\qKVM-Desktop-0.2.1-windows-x64.zip -Algorithm SHA256
-    Get-FileHash .\qKVM-Desktop-0.2.1-windows-arm64.zip -Algorithm SHA256
+    Get-FileHash .\qKVM-Desktop-0.3.0-windows-setup.exe -Algorithm SHA256
+    Get-FileHash .\qKVM-Desktop-0.3.0-windows-x64.zip -Algorithm SHA256
+    Get-FileHash .\qKVM-Desktop-0.3.0-windows-arm64.zip -Algorithm SHA256
 
 If the two differ, do not run it. `SHA256SUMS` itself is signed with the release key the program pins
 (`SHA256SUMS.sig`).
@@ -343,9 +346,11 @@ How the program is meant to behave is in [SPEC.md](SPEC.md), and how it is built
 What is kept where, what the program connects to, and how to report a problem:
 [SECURITY.md](SECURITY.md).
 
-**The app lock on a shared Windows account.** A passer-by has no control through qKVM's
-interface alone; with the Windows account, a Credential Manager Restore can replace the app
-password record and its retry count. Also, restoring an older backup resets the wrong-try
+**The app lock on a shared Windows account.** A passer-by gets no device's control through
+qKVM's interface alone, but anyone at the lock, or at a wall screen's sign-out box, can choose
+Forgot password: it erases every secret, ends a wall screen and closes qKVM, and whoever then
+sets a new password has the cards and the devices that ask for no password. With the Windows
+account, a Credential Manager Restore can replace the app password record and its retry count. Also, restoring an older backup resets the wrong-try
 count. Windows Credential Manager's *Back up Credentials* can export qKVM's secrets without
 the app password, and *Restore* may bring in a password record and secrets from another PC.
 App lock alone cannot protect saved secrets from another person who uses that unlocked
@@ -366,5 +371,5 @@ are not taken.
 
 <div align="center">
 <br>
-<a href="https://qkvm.com"><b>qkvm.com</b></a> · <a href="https://github.com/qkvm/qkvm">qKVM server</a> · <a href="https://demo.qkvm.com">Live demo</a> · <a href="https://docs.qkvm.com">Documentation</a>
+<a href="https://qkvm.com"><b>qkvm.com</b></a> · <a href="https://github.com/qkvm/qkvm">qKVM server</a> · <a href="https://demo.qkvm.com">Live demo</a> · <a href="https://qkvm.com/docs/desktop">Documentation</a>
 </div>

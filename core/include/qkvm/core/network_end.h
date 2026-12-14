@@ -10,8 +10,9 @@ namespace qkvm::core {
 //
 // Every such manager speaks on a thread of its own, which it makes for its first question, and its end
 // waits for that thread to end, for up to five seconds. That thread may be held by Windows: a TLS line's
-// certificate is judged there, and building its chain can fetch a signer's certificate from the address the
-// certificate names (an AIA fetch), which on a PC without internet takes as long as Windows gives it. A
+// certificate is judged there, and building its chain could fetch a signer's certificate from the address the
+// certificate names (an AIA fetch), which on a PC without internet takes as long as Windows gives it. (Windows
+// fetches from nowhere now but Microsoft's list of roots, certificate_fetches.h, which may take as long.) A
 // question given up meanwhile ends at once; the manager's end waits. On the interface thread, that is the
 // window held still for up to five seconds: never.
 //

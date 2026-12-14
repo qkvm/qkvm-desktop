@@ -1814,6 +1814,7 @@ private slots:
         QCOMPARE(desk.view.certificate(), core::ServerClient::written(sha256Of("first")));
         QCOMPARE(desk.view.certificate().size(), 95);
         QCOMPARE(desk.view.certificateBefore(), QString());
+        QVERIFY(!desk.view.chainNotSent()); // (of its own making: no chain to send)
         // Not a question has reached it, and so not the session that is kept for it either.
         QCOMPARE(server.asked.size(), 0);
         QVERIFY(desk.settings.remembered().certificates.isEmpty());
@@ -1830,6 +1831,32 @@ private slots:
         QTRY_COMPARE(desk.wall.machines()->rowCount(), 3);
         // Reached by HTTPS: remembered as that, under its name without the port.
         QCOMPARE(desk.settings.remembered().reachedEncrypted, QStringList{u"127.0.0.1"_s});
+    }
+
+    void aServerThatDoesNotSendItsWholeChainIsSaidSoAndCanBeTrustedByItsCertificate()
+    {
+        // (The second security review of 0.3.0, 2-C1.) A server whose certificate's signer is not sent and is named
+        // at a place to fetch it from: nothing of it is fetched (certificate_fetches.h), and Windows does not vouch for
+        // it. The question is the one of a certificate Windows does not know, told why (the screen's words:
+        // test_box_screens), and a yes knows it by its certificate from then on, as any.
+        Pretended qkvm;
+        StandIn server([&qkvm](const Asked& asked) { return qkvm.answer(asked); }, tls("fetches-client"));
+        QVERIFY(server.isListening());
+        Desk desk;
+        desk.hasKept(server);
+        desk.view.connectTo(server.address());
+        QTRY_COMPARE(desk.view.stage(), u"trust"_s);
+        QVERIFY(desk.view.chainNotSent());
+        QCOMPARE(desk.view.problem(), QString());
+        QCOMPARE(desk.view.certificate(), core::ServerClient::written(sha256Of("fetches-client")));
+        QCOMPARE(desk.view.certificateBefore(), QString());
+        QCOMPARE(server.asked.size(), 0);
+        desk.view.trustCertificate();
+        QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        const QString name = u"127.0.0.1:%1"_s.arg(server.serverPort());
+        QCOMPARE(desk.settings.remembered().certificates.value(name), sha256Of("fetches-client"));
+        desk.view.signIn(QString(), u"the right one"_s, QString(), true);
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
     }
 
     void aCertificateThatWasSaidYesToIsNotAskedAboutAgain()
@@ -2033,6 +2060,199 @@ private slots:
             QVERIFY2(!server.asked[at].headers.contains("cookie"), server.asked[at].path.constData());
         }
         QVERIFY(!desk.secrets.all.contains(Desk::nameFor(server)));
+    }
+
+    // The second security review of 0.3.0, 1-C3: a sign-out whose session Windows did not let go of said nothing, and
+    // the session stayed for the next start to sign in with, and to watch the server with (begin() found it by its
+    // name).
+    void aSessionWindowsKeepsAfterASignOutIsSaidAndNeitherUsedNorWatchedAtTheNextStart()
+    {
+        Pretended qkvm;
+        qkvm.deafToSignOut = true; // (The server would still take the session.)
+        StandIn server([&qkvm](const Asked& asked) { return qkvm.answer(asked); });
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::testing::MemorySecrets secrets;
+        // (The app lock the next start has, set up first, as on a PC that never ran the program: one set up over kept
+        // secrets is one to reset.)
+        const auto fast = [](QByteArrayView text, QByteArrayView salt,
+                             const std::stop_token&) -> base::Result<QByteArray> {
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(salt);
+            hash.addData(text);
+            return hash.result();
+        };
+        ui::AppLock lock(secrets, fast, [] { return 1000; });
+        lock.submit({}, u"example-password"_s, u"example-password"_s);
+        QTRY_VERIFY(!lock.restricted());
+        {
+            core::Settings settings(file);
+            ui::SessionView view;
+            ui::WallView wall;
+            ui::ActionsView actions;
+            ui::ServerSession session(view, wall, settings, secrets, 100);
+            session.add(wall, actions, nullptr);
+            view.connectTo(server.address());
+            QTRY_COMPARE(view.stage(), u"signIn"_s);
+            view.signIn(QString(), u"the right one"_s, QString(), true);
+            QTRY_COMPARE(view.stage(), u"wall"_s);
+            secrets.doesNotLetGoOf = {Desk::nameFor(server)};
+            view.signOut();
+            QCOMPARE(view.stage(), u"signIn"_s);
+            QCOMPARE(view.problem(),
+                     u"You are signed out, but Windows did not let go of what this PC kept to sign in to this qKVM. "
+                     "qKVM uses it no more; it stays in Windows Credential Manager (Windows Credentials) as \"%1\" "
+                     "until it is removed there."_s.arg(core::windowsTargetOf(Desk::nameFor(server))));
+            QCOMPARE(secrets.all.value(Desk::nameFor(server)), QByteArray("abc123"));
+        }
+        // The program is started again, and watches the servers whose sessions it keeps (with an app lock and its
+        // notifications): it neither signs in with the session that stayed, nor watches the server with it.
+        core::Settings settings(file);
+        ui::SessionView view;
+        ui::WallView wall;
+        ui::ActionsView actions;
+        ui::ServerSession session(view, wall, settings, secrets, 100);
+        core::Incidents incidents(folder.filePath(u"incidents"_s));
+        ui::AlertsView alerts(incidents, lock);
+        session.useAppLock(lock);
+        session.useAlerts(alerts);
+        session.add(wall, actions, nullptr);
+        // (What the first start asked before it signed out may still be on its way to the server: it is waited for.)
+        qsizetype askedBefore = -1;
+        while (askedBefore != server.asked.size()) {
+            askedBefore = server.asked.size();
+            QTest::qWait(500);
+        }
+        session.begin();
+        QTRY_COMPARE(view.stage(), u"signIn"_s);
+        QTest::qWait(500);
+        QCOMPARE(view.stage(), u"signIn"_s);
+        QVERIFY(server.asked.size() > askedBefore);
+        for (qsizetype at = askedBefore; at < server.asked.size(); ++at) {
+            QVERIFY2(!server.asked[at].headers.contains("cookie"), server.asked[at].path.constData());
+        }
+        QVERIFY(settings.remembered().servers.isEmpty());
+        // Whoever signs in again and stays signed in has that session kept in its place, and used at the next start.
+        view.signIn(QString(), u"the right one"_s, QString(), true);
+        QTRY_COMPARE(view.stage(), u"wall"_s);
+        QVERIFY(!settings.remembered().secretsLeft.contains(Desk::nameFor(server)));
+    }
+
+    // The second security review of 0.3.0, 1-C3, as its fix was checked: a server whose session Windows did not let go
+    // of at a sign-out was watched again from this PC's own wall, as the last server; and a link that stayed beside it
+    // was not named.
+    void aServerWhoseSessionAndLinkWindowsKeepAtASignOutIsNotWatchedFromTheOwnWall()
+    {
+        Pretended qkvm;
+        qkvm.deafToSignOut = true;
+        StandIn server([&qkvm](const Asked& asked) { return qkvm.answer(asked); });
+        Desk desk;
+        const auto fast = [](QByteArrayView text, QByteArrayView salt,
+                             const std::stop_token&) -> base::Result<QByteArray> {
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(salt);
+            hash.addData(text);
+            return hash.result();
+        };
+        ui::AppLock lock(desk.secrets, fast, [] { return 1000; });
+        lock.submit({}, u"example-password"_s, u"example-password"_s);
+        QTRY_VERIFY(!lock.restricted());
+        core::LocalWall own(desk.settings, desk.secrets, quickKvms());
+        core::Incidents incidents(desk.folder.filePath(u"incidents"_s));
+        ui::AlertsView alerts(incidents, lock);
+        desk.session.useOwnWall(own);
+        desk.session.useAppLock(lock);
+        desk.session.useAlerts(alerts);
+        desk.session.begin();
+        QTRY_VERIFY(desk.view.ownWall());
+        desk.view.anotherServer();
+        desk.view.connectTo(server.address());
+        QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        desk.view.signIn(QString(), u"the right one"_s, QString(), true);
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        // (A link kept beside the session, as a crash between the two writes of a link's taking leaves both.)
+        desk.secrets.all.insert(Desk::linkNameFor(server), qkvm.displayKey);
+        desk.secrets.doesNotLetGoOf = {Desk::nameFor(server), Desk::linkNameFor(server)};
+        desk.view.signOut();
+        QCOMPARE(desk.view.stage(), u"signIn"_s);
+        QCOMPARE(
+            desk.view.problem(),
+            u"You are signed out, but Windows did not let go of what this PC kept to sign in to this qKVM. qKVM "
+            "uses them no more; they stay in Windows Credential Manager (Windows Credentials) as \"%1\" and \"%2\" "
+            "until they are removed there."_s.arg(core::windowsTargetOf(Desk::nameFor(server)),
+                                                  core::windowsTargetOf(Desk::linkNameFor(server))));
+        // On this PC's own wall, with what is watched looked at again (the app lock locked and opened): that server is
+        // not watched (as nobody's, whose alerts' source is named by its address alone), nor asked anything.
+        desk.view.goToOwnWall();
+        QTRY_VERIFY(desk.view.ownWall());
+        qsizetype askedBefore = -1;
+        while (askedBefore != server.asked.size()) {
+            askedBefore = server.asked.size();
+            QTest::qWait(500);
+        }
+        lock.lock();
+        lock.submit(u"example-password"_s, {}, {});
+        QTRY_VERIFY(!lock.restricted());
+        QTest::qWait(1000);
+        const QString watchedAsNobodys =
+            u"server-"_s +
+            QString::fromLatin1(
+                QCryptographicHash::hash(QUrl(Desk::nameFor(server).sliced(u"session at "_s.size())).toEncoded() + '\n',
+                                         QCryptographicHash::Sha256)
+                    .toHex());
+        for (const QVariant& source : alerts.sources()) {
+            QVERIFY2(source.toMap().value(u"value"_s).toString() != watchedAsNobodys,
+                     qPrintable(source.toMap().value(u"label"_s).toString()));
+        }
+        for (qsizetype at = askedBefore; at < server.asked.size(); ++at) {
+            QVERIFY2(false, server.asked[at].path.constData());
+        }
+        QVERIFY(desk.view.ownWall());
+    }
+
+    // The second security review of 0.3.0, 1-C2: a display link kept for a server that Windows did not hand over was
+    // taken for none, and the person's session kept beside it went: on a screen nobody sits at, that person's wall.
+    void aDisplayLinkWindowsDoesNotHandOverLetsNoSessionGoInItsPlace()
+    {
+        Pretended qkvm;
+        qkvm.signedIn = true; // (The server knows the person's session.)
+        StandIn server([&qkvm](const Asked& asked) { return qkvm.answer(asked); });
+        Desk desk;
+        desk.secrets.all.insert(Desk::linkNameFor(server), qkvm.displayKey);
+        // (A link noted as one Windows did not let go of, 1-C3, is none, read so too: it is not handed in.)
+        core::Remembered noted = desk.settings.remembered();
+        noted.secretsLeft = {Desk::linkNameFor(server)};
+        QVERIFY(desk.settings.remember(noted));
+        desk.view.connectTo(server.address());
+        QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        QCOMPARE(qkvm.displaysOpened, 0);
+        noted.secretsLeft.clear();
+        QVERIFY(desk.settings.remember(noted));
+        desk.view.anotherServer();
+        QCOMPARE(desk.view.stage(), u"address"_s);
+        // Windows does not hand the link over, and the person's session is kept beside it.
+        desk.hasKept(server);
+        desk.secrets.refusesToRead = {Desk::linkNameFor(server)};
+        const qsizetype askedBefore = server.asked.size();
+        desk.view.connectTo(server.address());
+        QTRY_VERIFY(!desk.view.busy());
+        QTest::qWait(300);
+        for (qsizetype at = askedBefore; at < server.asked.size(); ++at) {
+            QVERIFY2(!server.asked[at].headers.contains("cookie"), server.asked[at].path.constData());
+        }
+        QCOMPARE(desk.view.stage(), u"address"_s);
+        QCOMPARE(desk.wall.machines()->rowCount(), 0);
+        QCOMPARE(desk.view.problem(),
+                 u"Windows did not hand over the display link this PC keeps for this qKVM, so this screen waits and "
+                 "shows nobody's wall. Nothing was changed. Try again, or quit and open qKVM later."_s);
+        QVERIFY(desk.secrets.all.contains(Desk::nameFor(server)));
+        QVERIFY(desk.secrets.all.contains(Desk::linkNameFor(server)));
+        // Once Windows hands it over, the screen comes in by its link, and the person's session goes then.
+        desk.secrets.refusesToRead.clear();
+        desk.view.connectTo(server.address());
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QCOMPARE(qkvm.displaysOpened, 1);
+        QTRY_VERIFY(!desk.secrets.all.contains(Desk::nameFor(server)));
     }
 
     void afterTheServerWasRestartedAScreenComesBackByItself()

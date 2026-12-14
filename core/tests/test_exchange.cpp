@@ -1183,6 +1183,20 @@ private slots:
         QCOMPARE(leftOutOf(deviceWith({{u"kind"_s, u" kvmd"_s}})), notAKind);
         QCOMPARE(leftOutOf(deviceWith({{u"kind"_s, QJsonArray{u"kvmd"_s}}})), notAKind);
         QCOMPARE(leftOutOf(deviceWith({{u"kind"_s, QJsonValue()}})), notAKind);
+        // A PC with Intel AMT, which a file carries as the web's does (L9): read as what it is.
+        QCOMPARE(leftOutOf(deviceWith({{u"kind"_s, u"amt"_s}})), QString());
+        QCOMPARE(deviceOf({{u"kind"_s, u"amt"_s}}).kind, u"amt"_s);
+        QCOMPARE(leftOutOf(deviceWith({{u"kind"_s, u"AMT"_s}})), notAKind);
+        // And whoever counts what a file of the web's would give here asks the reader's own list: every kind it
+        // reads (a VNC server's and a Proxmox guest's too, read where their addresses and places are theirs), and
+        // none it leaves out.
+        for (const QString& kind : {u"kvmd"_s, u"jetkvm"_s, u"redfish"_s, u"amt"_s, u"vnc"_s, u"proxmox"_s}) {
+            QVERIFY2(core::exchange::isAKindOfDevice(kind), qPrintable(kind));
+        }
+        for (const QString& kind : {u"ipmi"_s, u"KVMD"_s, u" kvmd"_s, u"AMT"_s, u""_s}) {
+            QVERIFY2(!core::exchange::isAKindOfDevice(kind), qPrintable(kind));
+            QCOMPARE(leftOutOf(deviceWith({{u"kind"_s, kind}})), notAKind);
+        }
         for (const QString& tls : {u"pinned"_s, u"system"_s, u"insecure"_s}) {
             QCOMPARE(deviceOf({{u"tls"_s, tls}}).tls, tls);
         }
@@ -2275,6 +2289,165 @@ private slots:
         QCOMPARE(deviceOf({{u"kind"_s, u"redfish"_s}, {u"ident"_s, number + u'e'}}).machine, QString());
         QCOMPARE(deviceOf({{u"kind"_s, u"redfish"_s}, {u"ident"_s, u"jetkvm:"_s + QString(32, u'd')}}).machine,
                  QString());
+    }
+
+    // --- a PC with Intel AMT (L9: a file carries one, as the web's does) --------------------------------
+
+    // As the web's export writes one (its gather in exchange.py, every field in its order, and its test
+    // test_an_export_takes_an_amt_pc_along_and_an_import_brings_it_back): read whole, its view, the PC its tile was
+    // added for and its password with it. Beside it one plain, its view null as a file of before says none: stills.
+    void aPcWithIntelAmtIsReadAsTheWebWritesOne()
+    {
+        const QString number = u"amt:"_s + QString(32, u'a');
+        const QJsonObject asTheWebWritesIt{{u"name"_s, u"Desk 7"_s},
+                                           {u"url"_s, u"https://192.0.2.31:16993"_s},
+                                           {u"username"_s, u"admin"_s},
+                                           {u"password"_s, u"secret"_s},
+                                           {u"kind"_s, u"amt"_s},
+                                           {u"group"_s, u"Office"_s},
+                                           {u"tls"_s, u"pinned"_s},
+                                           {u"cert_pem"_s, theCertificate()},
+                                           {u"open_url"_s, u""_s},
+                                           {u"alerts"_s, true},
+                                           {u"fingerbot_strength"_s, u"firm"_s},
+                                           {u"no_signal_minutes"_s, 0},
+                                           {u"unchanged_minutes"_s, 0},
+                                           {u"amt_view"_s, u"health"_s},
+                                           {u"ident"_s, number},
+                                           {u"machine"_s, number}};
+        QJsonObject plain = asTheWebWritesIt;
+        plain[u"name"_s] = u"Desk 8"_s;
+        plain[u"url"_s] = u"http://192.0.2.32:16992"_s;
+        plain[u"username"_s] = u"operator"_s;
+        plain[u"cert_pem"_s] = QJsonValue();
+        plain[u"amt_view"_s] = QJsonValue();
+        plain[u"ident"_s] = u""_s;
+        plain[u"machine"_s] = u"amt:"_s + QString(32, u'b');
+        const Content content = devicesOf({asTheWebWritesIt, plain});
+        QCOMPARE(content.leftOut, QStringList());
+        const QList<Device> devices = devicesIn(content);
+        QCOMPARE(devices.size(), qsizetype{2});
+        const Device& pc = devices.at(0);
+        QCOMPARE(pc.name, u"Desk 7"_s);
+        QCOMPARE(pc.address, u"https://192.0.2.31:16993"_s);
+        QCOMPARE(pc.user, u"admin"_s);
+        QCOMPARE(pc.password, u"secret"_s);
+        QCOMPARE(pc.kind, u"amt"_s);
+        QCOMPARE(pc.group, u"Office"_s);
+        QCOMPARE(pc.tls, u"pinned"_s);
+        QCOMPARE(pc.certificatePem, theCertificate());
+        QCOMPARE(pc.certificate, QCryptographicHash::hash(derOf(theCertificate()), QCryptographicHash::Sha256));
+        QCOMPARE(pc.amtView, u"health"_s);
+        QCOMPARE(pc.ident, number);
+        QCOMPARE(pc.machine, number);
+        QVERIFY(!pc.keepBoth);
+        const Device& other = devices.at(1);
+        QCOMPARE(other.address, u"http://192.0.2.32:16992"_s);
+        QCOMPARE(other.user, u"operator"_s);
+        QCOMPARE(other.kind, u"amt"_s);
+        QCOMPARE(other.tls, u"pinned"_s);
+        QVERIFY(other.certificatePem.isEmpty() && other.certificate.isEmpty());
+        QCOMPARE(other.amtView, u"stills"_s);
+        QCOMPARE(other.ident, QString());
+        QCOMPARE(other.machine, u"amt:"_s + QString(32, u'b'));
+    }
+
+    // Written without a port, an engine is at its own (16993 over TLS, 16992 plain), as an add or an edit takes it and
+    // as the web's reader reads it (at_its_port): at 443 or 80 no engine answers. A port that is written stays (443
+    // and 80 too).
+    void aPcWithIntelAmtWrittenWithoutAPortIsAtItsEnginesOwn_data()
+    {
+        QTest::addColumn<QString>("written");
+        QTest::addColumn<QString>("taken");
+        QTest::newRow("over TLS") << u"https://192.0.2.31"_s << u"https://192.0.2.31:16993"_s;
+        QTest::newRow("plain") << u"http://192.0.2.31"_s << u"http://192.0.2.31:16992"_s;
+        QTest::newRow("a colon and no port") << u"https://pc.example:"_s << u"https://pc.example:16993"_s;
+        QTest::newRow("in capitals, with a path") << u"HTTPS://PC.Example/wsman"_s << u"https://pc.example:16993"_s;
+        QTest::newRow("numbers of the longer kind") << u"http://[2001:db8::7]"_s << u"http://[2001:db8::7]:16992"_s;
+        QTest::newRow("at its own port") << u"https://192.0.2.31:16993"_s << u"https://192.0.2.31:16993"_s;
+        QTest::newRow("at another") << u"https://192.0.2.31:8443"_s << u"https://192.0.2.31:8443"_s;
+        QTest::newRow("at the one its way has anyway, written")
+            << u"https://192.0.2.31:443"_s << u"https://192.0.2.31"_s;
+        QTest::newRow("plain, at 80, written") << u"http://192.0.2.31:80"_s << u"http://192.0.2.31"_s;
+    }
+
+    void aPcWithIntelAmtWrittenWithoutAPortIsAtItsEnginesOwn()
+    {
+        QFETCH(QString, written);
+        QFETCH(QString, taken);
+        QCOMPARE(deviceOf({{u"kind"_s, u"amt"_s}, {u"url"_s, written}}).address, taken);
+        // (Any other family's as it was written: at the port its way has.)
+        const base::Result<QUrl> asAKvms = core::kvm::addressFrom(written);
+        QVERIFY(asAKvms.ok());
+        QCOMPARE(deviceOf({{u"url"_s, written}}).address, asAKvms.value().toString(QUrl::FullyEncoded));
+    }
+
+    // Its view: one of its three, or none said (null too), which is stills. Another word leaves the device out, of
+    // whatever kind, in the web's words (its reader asks it of every entry); of a device of another kind, the view a
+    // file says is not kept.
+    void theViewOfAPcWithIntelAmtIsOneOfItsThree_data()
+    {
+        QTest::addColumn<QJsonValue>("written");
+        QTest::addColumn<QString>("taken"); // empty: left out
+        QTest::newRow("stills") << QJsonValue(u"stills"_s) << u"stills"_s;
+        QTest::newRow("health") << QJsonValue(u"health"_s) << u"health"_s;
+        QTest::newRow("live") << QJsonValue(u"live"_s) << u"live"_s;
+        QTest::newRow("null") << QJsonValue() << u"stills"_s;
+        QTest::newRow("another word") << QJsonValue(u"split"_s) << QString();
+        QTest::newRow("in capitals") << QJsonValue(u"Live"_s) << QString();
+        QTest::newRow("empty") << QJsonValue(u""_s) << QString();
+        QTest::newRow("a number") << QJsonValue(2) << QString();
+        QTest::newRow("a flag") << QJsonValue(true) << QString();
+    }
+
+    void theViewOfAPcWithIntelAmtIsOneOfItsThree()
+    {
+        QFETCH(QJsonValue, written);
+        QFETCH(QString, taken);
+        const QString notAView = u"Device 1: the view of its tile is not said in a way this version knows"_s;
+        for (const QString& kind : {u"amt"_s, u"kvmd"_s}) {
+            const QJsonObject entry = deviceWith({{u"kind"_s, kind}, {u"amt_view"_s, written}});
+            if (taken.isEmpty()) {
+                QCOMPARE(leftOutOf(entry), notAView);
+                continue;
+            }
+            QCOMPARE(leftOutOf(entry), QString());
+            QCOMPARE(deviceOf({{u"kind"_s, kind}, {u"amt_view"_s, written}}).amtView,
+                     kind == "amt"_L1 ? taken : u"stills"_s);
+        }
+        // Not said at all: stills.
+        QCOMPARE(deviceOf({{u"kind"_s, u"amt"_s}}).amtView, u"stills"_s);
+    }
+
+    // The PC its tile was added for, as the web's test of it has the file (a number of no such shape, and one that is
+    // no text, each leave their device out in the web's words: test_a_file_whose_number_for_a_machine_is_none_...);
+    // and of its own family's shape alone (amt::isOwnNumber), where this reader is stricter than the web's: a number of
+    // another family's shape would match no PC, and the wall would not read its card back.
+    void theNumberOfThePcItsCardWasAddedForIsOfItsOwnShape()
+    {
+        const QString notANumber = u"the number its machine gave for itself is not one"_s;
+        const QString theWebs = u"amt:"_s + QString(16, u'a') + QString(16, u'b');
+        const auto pc = [](const QString& url, const QJsonValue& machine) {
+            return QJsonObject{{u"url"_s, url}, {u"kind"_s, u"amt"_s}, {u"machine"_s, machine}};
+        };
+        const Content read = devicesOf({pc(u"https://pc-1.example:16993"_s, theWebs),
+                                        pc(u"https://pc-2.example:16993"_s, u"amt:not a number"_s),
+                                        pc(u"https://pc-3.example:16993"_s, 7)});
+        QCOMPARE(read.leftOut, (QStringList{u"Device 2: "_s + notANumber, u"Device 3: "_s + notANumber}));
+        QCOMPARE(devicesIn(read).size(), qsizetype{1});
+        QCOMPARE(devicesIn(read).constFirst().machine, theWebs);
+        // None, said so: none (the wall decides what becomes of such a card).
+        QCOMPARE(deviceOf({{u"kind"_s, u"amt"_s}, {u"machine"_s, u""_s}}).machine, QString());
+        QCOMPARE(deviceOf({{u"kind"_s, u"amt"_s}}).machine, QString());
+        // Of another family's shape, or not of the 32 digits a PC's number has: left out; of a KVM, taken.
+        for (const QString& other : {u"jetkvm:0123456789abcdef"_s, u"proxmox:"_s + QString(32, u'a'),
+                                     u"amt:"_s + QString(16, u'a'), u"amt:"_s + QString(64, u'a')}) {
+            QCOMPARE(leftOutOf(deviceWith({{u"kind"_s, u"amt"_s}, {u"machine"_s, other}})),
+                     u"Device 1: "_s + notANumber);
+            QCOMPARE(deviceOf({{u"kind"_s, u"kvmd"_s}, {u"machine"_s, other}}).machine, other);
+        }
+        // What it says it is (`ident`) is read as any device's: the wall decides what it is held to.
+        QCOMPARE(deviceOf({{u"kind"_s, u"amt"_s}, {u"ident"_s, theWebs}}).ident, theWebs);
     }
 
     void whatIsNeitherYesNorNoIsWhatADeviceIsWithoutIt()

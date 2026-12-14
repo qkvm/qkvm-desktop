@@ -74,6 +74,12 @@ JetKvmDevice::Pace quick()
     return pace;
 }
 
+// How long an upload's line may be quiet after its last byte where tens of megabytes are carried: the JetKVM by hand
+// hashes all of them on the interface thread before it answers, and nothing moves on the line meanwhile. Some 1.1 s
+// for 48 MB on a builder VM in the debug build; more than quick()'s 3 s on the Arm test PC in the debug build, four
+// programs at a time (2026-12-12, A2). What it takes is said by each such case.
+constexpr int answerAfterBytesMs = 30'000;
+
 // What claims to be a file of this many bytes of the upload tests' pattern, holds none of them, and notes how far it
 // was read (on the thread that reads it).
 class Pattern final : public QIODevice {
@@ -363,18 +369,26 @@ private slots:
     void itIsReadAsItGoesAndNeverWholeFirst()
     {
         // Forty-eight megabytes, of which no more than the file's own read-ahead and a few pieces were read when the
-        // JetKVM had its first megabyte.
-        Rig rig;
+        // JetKVM had its first megabyte. (Its line given room to be quiet while the JetKVM by hand hashes them.)
+        JetKvmDevice::Pace pace = quick();
+        pace.uploadQuietMs = answerAfterBytesMs;
+        Rig rig(pace);
         QVERIFY(rig.connected());
         const auto readTo = std::make_shared<std::atomic<qint64>>(0);
         qint64 readAtTheFirst = -1;
+        constexpr qint64 size = qint64{48} << 20;
+        QElapsedTimer sinceTheLast;
         rig.jet.stand->hearing = [&](qint64 soFar) {
             if (readAtTheFirst < 0 && soFar > qint64{1} << 20) {
                 readAtTheFirst = readTo->load();
             }
+            if (!sinceTheLast.isValid() && soFar >= size) {
+                sinceTheLast.start();
+            }
         };
-        constexpr qint64 size = qint64{48} << 20;
         const base::Result<MediaUploaded> done = rig.upload(std::make_unique<Pattern>(size, readTo), u"large.img"_s);
+        qInfo() << "done" << (sinceTheLast.isValid() ? sinceTheLast.elapsed() : -1)
+                << "ms after the JetKVM by hand had the last byte";
         QVERIFY2(done, qPrintable(saidOf(done)));
         QVERIFY(readAtTheFirst > 0);
         QVERIFY2(readAtTheFirst < qint64{12} << 20, QByteArray::number(readAtTheFirst).constData());
@@ -469,12 +483,14 @@ private slots:
     void theAskingAndTheBytesGoToTheOneAddressItsNameWasFoundAt()
     {
         QFETCH(bool, https);
-        // The JetKVM it was added for at its name, "localhost" (127.0.0.1, as Windows finds it for every other line of
-        // its driver), and at 127.0.0.3; another JetKVM at 127.0.0.2, at the same port. Its name found at 127.0.0.3
-        // the first time, and at 127.0.0.2 every time after.
+        // The JetKVM it was added for at its name, "localhost" (127.0.0.1, as Windows finds it for its sign-in), and at
+        // 127.0.0.3; another JetKVM at 127.0.0.2, at the same port. Its name found at 127.0.0.3 while its card's
+        // connection is made (whose asking of which it is and whose line go there: 5-C1), and once the upload is asked
+        // for, at 127.0.0.3 the first time, and at 127.0.0.2 every time after.
         const QHostAddress its(u"127.0.0.3"_s);
         const QHostAddress another(u"127.0.0.2"_s);
-        auto names = std::make_shared<QStringList>();
+        auto names = std::make_shared<QStringList>(); // (once the upload is asked for)
+        auto uploading = std::make_shared<bool>(false);
         JetKvmDevice::Pace pace = quick();
         pace.connectWithinMs = 5000; // (a TLS handshake under the address sanitizer on a busy PC)
         if (https) {
@@ -483,10 +499,13 @@ private slots:
             pace.quietMs = pace.connectWithinMs;
             pace.uploadQuietMs = pace.connectWithinMs;
         }
-        pace.lookUp = [names, its, another](const QString& name, QObject* context,
-                                            std::function<void(QList<QHostAddress>)> found) {
-            const QHostAddress at = names->isEmpty() ? its : another;
-            names->append(name);
+        pace.lookUp = [names, uploading, its, another](const QString& name, QObject* context,
+                                                       std::function<void(QList<QHostAddress>)> found) {
+            QHostAddress at = its;
+            if (*uploading) {
+                at = names->isEmpty() ? its : another;
+                names->append(name);
+            }
             QTimer::singleShot(0, context, [found = std::move(found), at] { found({at}); });
         };
         Rig rig(pace, https ? std::optional<Tls>(tls("first")) : std::nullopt, u"localhost"_s);
@@ -502,6 +521,7 @@ private slots:
         other.takeNoMore();
         QVERIFY(other.alsoAt(another, port));
         QVERIFY(rig.connected());
+        *uploading = true;
         const base::Result<MediaUploaded> done = rig.upload(std::make_unique<Pattern>(200'000), u"named.iso"_s);
         QVERIFY2(done, qPrintable(saidOf(done)));
         QCOMPARE(*names, QStringList{u"localhost"_s});
@@ -521,11 +541,14 @@ private slots:
         QCOMPARE(asking.headers.value("host"), named);
         QCOMPARE(asking.headers.value("cookie"), post.headers.value("cookie"));
         QVERIFY(post.headers.value("cookie").startsWith("authToken=jet."));
-        // Nothing went to the other, and the rest of its driver's lines went by its name, as ever.
+        // Nothing went to the other. Before them, its sign-in went by its name, as ever, and the asking of which it is
+        // on the road to its card's connection went to where its name was found for that.
         QVERIFY(other.asked.isEmpty());
         QCOMPARE(other.lines, 0);
-        QVERIFY(std::ranges::all_of(asked.first(asked.size() - 2),
-                                    [](const Asked& one) { return one.at == QHostAddress(QHostAddress::LocalHost); }));
+        for (const Asked& one : asked.first(asked.size() - 2)) {
+            const bool whichItIs = one.path == "/device" && one.headers.contains("cookie");
+            QCOMPARE(one.at, whichItIs ? its : QHostAddress(QHostAddress::LocalHost));
+        }
         QVERIFY(rig.images.has(u"named.iso"_s));
     }
 
@@ -533,10 +556,12 @@ private slots:
     // name of its JetKVM's address is being found (the upload, its file, whoever is to hear its end) ends on this
     // thread where the driver ends first: Qt hears nothing of a lookup whose context has ended, and lets go of what was
     // to hear its answer on its own lookup thread then. Played by the lookup of the pace, which keeps what it is handed
-    // until the driver has ended, and lets go of it on another thread.
+    // until the driver has ended, and lets go of it on another thread (the upload's: the name is found at once, at
+    // 127.0.0.1, while its card's connection is made, whose asking of which JetKVM it is is found so too: 5-C1).
     void whatAnUploadHoldsWhileItsNameIsFoundEndsOnThisThreadWhereTheDriverEndsFirst()
     {
         struct Lookup {
+            bool uploading = false;
             bool asked = false;
             QPointer<QObject> context;
             std::function<void(QList<QHostAddress>)> found;
@@ -545,12 +570,18 @@ private slots:
         JetKvmDevice::Pace pace = quick();
         pace.lookUp = [lookup](const QString& /*name*/, QObject* context,
                                std::function<void(QList<QHostAddress>)> found) {
+            if (!lookup->uploading) {
+                QTimer::singleShot(0, context,
+                                   [found = std::move(found)] { found({QHostAddress(QHostAddress::LocalHost)}); });
+                return;
+            }
             lookup->asked = true;
             lookup->context = context;
             lookup->found = std::move(found);
         };
         auto rig = std::make_unique<Rig>(pace, std::nullopt, u"localhost"_s);
         QVERIFY(rig->connected());
+        lookup->uploading = true;
         std::atomic<QThread*> fileEndedOn{nullptr};
         std::atomic<QThread*> hearerEndedOn{nullptr};
         {
@@ -853,11 +884,13 @@ private slots:
 
     // Its connection, which the listing after the bytes goes over, is kept while they go: not given back for nobody
     // watching (UNWATCHED), as a key that goes keeps it. (From the first byte the JetKVM had to its last: what it takes
-    // to answer after that, the JetKVM by hand hashing 36 MB on a busy box, is no byte going.)
+    // to answer after that, the JetKVM by hand hashing 36 MB on a busy box, is no byte going; its line is given room to
+    // be quiet meanwhile.)
     void itsConnectionIsKeptWhileTheBytesGo()
     {
         JetKvmDevice::Pace pace = quick();
         pace.viewer.unwatchedMs = 1000;
+        pace.uploadQuietMs = answerAfterBytesMs;
         Rig rig(pace);
         QVERIFY(rig.connected());
         QSignalSpy over(&rig.device.viewer(), &core::JetKvmViewer::connectionOver);
@@ -866,6 +899,7 @@ private slots:
         qsizetype overAtTheLastByte = -1;
         QElapsedTimer went;
         qint64 wentForMs = -1;
+        QElapsedTimer sinceTheLast;
         rig.jet.stand->hearing = [&](qint64 soFar) {
             if (overAtTheFirstByte < 0 && soFar > 0) {
                 overAtTheFirstByte = over.count();
@@ -874,10 +908,14 @@ private slots:
             if (overAtTheLastByte < 0 && soFar >= size) {
                 overAtTheLastByte = over.count();
                 wentForMs = went.elapsed();
+                sinceTheLast.start();
             }
         };
         const base::Result<MediaUploaded> done =
             rig.upload(ReadAhead::of(std::make_unique<FarAwayFile>(size, 30)), u"far.iso"_s);
+        qInfo() << "the bytes went for" << wentForMs << "ms; done"
+                << (sinceTheLast.isValid() ? sinceTheLast.elapsed() : -1)
+                << "ms after the JetKVM by hand had the last byte";
         QVERIFY2(done, qPrintable(saidOf(done)));
         QVERIFY(overAtTheFirstByte >= 0);
         QVERIFY(overAtTheLastByte >= 0);

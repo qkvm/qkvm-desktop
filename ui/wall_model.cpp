@@ -245,6 +245,8 @@ QVariant WallModel::data(const QModelIndex& index, int role) const
         return tile.powerNote;
     case KeysUnnamedRole:
         return tile.keysUnnamed;
+    case SetupLeftRole:
+        return tile.setupLeft;
     default:
         return {};
     }
@@ -277,6 +279,7 @@ QHash<int, QByteArray> WallModel::roleNames() const
         {PictureSizeRole, "pictureSize"_ba},
         {PowerNoteRole, "powerNote"_ba},
         {KeysUnnamedRole, "keysUnnamed"_ba},
+        {SetupLeftRole, "setupLeft"_ba},
     };
 }
 

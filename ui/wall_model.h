@@ -41,6 +41,10 @@ struct WallTile {
     // name one (core::aimed gives none): its large view offers no Ctrl+Alt+Del, Alt+F4 or Type text, as the page's
     // offers none while no input is lit (renderControl).
     bool keysUnnamed = false;
+    // A start into BIOS setup that did not end may have left its next boot landing in the BIOS setup
+    // (core::ServerReadings::setupLeft): what its panel says of it, carried whatever the card shows, so that its line
+    // says it where a picture stands in the panel's stead. Empty: nothing to say.
+    QString setupLeft;
     // A server seen through its controller has no picture and shows how it is doing instead:
     // {power: "on" or "off", tone: "ok", "warn" or "bad", tag, locating, hardware,
     //  readings: [{label, value, tone}]}. Empty for a KVM.
@@ -95,6 +99,7 @@ public:
         PictureSizeRole,
         PowerNoteRole,   // why its power is unknown, for its Details (WallTile::powerNote)
         KeysUnnamedRole, // its keys and text name no computer on its screen (WallTile::keysUnnamed)
+        SetupLeftRole,   // its next boot may land in the BIOS setup (WallTile::setupLeft)
     };
 
     explicit WallModel(QObject* parent = nullptr);

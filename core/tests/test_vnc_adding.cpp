@@ -14,6 +14,7 @@
 #include <optional>
 
 #include <qkvm/core/kvm_adding.h>
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/local_wall.h>
@@ -280,6 +281,50 @@ private slots:
         QCOMPARE(stateOn(own.wall, kept.id, u"online"_s), u"online"_s);
     }
 
+    void aVncsServerHasNothingFetchedForTheCertificateItShows()
+    {
+        // (The second security review of 0.3.0, 2-C1.) A vncs:// server whose certificate's signer is not sent and is
+        // named at an http and an ldap place (signer_far_away.h: Fetches). Windows fetched it from inside the program,
+        // as the box read the certificate and on the session's line alike, and signed on at an http place that asked
+        // who fetches. Nothing of this program's reaches either place now: the program's fetcher is asked, and refuses
+        // (certificate_fetches.h). Read, added and known by that certificate, the server is online as before; known by
+        // Windows' word, it is refused, the person is told what to do, and no password goes to it.
+        const auto& fetches = fetchesOfAVncServer;
+        const SignerFarAway far(fetches);
+        QVERIFY2(far.isListening(), qPrintable(far.said()));
+        const QString name = QString::fromLatin1(fetches.name);
+        Own own;
+        VncByHand server(tlsOf(name));
+        const base::Result<vnc::Certificate> shown = certificateAt(server.url());
+        QVERIFY2(shown.ok(), shown.ok() ? "" : shown.error().message.c_str());
+        QCOMPARE(shown.value().sha256, sha256Of(name));
+        QVERIFY(!shown.value().trustedByWindows);
+        KvmAdding adding(own.wall, own.addingPace());
+        const base::Result<KvmAdding::Added> added = addedBy(adding, typedAt(server.url(), u"secret"_s));
+        QVERIFY2(added.ok(), added.ok() ? "" : added.error().message.c_str());
+        QCOMPARE(added.value().certificate, sha256Of(name));
+        const OwnKvm kept = own.wall.kvms().constFirst();
+        QVERIFY(kept.knownByCertificate);
+        QCOMPARE(stateOn(own.wall, kept.id, u"online"_s), u"online"_s);
+        const int tries = server.passwordTries;
+        VncDevice::Pace pace = quickVnc();
+        pace.pacing = std::make_shared<SignInPacing>();
+        VncDevice byWindows({server.url(), false, {}}, u"secret"_s, pace);
+        Status said = byWindows.status();
+        for (int look = 0; look < 100 && said.errorCode != u"cert_invalid"_s; ++look) {
+            byWindows.look();
+            QTest::qWait(100);
+            said = byWindows.status();
+        }
+        QCOMPARE(said.errorCode, u"cert_invalid"_s);
+        QCOMPARE(said.errorMessage, QString::fromLatin1(kvm::chainNotSentSentence));
+        QCOMPARE(server.passwordTries, tries);
+        QTest::qWait(500);
+        qInfo("%s", qPrintable(far.said()));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
+        QVERIFY2(far.asked() > 0, qPrintable(far.said())); // (Windows asked the program's fetcher, which refused)
+    }
+
     void askingACertificateWhileWindowsFetchesItsSignerDoesNotHoldTheInterfaceThread()
     {
         // Outside review 2.2: what a vncs:// server shows is judged by Windows as TLS is spoken, and where its
@@ -302,7 +347,7 @@ private slots:
         vnc::askCertificate(address, 3000, &context,
                             [came](base::Result<vnc::Certificate> shown) { *came = std::move(shown); });
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() > 0; }, 60'000),
-                 qPrintable(u"Windows did not fetch the signer here for this program: "_s + far.said()));
+                 qPrintable(u"Windows did not ask for the signer here for this program: "_s + far.said()));
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
         QVERIFY(QTest::qWaitFor([came] { return came->has_value(); }, 10'000));
         const qint64 answeredMs = since.elapsed();
@@ -314,6 +359,8 @@ private slots:
         // (Nothing was shown in time: said as a server that did not answer in time, and nothing is kept of it.)
         QCOMPARE(came->value_or(base::Error{}).ok() ? std::string("ok") : came->value_or(base::Error{}).error().code,
                  std::string("unreachable"));
+        // Nothing of this program's reached the place itself (2-C1).
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
         qInfo("%s", qPrintable(far.said()));
     }
 
@@ -336,12 +383,13 @@ private slots:
         const Stillness still;
         device.look();
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() > 0; }, 60'000),
-                 qPrintable(u"Windows did not fetch the signer here for this program: "_s + far.said()));
+                 qPrintable(u"Windows did not ask for the signer here for this program: "_s + far.said()));
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
         QTest::qWait(6000);
         QVERIFY2(still.longestMs() < 1000,
                  qPrintable(
                      u"The interface thread was held still for %1 ms (%2)."_s.arg(still.longestMs()).arg(far.said())));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
         qInfo("%s", qPrintable(far.said()));
     }
 

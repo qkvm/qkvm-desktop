@@ -145,11 +145,26 @@ QString soleMember(const QJsonObject& collection)
     if (all.size() != 1 || collection.contains("Members@odata.nextLink"_L1)) {
         return {};
     }
-    const std::optional<double> count = number(collection.value("Members@odata.count"_L1), 0, 1e9);
-    if (count && *count > 1) {
+    // (A count it gives says one: one that is no number, more, or none is no word that the member it lists is alone.
+    // None given: the one listed. The eighth re-check of the outside review of 0.2.1, y1.5.)
+    if (collection.contains("Members@odata.count"_L1) &&
+        number(collection.value("Members@odata.count"_L1), 0, 1e9) != std::optional<double>(1)) {
         return {};
     }
     return link(all.first().toObject().value("@odata.id"_L1));
+}
+
+bool listsSeveral(const QJsonObject& collection)
+{
+    const QJsonValue members = collection.value("Members"_L1);
+    // (A next page is more of them, as soleMember counts it: N2. One given as null names no page, and is no word of
+    // more: 030c-4-F3.)
+    const QJsonValue next = collection.value("Members@odata.nextLink"_L1);
+    if ((members.isArray() && members.toArray().size() > 1) || !(next.isUndefined() || next.isNull())) {
+        return true;
+    }
+    const std::optional<double> count = number(collection.value("Members@odata.count"_L1), 0, 1e9);
+    return count.has_value() && *count > 1;
 }
 
 QString named(std::initializer_list<QJsonValue> values)

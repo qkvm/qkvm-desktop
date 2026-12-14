@@ -204,6 +204,13 @@ base::Error RedfishDevice::severalComputers()
             "be told: its computer gave no number of its own (its UUID) when it was added. Nothing is done to any of "
             "them: no power command, no key, no console."};
 }
+base::Error RedfishDevice::unclearComputerList()
+{
+    return {"another_machine",
+            "The controller at this address gives a list of its computers that could not be read as one or several, "
+            "so whether the one there is the computer this card was added for cannot be told: it gave no number of its "
+            "own (its UUID) when it was added. Nothing is done to it: no power command, no key, no console."};
+}
 base::Error RedfishDevice::notWhereItsComputerIs()
 {
     // (Where it was told No, a change with the password typed while the server gives none takes the same mark, and the
@@ -344,7 +351,7 @@ ControllerGoodbyes& ControllerGoodbyes::program()
 }
 
 void ControllerGoodbyes::giveBack(const DeviceAsker::Where& where, int connectWithinMs, const QString& place,
-                                  const QByteArray& token, int withinMs)
+                                  const QByteArray& token, int withinMs, const QHostAddress& at)
 {
     // (Not one handed in while the program's end waits for what is out: a clearing's, after it. That is waited for.)
     if (finished() && !m_waiting) {
@@ -358,6 +365,10 @@ void ControllerGoodbyes::giveBack(const DeviceAsker::Where& where, int connectWi
                                   DeviceAsker::Times{std::min(connectWithinMs, withinMs), withinMs, withinMs},
                                   DeviceAsker::Carried{DeviceAsker::Carried::In::Header, "X-Auth-Token"_ba}, this);
     counted(asker);
+    // (To the address its session's driver was held to, where it was: refused there, nothing goes. T30.)
+    if (!at.isNull()) {
+        static_cast<void>(asker->onlyTo(at));
+    }
     DeviceAsker::Ask goodbye;
     goodbye.method = "DELETE"_ba;
     goodbye.path = place;
@@ -475,15 +486,27 @@ void ControllerGoodbyes::clearSetupOverride(SetupClearing clearing)
     QTimer::singleShot(within, line, [this, state] { clearingOver(state, false); });
     // A computer known by its controller alone (it gives no number) is cleared only where the controller's list still
     // has it alone, as the driver's own judgement requires of it: another node of the chassis may have taken the place
-    // since, and gives no number either (the seventh re-check of the outside review of 0.2.1, x1.4).
-    if (redfish::marksOf(state->what.machine).server == redfish::saidNone && !state->what.clearedMeanwhile) {
+    // since, and gives no number either (the seventh re-check of the outside review of 0.2.1, x1.4). So is one known by
+    // nothing (neither its computer nor its controller gave a number: the driver took it, listed alone, for its own;
+    // the eighth re-check, y1.1).
+    if (!state->what.clearedMeanwhile) {
+        readTheListWhereItIsUnnumbered(state);
+        return;
+    }
+    readBeforeClearing(state);
+}
+
+void ControllerGoodbyes::readTheListWhereItIsUnnumbered(const std::shared_ptr<Clearing>& state)
+{
+    const QString machine = state->what.machine;
+    if (machine.isEmpty() || redfish::marksOf(machine).server == redfish::saidNone) {
         readTheList(state);
         return;
     }
     readBeforeClearing(state);
 }
 
-void ControllerGoodbyes::readTheList(const std::shared_ptr<Clearing>& state)
+void ControllerGoodbyes::readTheList(const std::shared_ptr<Clearing>& state, bool back)
 {
     if (state->what.systemsPlace.isEmpty()) {
         clearingOver(state, false); // (where it keeps its computers is not known: nothing is sent to one that is none)
@@ -493,18 +516,22 @@ void ControllerGoodbyes::readTheList(const std::shared_ptr<Clearing>& state)
     read.path = state->what.systemsPlace;
     read.largest = largestReplyBytes;
     read.sent = {{"Accept"_ba, "application/json"_ba}};
-    state->line->send(read, state->what.token, [this, state](const base::Result<DeviceAsker::Reply>& reply) {
+    state->line->send(read, state->what.token, [this, state, back](const base::Result<DeviceAsker::Reply>& reply) {
         if (state->over) {
             return;
         }
         if (!reply) {
-            clearingOver(state, false); // (not read: nothing is sent)
+            clearingOver(state, false); // (not read: nothing is sent, or seen off)
             return;
         }
         const base::Result<QJsonObject> list =
             redfish::resourceFrom(state->what.systemsPlace, reply.value().status, reply.value().body);
         if (!list || redfish::soleMember(list.value()) != state->what.system) {
-            clearingOver(state, false); // (not read, or no longer alone at its place: nothing is sent)
+            clearingOver(state, false); // (not read, or no longer alone at its place: nothing is sent, or seen off)
+            return;
+        }
+        if (back) {
+            clearingOver(state, true);
             return;
         }
         readBeforeClearing(state);
@@ -529,8 +556,10 @@ std::optional<QJsonObject> ControllerGoodbyes::systemIn(const Clearing& state,
         return std::nullopt;
     }
     // (Nor, where it was known by its controller alone, a computer that gives a number of its own: its card would ask
-    // whether that is its server, and nothing but reads goes to it until then. Review cx2 of outside review 2, L6.)
-    if (kept == redfish::saidNone && !redfish::serverNumber(system.value()).isEmpty()) {
+    // whether that is its server, and nothing but reads goes to it until then. Review cx2 of outside review 2, L6. Nor
+    // where it was known by nothing, neither its computer nor its controller giving a number: one there that gives a
+    // number now may be another node put in its place. The eighth re-check of the outside review of 0.2.1, N1.)
+    if ((kept.isEmpty() || kept == redfish::saidNone) && !redfish::serverNumber(system.value()).isEmpty()) {
         return std::nullopt;
     }
     return system.value();
@@ -618,10 +647,12 @@ void ControllerGoodbyes::sendClearing(const std::shared_ptr<Clearing>& state, co
                           const int status = reply.value().status;
                           if ((status == 412 || status == 428) && !meant) {
                               // (The state changed since it was read, or the controller wants a mark it did not give:
-                              // read and looked at again, then sent again as above.)
+                              // read and looked at again, then sent again as above; a computer known by no number of
+                              // its own on its controller's list read anew first, as at first: another node may stand
+                              // at its place by now, y1.1.)
                               state->refused = mark;
                               ++state->refusals;
-                              readBeforeClearing(state);
+                              readTheListWhereItIsUnnumbered(state);
                               return;
                           }
                           if (status == 200 || status == 202 || status == 204) {
@@ -647,6 +678,14 @@ void ControllerGoodbyes::readClearingBack(const std::shared_ptr<Clearing>& state
             // BIOS setup one kept for every boot (the owner's decision of 2026-11-18, b).
             if (redfish::overrideOff(*system) == std::optional<bool>(true) ||
                 (!redfish::anotherOverride(*system).isEmpty() && !redfish::setupForEveryBoot(*system))) {
+                // (A computer known by no number of its own: seen off only where its controller's list, read after
+                // this, still has it alone at its place, as before the clearing; another node that gives no number
+                // either may stand there by now. The outside review of 0.3.0, part B, z1.6.)
+                const QString machine = state->what.machine;
+                if (machine.isEmpty() || redfish::marksOf(machine).server == redfish::saidNone) {
+                    readTheList(state, true);
+                    return;
+                }
                 clearingOver(state, true);
                 return;
             }
@@ -698,8 +737,10 @@ struct RedfishDevice::SignInOut {
     bool compared = false; // the controller's number was compared just before it (sameController)
     QJsonObject root;      // its root, read on this line just before it (sameController)
     int attempt = 1;       // (signIn)
-    // Where a session it brings after its driver went is given back.
+    // Where a session it brings after its driver went is given back (and the address it is held to, where its driver
+    // was: Where::at).
     DeviceAsker::Where where;
+    QHostAddress at;
     int connectWithinMs = 0;
     int signOutWithinMs = 0;
 };
@@ -736,6 +777,11 @@ RedfishDevice::RedfishDevice(Where where, QString password, Pace pace, QObject* 
     m_clock.start();
     m_machine = m_where.machine;
     m_serverPlace = m_where.serverPlace;
+    // Held to the address of its name where it answered the probe, where it is (Where::at, T30): before anything is
+    // asked, and where it cannot be, nothing of its line goes (DeviceAsker::onlyTo refuses every question then).
+    if (!m_where.at.isNull()) {
+        static_cast<void>(m_asker.onlyTo(m_where.at));
+    }
     // The controller showed the certificate it is known by: said as every driver says it (own_device.h).
     connect(&m_asker, &DeviceAsker::showedItsCertificate, this, &RedfishDevice::showed);
 }
@@ -798,7 +844,7 @@ void RedfishDevice::giveBack(const Session& session)
     }
     ControllerGoodbyes& goodbyes = m_pace.goodbyes ? *m_pace.goodbyes : ControllerGoodbyes::program();
     goodbyes.giveBack(DeviceAsker::Where{m_where.address, m_where.knownByCertificate, m_where.certificate},
-                      m_pace.connectWithinMs, session.place, session.token, m_pace.signOutWithinMs);
+                      m_pace.connectWithinMs, session.place, session.token, m_pace.signOutWithinMs, m_where.at);
 }
 
 void RedfishDevice::showed(const QByteArray& der)
@@ -971,6 +1017,10 @@ void RedfishDevice::signIn(int attempt)
                                  DeviceAsker::Times{m_pace.connectWithinMs, m_pace.quietMs, m_pace.transferMs},
                                  DeviceAsker::Carried{DeviceAsker::Carried::In::Header, "X-Auth-Token"_ba}, this);
     line->keepToOneConnection();
+    // (Held as its own line is: Where::at, T30.)
+    if (!m_where.at.isNull()) {
+        static_cast<void>(line->onlyTo(m_where.at));
+    }
     connect(line, &DeviceAsker::showedItsCertificate, this, &RedfishDevice::showed);
     sameController(*line, [this, line, attempt](const base::Result<bool>& compared, bool lineEnds) {
         if (!compared) {
@@ -1114,6 +1164,7 @@ void RedfishDevice::sendSignIn(DeviceAsker* line, bool compared, int attempt)
     out->mark = offered();
     out->steps = steps();
     out->where = line->where();
+    out->at = m_where.at;
     out->connectWithinMs = m_pace.connectWithinMs;
     out->signOutWithinMs = m_pace.signOutWithinMs;
     out->compared = compared;
@@ -1193,7 +1244,7 @@ void RedfishDevice::cameAfterwards(const std::shared_ptr<SignInOut>& out, const 
     auto* goodbyes = out->line != nullptr ? qobject_cast<ControllerGoodbyes*>(out->line->parent()) : nullptr;
     if (came.kind == SignInCame::Kind::In && !came.session.place.isEmpty() && goodbyes != nullptr) {
         goodbyes->giveBack(out->where, out->connectWithinMs, came.session.place, came.session.token,
-                           out->signOutWithinMs);
+                           out->signOutWithinMs, out->at);
     }
 }
 
@@ -1351,8 +1402,11 @@ void RedfishDevice::request(const Ask& question, std::function<void(base::Result
             // under the new session first, and looked at again; the second re-check of the outside review of 0.2.1,
             // r1.1. Ask::stillAsDecided.)
             const bool readAgain = question.stillAsDecided && tries.refused && !tries.listedAnew;
-            if (question.command &&
-                (readAgain || (!m_machine.isEmpty() && (!judgedThere || (m_checkedAlone && !listedForIt))))) {
+            // (Also a card known by nothing, whose computer was judged its own by being listed alone: its controller's
+            // list is read anew as for one known by its controller alone, as another node that gives no number either
+            // may stand at its place by then. The outside review of 0.3.0, part B, z1.1.)
+            const bool known = !m_machine.isEmpty() || m_checkedAlone;
+            if (question.command && (readAgain || (known && (!judgedThere || (m_checkedAlone && !listedForIt))))) {
                 askAgainBefore(question, std::move(done), tries);
                 return;
             }
@@ -1489,7 +1543,7 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
         const QString found = places.value().system;
         checkedRead(found, true,
                     [this, question, tries, done, notSent, found, readEnds](const base::Result<QJsonObject>& judged,
-                                                                            const Checked& /*under*/) {
+                                                                            const Checked& under) {
                         if (!judged) {
                             readEnds();
                             done(notSent(judged.error()));
@@ -1507,14 +1561,20 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
                                 "Try again."});
                             return;
                         }
+                        // (What it shows of the override is kept in mind by a press that has this place, whatever comes
+                        // of the question: one answered as too late meanwhile among them, whose press's clearing may
+                        // not have decided yet, and another tool's choice it shows is not cleared for want of a word of
+                        // it; the eighth re-check of the outside review of 0.2.1, of t1.2.)
+                        keepInMind(found, judged.value());
                         if (tries.held && tries.held->over()) {
-                            // (Answered as too late meanwhile, after its grace: what the read comes to is looked at by
-                            // nobody, and nothing of it is sent. The seventh re-check, x1.2.)
+                            // (Answered as too late meanwhile, after its grace: nothing of it is sent, and what the
+                            // read comes to decides nothing more. The seventh re-check, x1.2.)
                             readEnds();
                             return;
                         }
                         if (question.stillAsDecided) {
-                            if (std::optional<base::Error> changed = question.stillAsDecided(judged.value())) {
+                            if (std::optional<base::Error> changed =
+                                    question.stillAsDecided(judged.value(), tries.refused)) {
                                 readEnds();
                                 done(*changed);
                                 return;
@@ -1524,7 +1584,21 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
                         Tries again = tries;
                         ++again.asked;
                         again.listedAnew = true;
-                        request(question, done, again);
+                        // (After a 401, shown the mark of this read, which was looked at, where it gave one; before its
+                        // first try, the mark of the read it was decided on: Ask::markOfItsRead, Z2.)
+                        Ask asked = question;
+                        if (asked.stillAsDecided && asked.markOfItsRead && *asked.markOfItsRead != "*"_ba &&
+                            tries.refused && !under.mark.isEmpty()) {
+                            *asked.markOfItsRead = under.mark;
+                            const auto shown =
+                                std::ranges::find(asked.sent, "If-Match"_ba, &std::pair<QByteArray, QByteArray>::first);
+                            if (shown != asked.sent.end()) {
+                                shown->second = under.mark;
+                            } else {
+                                asked.sent.append({"If-Match"_ba, under.mark});
+                            }
+                        }
+                        request(asked, done, again);
                     });
     });
 }
@@ -1678,7 +1752,8 @@ void RedfishDevice::find(bool anew, std::function<void(base::Result<Places>)> do
                 done(system.error());
                 return;
             }
-            placesOf(rootSaid, system.value().place, system.value().alone, system.value().at, done);
+            placesOf(rootSaid, system.value().place, system.value().alone, system.value().several, system.value().at,
+                     done);
         });
     });
 }
@@ -1694,6 +1769,7 @@ struct RedfishDevice::ComputerSearch {
     // The first that gave the number: the card's, where no other does (outside review 2, 3.2).
     QString match;
     qint64 listedAt = 0;
+    bool several = false; // (the list says it has several: redfish::listsSeveral, z1.2)
     std::function<void(base::Result<Listed>)> done;
 };
 
@@ -1726,10 +1802,13 @@ void RedfishDevice::whichComputer(const QJsonObject& rootSaid, std::function<voi
         // (The rule the goodbyes' clearing holds to as well: redfish::soleMember, the seventh re-check of the outside
         // review of 0.2.1, x1.4.)
         const bool alone = !redfish::soleMember(listed.value()).isEmpty();
+        // (And whether it says it lists several: a list that says neither is refused for this once, and not kept as
+        // several, z1.2.)
+        const bool several = redfish::listsSeveral(listed.value());
         const QString number = redfish::marksOf(m_machine).server;
         if (alone || !number.startsWith(u"server:"_s) || number == redfish::saidNone) {
             // (Listed alone; or no number of its computer kept to look for: the first, judged as it is.)
-            done(Listed{first, alone, listedAt});
+            done(Listed{first, alone, listedAt, several});
             return;
         }
         auto search = std::make_shared<ComputerSearch>();
@@ -1742,6 +1821,7 @@ void RedfishDevice::whichComputer(const QJsonObject& rootSaid, std::function<voi
         search->first = first;
         search->number = number;
         search->listedAt = listedAt;
+        search->several = several;
         search->done = done;
         nextComputer(search);
     });
@@ -1758,7 +1838,7 @@ void RedfishDevice::nextComputer(const std::shared_ptr<ComputerSearch>& search)
                 search->done(*search->unread);
                 return;
             }
-            search->done(Listed{search->match, false, search->listedAt});
+            search->done(Listed{search->match, false, search->listedAt, search->several});
             return;
         }
         // (None of them gives its number: what one that could not be read answered, where one did, since that may be
@@ -1767,7 +1847,7 @@ void RedfishDevice::nextComputer(const std::shared_ptr<ComputerSearch>& search)
             search->done(*search->unread);
             return;
         }
-        search->done(Listed{search->first, false, search->listedAt});
+        search->done(Listed{search->first, false, search->listedAt, search->several});
         return;
     }
     const QString place = search->places.takeFirst();
@@ -1810,11 +1890,12 @@ void RedfishDevice::nextComputer(const std::shared_ptr<ComputerSearch>& search)
     });
 }
 
-void RedfishDevice::placesOf(const QJsonObject& rootSaid, const QString& system, bool alone, qint64 listedAt,
-                             std::function<void(base::Result<Places>)> done)
+void RedfishDevice::placesOf(const QJsonObject& rootSaid, const QString& system, bool alone, bool several,
+                             qint64 listedAt, std::function<void(base::Result<Places>)> done)
 {
     read(system, true,
-         [this, rootSaid, system, alone, listedAt, done = std::move(done)](const base::Result<QJsonObject>& computer) {
+         [this, rootSaid, system, alone, several, listedAt,
+          done = std::move(done)](const base::Result<QJsonObject>& computer) {
              if (!computer) {
                  done(computer.error());
                  return;
@@ -1829,6 +1910,7 @@ void RedfishDevice::placesOf(const QJsonObject& rootSaid, const QString& system,
              places->root = rootSaid;
              places->system = system;
              places->alone = alone;
+             places->several = several;
              places->update = redfish::link(rootSaid.value("UpdateService"_L1).toObject().value("@odata.id"_L1));
              const QJsonObject links = computer.value().value("Links"_L1).toObject();
              places->chassis = firstNamed(links.value("Chassis"_L1));
@@ -1956,9 +2038,11 @@ void RedfishDevice::judge(const QString& seen, const QByteArray& token, const QS
     const QString remembered = m_machine;
     const redfish::Marks marks = redfish::marksOf(remembered);
     // Whether its controller lists this computer alone, as where it keeps things was last found: one that gives no
-    // number of its own passes for the card's only then (outside review of 0.2.0, 5.2). And whether it lists several.
+    // number of its own passes for the card's only then (outside review of 0.2.0, 5.2). And whether it says it lists
+    // several: a list that says neither (a count that is no number) refuses this judgement, as one not alone, and is
+    // not kept as several (z1.2: one such list marked its controller so for good).
     const bool alone = m_places && m_places->system == place && m_places->alone;
-    const bool listsSeveral = m_places && !m_places->alone;
+    const bool listsSeveral = m_places && m_places->several;
     if (remembered.isEmpty()) {
         // Nothing kept (a card from a file without its numbers, or one added while it could not be asked): the
         // numbers seen are taken from now on, as a certificate is at first use: the computer's, or saidNone where
@@ -1974,10 +2058,15 @@ void RedfishDevice::judge(const QString& seen, const QByteArray& token, const QS
                 }
                 if (seen.isEmpty() && !alone) {
                     // (One of several that gives no number: which of them is meant cannot be told, and none of them
-                    // is taken, nor known by its controller alone, which would let any of them pass for it.)
-                    done(base::Error{"bad_response", "Which server answers here could not be told: its controller "
-                                                     "lists several computers, and the first of them gives no number "
-                                                     "of its own (its UUID)"});
+                    // is taken, nor known by its controller alone, which would let any of them pass for it. Said as
+                    // several only where its list says so; one that says neither has words of its own, N1.)
+                    done(base::Error{"bad_response",
+                                     listsSeveral ? "Which server answers here could not be told: its controller "
+                                                    "lists several computers, and the first of them gives no number "
+                                                    "of its own (its UUID)"
+                                                  : "Which server answers here could not be told: its controller's "
+                                                    "list of computers could not be read as one or several, and the "
+                                                    "one listed gives no number of its own (its UUID)"});
                     return;
                 }
                 if (seen.isEmpty() && !asked) {
@@ -2042,7 +2131,8 @@ void RedfishDevice::judge(const QString& seen, const QByteArray& token, const QS
         if (!compared) {
             otherwise = noControllerNumber();
         } else if (!alone) {
-            otherwise = severalComputers();
+            // (Said as several only where its list says so; one that says neither has words of its own, N1.)
+            otherwise = listsSeveral ? severalComputers() : unclearComputerList();
         } else if (elsewhere) {
             // (In words that say whether it gives a number: review cx2-2, L3.)
             otherwise = seen.isEmpty() ? notWhereItsComputerIs() : elsewhereWithANumber();
@@ -2185,7 +2275,9 @@ void RedfishDevice::controllerUnder(const QByteArray& token, std::function<void(
 base::Error RedfishDevice::another(const base::Error& why)
 {
     // What was read of it is another server's: nothing of it is taken for this one's, and no command goes under the
-    // session it signed in (and where it keeps things is looked up anew).
+    // session it signed in (and where it keeps things is looked up anew). A console open from before goes, with every
+    // live of it and whatever is being typed, as where its card begins to ask (the outside security review of 0.3.0,
+    // 6-F2: the live's keys went on to it).
     m_other = why;
     m_checkedToken.clear();
     m_checkedPlace.clear();
@@ -2195,6 +2287,7 @@ base::Error RedfishDevice::another(const base::Error& why)
     m_offered.reset();
     m_places.reset();
     m_good.reset();
+    letGoOfTheScreen(why);
     return why;
 }
 
@@ -2669,8 +2762,11 @@ void RedfishDevice::versionOf(const QJsonObject& manager, const QString& own, co
             // tens of thousands of short ones within the 2 MiB of an answer: weighed each against those before it, on
             // the interface thread, that held the wall for seconds at every identify and every ten minutes. Outside
             // review of 0.2.0, area 5, HIGH 5.3.)
+            // (A count it gives is a number, and the very number it lists: one in another shape, or of fewer or more,
+            // says the list may not be whole. The outside review of 0.3.0, part B, z1.7.)
+            const bool counted = listed.value().contains("Members@odata.count"_L1);
             if (all.size() > redfish::mostImages || listed.value().contains("Members@odata.nextLink"_L1) ||
-                (count && *count > static_cast<double>(all.size()))) {
+                (counted && (!count || *count != static_cast<double>(all.size())))) {
                 done(QString());
                 return;
             }
@@ -2936,10 +3032,11 @@ void RedfishDevice::notItsServer(const std::shared_ptr<Pressing>& pressing, cons
     // while it asks, whatever number it carries (it refuses the place, and no number), and once it asks no more of a
     // number it asked about while this driver lived: its box may stand open while that computer goes off and gives
     // none, and passes for the card's at a look (review cx2-3, M-a). A No only ever refuses more. A console opened
-    // since, its lives and a typing on it are let go of, as where the card begins to ask (review cx2-4, L1). 0.1.2
-    // reads no place: there such a card takes whatever computer answers at its controller, the one it was told No of
-    // too; back on 0.2.0 it refuses again, as one among several or, where 0.1.2 wrote the settings and dropped its
-    // place, as one that keeps none, until it is changed with its password typed (M-b: a known limit, CHANGELOG).
+    // since, its lives and a typing on it are let go of (another()), as where the card begins to ask (review cx2-4,
+    // L1). 0.1.2 reads no place: there such a card takes whatever computer answers at its controller, the one it was
+    // told No of too; back on 0.2.0 it refuses again, as one among several or, where 0.1.2 wrote the settings and
+    // dropped its place, as one that keeps none, until it is changed with its password typed (M-b: a known limit,
+    // CHANGELOG).
     if (!m_offered && (answeredOf.isEmpty() || !m_askedOf.contains(answeredOf))) {
         later([this, pressing] {
             pressed(pressing,
@@ -2955,7 +3052,6 @@ void RedfishDevice::notItsServer(const std::shared_ptr<Pressing>& pressing, cons
     // (In the words of a look that would come now: one that gives a number while it asks, and none, as far as was read
     // last, once it asks no more.)
     static_cast<void>(another(m_offered ? elsewhereWithANumber() : notWhereItsComputerIs()));
-    letGoOfTheScreen();
     if (foundAnew) {
         later([this, machine = m_machine, found] { emit foundAt(machine, found.place, found.amongSeveral); });
     }

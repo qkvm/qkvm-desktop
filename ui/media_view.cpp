@@ -664,6 +664,26 @@ void MediaView::mount()
     if (!m_opened || busy() || !canMount() || image == nullptr || !m_shown) {
         return;
     }
+    // (The second security review of 0.3.0, 4-C2.) A KVM's drive is part of its USB gadget, and goes to whichever of
+    // its computers is on screen: of a KVM of this PC's own wall that has shown several inputs, the question names the
+    // one on screen and says so, and the mount carries it, which the KVM's driver holds the connect, and a restart
+    // after it, to (MediaMount::input). Where which is on screen is not known, nothing is asked.
+    const std::optional<core::Status> said = m_statusOf ? m_statusOf(m_key) : std::nullopt;
+    const core::Status* status = said ? &*said : nullptr;
+    const bool several = status != nullptr && (status->severalInputs || !status->ports.isEmpty());
+    const std::optional<int> shown = several && status->shownPort >= 0 && status->shownPort < status->ports.size()
+                                         ? std::optional<int>(status->shownPort)
+                                         : std::nullopt;
+    if (several && !shown) {
+        m_file.reset();
+        m_asked.reset();
+        tell(words("qKVM could not tell which of its computers the KVM shows now (its switch did not answer, or there "
+                   "was no word from it yet), and an image mounted goes to the one on screen. Nothing was asked: look "
+                   "at it again."),
+             true);
+        emit changed();
+        return;
+    }
     const core::MediaOffer& offers = m_shown->offers;
     const QString drive = m_drive.section(u'_', 0, 0);
     const bool writable = m_drive.endsWith("_rw"_L1);
@@ -683,10 +703,16 @@ void MediaView::mount()
                                     "(unsaved work on it is lost) and started.")
                             : words("and starts from it at its next start, until it is unmounted."))
                    : words("and its boot order is left as it is.");
+    } else if (!again) {
+        then = words("and nothing else is done: pick the KVM's drive in its boot menu at its next start.");
+    } else if (status != nullptr && status->severalInputs) {
+        // (The second security review of 0.3.0, 4-V1: on a KVM that has shown several inputs, its board's "off" is no
+        // witness of the power, and its power button is not pressed for the restart then: noWitnessOfThePower.)
+        then = words("and is restarted now with its reset button (nothing is pressed where its board says it is off): "
+                     "unsaved work on it is lost. Pick the KVM's drive in its boot menu.");
     } else {
-        then = again ? words("and is restarted now with its reset button (its power button where it is off): unsaved "
-                             "work on it is lost. Pick the KVM's drive in its boot menu.")
-                     : words("and nothing else is done: pick the KVM's drive in its boot menu at its next start.");
+        then = words("and is restarted now with its reset button (its power button where it is off): unsaved work on "
+                     "it is lost. Pick the KVM's drive in its boot menu.");
     }
     const QString drops = offers.dropsInput ? words(" Its keyboard and mouse drop for a moment if this switches its "
                                                     "drive between CD-ROM and disk.")
@@ -700,18 +726,36 @@ void MediaView::mount()
                     "(whether the machine starts from it there is the image's to say).")
                   .arg(other)
             : QString();
+    QString onScreen;
+    if (shown) {
+        const QString port = status->ports.at(*shown).name;
+        const QString input = port.isEmpty() ? words("input %1").arg(*shown + 1)
+                                             : words("input %1 (%2)").arg(QString::number(*shown + 1), port);
+        onScreen = words(" The KVM's drive goes to the computer on screen: %1 now, and while the image is mounted "
+                         "whichever of its computers is on screen.")
+                       .arg(input);
+        // (4-C1: its reset button is wired to one computer, as its power button is, which need not be the one on
+        // screen. The restart is as specified; its question says so.)
+        if (again && offers.boot.isEmpty()) {
+            onScreen += words(" The KVM's reset and power buttons may be wired to another of its computers than the "
+                              "one on screen: that one is restarted then.");
+        }
+    }
     Asked asked;
     asked.what = Asked::What::Mount;
     asked.title = words("Mount %1").arg(image->name);
     asked.text = (image->where.isEmpty()
                       ? words("%1 gets %2 %3, %4").arg(m_name, image->name, into, then)
                       : words("%1 gets %2 (on %3) %4, %5").arg(m_name, image->name, image->where, into, then)) +
-                 drops + cut;
+                 drops + cut + onScreen;
     asked.yes = again ? words("Mount and restart") : words("Mount");
     asked.danger = again || writable;
     asked.named = m_name;
     // (With the mark of the list it was picked from, as shown now.)
     asked.mount = core::MediaMount{image->id, m_name, drive, writable, m_boot, again, m_shown->listed};
+    // (And the input on screen it goes to, of a KVM of several, as its switch called it: 4-C2.)
+    asked.mount.input = shown;
+    asked.mount.inputName = shown ? status->ports.at(*shown).name : QString();
     m_file.reset();
     m_asked = asked;
     emit changed();

@@ -2,6 +2,7 @@
 
 #include <memory>
 
+#include <QHostAddress>
 #include <QTcpServer>
 
 // A server in the clear on this PC's loopback whose callers Windows lets in only once the server takes them: while it
@@ -19,8 +20,11 @@
 // L2.)
 namespace qkvm::core::testing {
 
-// Listening at 127.0.0.1, at a port Windows chooses; nothing where Windows would not have it so.
-std::unique_ptr<QTcpServer> heldInTheClear();
+// Listening at 127.0.0.1, at a port Windows chooses; nothing where Windows would not have it so. Or at another IPv4
+// address of this PC's loopback (127.0.0.2 and on), and at a port of the test's choosing (0: Windows'): while it takes
+// nobody, a call there goes unanswered, as to an address that drops what is sent to it (Y3).
+std::unique_ptr<QTcpServer> heldInTheClear(const QHostAddress& address = QHostAddress(QHostAddress::LocalHost),
+                                           quint16 port = 0);
 
 // How many callers a server made by heldInTheClear has said its "saysFirst" words to, counted once Windows says that
 // the caller's end has all of them (SIO_TCP_INFO: all sent, none in flight; on loopback they can then be read from the

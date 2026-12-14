@@ -554,6 +554,19 @@ private slots:
         const QByteArray dhtGood =
             soi + seg(0xC4, QByteArray("\x00", 1) + QByteArray(16, '\x00')) + sof0(3) + sos + entropy + eoi;
         QVERIFY(JpegPixels::sizeOf(spanOf(dhtGood)).has_value());
+        // The second security review of 0.3.0: each table of a DQT or DHT segment counts as a marker of its own, as
+        // FFmpeg builds each anew, and one segment holds hundreds. The shape above has three markers, and 64 are the
+        // most: a segment of 61 tables is read, of 62 refused.
+        const auto withTables = [&](std::uint8_t marker, const QByteArray& table, int count) {
+            return soi + seg(marker, table.repeated(count)) + sof0(3) + sos + entropy + eoi;
+        };
+        const QByteArray noCodes(17, '\x00');      // a Huffman table (Tc 0, Th 0) of no codes
+        const QByteArray quantisation(65, '\x01'); // a quantisation table (Pq 0, Tq 1)
+        QVERIFY(JpegPixels::sizeOf(spanOf(withTables(0xC4, noCodes, 61))).has_value());
+        QVERIFY(!JpegPixels::sizeOf(spanOf(withTables(0xC4, noCodes, 62))).has_value());
+        QVERIFY(JpegPixels::sizeOf(spanOf(withTables(0xDB, quantisation, 61))).has_value());
+        QVERIFY(!JpegPixels::sizeOf(spanOf(withTables(0xDB, quantisation, 62))).has_value());
+        QCOMPARE(pixels.decode(spanOf(withTables(0xC4, noCodes, 62)), 16, 16).error().code, std::string("garbled"));
         // What the gate refuses, decode refuses too (never handed to FFmpeg).
         QCOMPARE(pixels.decode(spanOf(review), 16, 16).error().code, std::string("garbled"));
         QCOMPARE(pixels.decode(spanOf(jpgn), 16, 16).error().code, std::string("garbled"));
@@ -583,6 +596,39 @@ private slots:
         static_cast<void>(rig.screen->look());
         QTRY_COMPARE_WITH_TIMEOUT(rig.console.sessions, 2, 3000);
         QCOMPARE(rig.console.mostWatching, 1);
+    }
+
+    // A way let go of before it came, and another asked for since: the first is waited for no more (its Wanted says
+    // no, whatever was asked for after it), and when it comes it is given back, and the second is still waited for.
+    void aWayLetGoOfStaysLetGoOfWhenAnotherIsAsked()
+    {
+        std::vector<std::pair<RfbScreen::Answer, RfbScreen::Wanted>> ways;
+        RfbScreen screen([&ways](const RfbScreen::Answer& answer,
+                                 const RfbScreen::Wanted& wanted) { ways.emplace_back(answer, wanted); },
+                         [](const aspeed::Picture& /*picture*/, std::span<const aspeed::Rect> /*changed*/) {}, quick());
+        const QSignalSpy ended(&screen, &ServerConsole::ended);
+        static_cast<void>(screen.look());
+        QCOMPARE(ways.size(), std::size_t{1});
+        QVERIFY(ways[0].second());
+        QVERIFY(screen.letGo(true));
+        QVERIFY(!ways[0].second());
+        static_cast<void>(screen.look());
+        QCOMPARE(ways.size(), std::size_t{2});
+        QVERIFY(!ways[0].second());
+        QVERIFY(ways[1].second());
+        auto givenBack = std::make_shared<int>(0);
+        RfbScreen::WayIn first;
+        first.address = QUrl(u"http://127.0.0.1:9"_s);
+        first.done = [givenBack] { ++*givenBack; };
+        ways[0].first(std::move(first));
+        QCOMPARE(*givenBack, 1);
+        QVERIFY(ways[1].second());
+        static_cast<void>(screen.look());
+        QCOMPARE(ways.size(), std::size_t{2}); // (the second one still waited for: no third asked)
+        QVERIFY(ended.isEmpty());
+        ways[1].first(qkvm::base::Error{"offline", "Nothing answers"});
+        QTRY_COMPARE(ended.size(), 1);
+        QCOMPARE(ended.first().at(0).toString(), u"offline"_s);
     }
 
     void aStillScreenIsAskedForOnePixelAndOneThatAnswersNothingIsLeft()
@@ -1358,6 +1404,57 @@ private slots:
         QCOMPARE(made.value(), qkvm::base::screen::still<QByteArray>(64, 48, rig.console.picture.rgb, 480));
     }
 
+    void aCardsStillIsMadeOfAWholeFirstFrameNeverOfItsFirstPart()
+    {
+        // S1: a server sends a large screen over many reads (here its first update in two halves, the second held
+        // until the test lets it go). What came of it is shown as it comes, but the screen is there, and a still made
+        // of it, only once its first frame was read whole: asked for as a card asks while its first half is shown, no
+        // still comes, and the first that comes after the rest is the whole screen. As the web's (vncdevice.py
+        // _picture: none while the client's frames, its updates read whole, are none). OpenBMC's console here; a VNC
+        // server's and a Proxmox guest's are this screen too. (Held by the test, not by time: a loaded machine that
+        // paused past a half-second gap saw the frame whole before it asked, 030c-1-F10.)
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = 10'000; // (no pixel asked for between the two halves)
+        limits.messageWithinMs = 30'000;
+        limits.pieceWithinMs = 30'000;
+        Rig rig(limits);
+        const rfbt::Bytes update = rfbt::update({rfbt::rawRect(0, 0, rig.console.picture)});
+        rig.console.updates = {update};
+        rig.console.piece = static_cast<int>(update.size() / 2) + 1;
+        rig.console.trickleEveryMs = 50;
+        rig.console.trickleHeld = true;
+        rig.keepLooking();
+        static_cast<void>(rig.screen->look());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.shown >= 1, 5000); // (its first half)
+        const bool there = rig.screen->look().ok();
+        std::optional<qkvm::base::Result<QByteArray>> still;
+        rig.screen->still(480, [&still](qkvm::base::Result<QByteArray> answer) { still = std::move(answer); });
+        QTRY_VERIFY_WITH_TIMEOUT(still.has_value(), 3000);
+        const qkvm::base::Result<QByteArray> early = still.value_or(qkvm::base::Error{"none", "never answered"});
+        QVERIFY(!early.ok()); // (none while only its first half is there)
+        QCOMPARE(early.error().code, std::string("no_stream"));
+        rig.console.trickleHeld = false;
+        qkvm::base::Result<QByteArray> made = qkvm::base::Error{"none", "never asked"};
+        QElapsedTimer asking;
+        asking.start();
+        while (asking.elapsed() < 5000) {
+            still.reset();
+            rig.screen->still(480, [&still](qkvm::base::Result<QByteArray> answer) { still = std::move(answer); });
+            QTRY_VERIFY_WITH_TIMEOUT(still.has_value(), 3000);
+            made = still.value_or(qkvm::base::Error{"none", "never answered"});
+            if (made.ok()) {
+                break;
+            }
+            QCOMPARE(made.error().code, std::string("no_stream"));
+            QTest::qWait(50);
+        }
+        QVERIFY(made.ok());
+        QCOMPARE(made.value(), qkvm::base::screen::still<QByteArray>(64, 48, rig.console.picture.rgb, 480));
+        QVERIFY(!there); // (not there while only its first half was)
+        QVERIFY(rig.screen->look().ok());
+        QVERIFY2(rig.ended.empty(), rig.ended.empty() ? "" : qPrintable(rig.ended.front().second));
+    }
+
     void closedNothingMoreIsOpened()
     {
         Rig rig;
@@ -1620,13 +1717,16 @@ private slots:
     {
         // Outside review L5: the reader's own copy of the password is let go of once it answered the challenge, once
         // the handshake is over without one, and once the session ended before one; held until then.
-        QObject home;
+        // Each reader is detached at its block's end, before its home and its count go: what a block waits for (the
+        // password let go of) comes before the reader tells its home, so its worker may still be on its way there, and
+        // a detached reader tells nothing more. Its home goes after that, with any telling it was sent and had not run
+        // (once the function's one home was gone, the release build crashed in RfbReader::tell at the case's end).
         aspeed::Picture picture;
         const auto bytesOf = [](const rfb::Bytes& bytes) {
             return QByteArray(reinterpret_cast<const char*>(bytes.data()), static_cast<qsizetype>(bytes.size()));
         };
         // The reader, fed what a server says, and what it has to say back once it has read all of it.
-        const auto readerWith = [&home](int& readies) {
+        const auto readerWith = [](QObject& home, int& readies) {
             rfb::Options options;
             options.signsIn = {rfb::securityNone, rfb::securityVnc};
             QString password = u"secret"_s;
@@ -1649,7 +1749,9 @@ private slots:
         {
             // Answered: held up to the challenge, and let go of with the answer.
             int readies = 0;
-            const std::shared_ptr<RfbReader> reader = readerWith(readies);
+            QObject home;
+            const std::shared_ptr<RfbReader> reader = readerWith(home, readies);
+            const auto detached = qScopeGuard([&reader] { reader->detach(); });
             QVERIFY(reader->holdsAPassword());
             reader->feed(bytesOf(rfbt::join({rfbt::greeting(), rfbt::securityTypes({rfb::securityVnc})})));
             QCOMPARE(saidAfter(*reader, readies, 13).size(), qsizetype{13}); // (its version, and VNC authentication)
@@ -1661,7 +1763,9 @@ private slots:
         {
             // A server that asks for none: held until the handshake is over, and let go of then.
             int readies = 0;
-            const std::shared_ptr<RfbReader> reader = readerWith(readies);
+            QObject home;
+            const std::shared_ptr<RfbReader> reader = readerWith(home, readies);
+            const auto detached = qScopeGuard([&reader] { reader->detach(); });
             reader->feed(
                 bytesOf(rfbt::join({rfbt::greeting(), rfbt::securityTypes({rfb::securityNone}), rfbt::word(0)})));
             QCOMPARE(saidAfter(*reader, readies, 14).size(), qsizetype{14}); // (its version, None, ClientInit)
@@ -1672,7 +1776,9 @@ private slots:
         {
             // A session that ended before a challenge: let go of with it.
             int readies = 0;
-            const std::shared_ptr<RfbReader> reader = readerWith(readies);
+            QObject home;
+            const std::shared_ptr<RfbReader> reader = readerWith(home, readies);
+            const auto detached = qScopeGuard([&reader] { reader->detach(); });
             reader->feed(bytesOf(rfbt::greeting()));
             QCOMPARE(saidAfter(*reader, readies, 12).size(), qsizetype{12});
             QVERIFY(reader->holdsAPassword());

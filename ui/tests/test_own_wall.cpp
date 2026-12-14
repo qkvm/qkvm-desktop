@@ -1102,6 +1102,33 @@ private slots:
         QCOMPARE(held.own.wall().kvms().size(), 1);
     }
 
+    // T41: taken off from its box where Windows keeps its password's record: off the wall all the same, the box closes,
+    // and what it is told to say is the wall's sentence, which names that record (and never the password).
+    void aKvmTakenOffWhoseRecordWindowsKeepsIsSaidSo()
+    {
+        Held held;
+        const MadeUpKvm kvm;
+        const QString id = held.put(kvm, u"NAS"_s);
+        ui::EditKvmView box;
+        held.own.serve(box);
+        box.openFor(id, false);
+        const QSignalSpy done(&box, &ui::EditKvmView::done);
+        held.secrets.forgetsNothing = true;
+        box.remove();
+        held.secrets.forgetsNothing = false;
+        QCOMPARE(done.count(), 1);
+        QCOMPARE(done.at(0).at(0).toString(), u"removedSaying"_s);
+        const QString said = done.at(0).at(1).toString();
+        QVERIFY2(said.startsWith(u"\"NAS\" is off the wall, but Windows did not let go of its saved password"_s),
+                 qPrintable(said));
+        QVERIFY2(said.contains(core::windowsTargetOf(core::LocalWall::secretOf(id))), qPrintable(said));
+        QVERIFY(!said.contains(u"secret"_s));
+        QVERIFY(!box.busy());
+        QVERIFY(box.problem().isEmpty());
+        QVERIFY(held.own.wall().kvms().isEmpty());
+        QVERIFY(!held.secretOf(id).isEmpty());
+    }
+
     void theBoxOfAGuestShowsTheBootOrderOnlyItsCardRemembers()
     {
         // 6.4: what the remove question says of a guest started from an image is the guest's own record, as its card
@@ -2819,6 +2846,50 @@ private slots:
         QCOMPARE(done.count(), 2);
         QCOMPARE(held.kvm(id).name, u"Nearer"_s);
         QCOMPARE(held.kvm(id).address, known.address);
+    }
+
+    // The outside review of 0.3.0, T38: a PC with Intel AMT's card at 443 or 80 (its address written without the port,
+    // as every address at its way's own port is) shows that port in its box, as a Proxmox guest's does: an address
+    // typed for it without one is read at its engine's own port, 16993 or 16992. So a new name alone saves with nothing
+    // asked and the address as it was, and does not move the card.
+    void aPcWithIntelAmtAt443Or80IsRenamedWhereItIs_data()
+    {
+        QTest::addColumn<QString>("address");
+        QTest::addColumn<QString>("shown");
+        QTest::newRow("over TLS at 443") << u"https://127.0.0.1"_s << u"127.0.0.1:443"_s;
+        QTest::newRow("plain at 80") << u"http://127.0.0.1"_s << u"http://127.0.0.1:80"_s;
+    }
+
+    void aPcWithIntelAmtAt443Or80IsRenamedWhereItIs()
+    {
+        QFETCH(const QString, address);
+        QFETCH(const QString, shown);
+        Held held;
+        core::OwnKvm known;
+        known.kind = u"amt"_s;
+        known.address = address;
+        known.name = u"Desk 7"_s;
+        // (Bound to its PC: a card bound to none and not held to its engine's own certificate is not changed at all,
+        // its name neither. N1.)
+        known.machine = u"amt:a9cb0a06b098ed28c40ac5d008ea80c6"_s;
+        const base::Result<QString> put = held.own.wall().add(known, u"secret"_s);
+        QVERIFY(put.ok());
+        const QString& id = put.value();
+        const QString before = held.kvm(id).address;
+        QCOMPARE(QUrl(before).port(), -1);
+        ui::EditKvmView box;
+        held.own.serve(box);
+        box.openFor(id, false);
+        const QSignalSpy done(&box, &ui::EditKvmView::done);
+        QCOMPARE(box.address(), shown);
+        saveAs(box, u"Desk 8"_s);
+        QTRY_VERIFY(!box.busy());
+        QCOMPARE(box.problem(), QString());
+        QCOMPARE(done.count(), 1);
+        QCOMPARE(done.at(0).at(0).toString(), u"saved"_s);
+        QCOMPARE(held.kvm(id).name, u"Desk 8"_s);
+        QCOMPARE(held.kvm(id).address, before);
+        QCOMPARE(held.kvm(id).kind, u"amt"_s);
     }
 
     void aPasswordTypedForPlainHttpElsewhereGoesThereOnlyOnceTheBoxSaidYesToThat()

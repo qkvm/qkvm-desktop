@@ -41,8 +41,8 @@ Dialog {
     // "another than": it is said what Windows makes of what is shown now.
     readonly property string saidOfAnother: editing.yesWasOnWindowsWord ? (editing.onWindowsWord ? Words.afterWindowsWordAnotherTrusted + " " + saidOfTheTwo : Words.afterWindowsWordNotTrusted) : editing.onWindowsWord ? Words.shownAnotherThanSaidYesTo + " " + saidOfTheTwo : Words.shownAnotherThanSaidYesTo
     // What is said of its being spoken to in the clear: over plain HTTP, or a VNC server's vnc://, in its family's
-    // words (outside review c9a-2, L4).
-    readonly property string saidOfTheClear: editing.family === "vnc" ? Words.vncSpokenToInTheClear : Words.spokenToOverPlainHttp
+    // words (outside review c9a-2, L4); a PC's Intel AMT engine's, what anything on the way can make it do (3-C1).
+    readonly property string saidOfTheClear: editing.family === "vnc" ? Words.vncSpokenToInTheClear : editing.family === "amt" ? Words.amtSpokenToOverPlainHttp : Words.spokenToOverPlainHttp
     // The yes to what is shown at a new address is a saving, with what stands in the lines.
     readonly property bool trusting: editing.asked === "trusting" || (differing && editing.asked === "saving")
     // What was asked last was asked from what is shown now: why it was not done is said there,
@@ -381,6 +381,8 @@ Dialog {
                 box.actions.tell(Words.savedNamed.arg(called), true);
             else if (what === "trusted")
                 box.actions.tell(Words.certificateTrusted.arg(called), true);
+            else if (what === "removedSaying")
+                box.actions.tell(called, false); // (the wall's sentence: off the wall, its password's record kept, T41)
         }
         // It was done in the very turn in which the box was closed from outside (its window went
         // out of sight, or the wall was left): the box says nothing any more, so it is told in
@@ -468,7 +470,7 @@ Dialog {
                         Text {
                             textFormat: Text.PlainText
                             width: parent.width
-                            text: box.editing.family === "jetkvm" ? Words.typeOfAJetKvm : box.editing.family === "redfish" ? Words.typeOfAServer : box.editing.family === "vnc" ? Words.typeOfAVncServer : box.editing.family === "proxmox" ? Words.typeOfAGuest : Words.typeOfAKvm
+                            text: box.editing.family === "jetkvm" ? Words.typeOfAJetKvm : box.editing.family === "redfish" ? Words.typeOfAServer : box.editing.family === "vnc" ? Words.typeOfAVncServer : box.editing.family === "proxmox" ? Words.typeOfAGuest : box.editing.family === "amt" ? Words.typeOfAnAmtPc : Words.typeOfAKvm
                             color: Theme.muted
                             font.pixelSize: Theme.smallSize
                             wrapMode: Text.WordWrap
@@ -664,10 +666,11 @@ Dialog {
                                 // that word and by no certificate: said in the place of one.
                                 // Where that address is plain HTTP nothing is presented at all:
                                 // what stands there is what is given up, and it says where; a VNC
-                                // server's vnc:// in its family's words.)
+                                // server's vnc://, and a PC's Intel AMT engine, in their family's
+                                // words.)
                                 label: box.editing.plainHttpThere ? "" : box.differing ? Words.presentedAtTheNewAddress.arg(box.editing.newAddress) : Words.presentedRightNow
                                 written: box.editing.onWindowsWord || box.editing.plainHttpThere ? "" : box.editing.presented
-                                instead: box.editing.plainHttpThere ? (box.editing.family === "vnc" ? Words.vncUnencryptedThereShowsNothing : Words.plainHttpThereShowsNothing).arg(box.editing.newAddress) : box.editing.onWindowsWord ? Words.windowsTrustsWhatIsShownThere : Words.checking
+                                instead: box.editing.plainHttpThere ? (box.editing.family === "vnc" ? Words.vncUnencryptedThereShowsNothing : box.editing.family === "amt" ? Words.amtPlainHttpThereShowsNothing : Words.plainHttpThereShowsNothing).arg(box.editing.newAddress) : box.editing.onWindowsWord ? Words.windowsTrustsWhatIsShownThere : Words.checking
                                 grave: box.editing.plainHttpThere
                                 // (It is another than the one a yes was given to.)
                                 marked: box.editing.yesWasToAnother

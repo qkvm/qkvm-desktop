@@ -19,11 +19,13 @@ namespace qkvm::core {
 
 namespace {
 
-// A raw line takes nothing of its Where but the address (DeviceLine::receiveRaw).
-DeviceLine::Where lineTo(const QUrl& address)
+// A raw line takes nothing of its Where but the address (DeviceLine::receiveRaw), and the one address it is held to,
+// where it is held to one.
+DeviceLine::Where lineTo(const QUrl& address, const QHostAddress& at)
 {
     DeviceLine::Where where;
     where.address = address;
+    where.at = at;
     return where;
 }
 
@@ -130,8 +132,8 @@ OwnLineReply::OwnLineReply(Asked asked, Handed handed, QObject* parent)
 
 OwnLineReply::OwnLineReply(Asked asked, Waiting /*waiting*/, QObject* parent)
     : QNetworkReply(parent), m_to(asked.to), m_limits(asked.limits), m_quietMs(asked.quietMs),
-      m_againOnce(asked.againOnce), m_onlyOnThisLine(asked.onlyOnThisLine), m_endless(asked.endless),
-      m_outBy(asked.outBy), m_asking(std::move(asked.asking)), m_keeps(asked.keeps),
+      m_againOnce(asked.againOnce), m_onlyOnThisLine(asked.onlyOnThisLine), m_heldTo(asked.at),
+      m_endless(asked.endless), m_outBy(asked.outBy), m_asking(std::move(asked.asking)), m_keeps(asked.keeps),
       m_piece(asked.limits.largestFrameBytes)
 {
     m_asksNothing = !prepare(asked);
@@ -188,7 +190,7 @@ void OwnLineReply::listen()
 void OwnLineReply::onALineMadeForIt()
 {
     m_handed = false;
-    m_line = std::make_unique<DeviceLine>(lineTo(m_to), m_limits);
+    m_line = std::make_unique<DeviceLine>(lineTo(m_to, m_heldTo), m_limits);
     m_lineNumber = nextLineNumber();
     m_line->receiveRaw();
     connect(m_line.get(), &DeviceLine::letIn, this, [this] { letIn(); });
@@ -278,8 +280,10 @@ void OwnLineReply::nothingWent()
 {
     // The line handed on ended before the question went, or something came on it before that: not a byte of it went,
     // so whatever it asks, it is asked on a line made for it, once, where it may go on any. One that goes only on that
-    // line ends as one whose line was gone before it went (DeviceAsker's mark: lineMadeAnew).
-    if (!m_onlyOnThisLine) {
+    // line ends as one whose line was gone before it went (DeviceAsker's mark: lineMadeAnew); but one held to the
+    // address the answer before it came from (Asked::at) goes on a line made anew there. (Once: a line made for it is
+    // no line handed on.)
+    if (!m_onlyOnThisLine || !m_heldTo.isNull()) {
         askAnew();
         return;
     }
@@ -655,6 +659,7 @@ void OwnLineReply::lineEnded(DeviceLine::End why)
     case DeviceLine::End::CertificateUnread:
     case DeviceLine::End::CertificateChanged:
     case DeviceLine::End::CertificateUntrusted:
+    case DeviceLine::End::CertificateChainNotSent:
     case DeviceLine::End::CertificateOfUnknownSigner:
     case DeviceLine::End::SignedOut:
     case DeviceLine::End::Refused:
@@ -680,6 +685,7 @@ void OwnLineReply::endWell()
 {
     m_over = true;
     m_quiet.stop();
+    m_answeredFrom = m_line->reached(); // (for a question that may follow it there: DeviceAsker::Ask::anewToItsPeer)
     if (mayKeep()) {
         // Handed on to whoever asks next on it (takeLine): nothing of this listens to it any more, and it is not held
         // back for what waits here.

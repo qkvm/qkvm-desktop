@@ -416,9 +416,11 @@ void ServerSession::refreshMonitoring()
         m_pc->feed().start();
     }
     auto addresses = m_settings.remembered().servers;
-    // The last server from an earlier build is checked only if its session is still saved.
+    // The last server from an earlier build is checked only if its session is still saved, and is not one Windows did
+    // not let go of (the second security review of 0.3.0, 1-C3, as begin() skips it).
     if (const auto last = core::ServerClient::addressFrom(m_settings.remembered().server);
         last && !addresses.contains(last.value().toString()) &&
+        !m_settings.remembered().secretsLeft.contains(u"session at "_s + last.value().toString()) &&
         !m_secrets.kept(u"session at "_s + last.value().toString()).isEmpty())
         addresses.append(last.value().toString());
     addresses = addresses.first(std::min(addresses.size(), core::Remembered::mostMonitoredServers));
@@ -1009,12 +1011,13 @@ void ServerSession::begin()
         return;
     m_monitoringStopped = false;
     // Earlier builds kept each server's session but only the last address in settings.
-    // Recover the saved addresses from credential names; secret values stay in their store.
+    // Recover the saved addresses from credential names; secret values stay in their store. (Not of a session that was
+    // to go and that Windows did not let go of: the second security review of 0.3.0, 1-C3.)
     if (m_alerts != nullptr && !m_screen.isOne()) {
         auto saved = m_settings.remembered();
         if (const auto names = m_secrets.names(); names) {
             for (const auto& name : names.value()) {
-                if (!name.startsWith(u"session at "_s) ||
+                if (!name.startsWith(u"session at "_s) || saved.secretsLeft.contains(name) ||
                     saved.servers.size() >= core::Remembered::mostMonitoredServers)
                     continue;
                 const auto address = core::ServerClient::addressFrom(name.mid(11));

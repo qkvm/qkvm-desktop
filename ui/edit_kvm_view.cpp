@@ -316,6 +316,11 @@ void EditKvmView::removed(const QString& name)
     over(u"removed"_s, name);
 }
 
+void EditKvmView::removedSaying(const QString& said)
+{
+    over(u"removedSaying"_s, said);
+}
+
 void EditKvmView::trusted(const QString& name)
 {
     over(u"trusted"_s, name);

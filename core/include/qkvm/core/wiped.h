@@ -9,6 +9,7 @@
 
 #include <QByteArray>
 #include <QByteArrayView>
+#include <QJsonObject>
 #include <QString>
 #include <QStringView>
 
@@ -153,6 +154,10 @@ QByteArray secretForm(std::initializer_list<std::pair<QByteArrayView, QStringVie
 // A JSON object of strings, as QJsonDocument writes it compactly ({"key":"value",...}), in the order given: a quote
 // and a backslash set off, the control characters by their short names or their numbers, everything else as it is.
 QByteArray secretJson(std::initializer_list<std::pair<QByteArrayView, QStringView>> members);
+// The same, and after them the members of `plain`, which are no secret (a truth, a list, a sealed file), as
+// QJsonDocument writes them compactly: what a qKVM server's sign-in, export and import send (the second security
+// review of 0.3.0, 1-C4).
+QByteArray secretJson(std::initializer_list<std::pair<QByteArrayView, QStringView>> members, const QJsonObject& plain);
 
 // What somebody else's memory holds, copied out (what Windows hands over for an entry of its
 // store, which Windows frees); and all of it written over there, whatever came of the copy, so

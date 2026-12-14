@@ -584,6 +584,8 @@ private slots:
         QVERIFY(!unknown.ok());
         QCOMPARE(unknown.error().code, std::string(core::ServerClient::certificateUnknown));
         QCOMPARE(client.shownCertificate(), sha256Of("first"));
+        QVERIFY(!client.shownChainNotSent()); // (one of its own making: no chain to send)
+        QCOMPARE(unknown.error().message, std::string("This qKVM shows a certificate that Windows does not know."));
         QCOMPARE(server.asked.size(), 0);
 
         // Known by the certificate it shows: asked, and answered.
@@ -600,6 +602,42 @@ private slots:
         QVERIFY(!changed.ok());
         QCOMPARE(changed.error().code, std::string(core::ServerClient::certificateChanged));
         QCOMPARE(server.asked.size(), 1);
+    }
+
+    void aServerHasNothingFetchedForTheCertificateItShows()
+    {
+        // (The second security review of 0.3.0, 2-C1.) A qKVM server whose certificate's signer is not sent and is
+        // named at an http and an ldap place (signer_far_away.h: Fetches). Windows fetched it from inside the program
+        // and signed on at an http place that asked who fetches. Nothing of this program's reaches either place now:
+        // the program's fetcher is asked, and refuses (certificate_fetches.h). Known by Windows' word, the server is
+        // not asked, and the person is told what to do (certificateUnknown, so the certificate can be trusted, with
+        // chainNotSentSentence); known by its certificate, it is asked and answers.
+        const auto& fetches = core::testing::fetchesOfTheClient;
+        const core::testing::SignerFarAway far(fetches);
+        QVERIFY2(far.isListening(), qPrintable(far.said()));
+        StandIn server(
+            [](const Asked&) { return Answered{200, R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})"}; },
+            tls(fetches.name));
+        QVERIFY(server.isListening());
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        const base::Result<core::Health> unknown =
+            answerTo<core::Health>([&](const auto& done) { client.askHealth(done); });
+        QVERIFY(!unknown.ok());
+        QCOMPARE(unknown.error().code, std::string(core::ServerClient::certificateUnknown));
+        QCOMPARE(unknown.error().message, std::string(core::ServerClient::chainNotSentSentence));
+        QVERIFY(client.shownChainNotSent());
+        QCOMPARE(client.shownCertificate(), sha256Of(fetches.name));
+        QCOMPARE(server.asked.size(), 0);
+        client.setKnownCertificate(sha256Of(fetches.name));
+        const base::Result<core::Health> health =
+            answerTo<core::Health>([&](const auto& done) { client.askHealth(done); });
+        QVERIFY2(health.ok(), health.ok() ? "" : health.error().message.c_str());
+        QCOMPARE(server.asked.size(), 1);
+        QTest::qWait(500);
+        qInfo("%s", qPrintable(far.said()));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
+        QVERIFY2(far.asked() > 0, qPrintable(far.said())); // (Windows asked the program's fetcher, which refused)
     }
 
     void aServerThatIsNotThereOrSaysNothingIsNotSaidToBeNoQkvm()
@@ -2114,7 +2152,7 @@ private slots:
         // Their lines' certificate judged: Windows fetches the signer from where the certificate says, for this program
         // here, on each of the two lines, and waits on both as the client ends.
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() >= 2; }, 60'000),
-                 qPrintable(u"Windows did not fetch the signer here for both lines: "_s + far.said()));
+                 qPrintable(u"Windows did not ask for the signer here for both lines: "_s + far.said()));
         QVERIFY2(far.waitedOn() >= 2, qPrintable(far.said()));
         const core::testing::Stillness still;
         client.reset();
@@ -2124,6 +2162,7 @@ private slots:
                      u"The interface thread was held still for %1 ms (%2)."_s.arg(still.longestMs()).arg(far.said())));
         // (And Windows still waited on both all through: what was measured is an end while their threads were held.)
         QVERIFY2(far.waitedOn() >= 2, qPrintable(far.said()));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said())); // (nothing of this program's reached it: 2-C1)
         qInfo("%s", qPrintable(far.said()));
     }
 
@@ -2242,7 +2281,7 @@ private slots:
         QList<base::Result<core::Wall>> told;
         client.askWall([&told](const base::Result<core::Wall>& wall) { told.append(wall); });
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() > 0; }, 60'000),
-                 qPrintable(u"Windows did not fetch the signer here for this program: "_s + far.said()));
+                 qPrintable(u"Windows did not ask for the signer here for this program: "_s + far.said()));
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
         const core::testing::NobodyThere nobody;
         const core::testing::Stillness still;
@@ -2255,6 +2294,7 @@ private slots:
         // And whoever asked was told, once, as where Windows held nothing.
         const QString notAsPinned = toldTheirLinesEnded(told);
         QVERIFY2(notAsPinned.isEmpty(), qPrintable(notAsPinned));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said())); // (nothing of this program's reached it: 2-C1)
         qInfo("%s", qPrintable(far.said()));
     }
 
@@ -2273,7 +2313,7 @@ private slots:
         QList<base::Result<core::Wall>> told;
         client.askWall([&told](const base::Result<core::Wall>& wall) { told.append(wall); });
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() > 0; }, 60'000),
-                 qPrintable(u"Windows did not fetch the signer here for this program: "_s + far.said()));
+                 qPrintable(u"Windows did not ask for the signer here for this program: "_s + far.said()));
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
         const core::testing::Stillness still;
         client.setKnownCertificate(sha256Of("first"));
@@ -2285,6 +2325,7 @@ private slots:
         // And whoever asked was told, once, as where Windows held nothing.
         const QString notAsPinned = toldTheirLinesEnded(told, true);
         QVERIFY2(notAsPinned.isEmpty(), qPrintable(notAsPinned));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said())); // (nothing of this program's reached it: 2-C1)
         qInfo("%s", qPrintable(far.said()));
     }
 
@@ -4708,6 +4749,110 @@ private slots:
         QCOMPARE(server.count("/api/v1/devices/a/media/upload"), 1);
     }
 
+    void anUnnamedPassAfterAnOldWordAsksTheVersionFirst_data()
+    {
+        QTest::addColumn<bool>("console");
+        QTest::newRow("a live view's pass") << false;
+        QTest::newRow("a console's pass") << true;
+    }
+
+    // The outside review of 0.3.0, part B, z3.1: a pass of a machine that names none (a live view's, a console's), to a
+    // server whose last word of what it is is older than one look of the wall, waits for that word asked anew, as
+    // something done to such a machine does: where the server names its machines by then (put to 0.4.0 in place), it
+    // is refused, and no pass is asked for. (Red before: it went at once, and such a server takes it for whatever
+    // machine is at the tile.)
+    void anUnnamedPassAfterAnOldWordAsksTheVersionFirst()
+    {
+        QFETCH(const bool, console);
+        QByteArray version = "0.3.2";
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                return Answered{200, R"({"status": "ok", "version": ")" + version + R"(", "api": ["v1"]})"};
+            }
+            return Answered{200, R"({"ok": true})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        client.setVersionWordMs(50);
+        QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+        // The server put to 0.4.0 in place after its last word was heard.
+        QTest::qWait(200);
+        version = "0.4.0";
+        std::string code;
+        if (console) {
+            const base::Result<QUrl> refused =
+                answerTo<QUrl>([&](const auto& done) { client.askConsole(u"a"_s, {}, done); });
+            QVERIFY(!refused.ok());
+            code = refused.error().code;
+        } else {
+            const base::Result<QByteArray> refused =
+                answerTo<QByteArray>([&](const auto& done) { client.askLive(u"a"_s, {}, done); });
+            QVERIFY(!refused.ok());
+            code = refused.error().code;
+        }
+        QCOMPARE(code, std::string(core::notWhereItWas));
+        QCOMPARE(server.count("/healthz"), 2);
+        QTest::qWait(100);
+        QCOMPARE(server.count("/api/v1/devices/a/live"), 0);
+        QCOMPARE(server.count("/api/v1/devices/a/console"), 0);
+    }
+
+    void aLateFailureOfAWordAskedInAVisitThatEndedTakesNoContactFromTheNext_data()
+    {
+        QTest::addColumn<int>("status");
+        QTest::addColumn<QByteArray>("body");
+        QTest::addColumn<QByteArray>("type");
+        // (Lost by what any answer says, finish; and by what a word of what answers says, askHealth.)
+        QTest::newRow("a gateway's page") << 502 << "<html>Bad Gateway</html>"_ba << "text/html"_ba;
+        QTest::newRow("a word of another API")
+            << 200 << R"({"status": "ok", "version": "9.0.0", "api": ["v9"]})"_ba << "application/json"_ba;
+    }
+
+    // The outside review of 0.3.0, part B, z3.4: a word of what answers at its address, asked in a visit that has ended
+    // since (a screen's asking again was stopped, and the same address come to again), that finds no qKVM there says
+    // nothing of what answers in the visit after it: whoever asked is told, and contact is not lost by it, nor is what
+    // waits to go taken back (a sign-in among it). (Red before: contact was lost, and the next question waited for what
+    // answers there to be asked again.)
+    void aLateFailureOfAWordAskedInAVisitThatEndedTakesNoContactFromTheNext()
+    {
+        QFETCH(int, status);
+        QFETCH(QByteArray, body);
+        QFETCH(QByteArray, type);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        std::atomic<bool> first = true;
+        StandIn server([&first, held, status, body, type](const Asked& asked) {
+            if (asked.path == "/healthz" && first.exchange(false)) {
+                Answered page{status, body, type};
+                page.held = held;
+                return page;
+            }
+            if (asked.path == "/healthz") {
+                return Answered{200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"};
+            }
+            return Answered{200, R"({"devices": []})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        std::optional<base::Result<core::Health>> before;
+        client.askHealth([&before](const base::Result<core::Health>& health) { before = health; });
+        QTRY_COMPARE(server.count("/healthz"), 1);
+        // That visit ends, and the next one finds a qKVM there.
+        client.endTheVisit();
+        client.setSession("s1");
+        QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+        // The word asked in the visit before comes, of no qKVM this program speaks to.
+        held->store(false);
+        QTRY_VERIFY(before.has_value());
+        QVERIFY(before.has_value() && !before->ok());
+        // The next question goes as it is: what answers there is not asked again first.
+        QVERIFY(answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok());
+        QCOMPARE(server.count("/healthz"), 2);
+        QCOMPARE(server.count("/api/v1/wall"), 1);
+    }
+
     // The outside re-check of 0.2.1, n3.3: a call that names its machine by a `target` and waited for contact to come
     // back is not sent where what answers then says it is a server before 0.4.0 (put back in place meanwhile): that
     // reads no `target`, and would do it to whatever machine is at the tile. Refused, nothing sent, in this program's
@@ -5638,6 +5783,253 @@ private slots:
         QVERIFY(!unsaid.ok());
         QCOMPARE(unsaid.error().code, std::string(core::ServerClient::notSent));
         QCOMPARE(server.count("/api/v1/devices/a/actions"), 1);
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, y3.1: a start into BIOS setup does not go by a read of its
+    // power whose answer came more than 4 seconds after it went out: the server's look it gives is older by that much,
+    // and a machine switched on meanwhile would be restarted (before, an answer up to 10 seconds late was gone by).
+    // Answered at once, it goes.
+    void aStartIntoSetupGoesNotByAReadOfItsPowerThatCameLate()
+    {
+        std::shared_ptr<std::atomic<bool>> statusHeld;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                return Answered{200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})"};
+            }
+            if (asked.path == "/api/v1/status") {
+                Answered off{200, R"({"a": {"state": "online", "atx": {"enabled": true, "power": false}}})"};
+                off.held = std::exchange(statusHeld, nullptr);
+                return off;
+            }
+            return Answered{200, R"({"ok": true, "note": null})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        client.setVersionWordMs(600'000);
+        QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+        core::Action setup = core::Action::plain(u"bios_setup"_s);
+        setup.askedOn = false;
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        statusHeld = held;
+        QList<base::Result<core::Done>> told;
+        client.act(u"a"_s, setup, [&told](const base::Result<core::Done>& one) { told.append(one); });
+        QTRY_VERIFY(statusHeld == nullptr);
+        QTest::qWait(4'600);
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 10'000);
+        QVERIFY(!told.constFirst().ok());
+        QCOMPARE(told.constFirst().error().code, std::string(core::ServerClient::notSent));
+        QVERIFY2(QString::fromStdString(told.constFirst().error().message).contains(u"came too late"_s),
+                 told.constFirst().error().message.c_str());
+        QCOMPARE(server.count("/api/v1/devices/a/actions"), 0);
+        const base::Result<core::Done> started =
+            answerTo<core::Done>([&](const auto& done) { client.act(u"a"_s, setup, done); });
+        QVERIFY2(started.ok(), started.ok() ? "" : started.error().message.c_str());
+        QCOMPARE(server.count("/api/v1/devices/a/actions"), 1);
+    }
+
+    // ...and y3.4: a start into BIOS setup refused for another machine at its tile by its power's read (the read's row
+    // names another PC, or the read itself was not asked, the server saying a version that reads no `target`) has the
+    // wall asked for again, as an action the server refuses so has (before, the refusal was told and the wall left as
+    // it was; the read not asked was told as a power not read).
+    void aStartIntoSetupRefusedForAnotherMachineAtItsTileHasTheWallAskedAgain()
+    {
+        QByteArray version = "0.4.0";
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                return Answered{200, R"({"status": "ok", "version": ")" + version + R"(", "api": ["v1"]})"};
+            }
+            if (asked.path == "/api/v1/status") {
+                return Answered{200, R"({"a": {"state": "online", "target": "0f1e2d3c4b5a69788796a5b4c3d2e1f0", )"
+                                     R"("atx": {"enabled": true, "power": true}}})"};
+            }
+            return Answered{200, R"({"ok": true, "note": null})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        client.setVersionWordMs(600'000);
+        core::Action setup = core::Action::plain(u"bios_setup"_s);
+        setup.askedOn = true;
+        setup.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        for (const QByteArray& is : {"0.4.0"_ba, "0.3.1"_ba}) {
+            version = is;
+            QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+            const QSignalSpy wallAsked(&client, &core::ServerClient::wallToAskAgain);
+            const int looks = server.count("/api/v1/status");
+            const base::Result<core::Done> refused =
+                answerTo<core::Done>([&](const auto& done) { client.act(u"a"_s, setup, done); });
+            QVERIFY(!refused.ok());
+            QCOMPARE(refused.error().code, std::string(core::notWhereItWas));
+            QCOMPARE(wallAsked.count(), 1);
+            // (0.4.0: its row names another PC; 0.3.1: not asked at all.)
+            QCOMPARE(server.count("/api/v1/status"), looks + (is == "0.4.0" ? 1 : 0));
+        }
+        QCOMPARE(server.count("/api/v1/devices/a/actions"), 0);
+    }
+
+    // ...and y3.2: calls that name their machine and wait together for the server's word asked after them are let go
+    // by one word asked after them all (before, each waited for one more asking than the one before it: the fourth of
+    // four waited for four, one after another).
+    void callsThatWaitTogetherForTheServersWordAreLetGoByOneAskedAfterThemAll()
+    {
+        std::shared_ptr<std::atomic<bool>> healthHeld;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                Answered itIs{200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"};
+                itIs.held = std::exchange(healthHeld, nullptr);
+                return itIs;
+            }
+            return Answered{200, R"({"ok": true, "note": null})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        client.setVersionWordMs(600'000);
+        QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+        core::Action aimed = core::Action::plain(u"atx_power_short"_s);
+        aimed.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        const int asked = server.count("/healthz");
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        healthHeld = held;
+        QList<base::Result<core::Done>> told;
+        for (const QString& machine : {u"a"_s, u"b"_s, u"c"_s, u"d"_s}) {
+            client.act(machine, aimed, [&told](const base::Result<core::Done>& one) { told.append(one); });
+            QTRY_VERIFY(healthHeld == nullptr);
+        }
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 4, 20'000);
+        for (const base::Result<core::Done>& one : std::as_const(told)) {
+            QVERIFY2(one.ok(), one.ok() ? "" : one.error().message.c_str());
+        }
+        // (The first, by the word asked for it; the other three, by one word asked after them.)
+        QCOMPARE(server.count("/healthz"), asked + 2);
+    }
+
+    // ...and y3.5: a wall asked before the last one and answered after it does not move the machines at its tiles: a
+    // press that waits for the server's word goes where the newest wall still names the machine it was asked for
+    // (before, the older wall's answer put the machine of before at the tile, and the press was refused as for another
+    // machine).
+    void aWallAnsweredLateDoesNotMoveTheMachinesAtItsTiles()
+    {
+        std::shared_ptr<std::atomic<bool>> healthHeld;
+        std::shared_ptr<std::atomic<bool>> wallHeld;
+        QByteArray at = "192.168.1.22";
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                Answered itIs{200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})"};
+                itIs.held = std::exchange(healthHeld, nullptr);
+                return itIs;
+            }
+            if (asked.path == "/api/v1/wall") {
+                Answered wall{200, R"({"devices": [{"id": "a", "name": "pc", "host": ")" + at + R"("}]})"};
+                wall.held = std::exchange(wallHeld, nullptr);
+                return wall;
+            }
+            return Answered{200, R"({"ok": true, "note": null})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        client.setVersionWordMs(50);
+        QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+        // A wall asked while the machine of before was at the tile, its answer held.
+        const auto wallLate = std::make_shared<std::atomic<bool>>(true);
+        const auto letWallGo = qScopeGuard([wallLate] { wallLate->store(false); });
+        wallHeld = wallLate;
+        QList<base::Result<core::Wall>> late;
+        client.askWall([&late](const base::Result<core::Wall>& one) { late.append(one); });
+        QTRY_VERIFY(wallHeld == nullptr);
+        // Another machine there since, as a wall asked after it says.
+        at = "192.168.1.21";
+        QVERIFY(answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok());
+        // A press that waits for the server's word asked anew; the older wall's answer comes meanwhile.
+        QTest::qWait(200);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        healthHeld = held;
+        QList<base::Result<core::Done>> told;
+        client.act(u"a"_s, core::Action::plain(u"atx_power"_s),
+                   [&told](const base::Result<core::Done>& one) { told.append(one); });
+        QTRY_VERIFY(healthHeld == nullptr);
+        wallLate->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(late.size(), 1, 10'000);
+        QVERIFY(late.constFirst().ok());
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 10'000);
+        QVERIFY2(told.constFirst().ok(), told.constFirst().ok() ? "" : told.constFirst().error().message.c_str());
+        QCOMPARE(server.count("/api/v1/devices/a/actions"), 1);
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, of r3.1: the server's word that it names its machines, asked
+    // before a wall that names none of them and answered after that wall, does not end the doubt the wall cast. What
+    // names its machine asks the word anew first, a picture as well as a press that was waiting for a word asked after
+    // it (before, the older answer ended the doubt, and both went to a server put back to 0.3.1, to whatever machine
+    // was at the tile).
+    void aWordAskedBeforeAWallThatNamesNoMachineDoesNotEndTheDoubtOfThatWall()
+    {
+        QByteArray version = "0.4.0";
+        std::shared_ptr<std::atomic<bool>> healthHeld;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                Answered itIs{200, R"({"status": "ok", "version": ")" + version + R"(", "api": ["v1"]})"};
+                itIs.held = std::exchange(healthHeld, nullptr);
+                return itIs;
+            }
+            if (asked.path == "/api/v1/wall") {
+                const QByteArray named = R"({"devices": [{"id": "a", "target": "9f86d081884c7d659a2feaa0c55ad015"}]})";
+                return Answered{200, version.startsWith("0.4") ? named : R"({"devices": [{"id": "a"}]})"_ba};
+            }
+            if (asked.path.startsWith("/api/v1/devices/a/snapshot")) {
+                return Answered{200, aJpeg(), "image/jpeg"_ba};
+            }
+            return Answered{200, R"({"ok": true, "note": null})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        client.setVersionWordMs(600'000);
+        const QString target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
+        const auto refused = [](const auto& answer) {
+            return !answer.ok() && answer.error().code == std::string(core::notWhereItWas);
+        };
+        for (const bool waiting : {false, true}) {
+            version = "0.4.0";
+            QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+            // Its word asked again (as a press that names its machine asks it), its answer of 0.4.0 held; the server
+            // put back to 0.3.1 meanwhile, as a wall asked after that says.
+            const auto held = std::make_shared<std::atomic<bool>>(true);
+            const auto letGo = qScopeGuard([held] { held->store(false); });
+            healthHeld = held;
+            QList<base::Result<core::Health>> late;
+            QList<base::Result<core::Done>> pressed;
+            if (waiting) {
+                core::Action aimed = core::Action::plain(u"atx_power_short"_s);
+                aimed.target = target;
+                client.act(u"a"_s, aimed, [&pressed](const base::Result<core::Done>& one) { pressed.append(one); });
+            } else {
+                client.askHealth([&late](const base::Result<core::Health>& one) { late.append(one); });
+            }
+            QTRY_VERIFY(healthHeld == nullptr);
+            version = "0.3.1";
+            QVERIFY(answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok());
+            held->store(false);
+            if (waiting) {
+                QTRY_COMPARE_WITH_TIMEOUT(pressed.size(), 1, 10'000);
+                QVERIFY(refused(pressed.constFirst()));
+            } else {
+                QTRY_COMPARE_WITH_TIMEOUT(late.size(), 1, 10'000);
+                QVERIFY(late.constFirst().ok());
+                const int asked = server.count("/healthz");
+                QVERIFY(refused(answerTo<core::Snapshot>(
+                    [&](const auto& done) { client.askSnapshot(u"a"_s, 480, 0.5, target, done); })));
+                QCOMPARE(server.count("/healthz"), asked + 1);
+            }
+            QCOMPARE(server.count("/api/v1/devices/a/"), 0);
+        }
     }
 
     // The seventh re-check of the outside review of 0.2.1, x3.6 to x3.8: a pass for a console or a live picture, the

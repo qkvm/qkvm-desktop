@@ -84,8 +84,11 @@ private:
 
 } // namespace
 
-std::unique_ptr<QTcpServer> heldInTheClear()
+std::unique_ptr<QTcpServer> heldInTheClear(const QHostAddress& address, quint16 port)
 {
+    if (address.protocol() != QAbstractSocket::IPv4Protocol || !address.isLoopback()) {
+        return nullptr;
+    }
     WSADATA data{};
     if (WSAStartup(MAKEWORD(2, 2), &data) != 0) {
         return nullptr;
@@ -98,8 +101,8 @@ std::unique_ptr<QTcpServer> heldInTheClear()
     const BOOL decides = TRUE;
     sockaddr_in at{};
     at.sin_family = AF_INET;
-    at.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    at.sin_port = 0;
+    at.sin_addr.s_addr = htonl(address.toIPv4Address());
+    at.sin_port = htons(port);
     // NOLINTBEGIN(cppcoreguidelines-pro-type-reinterpret-cast): Winsock's own types
     const bool listens = setsockopt(listening, SOL_SOCKET, SO_CONDITIONAL_ACCEPT,
                                     reinterpret_cast<const char*>(&decides), sizeof decides) == 0 &&

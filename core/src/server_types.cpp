@@ -15,6 +15,7 @@
 #include <QSet>
 
 #include <qkvm/core/kvmd_answers.h>
+#include <qkvm/core/wiped.h>
 
 using namespace Qt::StringLiterals;
 
@@ -234,8 +235,10 @@ Status statusOf(const QJsonObject& said)
         status.errorCode = text(error["code"_L1]);
         status.errorMessage = text(error["message"_L1]);
     }
+    // (Up to 4e9 said, past what an int holds: no more than its most is read, some 68 years. Cast as it was, it was out
+    // of range: the outside security review of 0.3.0, 8-F5.)
     if (const std::optional<double> ago = number(said["last_seen_ago"_L1]); ago && *ago >= 0 && *ago < 4e9) {
-        status.lastSeenSecondsAgo = static_cast<int>(*ago);
+        status.lastSeenSecondsAgo = static_cast<int>(std::min(*ago, double{std::numeric_limits<int>::max()}));
     }
     // Only a server's status says "picture", and says false.
     status.hasPicture = said["picture"_L1].toBool(true);
@@ -420,7 +423,9 @@ base::Result<Wall> wallFrom(const QByteArray& answer)
         if (const QJsonValue view = device["amt_view"_L1]; machine.kind == "amt"_L1 && view.isString()) {
             machine.amtView = isAmtView(text(view)) ? text(view) : u"stills"_s;
         }
-        if (machine.id.isEmpty()) {
+        // No id, or "." or "..": in the address of what is asked of it (ServerClient::ofMachine) those are no machine's
+        // but a step to another of the server's own addresses (the outside security review of 0.3.0, 8-F3).
+        if (machine.id.isEmpty() || machine.id == "."_L1 || machine.id == ".."_L1) {
             return notUnderstood();
         }
         // (0.4.0) The machine the tile is at, which goes back with what is asked of it. Not said, or null: none, as a
@@ -828,18 +833,20 @@ base::Result<Taken> takenFrom(const QByteArray& answer)
 
 QByteArray exportBody(const QString& password, const QString& passphrase, const QStringList& parts)
 {
-    const QJsonObject body{
-        {u"password"_s, password}, {u"passphrase"_s, passphrase}, {u"parts"_s, QJsonArray::fromStringList(parts)}};
-    return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    // Made once, of the password and the passphrase as they are, with nothing of them made beside it (secretJson): a
+    // JSON document made of them on the way was given back as it was (the second security review of 0.3.0, 1-C4).
+    return secretJson({{"password", password}, {"passphrase", passphrase}},
+                      QJsonObject{{u"parts"_s, QJsonArray::fromStringList(parts)}});
 }
 
 QByteArray importBody(const QByteArray& file, const QString& passphrase, const QStringList* take)
 {
-    QJsonObject body{{u"file"_s, QString::fromUtf8(file)}, {u"passphrase"_s, passphrase}};
+    // (The file is sealed, and no secret: its passphrase is, made in as an export's is.)
+    QJsonObject plain{{u"file"_s, QString::fromUtf8(file)}};
     if (take != nullptr) {
-        body.insert(u"take"_s, QJsonArray::fromStringList(*take));
+        plain.insert(u"take"_s, QJsonArray::fromStringList(*take));
     }
-    return QJsonDocument(body).toJson(QJsonDocument::Compact);
+    return secretJson({{"passphrase", passphrase}}, plain);
 }
 
 base::Result<QStringList> orderFrom(const QByteArray& answer)
@@ -916,7 +923,6 @@ QByteArray bodyOf(const Action& action)
     if (action.kind == "keys"_L1) {
         body[u"keys"_s] = action.keys;
     } else if (action.kind == "text"_L1) {
-        body[u"text"_s] = action.text;
         body[u"enter"_s] = action.enter;
     } else if (action.kind == "port"_L1) {
         body[u"port"_s] = action.port;
@@ -941,6 +947,11 @@ QByteArray bodyOf(const Action& action)
         body[u"input"_s] = *action.input;
     } else if (sendsKeys(action) && action.oneInput) {
         body[u"one_input"_s] = true;
+    }
+    // What is typed may be a password: made once, of the text as it is, with nothing of it made beside it, for the
+    // caller to write over (secretJson; the second security review of 0.3.0, follow-up of 1-C4).
+    if (action.kind == "text"_L1) {
+        return secretJson({{"text", action.text}}, body);
     }
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }

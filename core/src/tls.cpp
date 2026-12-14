@@ -3,6 +3,8 @@
 #include <QSslSocket>
 #include <QString>
 
+#include <qkvm/core/certificate_fetches.h>
+
 using namespace Qt::StringLiterals;
 
 namespace qkvm::core {
@@ -10,9 +12,11 @@ namespace qkvm::core {
 bool useWindowsOwnTls()
 {
     // (Where Qt refuses the choice, TLS is in use already, or Windows' own is not to be had:
-    // with what, it says.)
+    // with what, it says.) And nothing a certificate names is fetched by Windows from inside this process: where that
+    // cannot be had, nothing is spoken to over TLS either (certificate_fetches.h, 2-C1).
     static const bool windowsOwn =
-        QSslSocket::setActiveBackend(u"schannel"_s) || QSslSocket::activeBackend() == "schannel"_L1;
+        (QSslSocket::setActiveBackend(u"schannel"_s) || QSslSocket::activeBackend() == "schannel"_L1) &&
+        refuseCertificateFetches();
     return windowsOwn;
 }
 

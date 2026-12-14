@@ -36,6 +36,7 @@
 #include <QTimer>
 
 #include <qkvm/core/device_asker.h>
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/network_end.h>
 
 #include "heard_of_threads.h"
@@ -668,12 +669,12 @@ private slots:
         QVERIFY2(said.isEmpty(), qPrintable(said.join(u" | "_s)));
     }
 
-    void aFetchAtASignersPlaceIsThisProgramsOnlyWhereThisProgramMadeIt()
+    void aLineAtASignersPlaceIsThisProgramsOnlyWhereThisProgramMadeIt()
     {
-        // (signer_far_away.h.) What a stall case waits for is a fetch of this program's, on the line it judges.
-        // Windows' LSASS fetches as well, on behalf of the test's server, and a second run of the same program at once
-        // may fetch at the same place: another program's is told at once that there is nothing there, and is not
-        // counted. Here Windows' own curl is the other program.
+        // (signer_far_away.h.) What a place of a signer counts as reached is a line of this program's to it, none of
+        // which is to come (2-C1). Windows' LSASS fetches there as well, on behalf of the test's server, and a second
+        // run of the same program at once may fetch at the same place: another program's is told at once that there
+        // is nothing there, and is not counted. Here Windows' own curl is the other program.
         const qkvm::core::testing::SignerFarAway far(qkvm::core::testing::stallsOfTheAsker);
         QVERIFY2(far.isListening(), qPrintable(far.said()));
         const QString curl = qEnvironmentVariable("SystemRoot") + u"/System32/curl.exe"_s;
@@ -683,12 +684,43 @@ private slots:
                            u"%{http_code}"_s, u"http://127.0.0.1:%1/signer.crt"_s.arg(far.port())});
         QTRY_VERIFY_WITH_TIMEOUT(other.state() == QProcess::NotRunning, 30'000);
         QCOMPARE(other.readAllStandardOutput(), "404"_ba);
-        QCOMPARE(far.asked(), 0);
+        QCOMPARE(far.reached(), 0);
         QTcpSocket mine;
         mine.connectToHost(QHostAddress::LocalHost, far.port());
-        QTRY_COMPARE(far.asked(), 1);
-        QCOMPARE(far.waitedOn(), 1);
+        QTRY_COMPARE(far.reached(), 1);
+        // (And a line is no asking of the program's fetcher: nothing asked it here.)
+        QCOMPARE(far.asked(), 0);
         qInfo("%s", qPrintable(far.said()));
+    }
+
+    void aQuestionHasNothingFetchedForTheCertificateItIsShown()
+    {
+        // (The second security review of 0.3.0, 2-C1.) A device whose certificate's signer is not sent and is named at
+        // an http and an ldap place (signer_far_away.h: Fetches). Windows fetched it from inside the program on an
+        // asker's line, the one known by its certificate too, and signed on at an http place that asked who fetches.
+        // Nothing of this program's reaches either place now: the program's fetcher is asked, and refuses
+        // (certificate_fetches.h). Known by its certificate, the question is answered as before; known by Windows'
+        // word, it is refused, and the person is told what to do (kvm::chainNotSentSentence).
+        const auto& fetches = qkvm::core::testing::fetchesOfTheAsker;
+        const qkvm::core::testing::SignerFarAway far(fetches);
+        QVERIFY2(far.isListening(), qPrintable(far.said()));
+        StandIn device([](const Asked&) { return Answered{200, "{}"}; }, tls(fetches.name));
+        DeviceAsker::Where pinned = at(device.address());
+        pinned.knownByCertificate = true;
+        pinned.certificate =
+            StandIn::certificateIn(tls(fetches.name).certificateFile).digest(QCryptographicHash::Sha256);
+        DeviceAsker known(pinned, DeviceAsker::Times{10'000, 10'000, 10'000}, "auth_token"_ba);
+        const auto answered = answerTo(known, asking("GET"_ba, u"/api/auth/check"_s));
+        QVERIFY2(answered.ok(), answered ? "" : answered.error().message.c_str());
+        DeviceAsker byWindows(at(device.address()), DeviceAsker::Times{10'000, 10'000, 10'000}, "auth_token"_ba);
+        const auto refused = answerTo(byWindows, asking("GET"_ba, u"/api/auth/check"_s));
+        QVERIFY(!refused.ok());
+        QCOMPARE(QByteArray::fromStdString(refused.error().code), "cert_invalid"_ba);
+        QCOMPARE(QByteArray::fromStdString(refused.error().message), QByteArray(qkvm::core::kvm::chainNotSentSentence));
+        QTest::qWait(500);
+        qInfo("%s", qPrintable(far.said()));
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
+        QVERIFY2(far.asked() > 0, qPrintable(far.said())); // (Windows asked the program's fetcher, which refused)
     }
 
     void anAskerThatEndsWhileWindowsFetchesASignerDoesNotHoldTheInterfaceThread()
@@ -712,10 +744,10 @@ private slots:
         look.path = u"/api/auth/check"_s;
         look.largest = 4096;
         QVERIFY(asker->sendOut(look, {}).ok());
-        // Its line's certificate judged: Windows fetches the signer from where the certificate says, for this program
-        // here, and waits on it as the asker ends.
+        // Its line's certificate judged: Windows asks for the signer from where the certificate says, for this program
+        // here, and is held there as the asker ends.
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() > 0; }, 60'000),
-                 qPrintable(u"Windows did not fetch the signer here for this program: "_s + far.said()));
+                 qPrintable(u"Windows did not ask for the signer here for this program: "_s + far.said()));
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
         const qkvm::core::testing::Stillness still;
         asker.reset();
@@ -725,6 +757,8 @@ private slots:
                      u"The interface thread was held still for %1 ms (%2)."_s.arg(still.longestMs()).arg(far.said())));
         // (And Windows still waited on that fetch all through: what was measured is an end while its thread was held.)
         QVERIFY2(far.waitedOn() > 0, qPrintable(far.said()));
+        // Nothing of this program's reached the place itself (2-C1).
+        QVERIFY2(far.reached() == 0, qPrintable(far.said()));
         qInfo("%s", qPrintable(far.said()));
     }
 
@@ -1024,12 +1058,14 @@ private slots:
         QTest::addColumn<bool>("overTls");
         QTest::addColumn<int>("times");
         // The device takes the question and hangs up without a word, on a new line or on one kept from a
-        // question before (a controller closes one that sat unused). Qt asks a GET once more by itself, and
-        // nothing else (tried): a DELETE, a POST and a PATCH (which goes as a way of Qt's own) go once. A
-        // power button is not pressed twice, nor a light switched. A PUT is asked once more, as a GET is (HTTP
+        // question before (a controller closes one that sat unused). Qt asks a GET again by itself, and
+        // nothing else (tried): a DELETE, a POST and a PATCH (which goes as a way of Qt's own) go once, exactly. A
+        // power button is not pressed twice, nor a light switched. A PUT is asked again, as a GET is (HTTP
         // holds it to be idempotent, and Qt takes it so: seen): only what a second one cannot do twice goes as a PUT
         // (a Proxmox guest's settings, by the digest of what was read for the change: proxmox_media.cpp).
         // (The same over HTTPS: a power button of a server's controller goes over it.)
+        // How often Qt asks again is Qt's, by when it hears of the hang-up: at least once, and no more than its
+        // channel's attempts (qtTriesAgainAtMost): `times` is the least, and exact where it is 1.
         for (const bool overTls : {false, true}) {
             for (const bool kept : {false, true}) {
                 const QByteArray line =
@@ -1081,7 +1117,19 @@ private slots:
         question.bodyIs = "application/json"_ba;
         QCOMPARE(codeOf(answerTo(asker, question, "the-pass"_ba, 90000)), std::string("dropped"));
         QTest::qWait(300);
-        QCOMPARE(device->count("/redfish/v1/Systems/Self"), times);
+        // Qt's channel tries again at most three times: qtbase's qhttpnetworkconnectionchannel.cpp sets
+        // reconnectAttempts to reconnectAttemptsDefault, 3 (a _q_error can come three times, by the timing), in its
+        // constructor and again in allDone(), and handleUnexpectedEOF() fails at once where none is left or where the
+        // request is not idempotent (methodIsIdempotent()), and asks again otherwise. (The header's comment says
+        // "maximum 2 reconnection attempts": not what the .cpp does.) Seen: a GET on a kept line asked three times in
+        // gate int030c, twice elsewhere.
+        constexpr int qtTriesAgainAtMost = 3;
+        const int asked = device->count("/redfish/v1/Systems/Self");
+        if (times == 1) {
+            QCOMPARE(asked, 1);
+        } else {
+            QVERIFY2(asked >= times && asked <= 1 + qtTriesAgainAtMost, QByteArray::number(asked).constData());
+        }
     }
 
     void aQuestionThatGoesOnlyOnItsLineIsStoppedWhereANewOneIsMadeForIt_data()
@@ -1203,6 +1251,57 @@ private slots:
         }
     }
 
+    void inTheClearAQuestionThatAnswersTheOneBeforeFollowsItToItsAddress_data()
+    {
+        QTest::addColumn<int>("how"); // 0 right behind the answer; 1 not said to answer it; 2 one asked between
+        QTest::newRow("right behind the answer") << 0;
+        QTest::newRow("not said to answer it") << 1;
+        QTest::newRow("another asked between, and refused") << 2;
+    }
+
+    void inTheClearAQuestionThatAnswersTheOneBeforeFollowsItToItsAddress()
+    {
+        // An answer whose line is said to end with it, and right behind it a question that goes only on its line and
+        // says it answers that one (Ask::anewToItsPeer: an Intel AMT engine's 401 and the sign-in that answers it, as a
+        // real engine closed its line after every 401, step 6): it goes once on a line made anew to the address that
+        // line reached. Not said so, or with another question asked between the two (one refused before it went
+        // anywhere, which goes only on its line too, and disarms nothing), it goes nowhere (lineMadeAnew), as ever.
+        QFETCH(int, how);
+        const auto answer = [](const Asked& asked) { return Answered{asked.method == "POST" ? 201 : 200, "{}"}; };
+        StandIn device(answer);
+        device.keepsLines = false;
+        DeviceAsker::Ask post = asking("POST"_ba, u"/redfish/v1/SessionService/Sessions"_s);
+        post.body = "{\"Password\": \"the-password\"}"; // (a plain literal: a raw one hides the class from AutoMoc)
+        post.bodyIs = "application/json"_ba;
+        post.doesSomething = true;
+        post.onItsLine = true;
+        post.anewToItsPeer = how != 1;
+        DeviceAsker asker(at(device.address()), quick(), inAHeader());
+        asker.keepToOneConnection();
+        const auto root = answerTo(asker, asking("GET"_ba, u"/redfish/v1/"_s));
+        QVERIFY(root);
+        QVERIFY(root.value().lineEnds);
+        if (how == 2) {
+            DeviceAsker::Ask between = post;
+            between.method = "BREW"_ba; // (no way of asking: refused before it goes anywhere)
+            QCOMPARE(codeOf(answerTo(asker, between)), std::string("invalid"));
+        }
+        const auto sent = answerTo(asker, post);
+        QTest::qWait(200); // (for a line that would be made for it, which would come by now)
+        if (how == 0) {
+            QVERIFY2(sent, codeOf(sent).c_str());
+            QCOMPARE(sent.value().status, 201);
+            QCOMPARE(device.lines, 2);
+            QCOMPARE(device.count("/redfish/v1/SessionService"), 1);
+            QCOMPARE(device.asked.constLast().line, 2);
+            QCOMPARE(device.asked.constLast().body, post.body);
+            return;
+        }
+        QCOMPARE(codeOf(sent), std::string(DeviceAsker::lineMadeAnewCode));
+        QCOMPARE(device.lines, 1);
+        QCOMPARE(device.count("/redfish/v1/SessionService"), 0);
+    }
+
     void aQuestionWhoseLineEndedBeforeItsTurnGoesOnALineMadeForItOrNowhere_data()
     {
         QTest::addColumn<QByteArray>("method");
@@ -1268,6 +1367,53 @@ private slots:
         QCOMPARE(device.asked.size(), 2);
         QCOMPARE(device.asked.at(1).path, "/second"_ba);
         QCOMPARE(device.asked.at(1).method, method);
+        QCOMPARE(device.asked.at(1).line, 2);
+    }
+
+    void aQuestionThatMayFollowItsAnswerGoesOnceToWhereThatCameFrom()
+    {
+        // A question that goes only on the line handed on, and may go once on a line made anew to where the answer
+        // before it came from (OwnLineReply::Asked::at, held to it: DeviceAsker::Ask::anewToItsPeer): where that
+        // line ended before its turn, it goes on a new line held to that address, never to its address's host
+        // (127.0.0.2 here, where nobody is). The answer before it says where it came from (OwnLineReply::answeredFrom,
+        // the address its line reached: DeviceLine::reached).
+        StandIn device([](const Asked&) { return Answered{200, "{}"}; });
+        device.keepsLines = true;
+        const QUrl there(device.address());
+        QUrl elsewhere = there;
+        elsewhere.setHost(u"127.0.0.2"_s);
+        DeviceLine::Limits limits;
+        limits.letInWithinMs = 5000;
+        OwnLineReply::Asked asked{there, there, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"_ba, limits};
+        asked.keeps = true;
+        asked.quietMs = 5000;
+        OwnLineReply first(asked, nullptr);
+        QSignalSpy firstOver(&first, &QNetworkReply::finished);
+        QVERIFY(firstOver.wait(20'000));
+        QCOMPARE(first.error(), QNetworkReply::NoError);
+        QCOMPARE(first.answeredFrom(), QHostAddress(QHostAddress::LocalHost));
+        std::unique_ptr<DeviceLine> line = first.takeLine();
+        QVERIFY(line != nullptr);
+        QCOMPARE(line->reached(), QHostAddress(QHostAddress::LocalHost));
+        DeviceLine* const handed = line.get();
+        OwnLineReply::Asked following{
+            there, elsewhere, "POST /second HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}"_ba, limits};
+        following.method = "POST"_ba;
+        following.keeps = true;
+        following.quietMs = 5000;
+        following.onlyOnThisLine = true;
+        following.at = first.answeredFrom();
+        OwnLineReply second(following, OwnLineReply::Handed{std::move(line), first.lineNumber()}, nullptr);
+        QSignalSpy secondOver(&second, &QNetworkReply::finished);
+        emit handed->ended(DeviceLine::End::Fell); // (before its turn)
+        QVERIFY(!secondOver.isEmpty() || secondOver.wait(20'000));
+        QVERIFY2(second.error() == QNetworkReply::NoError && second.property("gaveUp").toByteArray().isEmpty(),
+                 qPrintable(second.errorString()));
+        QCOMPARE(second.readAll(), "{}"_ba);
+        QCOMPARE(second.answeredFrom(), QHostAddress(QHostAddress::LocalHost));
+        QCOMPARE(device.lines, 2);
+        QCOMPARE(device.asked.size(), 2);
+        QCOMPARE(device.asked.at(1).path, "/second"_ba);
         QCOMPARE(device.asked.at(1).line, 2);
     }
 
@@ -1806,7 +1952,8 @@ private slots:
 
     // What an asker cannot hold to, it refuses, and nothing of it goes: a question only on its line over plain HTTP of
     // an asker not held to one connection, where it could go on any of Qt's (the outside review of 0.2.1, 1.3), and an
-    // address to keep to once a question was asked, as a line kept to the one before would carry what follows (1.4).
+    // address to keep to once a question was asked, as a line kept to the one before would carry what follows (1.4):
+    // refused loudly, and nothing goes after it either, to any address (H1 of docs/amt-design.md section 9).
     void whatAnAskerCannotHoldToItRefuses()
     {
         StandIn device([](const Asked&) { return Answered(200, "{}"); });
@@ -1817,9 +1964,15 @@ private slots:
         QCOMPARE(codeOf(answerTo(asker, password)), std::string("invalid"));
         const base::Result<DeviceAsker::Reply> root = answerTo(asker, asking("GET"_ba, u"/device"_s));
         QVERIFY2(root, codeOf(root).c_str());
-        QVERIFY(!asker.onlyTo(QHostAddress(QHostAddress::LocalHost)));
+        const base::Result<void> held = asker.onlyTo(QHostAddress(QHostAddress::LocalHost));
+        QVERIFY(!held.ok());
+        QCOMPARE(held.error().code, std::string(DeviceAsker::heldToNoneCode));
+        QCOMPARE(codeOf(answerTo(asker, asking("GET"_ba, u"/device"_s))), std::string(DeviceAsker::heldToNoneCode));
+        QCOMPARE(codeOf(answerTo(asker, asking("POST"_ba, u"/key"_s), "the-session"_ba)),
+                 std::string(DeviceAsker::heldToNoneCode));
         QCOMPARE(device.count("/password"_ba), 0);
         QCOMPARE(device.count("/device"_ba), 1);
+        QCOMPARE(device.count("/key"_ba), 0);
     }
 
     // The seventh re-check of the outside review of 0.2.1, 1.3: over HTTPS too, an asker not held to one connection
@@ -1916,6 +2069,47 @@ private slots:
         QVERIFY(answerTo(asker, asking("GET"_ba, u"/redfish/v1/"_s)));
         QVERIFY(answerTo(asker, post));
         QCOMPARE(device.count("/redfish/v1/SessionService"), 1);
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, y1.6: a root that waits and is let go of, with another root
+    // asked behind it, takes nothing from that other one: a password asked after that one was answered goes on its
+    // line. (It was refused as on a line made anew: the turn of the root let go of disarmed what the other had armed.)
+    void aRootLetGoOfWhileItWaitsLeavesTheRootAskedBehindItArmed()
+    {
+        StandIn device([](const Asked& asked) {
+            Answered said{asked.method == "POST" ? 201 : 200, "{}"};
+            if (asked.path == "/slow") {
+                said.afterMs = 600;
+            }
+            return said;
+        });
+        device.keepsLines = true;
+        DeviceAsker asker(at(device.address()), DeviceAsker::Times{20'000, 20'000, 20'000}, inAHeader());
+        asker.keepToOneConnection();
+        DeviceAsker::Ask post = asking("POST"_ba, u"/redfish/v1/SessionService/Sessions"_s);
+        post.body = "{\"Password\": \"the-password\"}";
+        post.bodyIs = "application/json"_ba;
+        post.doesSomething = true;
+        post.onItsLine = true;
+        QList<base::Result<DeviceAsker::Reply>> slow;
+        QList<base::Result<DeviceAsker::Reply>> first;
+        QList<base::Result<DeviceAsker::Reply>> second;
+        asker.send(asking("GET"_ba, u"/slow"_s), {},
+                   [&slow](base::Result<DeviceAsker::Reply> reply) { slow.append(std::move(reply)); });
+        // The first root waits behind it, and is let go of there and then; the second waits behind that one.
+        DeviceAsker::Ask letGo = asking("GET"_ba, u"/redfish/v1/"_s);
+        letGo.handed = [](QNetworkReply* reply) { reply->abort(); };
+        asker.send(letGo, {}, [&first](base::Result<DeviceAsker::Reply> reply) { first.append(std::move(reply)); });
+        asker.send(asking("GET"_ba, u"/redfish/v1/"_s), {},
+                   [&second](base::Result<DeviceAsker::Reply> reply) { second.append(std::move(reply)); });
+        QVERIFY(QTest::qWaitFor([&] { return !slow.isEmpty() && !first.isEmpty() && !second.isEmpty(); }, 20'000));
+        QVERIFY(slow.constFirst());
+        QVERIFY(!first.constFirst());
+        QVERIFY2(second.constFirst(), codeOf(second.constFirst()).c_str());
+        const base::Result<DeviceAsker::Reply> password = answerTo(asker, post);
+        QVERIFY2(password, codeOf(password).c_str());
+        QCOMPARE(device.count("/redfish/v1/SessionService"), 1);
+        QCOMPARE(device.lines, 1);
     }
 
     void anAnswerFramedInAWayNotReadOrInTwoIsNoneOrEndsItsLine_data()
@@ -2648,7 +2842,10 @@ private slots:
         DeviceAsker::Where where = at(device.address());
         where.knownByCertificate = true;
         where.certificate = StandIn::certificateIn(tls("first").certificateFile).digest(QCryptographicHash::Sha256);
-        DeviceAsker asker(where, DeviceAsker::Times{300, 1200, 300}, inAHeader());
+        // (Let in within 5 s: what is looked at is what is said of the question once the line is let in, not how soon
+        // it is; on vm17 beside other jobs a TLS let-in took longer than 300 ms, and the row never answered was told
+        // "unreachable". The quiet is as it was: an answer after 700 ms is waited for, and none is a timeout.)
+        DeviceAsker asker(where, DeviceAsker::Times{5000, 1200, 300}, inAHeader());
         DeviceAsker::Ask login = asking("POST"_ba, u"/redfish/v1/SessionService/Sessions"_s);
         login.body = R"({"UserName":"admin","Password":"secret"})"_ba;
         login.bodyIs = "application/json"_ba;
@@ -2816,10 +3013,17 @@ private slots:
             where.knownByCertificate = true;
             where.certificate = StandIn::certificateIn(tls("first").certificateFile).digest(QCryptographicHash::Sha256);
         }
+        // (One that cannot be held refuses every question after, to any address: H1 of docs/amt-design.md section 9.)
+        for (const QHostAddress& none : {QHostAddress(u"fe80::1%1"_s), QHostAddress()}) {
+            DeviceAsker refused(where, DeviceAsker::Times{5000, 5000, 1500}, "authToken"_ba);
+            QCOMPARE(refused.onlyTo(none).error().code, std::string(DeviceAsker::heldToNoneCode));
+            QCOMPARE(codeOf(answerTo(refused, asking("GET"_ba, u"/device"_s))),
+                     std::string(DeviceAsker::heldToNoneCode));
+            QCOMPARE(refused.onlyTo(there).error().code, std::string(DeviceAsker::heldToNoneCode));
+        }
+        QVERIFY(device->asked.isEmpty());
         DeviceAsker asker(where, DeviceAsker::Times{5000, 5000, 1500}, "authToken"_ba);
-        QVERIFY(!asker.onlyTo(QHostAddress(u"fe80::1%1"_s)));
-        QVERIFY(!asker.onlyTo(QHostAddress()));
-        QVERIFY(asker.onlyTo(there));
+        QVERIFY(asker.onlyTo(there).ok());
         for (int twice = 0; twice < 2; ++twice) {
             const base::Result<DeviceAsker::Reply> reply =
                 answerTo(asker, asking("GET"_ba, u"/device"_s), "the-session"_ba);
@@ -2852,7 +3056,7 @@ private slots:
         QVERIFY(device.alsoAt(there));
         const quint16 port = device.serverPort();
         DeviceAsker asker(at(u"http://localhost:%1"_s.arg(port)), quick(), "auth_token"_ba);
-        QVERIFY(asker.onlyTo(there));
+        QVERIFY(asker.onlyTo(there).ok());
         DeviceAsker::Ask question;
         question.path = u"/streamer/stream"_s;
         question.query.addQueryItem(u"key"_s, u"a b"_s);

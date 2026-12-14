@@ -78,6 +78,22 @@ private:
     ui::ServerSource& m_source;
 };
 
+// Whether this PC has heard the answer to the one question asked at `path`, which the server wrote on a line it keeps
+// (Answered::keepsItsLine): a question on a line of its own is handled, its reply let go of, and its line ended after
+// that (ServerClient::onALineOfItsOwn), so that its line's end says it was heard. Waited for, not timed (the eighth
+// re-check of the outside review of 0.2.1, N5: a fixed wait of half a second let a slow PC hear it only after the
+// case had gone on, and pass with the fix taken out).
+bool heardOnItsLine(const StandIn& server, const QByteArray& path)
+{
+    int line = 0;
+    for (const Asked& one : server.asked) {
+        if (one.path == path) {
+            line = one.line;
+        }
+    }
+    return line > 0 && QTest::qWaitFor([&server, line] { return !server.lineOpen(line); }, 20'000);
+}
+
 } // namespace
 
 // One QKVM server's conversation, as a class by itself: what it holds that the session around it
@@ -531,6 +547,7 @@ private slots:
                              "application/json",
                              {"Set-Cookie: qkvm_session=shown1; Path=/; HttpOnly"}};
                 yes.held = held;
+                yes.keepsItsLine = true; // (its line's end is this PC's: heardOnItsLine)
                 return yes;
             }
             if (asked.path == "/api/v1/session" && shown) {
@@ -557,13 +574,88 @@ private slots:
         source.standAside();
         const int before = answered;
         held->store(false);
-        // (Its yes has left the server; and this PC has had a moment to hear it.)
+        // (Its yes has left the server, and this PC has heard it: heardOnItsLine.)
         QTRY_VERIFY(answered > before);
-        QTest::qWait(500);
-        // Come back with nothing pasted or kept: nobody is signed in, and nothing goes with the screen's session.
+        QVERIFY(heardOnItsLine(server, "/api/v1/display"));
+        // Come back with nothing pasted or kept: nobody is signed in, and nothing goes with the screen's session. (The
+        // return visit's own question of who is signed in, answered, and the line for a password shown: the eighth
+        // re-check of the outside review of 0.2.1, y3.3, where the first visit's question passed for it.)
+        const int sessions = server.count("/api/v1/session");
         source.connectTo(server.address());
-        QTRY_VERIFY(server.count("/api/v1/session") >= 1);
-        QTest::qWait(500);
+        QTRY_VERIFY(server.count("/api/v1/session") > sessions);
+        QTRY_COMPARE(source.shown().stage, u"signIn"_s);
+        QCOMPARE(who, QString());
+        QVERIFY(!source.isAtTheWall());
+        for (const Asked& one : std::as_const(server.asked)) {
+            QVERIFY2(!one.headers.value("cookie").contains("shown1"), one.path.constData());
+        }
+        source.feed().stop();
+    }
+
+    // The eighth re-check of the outside review of 0.2.1, of v3.5: a display link's yes that comes after the source was
+    // stopped asking its server again by itself (somebody typed where a server is named) gives nobody a session either:
+    // come back to that server with nothing kept, nobody is signed in (before, only the source's own turn moved on, and
+    // the late yes was the session of the next visit to that address, and the screen's wall came up).
+    void aDisplayLinksYesAfterItsAskingAgainWasStoppedGivesTheNextVisitNoSession()
+    {
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        bool up = false;
+        StandIn server([&held, &up](const Asked& asked) {
+            if (!up) {
+                return Answered{502, "<html><head><title>502 Bad Gateway</title></head></html>", "text/html"};
+            }
+            const bool shown = asked.headers.value("cookie") == "qkvm_session=shown1";
+            if (asked.path == "/api/v1/display") {
+                Answered yes{200,
+                             R"({"ok": true, "user": {"id": "token:t1", "name": "Lobby screen", "role": "viewer", )"
+                             R"("token": true}})",
+                             "application/json",
+                             {"Set-Cookie: qkvm_session=shown1; Path=/; HttpOnly"}};
+                yes.held = held;
+                yes.keepsItsLine = true; // (its line's end is this PC's: heardOnItsLine)
+                return yes;
+            }
+            if (asked.path == "/api/v1/session" && shown) {
+                return Answered{200, R"({"initialized": true, "authenticated": true, "ask_name": false, )"
+                                     R"("user": {"id": "token:t1", "name": "Lobby screen", "role": "viewer", )"
+                                     R"("token": true}})"};
+            }
+            if (!shown && asked.path != "/healthz" && asked.path != "/api/v1/session") {
+                return Answered{401, R"({"code": "unauthorized", "message": "Sign in first"})"};
+            }
+            return aQkvm(asked, shown);
+        });
+        int answered = 0;
+        server.afterAnswer = [&answered] { ++answered; };
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        core::ServerClient named;
+        QVERIFY(named.setAddress(server.address()).ok());
+        const QString linkKept = u"display link at "_s + named.address().toString();
+        secrets.all.insert(linkKept, "qkvm_" + QByteArray(43, 'd'));
+        ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+        QString who;
+        QObject::connect(&source, &ui::ServerSource::entered, &source,
+                         [&who](const core::Account& account) { who = account.name; });
+        // A screen that comes by its kept link, and asks its server again by itself while it is away.
+        source.connectTo(server.address());
+        QTRY_VERIFY(source.shown().tryingAgain);
+        up = true;
+        QTRY_COMPARE(server.count("/api/v1/display"), 1);
+        source.stopTryingAgain();
+        const int before = answered;
+        held->store(false);
+        // (Its yes has left the server, and this PC has heard it: heardOnItsLine.)
+        QTRY_VERIFY(answered > before);
+        QVERIFY(heardOnItsLine(server, "/api/v1/display"));
+        // Come back with nothing kept: nobody is signed in, and nothing goes with the screen's session.
+        secrets.all.remove(linkKept);
+        const int sessions = server.count("/api/v1/session");
+        source.connectTo(server.address());
+        QTRY_VERIFY(server.count("/api/v1/session") > sessions);
+        QTRY_COMPARE(source.shown().stage, u"signIn"_s);
         QCOMPARE(who, QString());
         QVERIFY(!source.isAtTheWall());
         for (const Asked& one : std::as_const(server.asked)) {

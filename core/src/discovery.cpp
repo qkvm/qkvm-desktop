@@ -94,6 +94,58 @@ bool recognized(KvmProbe::Kind kind)
     return kind == KvmProbe::Kind::Kvmd || kind == KvmProbe::Kind::JetKvm || kind == KvmProbe::Kind::Redfish;
 }
 
+bool isAnEngine(const std::optional<KvmProbe::Found>& one)
+{
+    return one && one->kind == KvmProbe::Kind::Amt && !one->refused;
+}
+
+// (An engine's plain port is judged by its TLS port, and by no other HTTPS place a scope had it asked at: T36.)
+bool atItsTlsPort(const QUrl& one)
+{
+    return one.scheme() == "https"_L1 && one.port() == kvm::EnginePorts{}.tls;
+}
+
+// Where a PC with Intel AMT is listed, by what its engine places said (the web's discover; the header says the rule).
+std::optional<std::pair<QUrl, KvmProbe::Found>> engineListed(const QList<QUrl>& places,
+                                                             const QList<std::optional<KvmProbe::Found>>& said)
+{
+    const qsizetype engine = std::ranges::find_if(said, isAnEngine) - said.begin();
+    if (engine >= said.size() || engine >= places.size()) {
+        return std::nullopt;
+    }
+    const qsizetype secure = std::ranges::find_if(places, atItsTlsPort) - places.begin();
+    if (places.at(engine).scheme() == "https"_L1 || secure >= places.size() || secure >= said.size() ||
+        !said.at(secure)) {
+        return std::pair{places.at(engine), *said.at(engine)};
+    }
+    const KvmProbe::Found& overTls = *said.at(secure);
+    if (overTls.nothingListens) {
+        return std::pair{places.at(engine), *said.at(engine)};
+    }
+    // Slow there, or a handshake that failed: at its TLS address. Something that is no engine there: not at all.
+    if (overTls.kind == KvmProbe::Kind::Nothing) {
+        return std::pair{places.at(secure), overTls};
+    }
+    return std::nullopt;
+}
+
+// Which of an engine's places a search asks once more (L1, as an adding does: P5): its TLS port where nothing answered,
+// nothing listening was said and no certificate was shown (its line was neither let in nor refused within the search's
+// let-in), beside a plain place where an engine answered. -1: none.
+qsizetype tlsToAskAgain(const QList<QUrl>& places, const QList<std::optional<KvmProbe::Found>>& said)
+{
+    const qsizetype secure = std::ranges::find_if(places, atItsTlsPort) - places.begin();
+    const qsizetype plain =
+        std::ranges::find_if(places, [](const QUrl& one) { return one.scheme() == "http"_L1; }) - places.begin();
+    if (secure >= places.size() || plain >= places.size() || secure >= said.size() || plain >= said.size() ||
+        !said.at(secure)) {
+        return -1;
+    }
+    const KvmProbe::Found& overTls = *said.at(secure);
+    const bool notHeard = overTls.kind == KvmProbe::Kind::Nothing && !overTls.nothingListens && overTls.shown.isEmpty();
+    return notHeard && isAnEngine(said.at(plain)) ? secure : -1;
+}
+
 } // namespace
 
 QList<Discovery::Network> Discovery::networks()
@@ -138,20 +190,40 @@ base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& 
 {
     QList<Target> targets;
     QHash<QString, int> positions;
-    const auto append = [&](const QUrl& address, bool tryHttp) -> base::Result<void> {
+    // Where a target's engine is asked, by its scopes: an HTTPS target typed so (no fallback to plain HTTP) asks it
+    // over TLS alone (T35); and where its engine's own ports are asked, its families' address is not asked as an
+    // engine's too (T36: two questions where the header says one, and its TLS port judged at 443).
+    const auto keptToItsScopes = [](Target& target) {
+        if (!target.tryHttp && target.address.scheme() == "https"_L1) {
+            target.engines.removeIf([](const QUrl& place) { return place.scheme() != "https"_L1; });
+        }
+        if (std::ranges::any_of(target.engines, [&target](const QUrl& place) { return place != target.address; })) {
+            target.engines.removeAll(target.address);
+        }
+    };
+    const auto append = [&](const QUrl& address, bool tryHttp, bool portTyped) -> base::Result<void> {
         const QString key = address.toString(QUrl::FullyEncoded);
+        const QList<QUrl> engines = kvm::enginePlacesOf(address, portTyped);
         const auto existing = positions.constFind(key);
         if (existing != positions.cend()) {
             // An explicit HTTPS entry always wins over the anonymous fallback of an overlapping
             // range. No spelling of a second scope can quietly undo that choice.
             targets[*existing].tryHttp = targets[*existing].tryHttp && tryHttp;
+            // (And an engine is asked wherever either scope has it asked, by that rule as well.)
+            for (const QUrl& place : engines) {
+                if (!targets[*existing].engines.contains(place)) {
+                    targets[*existing].engines.append(place);
+                }
+            }
+            keptToItsScopes(targets[*existing]);
             return {};
         }
         if (targets.size() >= maxTargets) {
             return invalid(u"A search can include at most %1 addresses. Choose a smaller range."_s.arg(maxTargets));
         }
         positions.insert(key, static_cast<int>(targets.size()));
-        targets.append({address, tryHttp});
+        targets.append({address, tryHttp, engines});
+        keptToItsScopes(targets.last());
         return {};
     };
     const auto appendRange = [&](quint32 first, quint32 last) -> base::Result<void> {
@@ -171,7 +243,7 @@ base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& 
             QUrl address;
             address.setScheme(u"https"_s);
             address.setHost(QHostAddress(static_cast<quint32>(number)).toString());
-            auto added = append(address, true);
+            auto added = append(address, true, false);
             if (!added) {
                 return added;
             }
@@ -231,7 +303,7 @@ base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& 
                 return invalid(
                     u"Enter a numeric private IPv4 or link-local address. Host names and IPv6 are not supported yet."_s);
             }
-            auto added = append(parsed.value(), !schemeTyped);
+            auto added = append(parsed.value(), !schemeTyped, kvm::portWasTyped(scope));
             if (!added) {
                 return added.error();
             }
@@ -253,19 +325,51 @@ base::Result<Discovery::Plan> Discovery::planFor(const QStringList& scopes)
     return Plan{total, total > confirmationThreshold};
 }
 
+KvmProbe::Pace Discovery::searchPace()
+{
+    // Discovery asks less of a quiet host than an interactive sign-in. Its results are candidates, never a prerequisite
+    // for manual addition or evidence a device is down.
+    return KvmProbe::Pace{1500, 1500, 3000};
+}
+
+KvmProbe::Pace Discovery::tlsAgainPace()
+{
+    KvmProbe::Pace pace = searchPace();
+    pace.connectWithinMs = kvm::tlsRefusedWithinMs;
+    pace.withinMs = pace.connectWithinMs + pace.quietMs;
+    // (Qt's quiet for a question, which a probe sets to its quietMs, runs from the call too: as long as the let-in, or
+    // it ends the line at the search's 1.5 s first. The whole asking still ends within withinMs.)
+    pace.quietMs = pace.connectWithinMs;
+    return pace;
+}
+
 Discovery::Discovery(QObject* parent)
     : Discovery(
           [](const QUrl& address, QObject* lifetime, std::function<void(KvmProbe::Found)> done) {
-              // Discovery asks less of a quiet host than an interactive sign-in. Its results are
-              // candidates, never a prerequisite for manual addition or evidence a device is down.
               // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): owned by the attempt's Qt lifetime
-              auto* probe = new KvmProbe(KvmProbe::Pace{1500, 1500, 3000}, lifetime);
+              auto* probe = new KvmProbe(searchPace(), lifetime);
               probe->ask(address, std::move(done));
+          },
+          [](const QUrl& address, QObject* lifetime, std::function<void(KvmProbe::Found)> done) {
+              // (An engine's question alone, at the same pace.)
+              // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): owned by the attempt's Qt lifetime
+              auto* probe = new KvmProbe(searchPace(), lifetime);
+              probe->askForAnEngine(address, std::move(done));
+          },
+          [](const QUrl& address, QObject* lifetime, std::function<void(KvmProbe::Found)> done) {
+              // (An engine's TLS port asked once more, given longer to be let in: L1.)
+              // NOLINTNEXTLINE(cppcoreguidelines-owning-memory): owned by the attempt's Qt lifetime
+              auto* probe = new KvmProbe(tlsAgainPace(), lifetime);
+              probe->askForAnEngine(address, std::move(done));
           },
           parent)
 {}
 
 Discovery::Discovery(Probe probe, QObject* parent) : QObject(parent), m_probe(std::move(probe)) {}
+
+Discovery::Discovery(Probe probe, Probe engines, Probe tlsAgain, QObject* parent)
+    : QObject(parent), m_probe(std::move(probe)), m_engines(std::move(engines)), m_tlsAgain(std::move(tlsAgain))
+{}
 
 Discovery::~Discovery()
 {
@@ -297,6 +401,7 @@ base::Result<void> Discovery::start(const QStringList& scopes, bool confirmedLar
     m_targets = std::move(targets).value();
     m_next = 0;
     m_completed = 0;
+    m_listed.clear();
     m_run = std::make_unique<QObject>();
     m_running = true;
     const quint64 generation = ++m_generation;
@@ -325,6 +430,8 @@ void Discovery::stop(bool cancelled)
     m_running = false;
     ++m_generation;
     m_active.clear();
+    m_enginesActive.clear();
+    m_pending.clear();
     m_run.reset();
     releaseSearch(this);
     emit finished(cancelled);
@@ -332,9 +439,75 @@ void Discovery::stop(bool cancelled)
 
 void Discovery::pump(quint64 generation)
 {
-    while (m_running && generation == m_generation && m_active.size() < maxConcurrent && m_next < m_targets.size()) {
+    while (m_running && generation == m_generation && m_pending.size() < maxConcurrent && m_next < m_targets.size()) {
         const int index = m_next++;
+        Pending& pending = m_pending[index];
+        pending.engines = QList<std::optional<KvmProbe::Found>>(m_engines ? m_targets[index].engines.size() : 0);
         ask(index, m_targets[index].address);
+        if (m_running && generation == m_generation) {
+            askTheEngines(index);
+        }
+    }
+}
+
+void Discovery::askTheEngines(int index)
+{
+    if (!m_engines || m_targets[index].engines.isEmpty()) {
+        return;
+    }
+    auto* attempt = new QObject(m_run.get()); // NOLINT(cppcoreguidelines-owning-memory): owned by the run's Qt lifetime
+    m_enginesActive.insert(index, attempt);
+    const qsizetype places = m_targets[index].engines.size();
+    for (qsizetype place = 0; place < places; ++place) {
+        askAnEngine(m_engines, index, attempt, place);
+    }
+}
+
+void Discovery::askAnEngine(const Probe& probe, int index, QObject* attempt, qsizetype place)
+{
+    const QPointer<Discovery> scanner(this);
+    const QPointer<QObject> lifetime(attempt);
+    const quint64 generation = m_generation;
+    probe(m_targets[index].engines.at(place), attempt,
+          [scanner, lifetime, generation, index, place](const KvmProbe::Found& answer) {
+              if (!scanner || !lifetime) {
+                  return;
+              }
+              // (As the families' answer: never inside the probe's own callback.)
+              QTimer::singleShot(0, scanner, [scanner, lifetime, generation, index, place, answer] {
+                  if (scanner && lifetime) {
+                      scanner->engineAnswered(generation, index, lifetime, place, answer);
+                  }
+              });
+          });
+}
+
+void Discovery::engineAnswered(quint64 generation, int index, QObject* attempt, qsizetype place,
+                               const KvmProbe::Found& answer)
+{
+    if (!m_running || generation != m_generation || m_enginesActive.value(index) != attempt ||
+        !m_pending.contains(index)) {
+        return;
+    }
+    Pending& pending = m_pending[index];
+    if (place < 0 || place >= pending.engines.size() || pending.engines.at(place)) {
+        return;
+    }
+    pending.engines[place] = answer;
+    if (std::ranges::all_of(pending.engines,
+                            [](const std::optional<KvmProbe::Found>& one) { return one.has_value(); })) {
+        // Its TLS port not heard within the let-in, beside an engine at its plain port: asked once more, given longer
+        // to be let in, so that a refusal Windows says late is "nothing listens" there (L1).
+        if (const qsizetype again = tlsToAskAgain(m_targets[index].engines, pending.engines);
+            again >= 0 && m_tlsAgain && !pending.tlsAskedAgain) {
+            pending.tlsAskedAgain = true;
+            pending.engines[again].reset();
+            askAnEngine(m_tlsAgain, index, attempt, again);
+            return;
+        }
+        m_enginesActive.remove(index);
+        delete attempt; // NOLINT(cppcoreguidelines-owning-memory): finish this run-owned Qt lifetime and its probes now
+        over(generation, index);
     }
 }
 
@@ -373,6 +546,8 @@ void Discovery::answered(quint64 generation, int index, QObject* attempt, const 
         m_running = false;
         ++m_generation;
         m_active.clear();
+        m_enginesActive.clear();
+        m_pending.clear();
         m_run.reset();
         releaseSearch(this);
         QPointer<Discovery> alive(this);
@@ -389,14 +564,52 @@ void Discovery::answered(quint64 generation, int index, QObject* attempt, const 
         ask(index, plain);
         return;
     }
+    m_pending[index].families = std::pair{address, answer};
+    over(generation, index);
+}
+
+void Discovery::over(quint64 generation, int index)
+{
+    const auto pending = m_pending.constFind(index);
+    if (pending == m_pending.cend() || !pending->families ||
+        !std::ranges::all_of(pending->engines,
+                             [](const std::optional<KvmProbe::Found>& one) { return one.has_value(); })) {
+        return;
+    }
+    const Pending done = m_pending.take(index);
+    const auto& [address, answer] = *done.families;
     ++m_completed;
     QPointer<Discovery> alive(this);
-    if (recognized(answer.kind)) {
+    // (Listed once in a search: a scope at an address and a range over it are two targets, which may find one there
+    // both, 3-F11.)
+    const auto firstListing = [this](const QUrl& at) {
+        const QString key = at.toString(QUrl::FullyEncoded);
+        if (m_listed.contains(key)) {
+            return false;
+        }
+        m_listed.insert(key);
+        return true;
+    };
+    if (recognized(answer.kind) && firstListing(address)) {
         // A shared certificate is not an identity: two IPs may be different cloned devices.
         // We never join them or change a saved device merely because their fingerprints match.
         emit found(Device{address, answer.kind, answer.shown, answer.trustedByWindows});
         if (!alive || !m_running || generation != m_generation) {
             return;
+        }
+    }
+    if (const auto engine = engineListed(m_targets[index].engines, done.engines)) {
+        // Asked at the port its way has anyway (443 or 80, typed so): listed with that port written out, so that the
+        // Add box it is handed to asks it there, and not at the engine's own two ports (030c-3-F1).
+        QUrl listed = engine->first;
+        if (listed.port() < 0) {
+            listed.setPort(listed.scheme() == "https"_L1 ? 443 : 80);
+        }
+        if (firstListing(listed)) {
+            emit found(Device{listed, KvmProbe::Kind::Amt, engine->second.shown, engine->second.trustedByWindows});
+            if (!alive || !m_running || generation != m_generation) {
+                return;
+            }
         }
     }
     emit progress(m_completed, static_cast<int>(m_targets.size()));

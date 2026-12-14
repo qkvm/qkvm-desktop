@@ -1,14 +1,21 @@
+#include <chrono>
+#include <cstddef>
 #include <memory>
+#include <string>
+
+#include <qkvm/base/still_shape.h>
 
 #include <QBuffer>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QImageWriter>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTest>
 
 #include "../../core/tests/stand_in.h"
+#include "../../engine/tests/crafted_stills.h"
 #include "details_view.h"
 
 using namespace Qt::StringLiterals;
@@ -18,6 +25,23 @@ using core::testing::Asked;
 using core::testing::StandIn;
 
 namespace {
+namespace crafted = qkvm::engine::crafted;
+
+QByteArray bytesOf(const crafted::Bytes& made)
+{
+    return {reinterpret_cast<const char*>(made.data()), static_cast<qsizetype>(made.size())};
+}
+
+// What Qt's writer makes of a picture, as `format`, progressive where asked.
+QByteArray written(const QImage& picture, const char* format, bool progressive = false)
+{
+    QByteArray made;
+    QBuffer into(&made);
+    QImageWriter writer(&into, format);
+    writer.setProgressiveScanWrite(progressive);
+    return writer.write(picture) ? made : QByteArray();
+}
+
 struct Fixture {
     int auditDelay = 0;
     int historyDelay = 0;
@@ -194,6 +218,63 @@ private slots:
         QVERIFY(!gif.isEmpty());
         QVERIFY(ui::DetailsView::pictureFrom(gif).isNull());
         QVERIFY(ui::DetailsView::pictureFrom({}).isNull());
+    }
+
+    // An alert's picture is decoded only where it is of the shape a KVM or a server sends, before Qt sees a byte of it
+    // (the second security review of 0.3.0, 9-C1: base/still_shape.h). Qt's decoders cannot be stopped once they
+    // decode: in the release build, a progressive JPEG of the largest picture shown with as many scans as a packet
+    // holds took Qt's more than five minutes, a PNG of one pixel whose data is a packet of one zlib stream of zeros
+    // 22 s. Each picture below but the last ones is one Qt decodes at once.
+    void anAlertsPictureOfNoShapeAKvmSendsIsNotDecoded()
+    {
+        QImage screen(64, 48, QImage::Format_RGB32);
+        screen.fill(Qt::darkCyan);
+        QCOMPARE(ui::DetailsView::pictureFrom(written(screen, "jpeg")).size(), QSize(64, 48));
+        QCOMPARE(ui::DetailsView::pictureFrom(written(screen, "jpeg", true)).size(), QSize(64, 48));
+        QCOMPARE(ui::DetailsView::pictureFrom(written(screen, "png")).size(), QSize(64, 48));
+        QCOMPARE(ui::DetailsView::pictureFrom(bytesOf(crafted::smallJpeg())).size(), QSize(16, 16));
+        QCOMPARE(ui::DetailsView::pictureFrom(bytesOf(crafted::onePixelPng())).size(), QSize(1, 1));
+        // A JPEG of more markers than any picture has, or with more after its end.
+        const crafted::Bytes comment = crafted::jpegSegment(0xFE, {'q'});
+        const auto comments = [&comment](int count) {
+            const std::size_t bytes = comment.size() * static_cast<std::size_t>(count);
+            return bytesOf(crafted::smallJpeg(crafted::repeated(comment, bytes)));
+        };
+        QCOMPARE(ui::DetailsView::pictureFrom(comments(base::mostJpegMarkers - 6)).size(), QSize(16, 16));
+        QVERIFY(ui::DetailsView::pictureFrom(comments(base::mostJpegMarkers - 5)).isNull());
+        QVERIFY(ui::DetailsView::pictureFrom(bytesOf(crafted::smallJpeg({}, {'x'}))).isNull());
+        // A PNG with a chunk Qt inflates, or with more after its end; and one wider than the largest picture shown.
+        crafted::Bytes text{'k', 0, 0};
+        const crafted::Bytes stream = crafted::storedStream({'v'});
+        text.insert(text.end(), stream.begin(), stream.end());
+        const QByteArray zText = bytesOf(crafted::onePixelPng(crafted::pngChunk("zTXt", text)));
+        QVERIFY(ui::DetailsView::pictureFrom(zText).isNull());
+        QVERIFY(ui::DetailsView::pictureFrom(bytesOf(crafted::onePixelPng({}, {0x00}))).isNull());
+        QImage wide(base::mostStillWidth + 1, 2, QImage::Format_RGB32);
+        wide.fill(Qt::darkCyan);
+        QVERIFY(ui::DetailsView::pictureFrom(written(wide, "png")).isNull());
+        // Each of the costly ones refused before Qt sees it: the progressive JPEG of a packet of scans, a PNG of one
+        // pixel whose data is a packet of one zlib stream of zeros, and one of a packet of text chunks.
+        constexpr std::size_t packet = std::size_t{8} << 20U;
+        crafted::Bytes texts;
+        for (int key = 0; texts.size() + 128 < packet; ++key) {
+            const std::string name = "k" + std::to_string(key);
+            crafted::Bytes body(name.begin(), name.end());
+            body.push_back(0);
+            const crafted::Bytes chunk = crafted::pngChunk("tEXt", body);
+            texts.insert(texts.end(), chunk.begin(), chunk.end());
+        }
+        QList<QByteArray> costly;
+        costly.append(bytesOf(crafted::progressiveJpeg(4096, 2304, packet)));
+        costly.append(bytesOf(crafted::pngOfZeros(packet)));
+        costly.append(bytesOf(crafted::onePixelPng(texts)));
+        for (const QByteArray& each : costly) {
+            const auto began = std::chrono::steady_clock::now();
+            const QImage made = ui::DetailsView::pictureFrom(each);
+            const double ms =
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+            QVERIFY2(made.isNull() && ms < 50, qPrintable(u"refused after %1 ms"_s.arg(ms)));
+        }
     }
 
     void graphDataRemainsNestedAndLimitedToTheAskedMachine()

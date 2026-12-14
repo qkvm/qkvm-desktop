@@ -2205,8 +2205,9 @@ private slots:
             << QByteArray("IP address or name of the VNC server, with its port after a colon where it is not 5900 "
                           "(192.168.1.20:5901). The password below is the VNC password; the user name is not used.");
         QTest::newRow("a KVM's hint three times as long")
-            << QByteArray("IP address or name of the KVM, or of a server's management controller (BMC). GL.iNet "
-                          "Comet, PiKVM, JetKVM and Redfish controllers are spoken to by this program itself.");
+            << QByteArray("IP address or name of the KVM, of a server's management controller (BMC), or of a PC "
+                          "with Intel AMT. GL.iNet Comet, PiKVM, JetKVM, Redfish controllers and Intel AMT are "
+                          "spoken to by this program itself.");
         // (After the rebase onto the VNC servers: the third choice's hint, a Proxmox's, measured with the others.)
         QTest::newRow("a Proxmox's hint three times as long")
             << QByteArray("The address of a Proxmox VE host (its port after a colon where it is not 8006). The "
@@ -6089,9 +6090,27 @@ private slots:
             u"00:11:22:33:44:55:66:77\n88:99:AA:BB:CC:DD:EE:FF\n00:11:22:33:44:55:66:77\n88:99:AA:BB:CC:DD:EE:FF"_s;
         QVERIFY(says(window->contentItem(), inLines));
         QVERIFY(says(window->contentItem(), u"Trust this certificate"_s));
+        QVERIFY(says(window->contentItem(),
+                     u"192.168.1.10:8787 shows a certificate that Windows does not know, as a qKVM does that made its "
+                     "own. Nothing has been sent to it yet."_s));
         const auto* before = window->findChild<QQuickItem*>(u"certificateBefore"_s);
         QVERIFY(before != nullptr);
         QVERIFY(!before->isVisible());
+        // One known by Windows' word that does not send its whole chain (2-C1: nothing of it is fetched from
+        // elsewhere): said so, with what to do, and the same yes.
+        shown.chainNotSent = true;
+        session.show(shown);
+        QTRY_VERIFY(says(window->contentItem(),
+                         u"Windows cannot complete this qKVM server's certificate chain from what 192.168.1.10:8787 "
+                         "sends, and no part of it is fetched from elsewhere. Have the server send its whole chain, or "
+                         "trust this certificate to know it by that. Nothing has been sent to it yet."_s));
+        QVERIFY(says(window->contentItem(), u"Is this your qKVM?"_s));
+        QVERIFY(says(window->contentItem(), u"Trust this certificate"_s));
+        shown.chainNotSent = false;
+        session.show(shown);
+        QTRY_VERIFY(says(window->contentItem(),
+                         u"192.168.1.10:8787 shows a certificate that Windows does not know, as a qKVM does that made "
+                         "its own. Nothing has been sent to it yet."_s));
         // No line to type into, and no password asked for yet.
         QVERIFY(!says(window->contentItem(), u"Password"_s));
         QVERIFY(!says(window->contentItem(), u"Address of your qKVM"_s));
