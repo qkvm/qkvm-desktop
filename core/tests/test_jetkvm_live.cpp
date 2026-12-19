@@ -929,6 +929,169 @@ private slots:
         QVERIFY2(rig.jet.asked("/device/status") >= 20, qPrintable(QString::number(rig.jet.asked("/device/status"))));
     }
 
+    // D15 (the web's OFFER_AGAIN_FIRST and OFFER_AGAIN_MOST, 0.4.1): an offer the JetKVM refused in so many words
+    // ({"error": ...} in its answer's place) took its one viewer from nobody. Cards offer again by themselves, after
+    // the first pause and twice as long after each refusal in a row, the longest at the most; never at every asking of
+    // a card, and they are told so meanwhile, never `not_through`. A connection that comes about ends it: the next
+    // refusal waits the first pause again.
+    void cardsOfferAgainLessAndLessOftenWhereTheJetKvmRefusedTheOffer()
+    {
+        JetKvmDevice::Pace pace = quick();
+        pace.viewer.offerAgainFirstMs = 400;
+        pace.viewer.offerAgainMostMs = 1600;
+        auto kept = std::make_shared<JetKvmKept>();
+        Rig rig(pace, kept);
+        rig.jet.saysInsteadOfAnAnswer = R"({"error":"not now"})";
+        QElapsedTimer asking;
+        asking.start();
+        QList<qint64> offeredAt;
+        QString told;
+        const auto ask = [&] {
+            const base::Result<Snapshot> card = cardOf(rig.device);
+            while (offeredAt.size() < rig.jet.offersHeard.size()) {
+                offeredAt.append(asking.elapsed());
+            }
+            QVERIFY2(card || card.error().code != "not_through", card ? "" : card.error().message.c_str());
+            if (!card && card.error().code == "bad_response") {
+                told = QString::fromStdString(card.error().message);
+            }
+        };
+        while (asking.elapsed() < 8000) {
+            ask();
+            QTest::qWait(50);
+        }
+        QStringList steps;
+        for (qsizetype at = 1; at < offeredAt.size(); ++at) {
+            steps.append(QString::number(offeredAt.at(at) - offeredAt.at(at - 1)));
+        }
+        const QByteArray said = (u"offers %1 ms apart"_s.arg(steps.join(u", "_s))).toUtf8();
+        // At 0, 0.4, 1.2, 2.8, 4.4, 6.0 and 7.6 s or so.
+        QVERIFY2(offeredAt.size() >= 5 && offeredAt.size() <= 8, said.constData());
+        const QList<qint64> pauses{400, 800, 1600, 1600};
+        for (qsizetype at = 1; at < offeredAt.size(); ++at) {
+            const qint64 pause = pauses.at(std::min<qsizetype>(at - 1, pauses.size() - 1));
+            const qint64 step = offeredAt.at(at) - offeredAt.at(at - 1);
+            QVERIFY2(step >= pause - pause / 10 && step <= pause + 1000, said.constData());
+        }
+        QVERIFY2(told.startsWith(u"No video connection to the JetKVM came about (The JetKVM refused the request for "
+                                 u"video: not now). Its card tries again by itself, less often each time"_s),
+                 qPrintable(told));
+        QVERIFY(!kept->notThrough);
+        // A connection that comes about ends it: a refusal after it waits the first pause again, not the longest.
+        rig.jet.saysInsteadOfAnAnswer.clear();
+        QTRY_VERIFY_WITH_TIMEOUT(static_cast<bool>(cardOf(rig.device)), 10000);
+        rig.jet.saysInsteadOfAnAnswer = R"({"error":"not now"})";
+        const qsizetype before = rig.jet.offersHeard.size();
+        // (Its connection ends without a word: once that is found, and the hold it leaves is over, a card offers
+        // again. Not what is measured here.)
+        rig.viewer.dropCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.device.viewer().isOpen(), 15'000);
+        QTRY_VERIFY_WITH_TIMEOUT((ask(), rig.jet.offersHeard.size() >= before + 1), 15'000);
+        offeredAt = {asking.elapsed()};
+        const qsizetype refusedOnce = rig.jet.offersHeard.size();
+        QTRY_VERIFY_WITH_TIMEOUT((ask(), rig.jet.offersHeard.size() >= refusedOnce + 1), 5000);
+        const qint64 again = asking.elapsed() - offeredAt.constFirst();
+        QVERIFY2(again >= 300 && again < 1200, QByteArray::number(again).constData());
+    }
+
+    // F14 of the outside code review of 0.4.0: the same pauses by a clock the case holds, which no load on the PC
+    // blurs: after each refusal a card offers again 400, 800, 1600 and 1600 ms later (the longest at the most), and not
+    // a moment before; and after a connection that came about, 400 ms later again. F12 of the outside code review of
+    // 0.4.0: what is counted is each connection begun, as it begins (the serial each is given, in the same turn
+    // as the card that asks), a moment before each pause is over and as it is over; not offers heard a while later.
+    void cardsOfferAgainAtTheirPausesByTheClock()
+    {
+        JetKvmDevice::Pace pace = quick();
+        pace.viewer.offerAgainFirstMs = 400;
+        pace.viewer.offerAgainMostMs = 1600;
+        pace.viewer.retryPauseMs = 100;
+        const auto clock = std::make_shared<qint64>(1'000'000);
+        pace.viewer.clockMs = [clock] { return *clock; };
+        auto kept = std::make_shared<JetKvmKept>();
+        Rig rig(pace, kept);
+        rig.jet.saysInsteadOfAnAnswer = R"({"error":"not now"})";
+        // Cards ask until the refusal of an offer made after `offers` is said (as its connection ends), and that
+        // connection is gone.
+        const auto refusedAfter = [&rig, &kept](qsizetype offers, int withinMs) {
+            return QTest::qWaitFor(
+                [&rig, &kept, offers] {
+                    const base::Result<Snapshot> card = cardOf(rig.device);
+                    return rig.jet.offersHeard.size() > offers && !card && card.error().code == "bad_response" &&
+                           kept->ending == nullptr;
+                },
+                withinMs);
+        };
+        // A card that asks now: how many connections were begun by its asking, in that very turn.
+        const auto begunByACard = [&rig, &kept] {
+            const quint64 serials = kept->serials;
+            rig.device.askSnapshot(320, [](const base::Result<Snapshot>&) {});
+            return kept->serials - serials;
+        };
+        // Its pause after a refusal at `refusedAt`: none begun a moment before it is over, one as it is over.
+        const auto pausedFor = [&clock, &begunByACard](qint64 refusedAt, qint64 pause) {
+            *clock = refusedAt + pause - 1;
+            QCOMPARE(begunByACard(), quint64{0});
+            QCOMPARE(begunByACard(), quint64{0});
+            *clock = refusedAt + pause;
+            QCOMPARE(begunByACard(), quint64{1});
+        };
+        QVERIFY(refusedAfter(0, 10'000));
+        QCOMPARE(rig.jet.offersHeard.size(), qsizetype{1});
+        for (const qint64 pause : {400, 800, 1600, 1600}) {
+            const qsizetype offers = rig.jet.offersHeard.size();
+            pausedFor(*clock, pause);
+            if (QTest::currentTestFailed()) {
+                qWarning("after a pause of %lld ms", static_cast<long long>(pause));
+                return;
+            }
+            QVERIFY2(refusedAfter(offers, 10'000), QByteArray::number(pause).constData());
+            QCOMPARE(rig.jet.offersHeard.size(), offers + 1);
+        }
+        // A connection that comes about ends it: the next refusal waits the first pause again.
+        rig.jet.saysInsteadOfAnAnswer.clear();
+        *clock += 1600;
+        QTRY_VERIFY_WITH_TIMEOUT(static_cast<bool>(cardOf(rig.device)), 10'000);
+        rig.jet.saysInsteadOfAnAnswer = R"({"error":"not now"})";
+        // (Its connection ends without a word: once that is found, and the hold it leaves is over, a card offers
+        // again.)
+        const qsizetype before = rig.jet.offersHeard.size();
+        rig.viewer.dropCurrent();
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.device.viewer().isOpen(), 15'000);
+        QVERIFY(refusedAfter(before, 15'000));
+        pausedFor(*clock, 400);
+        QVERIFY(refusedAfter(rig.jet.offersHeard.size(), 10'000));
+    }
+
+    // F5 of the outside code review of 0.4.0: after an offer the JetKVM refused, a person who asks (a key, a press,
+    // its media) is answered as soon as a connection comes about, with no window open and no card asking: neither the
+    // pause the cards keep nor the one after any end stands in the way of it (D15: "a person asks: tried now").
+    void aPersonWhoAsksAfterARefusedOfferIsTriedAtOnce()
+    {
+        JetKvmDevice::Pace pace = quick();
+        pace.viewer.offerAgainFirstMs = 30'000;
+        pace.viewer.retryPauseMs = 30'000;
+        pace.viewer.inputReadyWithinMs = 25'000;
+        auto kept = std::make_shared<JetKvmKept>();
+        Rig rig(pace, kept);
+        rig.jet.saysInsteadOfAnAnswer = R"({"error":"not now"})";
+        // (A card's asking makes the offer; it is refused, and said so.)
+        QTRY_VERIFY_WITH_TIMEOUT(
+            [&rig] {
+                const base::Result<Snapshot> card = cardOf(rig.device);
+                return !card && card.error().message.starts_with("No video connection to the JetKVM came about");
+            }(),
+            15'000);
+        const qsizetype offers = rig.jet.offersHeard.size();
+        rig.jet.saysInsteadOfAnAnswer.clear();
+        QElapsedTimer took;
+        took.start();
+        const base::Result<qkvm::core::Done> pressed = answerTo<qkvm::core::Done>(
+            [&](auto then) { rig.device.act(qkvm::core::Action::press(u"KeyA"_s), std::move(then)); });
+        QVERIFY2(pressed, pressed ? "" : pressed.error().message.c_str());
+        QVERIFY2(took.elapsed() < 10'000, QByteArray::number(took.elapsed()).constData());
+        QCOMPARE(rig.jet.offersHeard.size(), offers + 1);
+    }
+
     // Only a window that is opened offers again, at the hold's pace while it stays open; once it is closed, the cards
     // make no offer again. That outlives the driver (the KVM changed): the next one's cards make none either.
     void aWindowOffersAgainAtTheHoldsPaceAndCardsDoNot()

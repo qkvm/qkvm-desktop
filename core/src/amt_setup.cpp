@@ -58,8 +58,9 @@ constexpr int reset = 10;
 constexpr qint64 started = 4096;
 
 // What a flag of the boot settings says (the web's bool_of): on, off, not said at all, or said in a way that cannot be
-// read: as no boolean, twice, as a record, or perhaps among what was not read of an instance too long (M3, L10).
-// Unreadable is not "not set".
+// read: as no boolean, twice, as a record, not as written (cut short, or cleaned of signs that cannot be shown), or in
+// an instance too long to be read whole, where it may be said again among what was not read (M3, L10, 3-F6 of the
+// outside security review of 0.3.0). Unreadable is not "not set".
 enum class Flag { Off, On, Unsaid, Unreadable };
 
 Flag flagOf(const Fields& fields, const QString& name)
@@ -68,7 +69,7 @@ Flag flagOf(const Fields& fields, const QString& name)
     if (said.isEmpty() && !fields.records.contains(name)) {
         return fields.whole ? Flag::Unsaid : Flag::Unreadable;
     }
-    if (said.size() != 1 || fields.records.contains(name)) {
+    if (said.size() != 1 || fields.records.contains(name) || fields.altered.contains(name) || !fields.whole) {
         return Flag::Unreadable;
     }
     const QString text = said.first().trimmed().toLower();
@@ -515,6 +516,7 @@ void AmtDevice::lookBeforeThePower(const std::shared_ptr<Setup>& setup)
     // and the BIOS setup boot is left armed: the clearing's Put would write over that option (amt7 L2). That option is
     // read first, and named also where the BIOS setup boot reads cleared: a tool that arms one writes the whole boot
     // settings, BIOSSetup off with it as often as not (L2). Then a BIOS setup boot cleared by another tool (030c-2-F2).
+    // The command goes only where the BIOS setup boot reads set (3-F4).
     setup->step = Setup::Step::Power;
     boundRead(
         [this](std::function<void(Listed)> then) { getOne(amt::bootSettings, std::move(then)); },
@@ -566,6 +568,17 @@ void AmtDevice::lookBeforeThePower(const std::shared_ptr<Setup>& setup)
                                              "The power change was not sent: the BIOS setup boot reads cleared since "
                                              "this press armed it (another tool may have cleared it), so the PC would "
                                              "not have started into its BIOS setup."});
+                return;
+            }
+            if (flagOf(settings, u"BIOSSetup"_s) != Flag::On) {
+                // Not said, or said in a way that cannot be read: whether the PC would start into its BIOS setup is
+                // not known, and the command is not sent; the boot is cleared again, as where the power change was
+                // refused (3-F4 of the outside security review of 0.3.0). An engine that offers the BIOS setup boot,
+                // which this press just armed, reads it set here.
+                setupFailed(setup,
+                            base::Error{"action_failed", "it was not sent: whether the BIOS setup boot is still armed "
+                                                         "could not be read right before it"},
+                            false);
                 return;
             }
             sendThePower(setup);

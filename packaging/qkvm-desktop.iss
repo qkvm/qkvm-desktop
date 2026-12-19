@@ -64,15 +64,16 @@
 ;   by the window every version keeps for its icon (class "QKVM Desktop notification area", ui/win/tray.cpp), and
 ;   takes that window's process only where Windows says its file is {app}\qkvm-desktop.exe.
 ; - Interactive: at Install, "Close qKVM and continue" or Cancel. On yes it sets the program's event
-;   Local\qKVM-Desktop-Quit, which only this Windows user may set and which carries nothing; the program ends the
+;   Local\qKVM-Desktop-Quit-<the account's SID> (from 0.4.0: a copy before 0.4.0 by Local\qKVM-Desktop-Quit and the
+;   ticket's name alone; 10-C2), which only this Windows user may set and which carries nothing; the program ends the
 ;   orderly way Install and restart ends it, and only where nothing would be cut short. It answers in the title of a
-;   window of its own (class "qKVM Desktop quit answer"): "<n>" it is ending, "<n> <words>" it stays, and why,
-;   "<n>* <words>" it heard a request too late (the setup asks again, and never takes that for staying). The
-;   setup waits about 10 s with progress (up to 60 s once the program has said it is ending), then offers Try again,
-;   End it now (the forced end, on that choice alone) or Cancel (back to the Ready page, nothing changed). The request
-;   stands while the setup's own ticket Local\qKVM-Desktop-Quit-Wanted (an event that takes itself back when it is
-;   waited for, set once for each request) is there: the program takes the request by taking it, the setup withdraws
-;   the request by taking it back, and whoever is first has it, in one step of Windows' (reviews C4 and R1).
+;   window of its own (class "qKVM Desktop quit answer"): "<n>" it is ending, "<n> <words>" it stays, and why, "<n>*
+;   <words>" it heard a request too late (the setup asks again, and never takes that for staying). The setup waits about
+;   10 s with progress (up to 60 s once the program has said it is ending), then offers Try again, End it now (the
+;   forced end, on that choice alone) or Cancel (back to the Ready page, nothing changed). The request stands while the
+;   setup's own ticket Local\qKVM-Desktop-Quit-Wanted-<the SID> (an event that takes itself back when it is waited for,
+;   set once for each request) is there: the program takes the request by taking it, the setup withdraws the request by
+;   taking it back, and whoever is first has it, in one step of Windows' (reviews C4 and R1).
 ; - Silent (/SILENT or /VERYSILENT, not /UPDATE=1): the same request and wait; where the program stays, it is ended by
 ;   force only with /FORCECLOSE=1, and otherwise nothing is changed: Preparing to Install refuses (exit code 7) with
 ;   the result line "qKVM-RESULT: 7 nothing was changed: <why>".
@@ -267,7 +268,10 @@ const
   // (Setup's own GetCustomSetupExitCode is asked only after a whole install: this one ends it before anything is.)
   StillRunningExitCode = 105;
   // What a copy of the program answers by (ui/win/quit_requests.h, ui/win/tray.cpp): the event that asks it to end,
-  // the window whose title answers, and the window every version keeps for its icon.
+  // the window whose title answers, and the window every version keeps for its icon. The event, and this setup's
+  // ticket below, of a copy of 0.4.0 or later: the name, "-" and this Windows account's SID (OwnAccount), so that
+  // another account's copy in this session never holds them (the second security review of 0.3.0, 10-C2); of a copy
+  // before 0.4.0, the name alone (AskProgram).
   QuitRequestEvent = 'Local\qKVM-Desktop-Quit';
   QuitAnswerWindow = 'qKVM Desktop quit answer';
   // This setup's ticket of a request that stands: an event of its own making that takes itself back when one waits for
@@ -437,8 +441,11 @@ var
   ClosingPage: TOutputProgressWizardPage;
   // The page of an interactive install's wait for the starts of the program made during its copy (WaitForStartsToEnd).
   StartsPage: TOutputProgressWizardPage;
-  // This setup's ticket of a request that stands, while it waits for the answer (0 at any other time).
+  // This setup's ticket of a request that stands, while it waits for the answer (0 at any other time); and the names
+  // it was made by and the request is set by, the copy's account's or the names alone (AskProgram).
   Wanted: THandle;
+  AskedEvent: String;
+  AskedWanted: String;
   // This setup's event that says it is at work, kept for as long as it runs (InitializeSetup, review R2); and the
   // uninstall's gate and its own such event, held for as long as it runs (InitializeUninstall, review R4).
   SetupRuns: THandle;
@@ -3080,14 +3087,29 @@ end;
 function AskProgram: Boolean;
 var
   Event: THandle;
+  Account: String;
 begin
   // (Where it cannot be made, another program may hold its name: the copy cannot be asked, as one that does not hear
   // Setup cannot, and is never taken for one that did not answer.)
   if Wanted = 0 then begin
+    // (By the names of this Windows account's where the copy's event is there under them: a copy of 0.4.0 or later;
+    // otherwise by the names alone, as a copy before 0.4.0 makes them. Chosen once for each request, and kept with
+    // its ticket. 10-C2.)
+    AskedEvent := QuitRequestEvent;
+    AskedWanted := QuitWantedEvent;
+    Account := OwnAccount;
+    if Account <> '' then begin
+      Event := OpenEventW(EventModifyState, 0, QuitRequestEvent + '-' + Account);
+      if Event <> 0 then begin
+        CloseHandle(Event);
+        AskedEvent := QuitRequestEvent + '-' + Account;
+        AskedWanted := QuitWantedEvent + '-' + Account;
+      end;
+    end;
     // (Made here and now, and set once: one of the name that is there already is another program's, whose ticket this
     // setup does not own, and is never used; a request asked again while this one stands is the same request, and
     // its ticket is not set again, as the program may have taken it; reviews C4 and R1.)
-    Wanted := CreateEventW(0, 0, 0, QuitWantedEvent);
+    Wanted := CreateEventW(0, 0, 0, AskedWanted);
     if (Wanted <> 0) and (DLLGetLastError = ErrorAlreadyExists) then begin
       CloseHandle(Wanted);
       Wanted := 0;
@@ -3099,7 +3121,7 @@ begin
     end;
     SetEvent(Wanted);
   end;
-  Event := OpenEventW(EventModifyState, 0, QuitRequestEvent);
+  Event := OpenEventW(EventModifyState, 0, AskedEvent);
   Result := (Event <> 0) and (SetEvent(Event) <> 0);
   if Event <> 0 then
     CloseHandle(Event);

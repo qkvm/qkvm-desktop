@@ -139,7 +139,8 @@ private:
 // A server that answers the question that begins `asking` (the wall's) with no length, and then `bytes` of it as fast
 // as the line takes them, in a thread of its own: the test's thread is then the only thing that is slow. It says
 // nothing of its answer, once asked, until it is let go of (letGo), unless it is made `answeringAtOnce`. Anything else
-// it is asked, it has none of. It counts what it has handed to Windows to send.
+// it is asked, it has none of but its word of what it is (a qKVM 0.4.0). It counts what it has handed to Windows to
+// send.
 class Gusher : public QThread {
 public:
     explicit Gusher(qint64 bytes, QByteArray asking = "GET /api/v1/wall "_ba, bool answeringAtOnce = false)
@@ -187,7 +188,13 @@ protected:
                 asked += line->readAll();
             }
             if (!asked.startsWith(m_asking)) {
-                pushed(line, "HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"_ba);
+                // (What it is, where it gushes at something else: a qKVM 0.4.0, to which what acts on a machine goes.)
+                const QByteArray itself = core::testing::aQkvm040;
+                pushed(line, asked.startsWith("GET /healthz ")
+                                 ? "HTTP/1.1 200 X\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                                   "Content-Length: " +
+                                       QByteArray::number(itself.size()) + "\r\n\r\n" + itself
+                                 : "HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"_ba);
                 line->disconnectFromHost();
                 continue;
             }
@@ -315,6 +322,17 @@ private:
     // What a QKVM says of itself; and a picture, as far as it has to be one here: how a JPEG begins.
     static constexpr const char* aQkvm = R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})";
     static QByteArray aJpeg() { return QByteArray::fromHex("ffd8ffe000104a464946") + QByteArray(2000, 'x'); }
+
+    // (0.4.0) What acts on a machine goes only to a server that says it is 0.4.0 or later, and only where it names its
+    // machine (ServerClient, olderServer; the outside security review of 0.3.0, 8-F2). So a case's action names the
+    // machine at its tile, as the wall of a qKVM 0.4.0 names it, and its server says it is one (StandIn::saysItIs,
+    // aQkvm040), where the case is of something else.
+    static QString itsMark() { return QString::fromLatin1(core::testing::aTarget); }
+    static core::Action atItsTile(core::Action action)
+    {
+        action.target = itsMark();
+        return action;
+    }
 
 private slots:
     // M-D3: the server client goes straight to the server, as the live line does: no proxy the
@@ -748,6 +766,86 @@ private slots:
         client.setSession("kept-one");
         QVERIFY(client.setAddress(second.address()).ok());
         QCOMPARE(client.session(), QByteArray("kept-one"));
+    }
+
+    // (0.4.0, B10r) A machine's MeshCentral page on the host name the server is reached under is not offered, whatever
+    // its port, as the page offers none on the name it is looked at under: a browser would hand it what signs it in to
+    // the server. Its other links stay, and so does a page on another host.
+    void aMeshCentralPageOnTheServersOwnHostNameIsNotOffered()
+    {
+        // (Built here: written out as one raw string over three lines, holding https://, it had moc find no class in
+        // this file.)
+        const QJsonObject a{{u"id"_s, u"a"_s},
+                            {u"name"_s, u"A"_s},
+                            {u"open_in"_s, QJsonObject{{u"meshcentral"_s, u"https://127.0.0.1:4430/?gotonode=a"_s},
+                                                       {u"rustdesk"_s, u"123456789"_s}}}};
+        const QJsonObject b{{u"id"_s, u"b"_s},
+                            {u"name"_s, u"B"_s},
+                            {u"open_in"_s, QJsonObject{{u"meshcentral"_s, u"https://mesh.example.org/?gotonode=b"_s}}}};
+        // (The same address in spellings a browser reads as it: in hexadecimal, as one number, in octal parts, short,
+        // with leading zeros, with a dot at its end. None is offered: the outside security review of 0.4.0's Open in,
+        // F1.)
+        QJsonArray devices{a, b};
+        const QStringList spellings{u"https://0x7f000001:4430/"_s,   u"https://2130706433:4430/"_s,
+                                    u"https://0177.0.0.01:4430/"_s,  u"https://0x7f.1:4430/"_s,
+                                    u"https://127.1:4430/"_s,        u"https://0X7F000001:4430/"_s,
+                                    u"https://017700000001:4430/"_s, u"https://0x00000000007f000001:4430/"_s,
+                                    u"https://127.0.0.0x1:4430/"_s,  u"https://0x7f.0x0.0x0.0x1:4430/"_s,
+                                    u"https://127.0.0.1.:4430/"_s,   u"https://127.000.000.001:4430/"_s,
+                                    u"https://0177.0.0.1:4430/"_s,   u"https://127.0.1:4430/"_s};
+        for (const QString& spelling : spellings) {
+            devices.append(QJsonObject{{u"id"_s, u"x%1"_s.arg(devices.size())},
+                                       {u"name"_s, spelling},
+                                       {u"open_in"_s, QJsonObject{{u"meshcentral"_s, spelling}}}});
+        }
+        const QByteArray wallSaid = QJsonDocument(QJsonObject{{u"interval"_s, 1}, {u"devices"_s, devices}}).toJson();
+        StandIn server([wallSaid](const Asked&) { return Answered{200, wallSaid}; });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        const base::Result<core::Wall> wall = answerTo<core::Wall>([&](const auto& done) { client.askWall(done); });
+        QVERIFY(wall.ok());
+        QCOMPARE(wall.value().machines.size(), 2 + spellings.size());
+        QCOMPARE(wall.value().machines[0].openIn.meshCentral, QString());
+        QCOMPARE(wall.value().machines[0].openIn.rustDesk, u"123456789"_s);
+        QCOMPARE(wall.value().machines[1].openIn.meshCentral, u"https://mesh.example.org/?gotonode=b"_s);
+        for (qsizetype one = 2; one < wall.value().machines.size(); ++one) {
+            QVERIFY2(wall.value().machines[one].openIn.meshCentral.isEmpty(),
+                     qPrintable(wall.value().machines[one].openIn.meshCentral));
+        }
+    }
+
+    // (0.4.0) Nor is a machine's own page, which Open console opens, on the host name the server is reached under,
+    // whatever its port, as the server's page offers no console there (and its pass for one is refused, 409
+    // same_host): a browser would hand that page what signs it in to the server (the outside review of 0.4.0, A1). So
+    // also where the server is reached through a tunnel on this PC, as localhost. A page on another host is offered.
+    void aMachinesPageOnTheServersOwnHostNameIsNotOffered()
+    {
+        for (const QString& host : {u"127.0.0.1"_s, u"localhost"_s}) {
+            QByteArray wallSaid;
+            StandIn server([&wallSaid](const Asked&) { return Answered{200, wallSaid}; });
+            const QString address = u"http://%1:%2"_s.arg(host).arg(server.serverPort());
+            const auto machine = [](const QString& id, const QString& page) {
+                return QJsonObject{{u"id"_s, id}, {u"name"_s, id}, {u"open_url"_s, page}};
+            };
+            const QStringList same{u"https://%1:8443/"_s.arg(host),
+                                   u"http://%1:%2/console"_s.arg(host).arg(server.serverPort()),
+                                   u"https://%1.:8443/"_s.arg(host.toUpper())};
+            QJsonArray devices{machine(u"elsewhere"_s, u"https://kvm.example.org:8443/"_s)};
+            for (const QString& page : same) {
+                devices.append(machine(u"m%1"_s.arg(devices.size()), page));
+            }
+            wallSaid = QJsonDocument(QJsonObject{{u"interval"_s, 1}, {u"devices"_s, devices}}).toJson();
+            core::ServerClient client;
+            QVERIFY(client.setAddress(address).ok());
+            const base::Result<core::Wall> wall = answerTo<core::Wall>([&](const auto& done) { client.askWall(done); });
+            QVERIFY2(wall.ok(), qPrintable(host));
+            QCOMPARE(wall.value().machines.size(), 1 + same.size());
+            QCOMPARE(wall.value().machines[0].page, QUrl(u"https://kvm.example.org:8443/"_s));
+            for (qsizetype one = 1; one < wall.value().machines.size(); ++one) {
+                QVERIFY2(wall.value().machines[one].page.isEmpty(),
+                         qPrintable(host + u": "_s + wall.value().machines[one].page.toString()));
+            }
+        }
     }
 
     void aKeptSessionIsCarriedOn()
@@ -1723,6 +1821,7 @@ private slots:
             }
             return Answered{200, R"({"ok": true})"};
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
@@ -1892,12 +1991,13 @@ private slots:
             }
             return Answered{200, R"({"ok": true, "amt_view": "health"})"};
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
-        // (A server before 0.4.0, whose wall names no target: none is sent, as before.)
+        // (With the PC its tile was at: one that names none goes to no server, ServerClient.)
         const base::Result<QString> done =
-            answerTo<QString>([&](const auto& told) { client.setView(u"a b/c"_s, u"health"_s, QString(), told); });
+            answerTo<QString>([&](const auto& told) { client.setView(u"a b/c"_s, u"health"_s, itsMark(), told); });
         QVERIFY(done.ok());
         QCOMPARE(done.value(), u"health"_s);
         QCOMPARE(server.asked.size(), 1);
@@ -1905,9 +2005,10 @@ private slots:
         QCOMPARE(server.asked[0].path, QByteArray("/api/v1/devices/a%20b%2Fc/view"));
         QCOMPARE(server.asked[0].headers.value("x-qkvm"), QByteArray("1"));
         QCOMPARE(server.asked[0].headers.value("cookie"), QByteArray("qkvm_session=s1"));
-        QCOMPARE(QJsonDocument::fromJson(server.asked[0].body).object(), (QJsonObject{{u"view"_s, u"health"_s}}));
+        QCOMPARE(QJsonDocument::fromJson(server.asked[0].body).object(),
+                 (QJsonObject{{u"view"_s, u"health"_s}, {u"target"_s, itsMark()}}));
         const base::Result<QString> refused =
-            answerTo<QString>([&](const auto& told) { client.setView(u"tok"_s, u"live"_s, QString(), told); });
+            answerTo<QString>([&](const auto& told) { client.setView(u"tok"_s, u"live"_s, itsMark(), told); });
         QVERIFY(!refused.ok());
         QCOMPARE(refused.error().code, std::string("not_allowed"));
         QCOMPARE(refused.error().message, std::string("A token does not change how a tile is set."));
@@ -1930,6 +2031,7 @@ private slots:
             return asked.method == "PUT" ? Answered{200, R"({"ok": true, "amt_view": "health"})"}
                                          : Answered{200, R"({"ok": true, "note": null})"};
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
@@ -2031,11 +2133,12 @@ private slots:
     void somethingIsAskedOfAMachine()
     {
         StandIn server([](const Asked&) { return Answered{200, R"({"ok": true, "note": "already on"})"}; });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const base::Result<core::Done> done = answerTo<core::Done>([&](const auto& told) {
-            client.act(u"a b/c"_s, core::Action::press(u"ControlLeft,AltLeft,Delete"_s), told);
+            client.act(u"a b/c"_s, atItsTile(core::Action::press(u"ControlLeft,AltLeft,Delete"_s)), told);
         });
         QVERIFY(done.ok());
         QCOMPARE(done.value().note, u"already on"_s);
@@ -2048,7 +2151,9 @@ private slots:
         QCOMPARE(server.asked[0].headers.value("content-type"), QByteArray("application/json"));
         QCOMPARE(server.asked[0].headers.value("cookie"), QByteArray("qkvm_session=s1"));
         QCOMPARE(QJsonDocument::fromJson(server.asked[0].body).object(),
-                 (QJsonObject{{u"action"_s, u"keys"_s}, {u"keys"_s, u"ControlLeft,AltLeft,Delete"_s}}));
+                 (QJsonObject{{u"action"_s, u"keys"_s},
+                              {u"keys"_s, u"ControlLeft,AltLeft,Delete"_s},
+                              {u"target"_s, itsMark()}}));
     }
 
     // b11: a line the server kept is not used once it has been idle long enough for the server to be closing it: the
@@ -2087,12 +2192,13 @@ private slots:
         });
         server.keepsLines = true;
         server.forgetsIdleAfterMs = 3000;
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const auto press = [&] {
             return answerTo<core::Done>(
-                [&](const auto& told) { client.act(u"pc"_s, core::Action::plain(u"atx_power"_s), told); });
+                [&](const auto& told) { client.act(u"pc"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         };
         QVERIFY(answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok());
         QVERIFY(press().ok());
@@ -2114,17 +2220,27 @@ private slots:
     // answer, and not on the interface thread (network_end.h).
     void aLineMadeForOneQuestionEndsOffTheInterfaceThread()
     {
-        StandIn server([](const Asked& /*asked*/) { return Answered{200, R"({"ok": true, "note": null})"}; });
+        // (Its answer held until its line is found: an action goes once the server's word of what it is came, asked
+        // right before it, and its line is made then.)
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        StandIn server([held](const Asked& /*asked*/) {
+            Answered done{200, R"({"ok": true, "note": null})"};
+            done.held = held;
+            return done;
+        });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         QList<base::Result<core::Done>> told;
-        client.act(u"pc"_s, core::Action::plain(u"atx_power"_s),
+        client.act(u"pc"_s, atItsTile(core::Action::plain(u"atx_power"_s)),
                    [&told](const base::Result<core::Done>& done) { told.append(done); });
+        QTRY_COMPARE(client.findChildren<QNetworkAccessManager*>().size(), 1);
         const QList<QNetworkAccessManager*> lines = client.findChildren<QNetworkAccessManager*>();
-        QCOMPARE(lines.size(), 1);
         std::atomic<QThread*> endedOn{nullptr};
         connect(lines.constFirst(), &QObject::destroyed, [&endedOn] { endedOn = QThread::currentThread(); });
+        held->store(false);
         QTRY_COMPARE(told.size(), 1);
         QVERIFY2(told.constFirst().ok(), told.constFirst() ? "" : told.constFirst().error().message.c_str());
         QTRY_VERIFY(endedOn.load() != nullptr);
@@ -2132,7 +2248,8 @@ private slots:
         QVERIFY(client.findChildren<QNetworkAccessManager*>().isEmpty());
     }
 
-    // And the client's own end, with a look on its own lines and an action on a line of its own, each being let in,
+    // And the client's own end, with a look on its own lines and a change on a line of its own (the wall's order: an
+    // action asks first, on those lines, what the server is), each being let in,
     // their certificate being judged, and Windows fetching that certificate's signer from an address that does not
     // answer (an AIA fetch on a PC without internet): both threads are held, and the interface thread was held with
     // them, five seconds for each, as the client ended. It is not.
@@ -2148,7 +2265,7 @@ private slots:
         QVERIFY(client->setAddress(door.address()).ok());
         client->setSession("s1");
         client->askWall([](const base::Result<core::Wall>& /*wall*/) {});
-        client->act(u"pc"_s, core::Action::plain(u"atx_power"_s), [](const base::Result<core::Done>& /*done*/) {});
+        client->arrange({u"pc"_s}, [](const base::Result<QStringList>& /*order*/) {});
         // Their lines' certificate judged: Windows fetches the signer from where the certificate says, for this program
         // here, on each of the two lines, and waits on both as the client ends.
         QVERIFY2(QTest::qWaitFor([&far] { return far.asked() >= 2; }, 60'000),
@@ -2335,12 +2452,13 @@ private slots:
     {
         StandIn server([](const Asked&) { return Answered{200, R"({"ok": true, "note": null})"}; }, tls("first"));
         QVERIFY(server.isListening());
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const auto press = [&] {
             return answerTo<core::Done>(
-                [&](const auto& told) { client.act(u"pc"_s, core::Action::plain(u"atx_power"_s), told); });
+                [&](const auto& told) { client.act(u"pc"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         };
         const base::Result<core::Done> unknown = press();
         QVERIFY(!unknown.ok());
@@ -2366,11 +2484,12 @@ private slots:
                        ? Answered{200, R"({"ok": true, "note": null})"}
                        : Answered{401, R"({"code": "unauthorized", "message": "Sign in first"})"};
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"pc"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"pc"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY2(done.ok(), done ? "" : done.error().message.c_str());
         QCOMPARE(server.asked.size(), 1);
     }
@@ -2381,11 +2500,12 @@ private slots:
         StandIn elsewhere([](const Asked&) { return Answered{200, R"({"ok": true, "note": null})"}; });
         const QByteArray there = "Location: " + elsewhere.address().toLatin1() + "/api/v1/devices/pc/actions";
         StandIn server([&there](const Asked&) { return Answered{307, {}, "text/plain", {there}}; });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"pc"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"pc"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY(!done.ok());
         QCOMPARE(server.asked.size(), 1);
         QTest::qWait(300);
@@ -2397,13 +2517,14 @@ private slots:
     {
         StandIn server([](const Asked&) { return Answered{200, R"({"ok": true, "note": null})"}; });
         server.keepsLines = true;
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         QList<base::Result<core::Done>> answers;
         constexpr int machines = 12;
         for (int at = 0; at < machines; ++at) {
-            client.act(u"m%1"_s.arg(at), core::Action::plain(u"atx_reset"_s),
+            client.act(u"m%1"_s.arg(at), atItsTile(core::Action::plain(u"atx_reset"_s)),
                        [&answers](base::Result<core::Done> done) { answers.append(std::move(done)); });
         }
         QTRY_COMPARE_WITH_TIMEOUT(answers.size(), machines, 20'000);
@@ -2432,11 +2553,12 @@ private slots:
         });
         server.keepsLines = true;
         server.forgetsIdleAfterMs = 3000;
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const auto act = [&](const QString& machine, QList<base::Result<core::Done>>& into) {
-            client.act(machine, core::Action::plain(u"atx_power"_s),
+            client.act(machine, atItsTile(core::Action::plain(u"atx_power"_s)),
                        [&into](base::Result<core::Done> done) { into.append(std::move(done)); });
         };
         // Two at once: two lines.
@@ -2444,7 +2566,12 @@ private slots:
         act(u"slow"_s, first);
         act(u"pc"_s, first);
         QTRY_COMPARE_WITH_TIMEOUT(first.size(), 2, 10'000);
-        QCOMPARE(server.lines, 2);
+        // (Of the two: the server's word of what it is, asked before them, goes on the client's own lines.)
+        QSet<int> lines;
+        for (const Asked& one : std::as_const(server.asked)) {
+            lines.insert(one.line);
+        }
+        QCOMPARE(lines.size(), 2);
         // One line kept busy for longer than the server keeps an idle one, the other idle meanwhile.
         QElapsedTimer clock;
         clock.start();
@@ -2509,10 +2636,11 @@ private slots:
                 409,
                 R"({"code": "busy", "message": "Something else is being done to NAS at this moment. Wait for it to finish."})"};
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY(!done.ok());
         QCOMPARE(done.error().code, std::string("busy"));
         QCOMPARE(done.error().message,
@@ -2528,10 +2656,11 @@ private slots:
         StandIn server([](const Asked&) {
             return Answered{502, R"({"code": "unreachable", "message": "Device is unreachable"})"};
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY(!done.ok());
         QCOMPARE(done.error().message, std::string("Device is unreachable"));
         QVERIFY(done.error().code != std::string(core::ServerClient::unreachable));
@@ -2583,10 +2712,11 @@ private slots:
             none.hangUp = true;
             return none;
         });
+        silent.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(silent.address()).ok());
         const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY(!done.ok());
         QVERIFY(client.mayHaveBeenDone(u"any"_s, done.error()));
         // And it was asked once: a power button is not pressed again because the first press was not
@@ -2599,9 +2729,10 @@ private slots:
             return Answered{504,
                             R"({"code": "timeout", "message": "NAS was being changed while this was under way."})"};
         });
+        lost.saysItIs = core::testing::aQkvm040;
         QVERIFY(client.setAddress(lost.address()).ok());
         const base::Result<core::Done> unknown = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY(!unknown.ok());
         QVERIFY(client.mayHaveBeenDone(u"any"_s, unknown.error()));
         QCOMPARE(lost.asked.size(), 1);
@@ -2611,9 +2742,10 @@ private slots:
         StandIn broken([](const Asked&) {
             return Answered{502, R"({"code": "dropped", "message": "The connection to the JetKVM ended"})"};
         });
+        broken.saysItIs = core::testing::aQkvm040;
         QVERIFY(client.setAddress(broken.address()).ok());
         const base::Result<core::Done> cut = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY(!cut.ok());
         QCOMPARE(cut.error().code, std::string("dropped"));
         QVERIFY(client.mayHaveBeenDone(u"any"_s, cut.error()));
@@ -2643,14 +2775,12 @@ private slots:
         // said with the yes was cut off here, or is not understood, is no refusal.
         QFETCH(QByteArray, body);
         QFETCH(QString, otherwise);
-        StandIn server([&body](const Asked& asked) {
-            return asked.path == "/healthz" ? Answered{200, R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})"}
-                                            : Answered{200, body};
-        });
+        StandIn server([&body](const Asked& /*asked*/) { return Answered{200, body}; });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+            [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
         QVERIFY(!done.ok());
         QVERIFY2(client.mayHaveBeenDone(u"any"_s, done.error()), done.error().code.c_str());
         QTest::qWait(200);
@@ -2708,10 +2838,12 @@ private slots:
         QFETCH(QByteArray, body);
         QFETCH(bool, mayBeDone);
         StandIn server([&](const Asked&) { return Answered{status, body}; });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
-        const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::type(u"a long text"_s, true), told); });
+        const base::Result<core::Done> done = answerTo<core::Done>([&](const auto& told) {
+            client.act(u"nas"_s, atItsTile(core::Action::type(u"a long text"_s, true)), told);
+        });
         QVERIFY(!done.ok());
         QCOMPARE(client.mayHaveBeenDone(u"any"_s, done.error()), mayBeDone);
         QTest::qWait(200);
@@ -3001,7 +3133,8 @@ private slots:
         // (the interface thread is busy), a second is asked, and is on its way to a line of its
         // own. Then the first is heard: contact is lost, and at that moment something begins to
         // answer there. The second carries the session and has not left: it is taken back.
-        // Something that was to be done is given up with that, whatever answers there next. A
+        // Something that was to be done waits for the server's word of what it is, asked after
+        // it, and goes neither to another program nor to a qKVM before 0.4.0 (8-F2). A
         // question that only asks waits behind the question for what answers there, which goes
         // with nothing that says who asks: it goes out behind a QKVM's yes, and is answered,
         // once; to another program it never goes. (It did: Windows reached the newcomer for it,
@@ -3059,11 +3192,12 @@ private slots:
         bool secondCame = false;
         base::Error secondFailed;
         if (doesSomething) {
-            client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), [&](const base::Result<core::Done>& done) {
-                ++secondTold;
-                secondCame = done.ok();
-                secondFailed = done.ok() ? base::Error{} : done.error();
-            });
+            client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)),
+                       [&](const base::Result<core::Done>& done) {
+                           ++secondTold;
+                           secondCame = done.ok();
+                           secondFailed = done.ok() ? base::Error{} : done.error();
+                       });
         } else {
             client.askStatus([&](const base::Result<QHash<QString, core::Status>>& look) {
                 ++secondTold;
@@ -3091,12 +3225,12 @@ private slots:
             ++looks;
         }
         if (doesSomething) {
-            // Given up here, which its sentence says: it had not failed by itself. Told as a
-            // server that did not answer, and so as what may have been done: Qt's word that a
-            // question left comes a moment after it left.
+            // It never left: told as not sent where nothing was there to be asked what it is, or as refused by the
+            // word of the qKVM that answers next, which is older than 0.4.0 (aQkvm).
             QVERIFY(!secondCame);
-            QCOMPARE(secondFailed.code, std::string(core::ServerClient::unreachable));
-            QCOMPARE(secondFailed.message, std::string("qKVM did not answer: contact with it was lost meanwhile."));
+            QVERIFY2(secondFailed.code == core::ServerClient::notSent ||
+                         (aQkvmAnswersNext && secondFailed.code == core::olderServer),
+                     secondFailed.code.c_str());
             QCOMPARE(looks, 0);
         } else if (aQkvmAnswersNext) {
             // Behind the QKVM's word of itself, and whoever asked heard nothing of the taking back.
@@ -3137,6 +3271,7 @@ private slots:
             none.hangUp = true;
             return none;
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
@@ -3150,7 +3285,7 @@ private slots:
             code = order.ok() ? std::string() : order.error().code;
         } else {
             const base::Result<core::Done> done = answerTo<core::Done>(
-                [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+                [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
             code = done.ok() ? std::string() : done.error().code;
         }
         QCOMPARE(code, std::string(core::ServerClient::unreachable));
@@ -3495,14 +3630,12 @@ private slots:
     // connections, while the client ends with the call out: Qt lets go of them there, as the signal ends.
     void whatACallKeepsEndsOnThisThreadWhereverQtLetsGoOfItsReply()
     {
-        StandIn server([](const Asked& asked) {
-            if (asked.path == "/healthz") {
-                return Answered{200, aQkvm};
-            }
+        StandIn server([](const Asked& /*asked*/) {
             Answered never;
             never.never = true;
             return never;
         });
+        server.saysItIs = core::testing::aQkvm040;
         auto client = std::make_unique<core::ServerClient>();
         QVERIFY(client->setAddress(server.address()).ok());
         client->setSession(QByteArray(43, 's'));
@@ -3511,12 +3644,14 @@ private slots:
             // (Whoever is to hear the answer holds this, and lets go of it as it ends.)
             const std::shared_ptr<void> hearer(nullptr,
                                                [&hearerEndedOn](void*) { hearerEndedOn = QThread::currentThread(); });
-            client->act(u"pc"_s, core::Action::plain(u"atx_power"_s), [hearer](const base::Result<core::Done>&) {});
+            client->act(u"pc"_s, atItsTile(core::Action::plain(u"atx_power"_s)),
+                        [hearer](const base::Result<core::Done>&) {});
         }
         QTRY_COMPARE(server.asked.size(), 1);
         QNetworkReply* const reply = client->findChild<QNetworkReply*>();
         QVERIFY(reply != nullptr);
-        QCOMPARE(client->limitsAlive(), 1);
+        // (The limit of the word of what it is, asked before it, gone too.)
+        QTRY_COMPARE(client->limitsAlive(), 1);
         const HeardOfThreads heard;
         QSemaphore inside;
         QSemaphore ended;
@@ -3553,10 +3688,12 @@ private slots:
             late.afterMs = 12'000;
             return late;
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
-        const base::Result<core::Done> done = answerTo<core::Done>(
-            [&](const auto& told) { client.act(u"nas"_s, core::Action::type(u"a long text"_s, true), told); });
+        const base::Result<core::Done> done = answerTo<core::Done>([&](const auto& told) {
+            client.act(u"nas"_s, atItsTile(core::Action::type(u"a long text"_s, true)), told);
+        });
         QVERIFY2(done.ok(), done.ok() ? "" : done.error().message.c_str());
         QCOMPARE(server.asked.size(), 1);
     }
@@ -3566,17 +3703,19 @@ private slots:
         const QByteArray way =
             QJsonDocument(QJsonObject{{u"url"_s, u"https://192.168.1.60/console?pass=abc"_s}}).toJson();
         StandIn server([&](const Asked&) { return Answered{200, way}; });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         const base::Result<QUrl> entered =
-            answerTo<QUrl>([&](const auto& done) { client.askConsole(u"a b/c"_s, {}, done); });
+            answerTo<QUrl>([&](const auto& done) { client.askConsole(u"a b/c"_s, itsMark(), done); });
         QVERIFY(entered.ok());
         QCOMPARE(entered.value(), QUrl(u"https://192.168.1.60/console?pass=abc"_s));
         QCOMPARE(server.asked.size(), 1);
         // Making a pass out changes something on the machine: asked as a change is.
         QCOMPARE(server.asked[0].method, QByteArray("POST"));
-        QCOMPARE(server.asked[0].path, QByteArray("/api/v1/devices/a%20b%2Fc/console"));
+        QCOMPARE(server.asked[0].path,
+                 QByteArray("/api/v1/devices/a%20b%2Fc/console?target=") + core::testing::aTarget);
         QCOMPARE(server.asked[0].headers.value("x-qkvm"), QByteArray("1"));
         QCOMPARE(server.asked[0].headers.value("cookie"), QByteArray("qkvm_session=s1"));
     }
@@ -3590,10 +3729,11 @@ private slots:
                                       {u"message"_s, u"A way into a console is for a person's browser"_s}})
                 .toJson();
         StandIn refusing([&](const Asked&) { return Answered{403, no}; });
+        refusing.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(refusing.address()).ok());
         const base::Result<QUrl> refused =
-            answerTo<QUrl>([&](const auto& done) { client.askConsole(u"s"_s, {}, done); });
+            answerTo<QUrl>([&](const auto& done) { client.askConsole(u"s"_s, itsMark(), done); });
         QVERIFY(!refused.ok());
         QCOMPARE(refused.error().code, std::string("not_allowed"));
         QCOMPARE(refused.error().message, std::string("A way into a console is for a person's browser"));
@@ -3601,8 +3741,10 @@ private slots:
         const QByteArray program =
             QJsonDocument(QJsonObject{{u"url"_s, u"file:///C:/Windows/System32/calc.exe"_s}}).toJson();
         StandIn odd([&](const Asked&) { return Answered{200, program}; });
+        odd.saysItIs = core::testing::aQkvm040;
         QVERIFY(client.setAddress(odd.address()).ok());
-        const base::Result<QUrl> none = answerTo<QUrl>([&](const auto& done) { client.askConsole(u"s"_s, {}, done); });
+        const base::Result<QUrl> none =
+            answerTo<QUrl>([&](const auto& done) { client.askConsole(u"s"_s, itsMark(), done); });
         QVERIFY(!none.ok());
         QCOMPARE(none.error().code, std::string("bad_answer"));
     }
@@ -3725,17 +3867,17 @@ private slots:
             } else if (question == 3) {
                 client.signIn(u"anna"_s, u"synthetic password"_s, {}, false, told);
             } else if (question == 4) {
-                client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told);
+                client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told);
             } else if (question == 5) {
                 client.askLive(u"nas"_s, {}, told);
             } else if (question == 6) {
-                client.deleteMedia(u"nas"_s, u"busy.iso"_s, u"nas"_s, QString(), told);
+                client.deleteMedia(u"nas"_s, u"busy.iso"_s, u"nas"_s, itsMark(), told);
             } else if (question == 7) {
                 auto image = std::make_unique<QBuffer>();
                 image->setData(QByteArray(4096, 'i'));
                 static_cast<void>(image->open(QIODevice::ReadOnly));
                 static_cast<void>(
-                    client.uploadMedia(u"nas"_s, u"busy.iso"_s, u"nas"_s, QString(), std::move(image), told));
+                    client.uploadMedia(u"nas"_s, u"busy.iso"_s, u"nas"_s, itsMark(), std::move(image), told));
             } else {
                 client.arrange({u"nas"_s}, told);
             }
@@ -3834,9 +3976,9 @@ private slots:
         bool allOfIt = false;
         StandIn server([&](const Asked& asked) {
             // (After an answer that broke off, what answers there is asked what it is before
-            // anything else goes to it: a QKVM, here.)
+            // anything else goes to it, and before an action: a qKVM 0.4.0, here.)
             if (asked.path == "/healthz") {
-                return Answered{200, R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})"};
+                return Answered{200, core::testing::aQkvm040};
             }
             const bool picture = asked.path.contains("/snapshot");
             const QByteArray whole = picture ? jpeg : asked.path == "/api/v1/export" ? file : done;
@@ -3850,13 +3992,13 @@ private slots:
         client.setSession("s1");
         for (const bool whole : {false, true}) {
             allOfIt = whole;
-            const base::Result<core::Snapshot> picture =
-                answerTo<core::Snapshot>([&](const auto& told) { client.askSnapshot(u"nas"_s, 480, 0.5, {}, told); });
+            const base::Result<core::Snapshot> picture = answerTo<core::Snapshot>(
+                [&](const auto& told) { client.askSnapshot(u"nas"_s, 480, 0.5, itsMark(), told); });
             QVERIFY2(!picture.ok(), "a picture that broke off was handed on as a picture");
             QCOMPARE(picture.error().code, std::string(core::ServerClient::unreachable));
             QCOMPARE(picture.error().message, std::string("qKVM's answer broke off before all of it had come."));
             const base::Result<core::Done> acted = answerTo<core::Done>(
-                [&](const auto& told) { client.act(u"nas"_s, core::Action::plain(u"atx_power"_s), told); });
+                [&](const auto& told) { client.act(u"nas"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told); });
             QVERIFY2(!acted.ok(), "an answer that broke off was taken for the machine's word that it is done");
             QCOMPARE(acted.error().code, std::string(core::ServerClient::unreachable));
             // That is no refusal: it may have been done, and is not asked a second time.
@@ -4044,11 +4186,11 @@ private slots:
     void everyQuestionGoesToTheVersionOfTheApiThisProgramSpeaks()
     {
         // The stand-in says yes to whatever comes: what counts here is where each question went.
-        // (Of itself it says what a QKVM says: an answer that is none is contact lost, and what
-        // had not left by then is given up, which is not what this is about.)
+        // (Of itself it says what a QKVM 0.4.0 says: an answer that is none is contact lost, and
+        // what had not left by then is given up, which is not what this is about; and what acts
+        // on a machine goes to no other. Each call of a machine names it, as to such a server.)
         StandIn server([](const Asked& asked) {
-            return asked.path == "/healthz" ? Answered{200, R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})"}
-                                            : Answered{200, "{}"};
+            return asked.path == "/healthz" ? Answered{200, core::testing::aQkvm040} : Answered{200, "{}"};
         });
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
@@ -4083,7 +4225,7 @@ private slots:
         QVERIFY(came());
         client.askStatus(noted());
         QVERIFY(came());
-        client.askSnapshot(u"a b/c"_s, 480, 0.5, {}, noted());
+        client.askSnapshot(u"a b/c"_s, 480, 0.5, itsMark(), noted());
         QVERIFY(came());
         client.exportWall(u"my own"_s, u"for the file"_s, core::wallFileParts(), noted());
         QVERIFY(came());
@@ -4091,18 +4233,18 @@ private slots:
         QVERIFY(came());
         client.takeFile("{}", u"of the file"_s, core::wallFileParts(), noted());
         QVERIFY(came());
-        client.askLive(u"a b/c"_s, {}, noted());
+        client.askLive(u"a b/c"_s, itsMark(), noted());
         QVERIFY(came());
         // (The stand-in's yes holds no pass: the question goes out, and no line is opened for it.)
-        client.openLive(u"a b/c"_s, {}, core::Live::Need{1280, 20}, noted());
+        client.openLive(u"a b/c"_s, itsMark(), core::Live::Need{1280, 20}, noted());
         QVERIFY(came());
-        client.act(u"a b/c"_s, core::Action::press(u"ShiftLeft"_s), noted());
+        client.act(u"a b/c"_s, atItsTile(core::Action::press(u"ShiftLeft"_s)), noted());
         QVERIFY(came());
         client.askSavedActions(noted());
         QVERIFY(came());
-        client.askConsole(u"a b/c"_s, {}, noted());
+        client.askConsole(u"a b/c"_s, itsMark(), noted());
         QVERIFY(came());
-        client.askWakeTargets(u"a b/c"_s, {}, noted());
+        client.askWakeTargets(u"a b/c"_s, itsMark(), noted());
         QVERIFY(came());
         client.signOut(noted());
         QVERIFY(came());
@@ -4382,10 +4524,11 @@ private slots:
 
     // 0.4.0 as released: a picture, the computers a KVM can wake, a way into a console and a list of images name the
     // machine they were asked for (`&target=`, `?target=`), as the page asks them. Asked with none (a server before
-    // 0.4.0, this PC's own wall), each is asked as before (the cases above hold those paths whole). Where the tile is
-    // at another machine by then (409 machine_changed), each is told in the server's words and has the wall asked for
-    // again, and is never asked again by itself; one of a mark in a shape this program does not know is refused here,
-    // nothing asked.
+    // 0.4.0, this PC's own wall), each read is asked as before (the cases above hold those paths whole); a way into a
+    // console, which acts on the machine, goes to no server so (olderServer: the outside security review of 0.3.0,
+    // 8-F2). Where the tile is at another machine by then (409 machine_changed), each is told in the server's words and
+    // has the wall asked for again, and is never asked again by itself; one of a mark in a shape this program does not
+    // know is refused here, nothing asked.
     void whatIsReadOfAMachineNamesTheMachineItWasAskedFor()
     {
         const QByteArray mark = "9f86d081884c7d659a2feaa0c55ad015";
@@ -4415,23 +4558,27 @@ private slots:
             return Answered{200, R"({"images": [], "offers": {"drives": ["cd"], "where": "device"}, "mounted": null,)"
                                  R"( "listed": "5d41402abc4b2a76b9719d911017c592"})"};
         });
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
+        // (And one that heard no word of a qKVM 0.4.0, as of a server before it.)
+        core::ServerClient before;
+        QVERIFY(before.setAddress(server.address()).ok());
+        before.setSession("s1");
         int wallAgain = 0;
         connect(&client, &core::ServerClient::wallToAskAgain, &client, [&] { ++wallAgain; });
         const QString target = QString::fromLatin1(mark);
-        const auto read = [&](const QString& with) {
+        const auto read = [&](core::ServerClient& by, const QString& with) {
             QStringList codes;
             const auto codeOf = [&codes](const auto& answer) {
                 codes.append(answer.ok() ? QString() : QString::fromStdString(answer.error().code));
             };
-            codeOf(answerTo<core::Snapshot>(
-                [&](const auto& told) { client.askSnapshot(u"a b"_s, 480, 0.5, with, told); }));
-            codeOf(answerTo<QList<core::WakeTarget>>(
-                [&](const auto& told) { client.askWakeTargets(u"a b"_s, with, told); }));
-            codeOf(answerTo<QUrl>([&](const auto& told) { client.askConsole(u"a b"_s, with, told); }));
-            codeOf(answerTo<core::MediaList>([&](const auto& told) { client.askMedia(u"a b"_s, with, told); }));
+            codeOf(answerTo<core::Snapshot>([&](const auto& told) { by.askSnapshot(u"a b"_s, 480, 0.5, with, told); }));
+            codeOf(
+                answerTo<QList<core::WakeTarget>>([&](const auto& told) { by.askWakeTargets(u"a b"_s, with, told); }));
+            codeOf(answerTo<QUrl>([&](const auto& told) { by.askConsole(u"a b"_s, with, told); }));
+            codeOf(answerTo<core::MediaList>([&](const auto& told) { by.askMedia(u"a b"_s, with, told); }));
             return codes;
         };
         const auto pathsSince = [&](qsizetype from) {
@@ -4441,57 +4588,57 @@ private slots:
             }
             return paths;
         };
-        QCOMPARE(read(target), QStringList(4, QString()));
+        QCOMPARE(read(client, target), QStringList(4, QString()));
         QCOMPARE(pathsSince(0), (QList<QByteArray>{"/api/v1/devices/a%20b/snapshot?w=480&age=0.50&target=" + mark,
                                                    "/api/v1/devices/a%20b/wol?target=" + mark,
                                                    "/api/v1/devices/a%20b/console?target=" + mark,
                                                    "/api/v1/devices/a%20b/media?target=" + mark}));
-        // With none: as before.
-        QCOMPARE(read({}), QStringList(4, QString()));
-        QCOMPARE(pathsSince(4),
-                 (QList<QByteArray>{"/api/v1/devices/a%20b/snapshot?w=480&age=0.50", "/api/v1/devices/a%20b/wol",
-                                    "/api/v1/devices/a%20b/console", "/api/v1/devices/a%20b/media"}));
+        // With none: as before, but for the way into its console, which goes nowhere.
+        QCOMPARE(read(before, {}),
+                 (QStringList{QString(), QString(), QString::fromLatin1(core::olderServer), QString()}));
+        QCOMPARE(pathsSince(4), (QList<QByteArray>{"/api/v1/devices/a%20b/snapshot?w=480&age=0.50",
+                                                   "/api/v1/devices/a%20b/wol", "/api/v1/devices/a%20b/media"}));
         QCOMPARE(wallAgain, 0);
         // Refused for another machine at the tile: the server's words, and the wall asked for again, each.
         refuses = true;
-        QCOMPARE(read(target), QStringList(4, u"machine_changed"_s));
+        QCOMPARE(read(client, target), QStringList(4, u"machine_changed"_s));
         QTRY_COMPARE(wallAgain, 4);
-        QCOMPARE(server.asked.size(), 12);
+        QCOMPARE(server.asked.size(), 11);
         // A mark in another shape: refused here, and nothing asked.
         refuses = false;
-        QCOMPARE(read(QString::fromLatin1(core::unknownMark)), QStringList(4, QString::fromLatin1(core::unknownMark)));
+        QCOMPARE(read(client, QString::fromLatin1(core::unknownMark)),
+                 QStringList(4, QString::fromLatin1(core::unknownMark)));
         QTest::qWait(100);
-        QCOMPARE(server.asked.size(), 12);
+        QCOMPARE(server.asked.size(), 11);
         QCOMPARE(wallAgain, 4);
         // A list of images asked of the machine a tile is at, that says no mark of the machine it was made of (as every
         // server from 0.3.2 does): not understood, as nothing picked from it could be held to its machine (the outside
         // review of 0.2.1, 3.7). Asked with none (a server before 0.3.2), as ever.
         unmarkedList = true;
-        const auto listOf = [&](const QString& with) {
-            return answerTo<core::MediaList>([&](const auto& told) { client.askMedia(u"a b"_s, with, told); });
+        const auto listOf = [&](core::ServerClient& by, const QString& with) {
+            return answerTo<core::MediaList>([&](const auto& told) { by.askMedia(u"a b"_s, with, told); });
         };
-        const base::Result<core::MediaList> unmarked = listOf(target);
+        const base::Result<core::MediaList> unmarked = listOf(client, target);
         QVERIFY(!unmarked.ok());
-        QCOMPARE(unmarked.error().code, std::string("bad_answer"));
+        QCOMPARE(unmarked.error().code, std::string(core::MediaPlace::listedByNone));
         QCOMPARE(server.asked.constLast().path, "/api/v1/devices/a%20b/media?target=" + mark);
-        QVERIFY(listOf({}).ok());
+        QVERIFY(listOf(before, {}).ok());
         QCOMPARE(server.asked.constLast().path, QByteArray("/api/v1/devices/a%20b/media"));
     }
 
     // The outside review of 0.2.1, 3.1: once a server has said that it names the machine at each tile (a wall or a row
-    // of how the machines are with a `target`, or its version, 0.4.0 or later), nothing of a machine that names none
-    // goes to it: an action, a PC's view, a way into a console, the computers a KVM can wake, a list of images or a
-    // change to one, a live line's pass. A server 0.4.0 takes such a call as an older program's, and does it to
-    // whatever machine is at the tile by then (a 0.3 wall's power press after the server was put to 0.4.0 and the tile
-    // pointed elsewhere; a tile a 0.4 wall names none at). Refused here, nothing sent, in this program's words, and the
-    // wall asked for again; so too for a call that waited for contact to come back, where what answers then says it is
-    // 0.4.0. A server that names none (before 0.4.0) is sent them as ever; so is one put back to such a version, from a
-    // wall asked after its last word of marks that names none; a wall asked before that word says nothing.
+    // of how the machines are with a `target`, or its version, 0.4.0 or later), nothing that reads of a machine and
+    // names none goes to it: the computers a KVM can wake, a list of images, a live line's pass, a picture. A server
+    // 0.4.0 takes such a call as an older program's, and gives what is of whatever machine is at the tile by then (a
+    // tile a 0.4 wall names none at). Refused here, nothing sent, in this program's words, and the wall asked for
+    // again; so too for a call that waited for contact to come back, where what answers then says it is 0.4.0. A
+    // server that names none (before 0.4.0) is sent them as ever; so is one put back to such a version, from a wall
+    // asked after its last word of marks that names none; a wall asked before that word says nothing. (What acts on a
+    // machine and names none goes to no server at all, from 0.4.0: the outside security review of 0.3.0, 8-F2, in
+    // test_core_server_client_older.)
     void nothingThatNamesNoMachineGoesToAServerThatNamesThem()
     {
         const QByteArray mark = "9f86d081884c7d659a2feaa0c55ad015";
-        // (0.3.1: one from 0.3.2 marks its lists, and a change of media picked from a list with none is refused by it,
-        // the seventh re-check of the outside review of 0.2.1, x3.4.)
         QByteArray version = "0.3.1";
         const QByteArray unnamedWall = R"({"devices": [{"id": "a"}]})";
         QByteArray wall = unnamedWall;
@@ -4523,8 +4670,7 @@ private slots:
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         // (Its word of what it is is not asked again for its age here, however long this takes on a busy PC: that is
-        // the next case's. A change of media with no list's mark asks it first each time, and is counted apart below:
-        // the seventh re-check of the outside review of 0.2.1, t3.1.)
+        // the next case's.)
         client.setVersionWordMs(600'000);
         int wallAgain = 0;
         connect(&client, &core::ServerClient::wallToAskAgain, &client, [&] { ++wallAgain; });
@@ -4532,8 +4678,9 @@ private slots:
         const auto rowsAre = [&] {
             return answerTo<QHash<QString, core::Status>>([&](const auto& told) { client.askStatus(told); }).ok();
         };
-        // Everything of machine "a" that names none: whether each went (whatever the server said to it) or was refused
-        // here as not where it was; and how many questions of it reached the server (its words of what it is apart).
+        // Everything that reads of machine "a" and names none: whether each went (whatever the server said to it) or
+        // was refused here as not where it was; and how many questions of it reached the server (its words of what it
+        // is apart).
         const auto everyUnnamed = [&] {
             const qsizetype before = server.asked.size();
             const int words = server.count("/healthz");
@@ -4541,34 +4688,19 @@ private slots:
             const auto note = [&told](const auto& answer) {
                 told.append(!answer.ok() && answer.error().code == core::notWhereItWas ? u"refused"_s : u"went"_s);
             };
-            const core::Action press = core::Action::plain(u"atx_power_short"_s);
-            note(answerTo<core::Done>([&](const auto& done) { client.act(u"a"_s, press, done); }));
-            note(answerTo<QString>([&](const auto& done) { client.setView(u"a"_s, u"health"_s, {}, done); }));
-            note(answerTo<QUrl>([&](const auto& done) { client.askConsole(u"a"_s, {}, done); }));
             note(answerTo<QList<core::WakeTarget>>([&](const auto& done) { client.askWakeTargets(u"a"_s, {}, done); }));
             note(answerTo<core::MediaList>([&](const auto& done) { client.askMedia(u"a"_s, {}, done); }));
-            core::MediaMount mount;
-            mount.image = u"x.iso"_s;
-            mount.machine = u"Build server"_s;
-            note(answerTo<core::MediaDone>([&](const auto& done) { client.mountMedia(u"a"_s, mount, done); }));
-            note(answerTo<core::MediaDone>(
-                [&](const auto& done) { client.unmountMedia(u"a"_s, u"x.iso"_s, u"Build server"_s, {}, done); }));
-            note(answerTo<core::MediaDone>(
-                [&](const auto& done) { client.deleteMedia(u"a"_s, u"x.iso"_s, u"Build server"_s, {}, done); }));
-            auto image = std::make_unique<QBuffer>();
-            image->setData(QByteArray(100, 'x'));
-            image->open(QIODevice::ReadOnly);
-            note(answerTo<core::MediaUploaded>([&](const auto& done) {
-                static_cast<void>(
-                    client.uploadMedia(u"a"_s, u"x.iso"_s, u"Build server"_s, {}, std::move(image), done));
-            }));
             note(answerTo<QByteArray>([&](const auto& done) { client.askLive(u"a"_s, {}, done); }));
             // (A picture of a tile that names none: refused as the rest, the outside re-check of 0.2.1, n3.7.)
             note(answerTo<core::Snapshot>([&](const auto& done) { client.askSnapshot(u"a"_s, 480, 0.5, {}, done); }));
             return std::pair{told, server.asked.size() - before - (server.count("/healthz") - words)};
         };
-        const auto went = std::pair{QStringList(11, u"went"_s), qsizetype(11)};
-        const auto refused = std::pair{QStringList(11, u"refused"_s), qsizetype(0)};
+        const auto went = std::pair{QStringList(4, u"went"_s), qsizetype(4)};
+        const auto refused = std::pair{QStringList(4, u"refused"_s), qsizetype(0)};
+        const auto wakeTargets = [&] {
+            return answerTo<QList<core::WakeTarget>>(
+                [&](const auto& done) { client.askWakeTargets(u"a"_s, {}, done); });
+        };
         // A server before 0.4.0: its word of what it is, its wall and its rows name none; all of it goes, as ever.
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
         QVERIFY(wallIs());
@@ -4578,20 +4710,16 @@ private slots:
         // ...also a call that waited for contact to come back.
         gateway = true;
         QVERIFY(!wallIs());
-        const int actions = server.count("/api/v1/devices/a/actions");
-        QVERIFY(answerTo<core::Done>(
-                    [&](const auto& done) { client.act(u"a"_s, core::Action::plain(u"atx_power_short"_s), done); })
-                    .error()
-                    .code != core::notWhereItWas);
-        QCOMPARE(server.count("/api/v1/devices/a/actions"), actions + 1);
+        const int wakes = server.count("/api/v1/devices/a/wol");
+        QVERIFY(wakeTargets().error().code != core::notWhereItWas);
+        QCOMPARE(server.count("/api/v1/devices/a/wol"), wakes + 1);
         // A row that names the machine it was found at (the server put to 0.4.0 meanwhile): nothing that names none
         // goes from then on, and the wall is asked for again for what would have reached the machine.
         rows = "{\"a\": {\"state\": \"online\", \"target\": \"" + mark + "\"}}";
         QVERIFY(rowsAre());
         QCOMPARE(everyUnnamed(), refused);
-        // (Every one of them has the wall asked for again, a change to an image and an upload too, the outside re-check
-        // of 0.2.1, n3.8.)
-        QCOMPARE(wallAgain, 11);
+        // (Every one of them has the wall asked for again.)
+        QCOMPARE(wallAgain, 4);
         // A wall asked after that, that names none (the server put back to 0.3.x): as ever again.
         rows = unnamedRows;
         QVERIFY(wallIs());
@@ -4639,16 +4767,15 @@ private slots:
         gateway = true;
         QVERIFY(!wallIs());
         version = "0.4.0";
-        const int actionsBefore = server.count("/api/v1/devices/a/actions");
+        const int wakesBefore = server.count("/api/v1/devices/a/wol");
         const int asksBefore = server.count("/healthz");
-        const base::Result<core::Done> waited = answerTo<core::Done>(
-            [&](const auto& done) { client.act(u"a"_s, core::Action::plain(u"atx_power_short"_s), done); });
+        const base::Result<QList<core::WakeTarget>> waited = wakeTargets();
         QVERIFY(!waited.ok());
         QCOMPARE(waited.error().code, std::string(core::notWhereItWas));
         QCOMPARE(waited.error().message, std::string(core::notWhereItWasSaid));
         QCOMPARE(server.count("/healthz"), asksBefore + 1);
         QTest::qWait(100);
-        QCOMPARE(server.count("/api/v1/devices/a/actions"), actionsBefore);
+        QCOMPARE(server.count("/api/v1/devices/a/wol"), wakesBefore);
         // Another server: what the one before said is nothing to it.
         StandIn other([](const Asked& asked) {
             return asked.path.contains("/live") ? Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"}
@@ -4656,18 +4783,16 @@ private slots:
         });
         QVERIFY(client.setAddress(other.address()).ok());
         client.setSession("s2");
-        QVERIFY(answerTo<core::Done>(
-                    [&](const auto& done) { client.act(u"a"_s, core::Action::plain(u"atx_power_short"_s), done); })
-                    .error()
-                    .code != core::notWhereItWas);
-        QCOMPARE(other.count("/api/v1/devices/a/actions"), 1);
+        QVERIFY(answerTo<QByteArray>([&](const auto& done) { client.askLive(u"a"_s, {}, done); }).ok());
+        QCOMPARE(other.count("/api/v1/devices/a/live"), 1);
     }
 
     // The review of the 0.2.1 round (the limit of 3.1): a server put to 0.4.0 in place between two of the wall's looks
-    // says so in nothing the wall has heard yet. So before an action that names no machine, where its last word of what
-    // it is (its version) is older than one look of the wall, it is asked what it is (its health, which every server
-    // answers), and the action is refused where it names the machines now: nothing is sent. Where it does not, or where
-    // that word is fresh, the action goes as ever.
+    // says so in nothing the wall has heard yet. An action that names no machine goes to no server (from 0.4.0: the
+    // outside security review of 0.3.0, 8-F2); where the server's last word of what it is (its version) is older than
+    // one look of the wall, it is asked what it is first (its health, which every server answers), and the refusal
+    // says what answers now: one before 0.4.0, which takes no action, or one that names its machines. Where that word
+    // is fresh, nothing is asked.
     void anActionNamingNoMachineAsksTheServersVersionWhereItsLastWordIsOlderThanALook()
     {
         QByteArray version = "0.3.2";
@@ -4687,13 +4812,14 @@ private slots:
             return answerTo<core::Done>(
                 [&](const auto& done) { client.act(u"a"_s, core::Action::plain(u"atx_power_short"_s), done); });
         };
-        // Its word just heard: the action goes, and nothing more is asked.
+        // Its word just heard: refused by it, and nothing more is asked.
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
-        QVERIFY(press().ok());
+        const base::Result<core::Done> older = press();
+        QVERIFY(!older.ok());
+        QCOMPARE(older.error().code, std::string(core::olderServer));
         QCOMPARE(server.count("/healthz"), 1);
-        QCOMPARE(server.count("/api/v1/devices/a/actions"), 1);
         // A look of the wall later (its rows name no machine, as before 0.4.0), the server is put to 0.4.0: the action
-        // asks what it is first, and is refused, nothing sent.
+        // asks what it is first, and is refused as one that names no machine.
         QTest::qWait(4300);
         using Rows = QHash<QString, core::Status>;
         QVERIFY(answerTo<Rows>([&](const auto& told) { client.askStatus(told); }).ok());
@@ -4703,13 +4829,13 @@ private slots:
         QCOMPARE(refused.error().code, std::string(core::notWhereItWas));
         QCOMPARE(server.count("/healthz"), 2);
         QTest::qWait(100);
-        QCOMPARE(server.count("/api/v1/devices/a/actions"), 1);
+        QCOMPARE(server.count("/api/v1/devices/a/actions"), 0);
     }
 
-    // The outside re-check of 0.2.1, n3.1: an upload that names no list of images (as a server before 0.3.2 is asked)
-    // is such a call as well: where its last word of what it is is older than one look of the wall, that is asked anew
-    // first, and the upload is refused where the server names its machines by then. Nothing of the image is sent.
-    // Where it does not, or the word is fresh, the upload goes as ever; one that names its list is not held to it.
+    // The outside re-check of 0.2.1, n3.1: an upload that names no list of images (as a server before 0.3.2 was
+    // asked) is such a call as well: where its last word of what it is is older than one look of the wall, that is
+    // asked anew first, and the upload is refused by what answers then, a server before 0.4.0 as one that names its
+    // machines. Nothing of the image is sent.
     void anUploadNamingNoListAsksTheServersVersionWhereItsLastWordIsOld()
     {
         QByteArray version = "0.3.1";
@@ -4734,10 +4860,12 @@ private slots:
         };
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
         QTest::qWait(200);
-        // Old word, the server as it was: asked, and the upload goes.
-        QVERIFY(upload({}).ok());
+        // Old word, the server as it was: asked, and refused by it, nothing of the image sent.
+        const base::Result<core::MediaUploaded> older = upload({});
+        QVERIFY(!older.ok());
+        QCOMPARE(older.error().code, std::string(core::olderServer));
         QCOMPARE(server.count("/healthz"), 2);
-        QCOMPARE(server.count("/api/v1/devices/a/media/upload"), 1);
+        QCOMPARE(server.count("/api/v1/devices/a/media/upload"), 0);
         // The server put to 0.4.0 in place meanwhile: asked, and refused, nothing of the image sent.
         QTest::qWait(200);
         version = "0.4.0";
@@ -4746,7 +4874,7 @@ private slots:
         QCOMPARE(refused.error().code, std::string(core::notWhereItWas));
         QCOMPARE(server.count("/healthz"), 3);
         QTest::qWait(100);
-        QCOMPARE(server.count("/api/v1/devices/a/media/upload"), 1);
+        QCOMPARE(server.count("/api/v1/devices/a/media/upload"), 0);
     }
 
     void anUnnamedPassAfterAnOldWordAsksTheVersionFirst_data()
@@ -4856,7 +4984,8 @@ private slots:
     // The outside re-check of 0.2.1, n3.3: a call that names its machine by a `target` and waited for contact to come
     // back is not sent where what answers then says it is a server before 0.4.0 (put back in place meanwhile): that
     // reads no `target`, and would do it to whatever machine is at the tile. Refused, nothing sent, in this program's
-    // words; where it is 0.4.0 or later again, it goes.
+    // words (as by a server before 0.4.0, which takes nothing that acts: the outside security review of 0.3.0, 8-F2);
+    // where it is 0.4.0 or later again, it goes.
     void aCallNamingItsMachineIsNotSentToAServerThatWasPutBackBefore040()
     {
         QByteArray version = "0.4.0";
@@ -4902,16 +5031,17 @@ private slots:
         version = "0.3.2";
         const base::Result<core::Done> refused = press();
         QVERIFY(!refused.ok());
-        QCOMPARE(refused.error().code, std::string(core::notWhereItWas));
-        QCOMPARE(refused.error().message, std::string(core::notWhereItWasSaid));
-        QTRY_VERIFY(wallAgain >= 1);
+        QCOMPARE(refused.error().code, std::string(core::olderServer));
+        QCOMPARE(refused.error().message, std::string(core::olderServerSaid) + " Nothing was sent.");
+        // (Its wall, of a server that names no machine, is not asked for again for it.)
+        QCOMPARE(wallAgain, 0);
         QCOMPARE(server.count("/api/v1/devices/a/actions"), 1);
         const qsizetype viewsBefore = server.asked.size();
         gateway = true;
         QVERIFY(!wallIs());
         const base::Result<QString> viewRefused = view();
         QVERIFY(!viewRefused.ok());
-        QCOMPARE(viewRefused.error().code, std::string(core::notWhereItWas));
+        QCOMPARE(viewRefused.error().code, std::string(core::olderServer));
         QVERIFY(server.asked.size() > viewsBefore);
         for (qsizetype at = viewsBefore; at < server.asked.size(); ++at) {
             QVERIFY(!server.asked.at(at).path.contains("/view"));
@@ -4957,6 +5087,10 @@ private slots:
         const auto refusedAsPutBack = [](const auto& answer) {
             return !answer.ok() && answer.error().code == std::string(core::notWhereItWas);
         };
+        // (A way into its console acts on it: refused as by a server before 0.4.0, which takes nothing that acts.)
+        const auto refusedAsOlder = [](const auto& answer) {
+            return !answer.ok() && answer.error().code == std::string(core::olderServer);
+        };
         version = "0.3.2";
         gateway = true;
         QVERIFY(!wallIs());
@@ -4964,7 +5098,7 @@ private slots:
             refusedAsPutBack(answerTo<QByteArray>([&](const auto& done) { client.askLive(u"a"_s, target, done); })));
         gateway = true;
         QVERIFY(!wallIs());
-        QVERIFY(refusedAsPutBack(answerTo<QUrl>([&](const auto& done) { client.askConsole(u"a"_s, target, done); })));
+        QVERIFY(refusedAsOlder(answerTo<QUrl>([&](const auto& done) { client.askConsole(u"a"_s, target, done); })));
         gateway = true;
         QVERIFY(!wallIs());
         QVERIFY(refusedAsPutBack(
@@ -4999,11 +5133,12 @@ private slots:
     }
 
     // The third re-check of the outside review of 0.2.1, t3.1: so is a change of media that carries the mark of the
-    // list its image was picked from (`listed`), where what answers once contact is back is a server before 0.3.2 (put
-    // back in place meanwhile): that reads no `listed`, and would mount, take out or delete on whatever machine of that
-    // name the tile is at by then, and an upload would go there. Refused, nothing sent. A server of 0.3.2 by then is
-    // sent it.
-    void aMediaChangeThatCarriesItsListsMarkIsNotSentToAServerThatWasPutBackBefore032()
+    // list its image was picked from (`listed`), where what answers once contact is back is a server before 0.4.0 (put
+    // back in place meanwhile), which takes nothing that acts on a machine (the outside security review of 0.3.0, 8-F2;
+    // before, one of 0.3.2 was sent it, and one before that reads no `listed`, and would mount, take out or delete on
+    // whatever machine of that name the tile is at by then). Refused, nothing sent. A server of 0.4.0 by then is sent
+    // it.
+    void aMediaChangeIsNotSentToAServerThatWasPutBackBefore040()
     {
         QByteArray version = "0.3.2";
         bool gateway = false;
@@ -5015,9 +5150,10 @@ private slots:
                 return Answered{502, "<html>Bad Gateway</html>"_ba, "text/html"_ba};
             }
             if (asked.path == "/api/v1/wall") {
-                return Answered{200, R"({"devices": [{"id": "a"}]})"};
+                const QByteArray named = R"({"devices": [{"id": "a", "target": "9f86d081884c7d659a2feaa0c55ad015"}]})";
+                return Answered{200, version.startsWith("0.4") ? named : R"({"devices": [{"id": "a"}]})"_ba};
             }
-            // (As a server of 0.3.2 reads it: a change that does not carry the mark of its list is refused as one of
+            // (As a server from 0.3.2 reads it: a change that does not carry the mark of its list is refused as one of
             // another machine, the fourth re-check of the outside review of 0.2.1, u3.4: a change that dropped it
             // went.)
             if (asked.path.startsWith("/api/v1/devices/a/media")) {
@@ -5039,7 +5175,7 @@ private slots:
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
         QVERIFY(wallIs());
         const auto refusedAsPutBack = [](const auto& answer) {
-            return !answer.ok() && answer.error().code == std::string(core::notWhereItWas);
+            return !answer.ok() && answer.error().code == std::string(core::olderServer);
         };
         const QString listed = u"l-7f3a"_s;
         core::MediaMount mount;
@@ -5079,22 +5215,24 @@ private slots:
             return std::ranges::count_if(
                 server.asked, [](const Asked& one) { return one.path.startsWith("/api/v1/devices/a/media"); });
         };
-        version = "0.3.1";
-        QCOMPARE(changes(), QStringList(4, u"refused"_s));
+        for (const QByteArray& before : {"0.3.1"_ba, "0.3.2"_ba}) {
+            version = before;
+            QVERIFY2(changes() == QStringList(4, u"refused"_s), before.constData());
+        }
         QTest::qWait(100);
         QCOMPARE(sentToTheMachine(), qsizetype{0});
-        version = "0.3.2";
+        version = "0.4.0";
         QCOMPARE(changes(), QStringList(4, u"went"_s));
         QCOMPARE(sentToTheMachine(), qsizetype{4});
     }
 
     // The fourth re-check of the outside review of 0.2.1, of t3.1, r3.1 and n3.3: so where contact came back by another
     // call before this one was made (the wall's own look, say), which then had nothing to wait for: what names its
-    // machine by a `target` is not sent to what last said it is a server before 0.4.0, nor a change of media that
-    // carries the mark of its list to one before 0.3.2 (they went, and reached whatever machine of that name was at the
-    // tile). So too where its word of what it is says no version that can be read (taken as one that reads neither),
-    // and where that word comes after a later one (a server put back answered last: its 0.3.2 came after 0.3.1, and was
-    // taken).
+    // machine by a `target` is not sent to what last said it is a server before 0.4.0 (they went, and reached whatever
+    // machine of that name was at the tile), nor, from 0.4.0, anything that acts on a machine, a change of media by the
+    // mark of its list among it (the outside security review of 0.3.0, 8-F2: refused as by a server before 0.4.0). So
+    // too where its word of what it is says no version that can be read (taken as one that reads neither), and where
+    // that word comes after a later one (a server put back answered last: its 0.3.2 came after 0.3.1, and was taken).
     void whatNamesItsMachineIsNotSentWhereContactCameBackBeforeItWasMade()
     {
         QByteArray version = "0.4.0";
@@ -5133,18 +5271,26 @@ private slots:
             version = now;
             return answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok();
         };
-        const auto refusedAsPutBack = [](const auto& answer) {
-            return !answer.ok() && answer.error().code == std::string(core::notWhereItWas);
+        // (Each answer: went; refused as not where it was; or refused as by a server before 0.4.0, which takes nothing
+        // that acts on a machine.)
+        const auto outcome = [](const auto& answer) {
+            if (answer.ok()) {
+                return u"went"_s;
+            }
+            const std::string& code = answer.error().code;
+            return code == core::notWhereItWas ? u"refused"_s
+                   : code == core::olderServer ? u"older"_s
+                                               : QString::fromStdString(code);
         };
+        // (Of what names it by its `target`, a press, a PC's view and a way into a console act on it.)
+        const QStringList allRefused{u"older"_s,   u"older"_s,   u"refused"_s, u"older"_s,
+                                     u"refused"_s, u"refused"_s, u"refused"_s};
+        const QStringList changesRefused(4, u"older"_s);
         core::Action aimed = core::Action::plain(u"atx_power_short"_s);
         aimed.target = target;
         const auto byTarget = [&] {
             QStringList told;
-            const auto note = [&told, &refusedAsPutBack](const auto& answer) {
-                told.append(refusedAsPutBack(answer)
-                                ? u"refused"_s
-                                : QString::fromStdString(answer.ok() ? "went" : answer.error().code));
-            };
+            const auto note = [&told, &outcome](const auto& answer) { told.append(outcome(answer)); };
             note(answerTo<core::Done>([&](const auto& done) { client.act(u"a"_s, aimed, done); }));
             note(answerTo<QString>([&](const auto& done) { client.setView(u"a"_s, u"health"_s, target, done); }));
             note(answerTo<QByteArray>([&](const auto& done) { client.askLive(u"a"_s, target, done); }));
@@ -5160,11 +5306,7 @@ private slots:
         };
         const auto byListed = [&] {
             QStringList told;
-            const auto note = [&told, &refusedAsPutBack](const auto& answer) {
-                told.append(refusedAsPutBack(answer)
-                                ? u"refused"_s
-                                : QString::fromStdString(answer.ok() ? "went" : answer.error().code));
-            };
+            const auto note = [&told, &outcome](const auto& answer) { told.append(outcome(answer)); };
             core::MediaMount mount;
             mount.image = u"x.iso"_s;
             mount.machine = u"Build server"_s;
@@ -5187,31 +5329,32 @@ private slots:
             return std::ranges::count_if(server.asked,
                                          [](const Asked& one) { return one.path.startsWith("/api/v1/devices/a/"); });
         };
-        // Put back to 0.3.2: nothing that names its machine by its `target` goes; a change of media does.
+        // Put back to 0.3.2: nothing that names its machine by its `target` goes, nor a change of media.
         QVERIFY(backAs("0.3.2"));
-        QCOMPARE(byTarget(), QStringList(7, u"refused"_s));
+        QCOMPARE(byTarget(), allRefused);
+        QCOMPARE(byListed(), changesRefused);
         QCOMPARE(sentToTheMachine(), qsizetype{0});
-        QCOMPARE(byListed(), QStringList(4, u"went"_s));
-        // Put back to 0.3.1: nor a change of media.
+        // Put back to 0.3.1: the same.
         QVERIFY(backAs("0.3.1"));
         const qsizetype sent = sentToTheMachine();
-        QCOMPARE(byListed(), QStringList(4, u"refused"_s));
-        QCOMPARE(byTarget(), QStringList(7, u"refused"_s));
+        QCOMPARE(byListed(), changesRefused);
+        QCOMPARE(byTarget(), allRefused);
         // A word of itself whose version cannot be read: as one before both.
         QVERIFY(backAs("five"));
-        QCOMPARE(byListed(), QStringList(4, u"refused"_s));
-        QCOMPARE(byTarget(), QStringList(7, u"refused"_s));
+        QCOMPARE(byListed(), changesRefused);
+        QCOMPARE(byTarget(), allRefused);
         // So is one damaged after numbers that read (the fifth re-check of the outside review of 0.2.1, of t3.1, r3.1
         // and n3.3: "0.4.." was read as 0.4, and "0.3.2..0" as 0.3.2).
         for (const QByteArray& damaged : {"0.4.."_ba, "0.3.2..0"_ba, "0.4.0-"_ba, "0.4.0 x"_ba}) {
             QVERIFY(backAs(damaged));
-            QVERIFY2(byListed() == QStringList(4, u"refused"_s), damaged.constData());
-            QVERIFY2(byTarget() == QStringList(7, u"refused"_s), damaged.constData());
+            QVERIFY2(byListed() == changesRefused, damaged.constData());
+            QVERIFY2(byTarget() == allRefused, damaged.constData());
         }
         QCOMPARE(sentToTheMachine(), sent);
         // 0.4.0 again: all of it goes (what the stand-in answers to it is not this test's).
         QVERIFY(backAs("0.4.0"));
-        QVERIFY(!byTarget().contains(u"refused"_s));
+        const QStringList went = byTarget();
+        QVERIFY2(!went.contains(u"refused"_s) && !went.contains(u"older"_s), qPrintable(went.join(u", "_s)));
         QCOMPARE(sentToTheMachine(), sent + 7);
         QCOMPARE(byListed(), QStringList(4, u"went"_s));
         // A word asked at 0.3.2 and held, a later one at 0.3.1 answered first: the later one counts.
@@ -5227,8 +5370,8 @@ private slots:
         QTRY_COMPARE_WITH_TIMEOUT(late.size(), 1, 10'000);
         QVERIFY(late.constFirst().ok());
         const qsizetype sentBefore = sentToTheMachine();
-        QCOMPARE(byListed(), QStringList(4, u"refused"_s));
-        QCOMPARE(byTarget(), QStringList(7, u"refused"_s));
+        QCOMPARE(byListed(), changesRefused);
+        QCOMPARE(byTarget(), allRefused);
         QCOMPARE(sentToTheMachine(), sentBefore);
     }
 
@@ -5298,11 +5441,12 @@ private slots:
 
     // The sixth re-check of the outside review of 0.2.1, w3.1: a version in a shape this program does not read
     // ("0.4..", one with words after it, a word: none said is a server's from before it was said) is no word that the
-    // server names no machine either. What names none and does something there is refused, also where it waited for
-    // that word asked anew (before, it went, and a server 0.4.0 that took it for an older program's did it to whatever
-    // machine was at the tile). With a version that reads, it goes again. So too one said as a number, as nothing, as
-    // an object, as no text, or as a text that would have to be cut or cleaned to read (the seventh re-check of the
-    // outside review of 0.2.1, w3.1: those were read as none said, and the press went).
+    // server names no machine either. What names none and is of the machine at a tile (a live view's pass, here: what
+    // acts on one and names none goes to no server at all, from 0.4.0) is refused, also where it waited for that word
+    // asked anew (before, it went, and a server 0.4.0 that took it for an older program's did it to, or gave it of,
+    // whatever machine was at the tile). With a version that reads, it goes again. So too one said as a number, as
+    // nothing, as an object, as no text, or as a text that would have to be cut or cleaned to read (the seventh
+    // re-check of the outside review of 0.2.1, w3.1: those were read as none said, and the press went).
     void anUnreadableVersionHoldsWhatNamesNoMachine()
     {
         // (As it stands in the answer: a text in its quotes, or whatever else.)
@@ -5311,35 +5455,34 @@ private slots:
             if (asked.path == "/healthz") {
                 return Answered{200, R"({"status": "ok", "version": )" + version + R"(, "api": ["v1"]})"};
             }
-            return Answered{200, R"({"ok": true, "note": null})"};
+            return Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"};
         });
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         client.setVersionWordMs(50);
-        const auto press = [&] {
-            return answerTo<core::Done>(
-                [&](const auto& told) { client.act(u"pc"_s, core::Action::plain(u"atx_power"_s), told); });
+        const auto pass = [&] {
+            return answerTo<QByteArray>([&](const auto& told) { client.askLive(u"pc"_s, {}, told); });
         };
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
-        QVERIFY(press().ok());
-        QCOMPARE(server.count("/api/v1/devices/pc/actions"), 1);
+        QVERIFY(pass().ok());
+        QCOMPARE(server.count("/api/v1/devices/pc/live"), 1);
         for (const QByteArray& unread : {R"("0.4..")"_ba, R"("0.4.0 x")"_ba, R"("four")"_ba, "4"_ba, "null"_ba, "{}"_ba,
                                          R"("")"_ba, R"(" 0.3.1")"_ba}) {
             version = unread;
-            // (Its word older than allowed: asked anew before the press goes. Waited for longer, it is only older.)
+            // (Its word older than allowed: asked anew before the pass goes. Waited for longer, it is only older.)
             QTest::qWait(200);
             const int asked = server.count("/healthz");
-            const base::Result<core::Done> pressed = press();
-            QVERIFY2(!pressed.ok(), unread.constData());
-            QCOMPARE(pressed.error().code, std::string(core::notWhereItWas));
+            const base::Result<QByteArray> passed = pass();
+            QVERIFY2(!passed.ok(), unread.constData());
+            QCOMPARE(passed.error().code, std::string(core::notWhereItWas));
             QCOMPARE(server.count("/healthz"), asked + 1);
-            QCOMPARE(server.count("/api/v1/devices/pc/actions"), 1);
+            QCOMPARE(server.count("/api/v1/devices/pc/live"), 1);
         }
         version = R"("0.3.1")";
         QTest::qWait(200);
-        QVERIFY(press().ok());
-        QCOMPARE(server.count("/api/v1/devices/pc/actions"), 2);
+        QVERIFY(pass().ok());
+        QCOMPARE(server.count("/api/v1/devices/pc/live"), 2);
     }
 
     // The sixth re-check of the outside review of 0.2.1, w3.2: a change of media that waits for the server's word of
@@ -5368,10 +5511,10 @@ private slots:
             mount.machine = u"Build server"_s;
             mount.listed = u"0f1e2d3c4b5a69788796a5b4c3d2e1f0"_s;
             QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
-            // Its word old, and the server put to 0.3.2 in place: the change waits for that word asked anew, which is
+            // Its word old, and the server put to 0.4.0 in place: the change waits for that word asked anew, which is
             // held.
             QTest::qWait(200);
-            version = "0.3.2";
+            version = "0.4.0";
             const auto held = std::make_shared<std::atomic<bool>>(true);
             const auto letGo = qScopeGuard([held] { held->store(false); });
             healthHeld = held;
@@ -5527,18 +5670,18 @@ private slots:
         QCOMPARE(server.count("/api/v1/devices/a/actions"), 1);
         const int pictures = server.count("/api/v1/devices/a/snapshot");
         // Put back to 0.3.1 in place, no wall since, each from a word of its own that it is 0.4.0, older than allowed:
-        // asked anew, and each refused.
-        const auto refused = [](const auto& answer) {
-            return !answer.ok() && answer.error().code == std::string(core::notWhereItWas);
+        // asked anew, and each refused (what acts on the machine as by a server before 0.4.0, which takes none).
+        const auto refused = [](const auto& answer, const char* code) {
+            return !answer.ok() && answer.error().code == std::string(code);
         };
         for (int which = 0; which < 3; ++which) {
             QVERIFY(wordIs("0.4.0"));
             version = "0.3.1";
             QTest::qWait(700);
             asked = server.count("/healthz");
-            QVERIFY2(which == 0   ? refused(press())
-                     : which == 1 ? refused(picture())
-                                  : refused(change()),
+            QVERIFY2(which == 0   ? refused(press(), core::olderServer)
+                     : which == 1 ? refused(picture(), core::notWhereItWas)
+                                  : refused(change(), core::olderServer),
                      qPrintable(QString::number(which)));
             QCOMPARE(server.count("/healthz"), asked + 1);
         }
@@ -5586,11 +5729,13 @@ private slots:
             version = is;
             return answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok();
         };
-        const auto refused = [](const auto& answer) {
-            return !answer.ok() && answer.error().code == std::string(core::notWhereItWas);
+        // (What acts on the machine, a press, a way into its console and a change of media, is refused as by a server
+        // before 0.4.0, which takes none; a live picture's pass as not where it was.)
+        const auto refused = [](const auto& answer, const char* code = core::olderServer) {
+            return !answer.ok() && answer.error().code == std::string(code);
         };
         for (int which = 0; which < 4; ++which) {
-            QVERIFY(wordIs(which == 3 ? "0.3.2" : "0.4.0"));
+            QVERIFY(wordIs("0.4.0"));
             version = "0.3.1";
             const int asked = server.count("/healthz");
             if (which == 0) {
@@ -5598,9 +5743,10 @@ private slots:
             } else if (which == 1) {
                 QVERIFY(refused(answerTo<QUrl>([&](const auto& done) { client.askConsole(u"a"_s, target, done); })));
             } else if (which == 2) {
-                QVERIFY(refused(answerTo<QByteArray>([&](const auto& done) { client.askLive(u"a"_s, target, done); })));
+                QVERIFY(refused(answerTo<QByteArray>([&](const auto& done) { client.askLive(u"a"_s, target, done); }),
+                                core::notWhereItWas));
             } else {
-                // (Put back from 0.3.2, which reads the mark of its list, to 0.3.1, which does not.)
+                // (Put back from 0.4.0 to 0.3.1, which takes no change of media.)
                 QVERIFY(refused(
                     answerTo<core::MediaDone>([&](const auto& done) { client.mountMedia(u"a"_s, mount, done); })));
             }
@@ -5612,7 +5758,8 @@ private slots:
         QVERIFY(answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok());
         const int asked = server.count("/healthz");
         QVERIFY(refused(
-            answerTo<core::Snapshot>([&](const auto& done) { client.askSnapshot(u"a"_s, 480, 0.5, target, done); })));
+            answerTo<core::Snapshot>([&](const auto& done) { client.askSnapshot(u"a"_s, 480, 0.5, target, done); }),
+            core::notWhereItWas));
         QCOMPARE(server.count("/healthz"), asked + 1);
         QCOMPARE(server.count("/api/v1/devices/a/"), 0);
     }
@@ -5627,14 +5774,14 @@ private slots:
         QByteArray at = "192.168.1.21";
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/healthz") {
-                Answered itIs{200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})"};
+                Answered itIs{200, core::testing::aQkvm040};
                 itIs.held = std::exchange(healthHeld, nullptr);
                 return itIs;
             }
             if (asked.path == "/api/v1/wall") {
-                return at.isEmpty()
-                           ? Answered{200, R"({"devices": []})"}
-                           : Answered{200, R"({"devices": [{"id": "a", "name": "pc", "host": ")" + at + R"("}]})"};
+                return at.isEmpty() ? Answered{200, R"({"devices": []})"}
+                                    : Answered{200, R"({"devices": [{"id": "a", "name": "pc", "host": ")" + at +
+                                                        R"(", "target": "0123456789abcdef0123456789abcdef"}]})"};
             }
             return Answered{200, R"({"ok": true, "note": null})"};
         });
@@ -5643,7 +5790,9 @@ private slots:
         client.setSession("s1");
         client.setVersionWordMs(50);
         const auto wallIs = [&] { return answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok(); };
-        const auto press = [&](const auto& told) { client.act(u"a"_s, core::Action::plain(u"atx_power"_s), told); };
+        const auto press = [&](const auto& told) {
+            client.act(u"a"_s, atItsTile(core::Action::plain(u"atx_power"_s)), told);
+        };
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
         QVERIFY(wallIs());
         // (1: another machine there by then; 2: another, and then the one of before again; 3: none there by then; 0:
@@ -5688,10 +5837,10 @@ private slots:
     }
 
     // The seventh re-check of the outside review of 0.2.1, x3.4: a change of media picked from a list with no mark (one
-    // a server before 0.3.2 gives) is refused where the server says it is 0.3.2 or later by then, its word asked after
-    // it: its list is to be asked again (before, it went with no mark, to whatever machine of that name was at the
-    // tile).
-    void aChangeOfMediaFromAListWithNoMarkIsRefusedByAServerThatMarksItsLists()
+    // a server before 0.3.2 gives) goes to no server (from 0.4.0; before, it went with no mark to a server before
+    // 0.3.2, to whatever machine of that name was at the tile): one before 0.4.0 takes no change of media at all
+    // (the outside security review of 0.3.0, 8-F2), and one 0.4.0 or later refuses it, its list to be asked again.
+    void aChangeOfMediaFromAListWithNoMarkGoesToNoServer()
     {
         QByteArray version = "0.3.1";
         StandIn server([&](const Asked& asked) {
@@ -5708,22 +5857,26 @@ private slots:
         core::MediaMount mount;
         mount.image = u"x.iso"_s;
         mount.machine = u"Build server"_s;
-        const auto refused = [](const auto& answer) {
-            return !answer.ok() && answer.error().code == std::string(core::notWhereItWas);
+        const auto refused = [](const auto& answer, const char* code) {
+            return !answer.ok() && answer.error().code == std::string(code);
         };
-        const base::Result<core::MediaDone> mounted =
-            answerTo<core::MediaDone>([&](const auto& done) { client.mountMedia(u"a"_s, mount, done); });
-        QVERIFY2(mounted.ok(), mounted.ok() ? "" : mounted.error().message.c_str());
-        QCOMPARE(server.count("/api/v1/devices/a/media"), 1);
-        version = "0.3.2";
-        const int asked = server.count("/healthz");
-        QVERIFY(refused(answerTo<core::MediaDone>([&](const auto& done) { client.mountMedia(u"a"_s, mount, done); })));
-        QCOMPARE(server.count("/healthz"), asked + 1);
-        QVERIFY(refused(answerTo<core::MediaDone>(
-            [&](const auto& done) { client.unmountMedia(u"a"_s, u"x.iso"_s, u"Build server"_s, {}, done); })));
-        QVERIFY(refused(answerTo<core::MediaDone>(
-            [&](const auto& done) { client.deleteMedia(u"a"_s, u"x.iso"_s, u"Build server"_s, {}, done); })));
-        QCOMPARE(server.count("/api/v1/devices/a/media"), 1);
+        const auto mounted = [&] {
+            return answerTo<core::MediaDone>([&](const auto& done) { client.mountMedia(u"a"_s, mount, done); });
+        };
+        QVERIFY(refused(mounted(), core::olderServer));
+        version = "0.4.0";
+        QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
+        QVERIFY(refused(mounted(), core::notWhereItWas));
+        QVERIFY(refused(answerTo<core::MediaDone>([&](const auto& done) {
+                            client.unmountMedia(u"a"_s, u"x.iso"_s, u"Build server"_s, {}, done);
+                        }),
+                        core::notWhereItWas));
+        QVERIFY(refused(answerTo<core::MediaDone>([&](const auto& done) {
+                            client.deleteMedia(u"a"_s, u"x.iso"_s, u"Build server"_s, {}, done);
+                        }),
+                        core::notWhereItWas));
+        QTest::qWait(100);
+        QCOMPARE(server.count("/api/v1/devices/a/media"), 0);
     }
 
     // The seventh re-check of the outside review of 0.2.1, x3.5: a start into BIOS setup has the machine's power read
@@ -5736,12 +5889,13 @@ private slots:
         bool on = false;
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/healthz") {
-                Answered itIs{200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})"};
+                Answered itIs{200, core::testing::aQkvm040};
                 itIs.held = std::exchange(healthHeld, nullptr);
                 return itIs;
             }
             if (asked.path == "/api/v1/status") {
-                return Answered{200, R"({"a": {"state": "online", "atx": {"enabled": true, "power": )" +
+                return Answered{200, R"({"a": {"state": "online", "target": "0123456789abcdef0123456789abcdef", )"
+                                     R"("atx": {"enabled": true, "power": )" +
                                          QByteArray(on ? "true" : "false") + "}}}"};
             }
             return Answered{200, R"({"ok": true, "note": null})"};
@@ -5751,7 +5905,7 @@ private slots:
         client.setSession("s1");
         client.setVersionWordMs(50);
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
-        core::Action setup = core::Action::plain(u"bios_setup"_s);
+        core::Action setup = atItsTile(core::Action::plain(u"bios_setup"_s));
         setup.askedOn = false;
         // Its word older than allowed: asked anew, and held; meanwhile the machine is switched on.
         QTest::qWait(200);
@@ -5794,10 +5948,11 @@ private slots:
         std::shared_ptr<std::atomic<bool>> statusHeld;
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/healthz") {
-                return Answered{200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})"};
+                return Answered{200, core::testing::aQkvm040};
             }
             if (asked.path == "/api/v1/status") {
-                Answered off{200, R"({"a": {"state": "online", "atx": {"enabled": true, "power": false}}})"};
+                Answered off{200, R"({"a": {"state": "online", "target": "0123456789abcdef0123456789abcdef", )"
+                                  R"("atx": {"enabled": true, "power": false}}})"};
                 off.held = std::exchange(statusHeld, nullptr);
                 return off;
             }
@@ -5808,7 +5963,7 @@ private slots:
         client.setSession("s1");
         client.setVersionWordMs(600'000);
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
-        core::Action setup = core::Action::plain(u"bios_setup"_s);
+        core::Action setup = atItsTile(core::Action::plain(u"bios_setup"_s));
         setup.askedOn = false;
         const auto held = std::make_shared<std::atomic<bool>>(true);
         const auto letGo = qScopeGuard([held] { held->store(false); });
@@ -5831,9 +5986,10 @@ private slots:
     }
 
     // ...and y3.4: a start into BIOS setup refused for another machine at its tile by its power's read (the read's row
-    // names another PC, or the read itself was not asked, the server saying a version that reads no `target`) has the
-    // wall asked for again, as an action the server refuses so has (before, the refusal was told and the wall left as
-    // it was; the read not asked was told as a power not read).
+    // names another PC) has the wall asked for again, as an action the server refuses so has (before, the refusal was
+    // told and the wall left as it was). Where the server says a version that reads no `target`, the read is not asked,
+    // and the start is refused as by a server before 0.4.0, which takes nothing that acts (the outside security review
+    // of 0.3.0, 8-F2): its wall, which names no machine, is not asked again for it.
     void aStartIntoSetupRefusedForAnotherMachineAtItsTileHasTheWallAskedAgain()
     {
         QByteArray version = "0.4.0";
@@ -5862,8 +6018,8 @@ private slots:
             const base::Result<core::Done> refused =
                 answerTo<core::Done>([&](const auto& done) { client.act(u"a"_s, setup, done); });
             QVERIFY(!refused.ok());
-            QCOMPARE(refused.error().code, std::string(core::notWhereItWas));
-            QCOMPARE(wallAsked.count(), 1);
+            QCOMPARE(refused.error().code, std::string(is == "0.4.0" ? core::notWhereItWas : core::olderServer));
+            QCOMPARE(wallAsked.count(), is == "0.4.0" ? 1 : 0);
             // (0.4.0: its row names another PC; 0.3.1: not asked at all.)
             QCOMPARE(server.count("/api/v1/status"), looks + (is == "0.4.0" ? 1 : 0));
         }
@@ -5920,12 +6076,13 @@ private slots:
         QByteArray at = "192.168.1.22";
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/healthz") {
-                Answered itIs{200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})"};
+                Answered itIs{200, core::testing::aQkvm040};
                 itIs.held = std::exchange(healthHeld, nullptr);
                 return itIs;
             }
             if (asked.path == "/api/v1/wall") {
-                Answered wall{200, R"({"devices": [{"id": "a", "name": "pc", "host": ")" + at + R"("}]})"};
+                Answered wall{200, R"({"devices": [{"id": "a", "name": "pc", "host": ")" + at +
+                                       R"(", "target": "0123456789abcdef0123456789abcdef"}]})"};
                 wall.held = std::exchange(wallHeld, nullptr);
                 return wall;
             }
@@ -5952,7 +6109,7 @@ private slots:
         const auto letGo = qScopeGuard([held] { held->store(false); });
         healthHeld = held;
         QList<base::Result<core::Done>> told;
-        client.act(u"a"_s, core::Action::plain(u"atx_power"_s),
+        client.act(u"a"_s, atItsTile(core::Action::plain(u"atx_power"_s)),
                    [&told](const base::Result<core::Done>& one) { told.append(one); });
         QTRY_VERIFY(healthHeld == nullptr);
         wallLate->store(false);
@@ -6019,7 +6176,9 @@ private slots:
             held->store(false);
             if (waiting) {
                 QTRY_COMPARE_WITH_TIMEOUT(pressed.size(), 1, 10'000);
-                QVERIFY(refused(pressed.constFirst()));
+                // (As by a server before 0.4.0, which the word asked anew says it is: it takes nothing that acts.)
+                QVERIFY(!pressed.constFirst().ok());
+                QCOMPARE(pressed.constFirst().error().code, std::string(core::olderServer));
             } else {
                 QTRY_COMPARE_WITH_TIMEOUT(late.size(), 1, 10'000);
                 QVERIFY(late.constFirst().ok());
@@ -6171,8 +6330,9 @@ private slots:
 
     // The fifth re-check of the outside review of 0.2.1, v3.2: a `target` in a shape this program does not read
     // (unknownMark) is no word that the server names the machine at each tile. Where it last said it is a version
-    // before 0.4.0, what names its machine by a `target` stays refused after a wall, or a row of how the machines are,
-    // that carries such a one (before, it lifted that for every tile).
+    // before 0.4.0, what names its machine by a `target` (a live view's pass, here: what acts on a machine goes to no
+    // server before 0.4.0 at all) stays refused after a wall, or a row of how the machines are, that carries such a one
+    // (before, it lifted that for every tile).
     void aTargetOfNoShapeIsNoWordThatTheServerNamesItsMachines()
     {
         for (const bool byTheWall : {true, false}) {
@@ -6206,24 +6366,23 @@ private slots:
                 using Rows = QHash<QString, core::Status>;
                 QVERIFY(answerTo<Rows>([&](const auto& told) { client.askStatus(told); }).ok());
             }
-            core::Action aimed = core::Action::plain(u"atx_power_short"_s);
-            aimed.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
-            const base::Result<core::Done> pressed =
-                answerTo<core::Done>([&](const auto& done) { client.act(u"a"_s, aimed, done); });
-            QVERIFY2(!pressed.ok(), byTheWall ? "by the wall" : "by a row");
-            QCOMPARE(pressed.error().code, std::string(core::notWhereItWas));
+            const base::Result<QByteArray> passed = answerTo<QByteArray>(
+                [&](const auto& done) { client.askLive(u"a"_s, u"9f86d081884c7d659a2feaa0c55ad015"_s, done); });
+            QVERIFY2(!passed.ok(), byTheWall ? "by the wall" : "by a row");
+            QCOMPARE(passed.error().code, std::string(core::notWhereItWas));
             QVERIFY(std::ranges::none_of(server.asked,
                                          [](const Asked& one) { return one.path.startsWith("/api/v1/devices/a/"); }));
         }
     }
 
-    // The fifth re-check of the outside review of 0.2.1, v3.7: a server put from 0.3.1 to 0.3.2 in place, with nothing
+    // The fifth re-check of the outside review of 0.2.1, v3.7: a server put from 0.3.1 to 0.4.0 in place, with nothing
     // failing meanwhile. A change of media that carries the mark of its list, refused by the server's last word of its
-    // version, has that word asked anew where it is older than a look of the wall, and goes where it says 0.3.2 by
-    // then (before, it stayed refused until contact was lost and found again); where it still says 0.3.1, refused.
-    // (With a mark of a list as a server makes it, and taken only with that mark, as a server 0.3.2 does: the sixth
-    // re-check of the outside review of 0.2.1, w3.6, where any mark and any change were taken.)
-    void aServerPutTo032InPlaceTakesAMarkedChangeOnceItsVersionIsAskedAnew()
+    // version, has that word asked anew (from 0.4.0 always, as all that acts on a machine), and goes where it says
+    // 0.4.0 by then (before, it stayed refused until contact was lost and found again); where it still says 0.3.1,
+    // refused as by a server before 0.4.0, which takes no change of media (the outside security review of 0.3.0,
+    // 8-F2). (With a mark of a list as a server makes it, and taken only with that mark, as a server from 0.3.2 does:
+    // the sixth re-check of the outside review of 0.2.1, w3.6, where any mark and any change were taken.)
+    void aServerPutTo040InPlaceTakesAMarkedChangeOnceItsVersionIsAskedAnew()
     {
         QByteArray version = "0.3.1";
         const QString mark = u"0f1e2d3c4b5a69788796a5b4c3d2e1f0"_s;
@@ -6252,18 +6411,18 @@ private slots:
         QVERIFY(answerTo<core::Health>([&](const auto& told) { client.askHealth(told); }).ok());
         base::Result<core::MediaDone> answer = mounted();
         QVERIFY(!answer.ok());
-        QCOMPARE(answer.error().code, std::string(core::notWhereItWas));
+        QCOMPARE(answer.error().code, std::string(core::olderServer));
         // Its word old, the server still 0.3.1: asked anew, and refused.
         QTest::qWait(200);
         const int asked = server.count("/healthz");
         answer = mounted();
         QVERIFY(!answer.ok());
-        QCOMPARE(answer.error().code, std::string(core::notWhereItWas));
+        QCOMPARE(answer.error().code, std::string(core::olderServer));
         QCOMPARE(server.count("/healthz"), asked + 1);
         QCOMPARE(server.count("/api/v1/devices/a/media"), 0);
-        // Put to 0.3.2 in place: asked anew, and it goes.
+        // Put to 0.4.0 in place: asked anew, and it goes.
         QTest::qWait(200);
-        version = "0.3.2";
+        version = "0.4.0";
         answer = mounted();
         QVERIFY2(answer.ok(), answer.ok() ? "" : answer.error().message.c_str());
         QCOMPARE(server.count("/api/v1/devices/a/media"), 1);

@@ -62,6 +62,7 @@ private slots:
         }
         desk.opens = desk.write(u"short.json"_s, fileOf(shortOne, false));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         QVERIFY(!desk.ownFiles.fileName().isEmpty());
         Seen before = seenOf(desk, box);
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
@@ -142,6 +143,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(desk.ownFiles.isSettled(), 20000);
         before = seenOf(desk, box);
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         QTRY_VERIFY(theOne(desk.window, u"ownImportPassphrase"_s) != nullptr);
         QVERIFY(!desk.ownFiles.isLaidOut());
         wrong += movedBy(before, seenOf(desk, box), u"another file is chosen"_s + at);
@@ -240,6 +242,7 @@ private slots:
         // A list with a note beside its two devices; and the note opened.
         desk.opens = desk.write(u"noted.json"_s, fileWithSoManyLeftOut(1, {ticked(1, u"One"_s), ticked(2, u"Two"_s)}));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         Seen before = seenOf(desk, box);
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
         QTRY_VERIFY_WITH_TIMEOUT(desk.ownFiles.isLaidOut(), 20000);
@@ -260,6 +263,7 @@ private slots:
                                                          kvmAt(u"http://192.0.2.5:8080"_s, u"Three"_s)},
                                                         false));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
         QTRY_VERIFY_WITH_TIMEOUT(desk.ownFiles.isLaidOut(), 20000);
         QTRY_VERIFY_WITH_TIMEOUT(desk.ownFiles.isSettled(), 20000);
@@ -269,6 +273,7 @@ private slots:
         desk.doorFails = true;
         before = seenOf(desk, box);
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         QTRY_VERIFY(theOne(desk.window, u"ownImportProblem"_s) != nullptr);
         QVERIFY(desk.ownFiles.isLaidOut());
         wrong += movedBy(before, seenOf(desk, box), u"an error comes over the list"_s + at, everyRow);

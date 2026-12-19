@@ -219,6 +219,54 @@ private slots:
         QCOMPARE(holds.fingerbot({QUrl(u"https://127.0.0.1:3"_s), {}}).paired, std::optional<bool>());
     }
 
+    // 4-F3 of the outside security review of 0.3.0: what a KVM said of its Fingerbot is that KVM's. Another found by
+    // the same hold (another certificate at its address, or a card known by none there) is told nothing of it; and
+    // where the holds of two KVMs become one, neither's word is joined to the other's.
+    void aFingerbotWordIsTheKvmsThatSaidIt()
+    {
+        qint64 clock = 1000;
+        BoardHolds holds(BoardHolds::mostKept, [&clock] { return clock; });
+        const QUrl here(u"https://127.0.0.1:2"_s);
+        const BoardHolds::Of known{here, "certificate"_ba};
+        BoardHolds::Fingerbot said;
+        said.paired = true;
+        said.saidAt = 2000;
+        said.battery = 80;
+        said.batteryAskedAt = 2000;
+        holds.keepFingerbot(known, said);
+        QCOMPARE(holds.fingerbot(known), said);
+        QCOMPARE(holds.fingerbot({QUrl(u"https://127.0.0.1:3"_s), "certificate"_ba}), said);
+        QCOMPARE(holds.fingerbot({here, "another"_ba}), BoardHolds::Fingerbot{});
+        QCOMPARE(holds.fingerbot({here, {}}), BoardHolds::Fingerbot{});
+        const BoardHolds::Of plain{QUrl(u"http://127.0.0.1:4"_s), {}};
+        holds.keepFingerbot(plain, said);
+        QCOMPARE(holds.fingerbot(plain), said);
+        // (A KVM known by a certificate of its own at that address is another; one known by the first one's is the
+        // first, wherever it is.)
+        QCOMPARE(holds.fingerbot({QUrl(u"http://127.0.0.1:4"_s), "third"_ba}), BoardHolds::Fingerbot{});
+        // Another KVM with a word of its own, shown at the first one's address: the holds become one, and it keeps its
+        // own word, nothing of the first's joined to it (whose word goes: its driver hears it again on its line).
+        const BoardHolds::Of other{QUrl(u"https://127.0.0.1:5"_s), "another"_ba};
+        BoardHolds::Fingerbot its;
+        its.paired = false;
+        its.saidAt = 1000;
+        its.battery = 20;
+        its.batteryAskedAt = 1000;
+        holds.keepFingerbot(other, its);
+        static_cast<void>(holds.reserve({here, "another"_ba}));
+        QCOMPARE(holds.fingerbot({here, "another"_ba}), its);
+        QCOMPARE(holds.fingerbot(other), its);
+        QCOMPARE(holds.fingerbot(known), BoardHolds::Fingerbot{});
+        // One with no word of its own, shown there: the holds become one, it is told nothing, and the first's word
+        // stays the first's.
+        BoardHolds second(BoardHolds::mostKept, [&clock] { return clock; });
+        second.keepFingerbot(known, said);
+        static_cast<void>(second.reserve({QUrl(u"https://127.0.0.1:6"_s), "third"_ba}));
+        static_cast<void>(second.reserve({here, "third"_ba}));
+        QCOMPARE(second.fingerbot({here, "third"_ba}), BoardHolds::Fingerbot{});
+        QCOMPARE(second.fingerbot(known), said);
+    }
+
     void aFingerbotIsHeardOnTheLineHeldAnywayAndKeptForADriverMadeAnew()
     {
         // The Comet says it only on a line to its events: the one held while its picture is watched. No line is

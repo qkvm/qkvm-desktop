@@ -232,12 +232,12 @@ $wrangler = 'npx --yes wrangler@4.152.0'
 function ConvertTo-Literal([string] $Text) { "'" + [System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Text) + "'" }
 $lines = @(
     "# qKVM Desktop $version. Run these by hand in PowerShell 7 (pwsh), in this order, reading each answer.",
-    "# Checked here: both ZIPs and the setup are the ones the run built; their FFmpeg is the part this PC built twice of the same pins and kept in $Records$(if ($ffmpegKept.Published) { ", x64's DLLs byte for byte those $($FFmpegPublished.release)'s release published from the same sources and toolchain" }); the ARM64 ZIP's start checks passed on Windows on Arm; SHA256SUMS names the five files as they are and is signed by the key the program pins; $($said.Values -join '; ').",
+    "# Checked here: both ZIPs and the setup are the ones the run built; their FFmpeg is the part this PC built twice of the same pins and kept in $Records$(if ($ffmpegKept.Published) { ", x64's DLLs byte for byte those $($FFmpegPublished.release)'s release published from the same sources and toolchain" }); the ARM64 ZIP's start checks passed on Windows on Arm; SHA256SUMS names the six files as they are and is signed by the key the program pins; $($said.Values -join '; ').",
     '',
     "# 1. The files, kept for good at https://download.qkvm.com/desktop/$version/ (bucket $Bucket), each uploaded only where none is there yet."
 )
 foreach ($name in $names) {
-    $type = if ($name -like '*.zip') { 'application/zip' } elseif ($name -like '*.exe') { 'application/vnd.microsoft.portable-executable' } elseif ($name -like '*.sig') { 'application/octet-stream' } else { 'text/plain; charset=utf-8' }
+    $type = if ($name -like '*.zip') { 'application/zip' } elseif ($name -like '*.exe') { 'application/vnd.microsoft.portable-executable' } elseif ($name -like '*.sig') { 'application/octet-stream' } elseif ($name -like '*.cdx.json') { 'application/vnd.cyclonedx+json' } else { 'text/plain; charset=utf-8' }
     # (A version's file is never replaced: each line looks first that nothing is at its address, and uploads nothing
     # where something is, or where that cannot be seen. Outside review of 0.2.1, 5.10: a second run of these lines, or
     # of another build's of the same version, wrote over what was published before GitHub refused the release.) The

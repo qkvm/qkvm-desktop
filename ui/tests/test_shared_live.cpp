@@ -1,8 +1,14 @@
+#include <atomic>
+#include <memory>
+
 #include <QSignalSpy>
 #include <QTest>
 #include <QTimer>
 
+#include <qkvm/core/server_client.h>
+
 #include "shared_live.h"
+#include "stand_in.h"
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
@@ -349,6 +355,66 @@ private slots:
         QVERIFY(!right->isOpen());
         join(pool, source, right);
         QTRY_COMPARE(source.asked, 2);
+    }
+
+    // Two windows share a line of a qKVM server whose word is asked before keyboard and mouse are
+    // (ServerClient::openLive, askFirst). One asks for them and gives them back while that word is still on its way,
+    // held here past the time a giving back is waited for: the asking is called off, neither goes, both are answered,
+    // and the line stays open for both windows (the outside review of 0.4.0, A3: it ended for both). The other window
+    // then has them, by a word of its own and the server's yes.
+    void aGivingBackWhileTheServersWordIsSlowEndsNoSharedLine()
+    {
+        using core::testing::Answered;
+        using core::testing::Asked;
+        auto held = std::make_shared<std::atomic<bool>>(false);
+        core::testing::StandIn server([held](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                Answered said{200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"};
+                said.held = held;
+                return said;
+            }
+            if (asked.path.startsWith("/api/v1/devices/pc/live")) {
+                return Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"};
+            }
+            return Answered{404, R"({"code": "not_found", "message": "Unknown"})"};
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession(QByteArray(43, 's'));
+        bool heard = false;
+        client.askHealth([&heard](const base::Result<core::Health>&) { heard = true; });
+        QTRY_VERIFY(heard);
+        ui::SharedLive pool;
+        std::unique_ptr<core::Live> left;
+        std::unique_ptr<core::Live> right;
+        for (std::unique_ptr<core::Live>* window : {&left, &right}) {
+            pool.open(u"server-and-sign-in"_s, client, client, u"pc"_s, QString::fromLatin1(core::testing::aTarget),
+                      {800, 15}, [window](auto result) { *window = result ? std::move(result).value() : nullptr; });
+        }
+        QTRY_VERIFY(left != nullptr && right != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(left->isOpen() && right->isOpen(), 20000);
+        QSignalSpy told(left.get(), &core::Live::controlChanged);
+        QSignalSpy leftEnded(left.get(), &core::Live::closed);
+        QSignalSpy rightEnded(right.get(), &core::Live::closed);
+        *held = true;
+        left->askControl(true);
+        left->askControl(false);
+        QTRY_COMPARE(told.size(), 2);
+        QVERIFY(!told.at(0).at(0).toBool());
+        QVERIFY(!told.at(1).at(0).toBool());
+        // Past the time a giving back is waited for, with the word still held: nothing ends.
+        QTest::qWait(5500);
+        QCOMPARE(leftEnded.size(), 0);
+        QCOMPARE(rightEnded.size(), 0);
+        QVERIFY(left->isOpen() && right->isOpen());
+        *held = false;
+        QTest::qWait(300);
+        QVERIFY(server.live.saidOf(u"control"_s).isEmpty());
+        right->askControl(true);
+        QTRY_COMPARE(server.live.saidOf(u"control"_s).size(), 1);
+        server.live.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_VERIFY(right->hasControl());
+        QVERIFY(!left->hasControl());
     }
 
     void identityPartitionsAndFailuresCanReconnect()

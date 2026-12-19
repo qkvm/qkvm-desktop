@@ -3063,13 +3063,31 @@ void RedfishDevice::offer(const std::shared_ptr<Pressing>& pressing, const QJson
                           QLatin1StringView action, const QString& place, const QStringList& wanted)
 {
     const redfish::Offered offered = redfish::offeredKinds(resource, action);
+    if (offered.targetUnreadable) {
+        // A place it gave that is none of its own: nothing goes, there or anywhere (F3 of the outside code review of
+        // 0.4.0; Redfish's own place only where it gives none at all).
+        pressed(pressing,
+                base::Error{"action_failed", "Nothing was sent: the controller gave a place for this that could not be "
+                                             "read. Look at it on the controller's own page."});
+        return;
+    }
+    QString base = place;
+    while (base.endsWith(u'/')) {
+        base.chop(1);
+    }
     QString target = offered.target;
     if (target.isEmpty()) {
-        QString base = place;
-        while (base.endsWith(u'/')) {
-            base.chop(1);
-        }
         target = base + u"/Actions/"_s + QString(action).mid(1);
+    } else if (!target.startsWith(base + u"/Actions/"_s)) {
+        // Sent only among the actions of the one it is for, the server judged or its controller: the standard puts
+        // them there, as every board known does. Anywhere else the controller names (another server's, its own
+        // restart for the server's) nothing goes (6-F1 of the outside security review of 0.3.0).
+        pressed(pressing, base::Error{"action_failed", action == "#Manager.Reset"_L1
+                                                           ? "Nothing was sent: the controller gave a place for this "
+                                                             "that is not among its own actions"
+                                                           : "Nothing was sent: the controller gave a place for this "
+                                                             "that is not among the server's own actions"});
+        return;
     }
     const auto choose = [this, pressing, target, wanted](const QStringList& kinds) {
         const QString kind = redfish::kindToSend(wanted, kinds);

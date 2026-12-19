@@ -417,6 +417,17 @@ void MediaView::listed(const base::Result<core::MediaList>& answer, bool retried
                                  bytesText(list.uploading->size)));
         }
         tell(said.join(u". "_s), !list.unseen.isEmpty() || !list.notes.isEmpty());
+    } else if (answer.error().code == core::MediaPlace::listedByNone && m_bound.has_value()) {
+        // A later look that names no machine it was made of (a server before 0.3.2 at its address by now) is of no
+        // machine the box can hold to: it closes as on another mark, as the page's does (it stayed, its drive not
+        // known: the outside review of 0.4.0's media box).
+        emit told(words("%1 is not the machine its images were listed for any more: its address, or what qKVM knows "
+                        "of the machine there, was changed since. Its media box was closed: list its images again from "
+                        "its menu.")
+                      .arg(m_name),
+                  false);
+        close();
+        return;
     } else if (answer.error().code == "machine_changed") {
         // (0.4.0) Its tile is at another machine than the box was opened for: nothing was asked of that one, and the
         // box, made for this one, closes and says why in the server's words, as the page's does (and the wall is asked
@@ -1103,8 +1114,8 @@ void MediaView::sendUpload(const Asked& asked, std::unique_ptr<core::ReadAhead> 
     // is still being sent, so that its answer is often lost, and the box would say that it may have been done where
     // nothing was. Where the tile's machine is another by now (its list says another mark, or none), that is said in
     // the server's words for the other three, and nothing is sent. Where the look gets no answer, the upload goes, and
-    // the server still holds to the mark where it comes; where the box's list said no mark (a server before 0.3.2,
-    // this PC's own wall), nothing is asked first.
+    // the server still holds to the mark where it comes; where the box's list said no mark (this PC's own wall; a
+    // server's that says none is sent no change: ServerClient), nothing is asked first.
     if (asked.listed.isEmpty()) {
         carryUpload(asked, std::move(file), answered);
         return;
@@ -1145,7 +1156,8 @@ void MediaView::sendUpload(const Asked& asked, std::unique_ptr<core::ReadAhead> 
             }
             // (A list with no mark is of no machine the box can hold to: the same. Stricter than the page, which lets
             // the upload go there.)
-            if (now && now.value().listed != asked.listed) {
+            if ((now && now.value().listed != asked.listed) ||
+                (!now && now.error().code == core::MediaPlace::listedByNone)) {
                 answered(base::Error{core::MediaPlace::moved,
                                      words("%1 is not the machine its images were listed for any more: its address, or "
                                            "what qKVM knows of the machine there, was changed since. Nothing was "

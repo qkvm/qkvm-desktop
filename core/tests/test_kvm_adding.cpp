@@ -572,7 +572,7 @@ private slots:
         QVERIFY(QRegularExpression(u"\\A[0-9a-f]{8}\\z"_s).match(added.value().id).hasMatch());
         QCOMPARE(added.value().name, u"Build server"_s);
         QCOMPARE(added.value().model, u"RM10"_s);
-        QCOMPARE(added.value().version, u"V1.10.1 release2"_s);
+        QCOMPARE(added.value().version, u"V0.98.3 release7"_s);
         // In the clear, and said so; and known by no certificate, since it shows none.
         QVERIFY(added.value().overPlainHttp);
         QVERIFY(added.value().certificate.isEmpty());
@@ -1364,7 +1364,9 @@ private slots:
     // at the same port: Add asks it there, and signs in there alone (and is refused). Silent two ways: no line let in
     // at all (the call goes unanswered, as at an address whose packets are dropped), asked beside it within a moment,
     // and not after the probe's time to be let in; and lines let in on which nothing is said for the whole time a
-    // question has, asked after it.
+    // question has, asked after it. The addresses are asked in turn, and not all at once: a third, 127.0.0.3, where a
+    // device of the family would answer too, is asked nothing, and the one that answers is asked only after the moment
+    // the silent one is given (030c-3-F7: asking all at once, or passing over the silent one, passed).
     void aSilentAddressOfANameKeepsNoneAfterItFromBeingAsked_data()
     {
         QTest::addColumn<QString>("family");
@@ -1383,11 +1385,18 @@ private slots:
                                                              : family == u"jetkvm"_s ? asAJetKvm
                                                                                      : asAController;
         const QHostAddress silentAt(u"127.0.0.2"_s);
+        const QHostAddress thirdAt(u"127.0.0.3"_s);
         std::unique_ptr<StandIn> device;
         std::unique_ptr<QTcpServer> held; // lets no line in
         std::unique_ptr<StandIn> silent;  // lets lines in, and says nothing on them
+        std::unique_ptr<StandIn> third;   // would answer as the device does
         for (int tries = 0; tries < 50 && device == nullptr; ++tries) {
             auto one = std::make_unique<StandIn>(answer);
+            auto after = std::make_unique<QTcpServer>();
+            if (!after->listen(thirdAt, one->serverPort())) {
+                continue;
+            }
+            third = std::make_unique<StandIn>(answer, std::move(after));
             if (letIn) {
                 auto server = std::make_unique<QTcpServer>();
                 if (server->listen(silentAt, one->serverPort())) {
@@ -1420,18 +1429,33 @@ private slots:
         if (letIn) {
             pace.probe = core::KvmProbe::Pace{core::kvm::letInWithinMs, 6000, 6000};
         }
-        pace.probe.lookUp = [silentAt](const QString&, QObject* context,
-                                       const std::function<void(QList<QHostAddress>)>& found) {
-            QTimer::singleShot(0, context,
-                               [found, silentAt] { found({silentAt, QHostAddress(QHostAddress::LocalHost)}); });
-        };
+        // (Each time taken where the walk is: as the name's addresses are handed to it, which asks the first of them
+        // there and then, and as the silent one and the one that answers each hear their first question. F9 of the
+        // outside code review of 0.4.0: the clock was read before the name was looked up, and in the second row
+        // nothing said that the one that answers was asked only after the silent one, and not beside it.)
         QElapsedTimer clock;
+        qint64 handedAtMs = -1;
+        pace.probe.lookUp = [silentAt, &clock, &handedAtMs](const QString&, QObject* context,
+                                                            const std::function<void(QList<QHostAddress>)>& found) {
+            QTimer::singleShot(0, context, [found, silentAt, &clock, &handedAtMs] {
+                handedAtMs = clock.elapsed();
+                found({silentAt, QHostAddress(QHostAddress::LocalHost), QHostAddress(u"127.0.0.3"_s)});
+            });
+        };
         qint64 firstAskedAfterMs = -1;
         device->beforeAnswer = [&clock, &firstAskedAfterMs] {
             if (firstAskedAfterMs < 0) {
                 firstAskedAfterMs = clock.elapsed();
             }
         };
+        qint64 silentAskedAtMs = -1;
+        if (silent != nullptr) {
+            silent->beforeAnswer = [&clock, &silentAskedAtMs] {
+                if (silentAskedAtMs < 0) {
+                    silentAskedAtMs = clock.elapsed();
+                }
+            };
+        }
         OwnWall own;
         KvmAdding adding(own.wall, pace);
         clock.start();
@@ -1441,14 +1465,26 @@ private slots:
         QVERIFY2(std::ranges::any_of(device->asked, [](const Asked& one) { return one.method == "POST"; }),
                  "the device was not signed in to");
         QCOMPARE(codeOf(added), std::string("auth_failed"));
+        QVERIFY2(third->asked.isEmpty(), "the address after the one that answered was asked: not asked in turn");
+        QVERIFY(handedAtMs >= 0);
+        // (What is allowed short of each wait is what its timer may come early, a twentieth of it: F14 of the second
+        // outside code review of 0.4.0, which found a wait of 5.2 s for a quiet of 6 s allowed.)
         if (!letIn) {
-            // Within a moment: before the silent one's time to let a line in was out.
-            QVERIFY2(firstAskedAfterMs < core::kvm::letInWithinMs,
-                     qPrintable(u"asked after %1 ms"_s.arg(firstAskedAfterMs)));
+            // Within a moment of the silent one's asking: before its time to let a line in was out. And after that
+            // moment (the probe's nextAddressAfterMs): not at once.
+            const qint64 after = firstAskedAfterMs - handedAtMs;
+            constexpr qint64 moment = core::KvmProbe::nextAddressAfterMs;
+            QVERIFY2(after >= moment - moment / 20 && after < core::kvm::letInWithinMs,
+                     qPrintable(u"asked after %1 ms"_s.arg(after)));
         } else {
-            // The silent one heard the questions alone, and no password.
+            // The silent one heard the questions alone, and no password; first, and the next was asked only once its
+            // question's quiet was out, and not beside it.
             QVERIFY(!silent->asked.isEmpty());
             QVERIFY(std::ranges::all_of(silent->asked, [](const Asked& one) { return one.method == "GET"; }));
+            QVERIFY(silentAskedAtMs >= handedAtMs);
+            const qint64 quiet = pace.probe.quietMs;
+            QVERIFY2(firstAskedAfterMs - silentAskedAtMs >= quiet - quiet / 20,
+                     qPrintable(u"asked %1 ms after the silent one"_s.arg(firstAskedAfterMs - silentAskedAtMs)));
         }
         QVERIFY(own.wall.kvms().isEmpty());
         QVERIFY(own.secrets.all.isEmpty());

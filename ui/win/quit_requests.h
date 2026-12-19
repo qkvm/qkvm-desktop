@@ -12,7 +12,10 @@
 namespace qkvm::ui {
 
 // The names of the contract with qKVM's Setup (0.1.2): packaging/qkvm-desktop.iss names the same, and
-// tools/test_setup.ps1 holds the two to each other. Both events are of this session's own names ("Local\").
+// tools/test_setup.ps1 holds the two to each other. Both events are of this session's own names ("Local\"), and from
+// 0.4.0 of this Windows account's own as well: each followed by "-" and the account's SID (ofThisAccount), so that
+// another account's copy in the same session, which makes its own or (before 0.4.0) these alone, never holds the name
+// this copy is asked by (the second security review of 0.3.0, 10-C2). Setup asks a copy before 0.4.0 by these alone.
 inline constexpr char quitRequestEvent[] = "Local\\qKVM-Desktop-Quit";
 inline constexpr char quitAnswerWindow[] = "qKVM Desktop quit answer";
 // Setup's own ticket of a request that stands: an event that takes itself back as it is waited for, set once for each
@@ -30,6 +33,11 @@ struct QuitNames {
     QString setup;
 };
 
+// `shared` made this Windows account's own: the request's event and Setup's ticket each followed by "-" and the
+// account's SID ("S-1-5-21-..."), the window's class and Setup's mutex as they are (10-C2). Events of no name where
+// Windows does not say who the account is: a copy given those listens for nothing, and says so.
+QuitNames ofThisAccount(QuitNames shared);
+
 // How long after it was made a request is still honoured: longer than Setup waits for an answer (10 s, and the second
 // it gives after giving up), so that one is refused as too late only once Setup has given up on it; until then Setup's
 // withdrawal (its ticket taken back) is what says that it no longer stands (review N1). tools/test_setup.ps1 holds it
@@ -40,9 +48,9 @@ struct QuitPace {
 
 // qKVM's Setup asking an installed copy of the program to end, the orderly way Install and restart ends it, so that it
 // can upgrade it: the person chose "Close qKVM and continue", or a silent install asked. The request is an event of
-// Windows that this makes, of this session's names, that only this Windows user may set: it carries nothing, and says
-// only "end, if nothing would be cut short". An event of that name that is there already (made by another, who may let
-// others set it) is never listened to, and that is said (qWarning).
+// Windows that this makes, of this session's names (and the account's, ofThisAccount), that only this Windows user may
+// set: it carries nothing, and says only "end, if nothing would be cut short". An event of that name that is there
+// already (made by another, who may let others set it) is never listened to, and that is said (qWarning).
 //
 // A thread of its own waits for the event and notes when each request came; the interface thread then honours one only
 // where it stands: heard within `QuitPace::fresh` of being made, while Setup's mutex is there (a Setup runs), and taken

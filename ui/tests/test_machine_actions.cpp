@@ -5,19 +5,27 @@
 #include <optional>
 
 #include <QCryptographicHash>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
+#include <QRandomGenerator>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSet>
 #include <QSignalSpy>
+#include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimer>
 #include <QUrlQuery>
 
+#include <qkvm/core/folder_rights.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/wall_feed.h>
@@ -27,6 +35,7 @@
 #include "machine_actions.h"
 #include "made_up_kvm.h"
 #include "memory_secrets.h"
+#include "rights_by_hand.h"
 #include "stand_in.h"
 #include "wall_view.h"
 
@@ -114,6 +123,8 @@ struct Pretended {
     // pass into the server's console.
     int consoleAsked = 0;
     std::function<Answered()> onConsole;
+    // (0.4.0) Where else the server is opened, as its wall lists it (`open_in`); none where empty.
+    QJsonObject openIn;
     // A PC with Intel AMT on the wall too, last: "amt", called "Front desk", in this view; every view
     // it was asked to be put in; and what is answered to that (without one, that it is in it now).
     bool amtIsThere = false;
@@ -126,11 +137,21 @@ struct Pretended {
     std::function<Answered()> onWake;
     // Every view it was asked to be put in, as it was asked.
     QList<QJsonObject> viewBodies;
-    // A server 0.4.0: each machine of its wall is named with the machine its tile is at (`target`), here a mark made of
-    // its id, or the one a test gives it; and a KVM's status says that it has several inputs. As released, each row of
-    // its status says the machine it was found at, and a read asked for another machine than its tile is at now (the
-    // computers to wake, a console, a list of images, `?target=`) is refused, 409 machine_changed, nothing asked.
-    bool targets = false;
+    // A server 0.4.0, as it is unless a test says otherwise: each machine of its wall is named with the machine its
+    // tile is at (`target`), here a mark made of its id, or the one a test gives it; and a KVM's status says that it
+    // has several inputs. As released, each row of its status says the machine it was found at, and a read asked for
+    // another machine than its tile is at now (the computers to wake, a console, a list of images, `?target=`) is
+    // refused, 409 machine_changed, nothing asked.
+    bool targets = true;
+    // What it says it is (/healthz).
+    QByteArray version = "0.4.0";
+    // A server before 0.4.0: it says an older version, and its wall names no machine. Nothing that acts on one of its
+    // machines goes to it (the outside security review of 0.3.0, 8-F2).
+    void before040()
+    {
+        targets = false;
+        version = "0.3.2";
+    }
     // The computers to wake, the consoles and the lists of images asked, each by its address as it came.
     QList<QByteArray> reads;
     QHash<QString, QString> marks;
@@ -171,12 +192,16 @@ struct Pretended {
                                        {u"open_url"_s, u"http://%1/"_s.arg(kvmHost)},
                                        {u"picture"_s, true}});
         }
-        devices.append(QJsonObject{{u"id"_s, u"srv"_s},
-                                   {u"name"_s, u"Rack server"_s},
-                                   {u"host"_s, u"192.168.1.60"_s},
-                                   {u"kind"_s, u"redfish"_s},
-                                   {u"open_url"_s, u"https://192.168.1.60/"_s},
-                                   {u"picture"_s, false}});
+        QJsonObject server{{u"id"_s, u"srv"_s},
+                           {u"name"_s, u"Rack server"_s},
+                           {u"host"_s, u"192.168.1.60"_s},
+                           {u"kind"_s, u"redfish"_s},
+                           {u"open_url"_s, u"https://192.168.1.60/"_s},
+                           {u"picture"_s, false}};
+        if (!openIn.isEmpty()) {
+            server[u"open_in"_s] = openIn;
+        }
+        devices.append(server);
         for (int node = 1; node <= more; ++node) {
             const QString host = nodeHosts.value(u"n%1"_s.arg(node), u"192.168.1.%1"_s.arg(30 + node));
             devices.append(QJsonObject{{u"id"_s, u"n%1"_s.arg(node)},
@@ -287,12 +312,10 @@ struct Pretended {
 
     Answered answer(const Asked& asked)
     {
-        // What a QKVM says of itself: asked before anything else goes to it after a call that
-        // got no answer. (0.4.0 where it names its machines: what names its machine is sent after a word asked after
-        // it, and one of before would refuse it; the seventh re-check of the outside review of 0.2.1, t3.1.)
+        // What a QKVM says of itself: asked first, before anything else goes to it after a call that got no answer,
+        // and before what acts on a machine. (What acts goes only where it says 0.4.0 or later: 8-F2.)
         if (asked.path == "/healthz") {
-            return {200, targets ? R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"_ba
-                                 : R"({"status": "ok", "version": "0.1.0", "api": ["v1"]})"_ba};
+            return {200, R"({"status": "ok", "version": ")" + version + R"(", "api": ["v1"]})"};
         }
         if (asked.path == "/api/v1/wall") {
             return json(wall());
@@ -340,7 +363,8 @@ struct Pretended {
             if (!mediaImages.isEmpty()) {
                 return json({{u"images"_s, mediaImages},
                              {u"offers"_s, QJsonObject{{u"drives"_s, QJsonArray{u"cd"_s}}, {u"where"_s, u"device"_s}}},
-                             {u"mounted"_s, QJsonValue()}});
+                             {u"mounted"_s, QJsonValue()},
+                             {u"listed"_s, u"5d41402abc4b2a76b9719d911017c592"_s}});
             }
             return {200, R"({"images": [], "offers": {"drives": ["cd"], "where": "device"}, "mounted": null})"};
         }
@@ -424,6 +448,7 @@ struct Desk {
             return opens;
         });
         static_cast<void>(client.setAddress(server.address()));
+        client.askHealth([this](const base::Result<core::Health>& said) { heard = said.ok(); });
         feed.start();
         core::Account account;
         account.id = u"u1"_s;
@@ -432,7 +457,7 @@ struct Desk {
         actions.enter(account);
     }
 
-    bool isReady() const { return feed.machines().size() == machines && feed.status().size() == machines; }
+    bool isReady() const { return heard && feed.machines().size() == machines && feed.status().size() == machines; }
 
     // Picks these machines on the wall, and no others, as whoever sits here would: the wall has a
     // card for each machine the server named.
@@ -496,6 +521,9 @@ struct Desk {
     // Every address a browser would have been sent to, and whether one "opens" at all.
     QList<QUrl> opened;
     bool opens = true;
+    // Whether the server's word of what it is was heard (as ServerSource asks it first): what acts on its machines is
+    // offered only where it says 0.4.0 or later (8-F2).
+    bool heard = false;
     StandIn server;
     CountingClient client;
     core::WallFeed feed;
@@ -769,13 +797,14 @@ struct CutDesk {
             return true;
         });
         static_cast<void>(client.setAddress(server.address()));
+        client.askHealth([this](const base::Result<core::Health>& said) { heard = said.ok(); });
         feed.start();
         core::Account account;
         account.role = u"admin"_s;
         actions.enter(account);
     }
 
-    bool isReady() const { return feed.machines().size() == machines && feed.status().size() == machines; }
+    bool isReady() const { return heard && feed.machines().size() == machines && feed.status().size() == machines; }
 
     // Picks these machines on the wall, as Desk does.
     void pick(const QStringList& ids)
@@ -816,6 +845,7 @@ struct CutDesk {
     // whose ending may tell a notice (as in Desk: the sixth re-check of the outside review of 0.2.1).
     QStringList told;
     QList<QUrl> opened;
+    bool heard = false; // (as Desk's)
     StandIn server;
     core::ServerClient client;
     core::WallFeed feed;
@@ -888,12 +918,18 @@ struct TwoDesk {
         static_cast<void>(oneClient.setAddress(oneServer.address()));
         static_cast<void>(twoClient.setAddress(twoServer.address()));
         routed.places = {{u"one"_s, &oneClient}, {u"two"_s, &twoClient}};
+        for (core::ServerClient* client : {&oneClient, static_cast<core::ServerClient*>(&twoClient)}) {
+            client->askHealth([this](const base::Result<core::Health>& said) { heard += said.ok() ? 1 : 0; });
+        }
         feed.start();
         actions.enter(u"one"_s, true);
         actions.enter(u"two"_s, true);
     }
 
-    bool isReady() const { return feed.machines().size() == machines && feed.status().size() == machines; }
+    bool isReady() const
+    {
+        return heard == 2 && feed.machines().size() == machines && feed.status().size() == machines;
+    }
 
     // Picks these machines on the wall, as Desk does.
     void pick(const QStringList& ids)
@@ -944,6 +980,7 @@ struct TwoDesk {
     // whose ending may tell a notice (as in Desk: the sixth re-check of the outside review of 0.2.1).
     QStringList told;
     QList<QUrl> opened;
+    int heard = 0; // (of both servers, as Desk's)
     StandIn oneServer;
     StandIn twoServer;
     core::ServerClient oneClient;
@@ -1088,7 +1125,6 @@ private slots:
         QFETCH(const QString, machine);
         QFETCH(const QString, since);
         Pretended server;
-        server.targets = true;
         server.more = 1;
         server.capabilities = QStringList{u"text"_s, u"control"_s};
         Desk desk(server);
@@ -2124,8 +2160,11 @@ private slots:
         QCOMPARE(desk.view.notices()->count(), 1);
         QVERIFY(!desk.view.busy());
         QCOMPARE(pretended.acted.size(), 1);
-        QCOMPARE(pretended.acted.constFirst(),
-                 (QJsonObject{{u"machine"_s, u"kvm"_s}, {u"action"_s, u"keys"_s}, {u"keys"_s, u"ShiftLeft"_s}}));
+        QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                            {u"action"_s, u"keys"_s},
+                                                            {u"keys"_s, u"ShiftLeft"_s},
+                                                            {u"target"_s, pretended.markOf(u"kvm"_s)},
+                                                            {u"input"_s, 0}}));
         // The menu stays open for the next thing.
         QCOMPARE(desk.view.menu().value(u"title"_s).toString(), u"NAS"_s);
         desk.view.choose(u"keys:Enter"_s);
@@ -2180,8 +2219,9 @@ private slots:
         QTRY_COMPARE(desk.told.size(), 2);
         QCOMPARE(desk.told, (QStringList{u"working: NAS: Hold power button…"_s, u"ok: NAS: power button held"_s}));
         QCOMPARE(pretended.acted.size(), 1);
-        QCOMPARE(pretended.acted.constFirst(),
-                 (QJsonObject{{u"machine"_s, u"kvm"_s}, {u"action"_s, u"atx_power_long"_s}}));
+        QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                            {u"action"_s, u"atx_power_long"_s},
+                                                            {u"target"_s, pretended.markOf(u"kvm"_s)}}));
         QVERIFY(!desk.view.busy());
     }
 
@@ -2202,7 +2242,9 @@ private slots:
         // Left as it was, and that is no failure.
         QTRY_COMPARE(desk.told.size(), 2);
         QCOMPARE(desk.told.constLast(), u"ok: Rack server: already on"_s);
-        QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"srv"_s}, {u"action"_s, u"power_on"_s}}));
+        QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"srv"_s},
+                                                            {u"action"_s, u"power_on"_s},
+                                                            {u"target"_s, pretended.markOf(u"srv"_s)}}));
     }
 
     void aRefusalIsToldInTheServersWords()
@@ -2331,8 +2373,10 @@ private slots:
         QTRY_VERIFY(desk.told.contains(u"ok: Rack server: locator light on"_s));
         desk.view.showPort(u"kvm"_s, 2);
         QTRY_COMPARE(pretended.acted.size(), 3);
-        QCOMPARE(pretended.acted.constLast(),
-                 (QJsonObject{{u"machine"_s, u"kvm"_s}, {u"action"_s, u"port"_s}, {u"port"_s, 2}}));
+        QCOMPARE(pretended.acted.constLast(), (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                           {u"action"_s, u"port"_s},
+                                                           {u"port"_s, 2},
+                                                           {u"target"_s, pretended.markOf(u"kvm"_s)}}));
     }
 
     void whatOneWindowSentIsUnderWayForEveryWindow()
@@ -2445,8 +2489,10 @@ private slots:
         desk.view.showPort(u"kvm"_s, 1);
         QTRY_COMPARE(desk.told.size(), 2);
         QCOMPARE(desk.told.constLast(), u"ok: NAS: showing Build box"_s);
-        QCOMPARE(pretended.acted.constFirst(),
-                 (QJsonObject{{u"machine"_s, u"kvm"_s}, {u"action"_s, u"port"_s}, {u"port"_s, 1}}));
+        QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                            {u"action"_s, u"port"_s},
+                                                            {u"port"_s, 1},
+                                                            {u"target"_s, pretended.markOf(u"kvm"_s)}}));
         // No menu was opened for it.
         QVERIFY(desk.view.menu().isEmpty());
     }
@@ -2469,7 +2515,9 @@ private slots:
         QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"kvm"_s},
                                                             {u"action"_s, u"custom"_s},
                                                             {u"custom_id"_s, u"a1"_s},
-                                                            {u"custom_changed"_s, 1}}));
+                                                            {u"custom_changed"_s, 1},
+                                                            {u"target"_s, pretended.markOf(u"kvm"_s)},
+                                                            {u"input"_s, 0}}));
         QCOMPARE(desk.told.constLast(), u"error: NAS: \"Lock it\" was changed since you opened this list. Look at it "
                                         "again before running it."_s);
         // The list it was chosen from is out of date: it is closed, and asked for anew.
@@ -2545,13 +2593,16 @@ private slots:
         desk.view.sendKeys(u"ControlLeft,KeyC"_s);
         QVERIFY(desk.view.form().isEmpty());
         QCOMPARE(desk.view.question().value(u"title"_s).toString(), u"Send Ctrl+C"_s);
-        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Send Ctrl+C on NAS?"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Send Ctrl+C on NAS, port 1?"_s);
         QVERIFY(pretended.acted.isEmpty());
         desk.view.answer(true);
         QTRY_COMPARE(desk.told.size(), 2);
         QCOMPARE(desk.told, (QStringList{u"working: NAS: Send Ctrl+C…"_s, u"ok: NAS: Ctrl+C sent"_s}));
-        QCOMPARE(pretended.acted.constFirst(),
-                 (QJsonObject{{u"machine"_s, u"kvm"_s}, {u"action"_s, u"keys"_s}, {u"keys"_s, u"ControlLeft,KeyC"_s}}));
+        QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"kvm"_s},
+                                                            {u"action"_s, u"keys"_s},
+                                                            {u"keys"_s, u"ControlLeft,KeyC"_s},
+                                                            {u"target"_s, pretended.markOf(u"kvm"_s)},
+                                                            {u"input"_s, 0}}));
         // Keys with no box open go nowhere.
         desk.view.sendKeys(u"ControlLeft,KeyV"_s);
         QVERIFY(desk.view.question().isEmpty());
@@ -2575,7 +2626,7 @@ private slots:
 
         desk.view.typeText(u"ipconfig /all"_s, true);
         QVERIFY(desk.view.form().isEmpty());
-        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Type this on NAS?"_s);
+        QCOMPARE(desk.view.question().value(u"text"_s).toString(), u"Type this on NAS, port 1?"_s);
         QCOMPARE(desk.view.question().value(u"detail"_s).toString(), u"ipconfig /all ⏎"_s);
         // No: nothing is typed.
         desk.view.answer(false);
@@ -2592,7 +2643,9 @@ private slots:
         QCOMPARE(pretended.acted.constFirst(), (QJsonObject{{u"machine"_s, u"kvm"_s},
                                                             {u"action"_s, u"text"_s},
                                                             {u"text"_s, u"ipconfig /all"_s},
-                                                            {u"enter"_s, false}}));
+                                                            {u"enter"_s, false},
+                                                            {u"target"_s, pretended.markOf(u"kvm"_s)},
+                                                            {u"input"_s, 0}}));
     }
 
     void aBoxIsClosedByHandAndWithItsMachineAndWithTheWall()
@@ -2714,7 +2767,6 @@ private slots:
     void aServer040IsSentWhatEachQuestionWasShownFor()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.more = 1;
         pretended.amtIsThere = true;
         Desk desk(pretended);
@@ -2755,58 +2807,73 @@ private slots:
                  (QJsonObject{{u"view"_s, u"health"_s}, {u"target"_s, pretended.markOf(u"amt"_s)}}));
     }
 
-    // A server before 0.4.0 (its wall names no `target`) is sent what 0.2.0 sent it: none of the three, keys also where
-    // its KVM's switch does not say which computer is on screen.
-    void aServerBefore040IsSentWhatItWasSentBefore()
+    // A server before 0.4.0 (it says an older version, and its wall names no `target`): its machines are only looked at
+    // (the outside security review of 0.3.0, 8-F2; before, it was sent what 0.2.0 sent it). Each menu says why, and
+    // what to do about it, and offers nothing that acts on the machine; what is chosen of it anyway sends nothing; its
+    // console is opened at its page, not signed in (that pass acts on it); the large view's keys are the view's own,
+    // whose line keeps to looking (LiveLink).
+    void aServerBefore040IsSentNothingThatActs()
     {
         Pretended pretended;
+        pretended.before040();
         pretended.more = 1;
         pretended.amtIsThere = true;
-        // (Its KVM has virtual media, and computers to wake: read below.)
         pretended.capabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s, u"wol"_s};
+        pretended.mediaImages = QJsonArray{QJsonObject{{u"name"_s, u"x.iso"_s}, {u"size"_s, 100}}};
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
-        desk.view.open(u"kvm"_s);
-        desk.view.choose(u"keys:ShiftLeft"_s);
-        QTRY_COMPARE(pretended.acted.size(), 1);
-        QTRY_VERIFY(!desk.view.busy());
-        desk.view.open(u"n1"_s);
-        desk.view.choose(u"keys:ShiftLeft"_s);
-        QTRY_COMPARE(pretended.acted.size(), 2);
-        QTRY_VERIFY(!desk.view.busy());
-        pretended.kvmShows = -1;
-        desk.feed.lookNow();
-        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).shownPort, -1);
-        desk.view.open(u"kvm"_s);
-        desk.view.choose(u"keys:ShiftLeft"_s);
-        QTRY_COMPARE(pretended.acted.size(), 3);
-        QTRY_VERIFY(!desk.view.busy());
-        for (const QJsonObject& sent : std::as_const(pretended.acted)) {
-            QCOMPARE(sent,
-                     (QJsonObject{
-                         {u"machine"_s, sent[u"machine"_s]}, {u"action"_s, u"keys"_s}, {u"keys"_s, u"ShiftLeft"_s}}));
-        }
-        desk.view.open(u"amt"_s);
-        desk.view.choose(u"view:health"_s);
-        QTRY_COMPARE(pretended.viewBodies.size(), 1);
-        QCOMPARE(pretended.viewBodies[0], (QJsonObject{{u"view"_s, u"health"_s}}));
-        // And what a menu reads of its machine is asked as 0.2.0 asked it: the computers to wake, a way into a
-        // console, a list of images.
-        pretended.reads.clear();
         desk.actions.useMedia([&desk](const QString&) { return &desk.client; });
         core::Account admin;
         admin.id = u"u2"_s;
         admin.name = u"ben"_s;
         admin.role = u"admin"_s;
         desk.actions.enter(admin);
-        desk.view.open(u"kvm"_s);
-        QTRY_VERIFY(desk.offers(u"wake:00:11:22:aa:bb:cc"_s));
-        desk.view.choose(u"media"_s);
-        QTRY_COMPARE(pretended.mediaAsked, 1);
+        const QStringList acting{
+            u"keys:ShiftLeft"_s, u"power:atx_power_long"_s, u"power:atx_power"_s,        u"port:1"_s,  u"typeText"_s,
+            u"media"_s,          u"view:health"_s,          u"wake:00:11:22:aa:bb:cc"_s, u"saved:a1"_s};
+        for (const QString& machine : {u"kvm"_s, u"n1"_s, u"srv"_s, u"amt"_s}) {
+            desk.view.open(machine);
+            QCOMPARE(desk.view.menu().value(u"keptToLooking"_s).toString(), QString::fromUtf8(core::olderServerSaid));
+            for (const QString& row : acting) {
+                QVERIFY2(!desk.offers(row), qPrintable(machine + u' ' + row));
+                desk.view.choose(row);
+                if (!desk.view.question().isEmpty()) {
+                    desk.view.answer(true);
+                }
+            }
+            desk.view.close();
+        }
+        // Several of them picked: said, and nothing offered.
+        desk.pick({u"kvm"_s, u"n1"_s});
+        desk.view.openPicked();
+        QCOMPARE(desk.view.menu().value(u"keptToLooking"_s).toString(), QString::fromUtf8(core::olderServerSaid));
+        QVERIFY(desk.view.menu().value(u"sections"_s).toList().isEmpty());
+        desk.view.close();
+        desk.wall.setSelecting(false);
         desk.view.openConsole(u"srv"_s);
-        QTRY_COMPARE(pretended.consoleAsked, 1);
-        QCOMPARE(pretended.reads, (QList<QByteArray>{"/api/v1/devices/kvm/wol", "/api/v1/devices/kvm/media",
-                                                     "/api/v1/devices/srv/console"}));
+        QTRY_COMPARE(desk.opened, QList<QUrl>{QUrl(u"https://192.168.1.60/"_s)});
+        QVERIFY(!desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
+        QVERIFY(desk.view.question().isEmpty());
+        QTest::qWait(150);
+        QVERIFY(pretended.acted.isEmpty());
+        QVERIFY(pretended.viewsAsked.isEmpty());
+        QCOMPARE(pretended.consoleAsked, 0);
+        QCOMPARE(pretended.mediaChanged, 0);
+        // And a server put to 0.4.0 since, its word asked anew: its machines are acted on again.
+        pretended.targets = true;
+        pretended.version = "0.4.0";
+        desk.heard = false;
+        desk.client.askHealth([&desk](const base::Result<core::Health>& said) { desk.heard = said.ok(); });
+        desk.feed.askAnew();
+        QTRY_VERIFY(desk.heard);
+        QTRY_VERIFY(!desk.feed.machines().value(0).target.isEmpty());
+        // (Its status of the machine at the tile, too: a row of before, of none, is not the tile's machine's.)
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).target, pretended.markOf(u"kvm"_s));
+        desk.view.open(u"kvm"_s);
+        QCOMPARE(desk.view.menu().value(u"keptToLooking"_s).toString(), QString());
+        QVERIFY(desk.offers(u"keys:ShiftLeft"_s));
+        desk.view.choose(u"keys:ShiftLeft"_s);
+        QTRY_VERIFY2(pretended.acted.size() == 1, qPrintable(desk.told.join(u" | "_s)));
     }
 
     // 0.4.0 as released (server.py: wol_targets, open_console, media_list with `target`; app.js, actionsDialog,
@@ -2818,7 +2885,6 @@ private slots:
     void aServer040IsAskedWhatAMenuReadsForTheMachineItWasOpenedFor()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.capabilities = QStringList{u"keys"_s, u"text"_s, u"power"_s, u"ports"_s, u"media"_s, u"wol"_s};
         Desk desk(pretended, u"admin"_s);
         desk.actions.useMedia([&desk](const QString&) { return &desk.client; });
@@ -2877,11 +2943,11 @@ private slots:
     }
 
     // The web's rule for a native driver ("a native driver that queues an action across a wait must hold it to the
-    // machine it was confirmed for"), held here of every wall, also of one that names no machine at its tiles (this
-    // PC's own, whose KVM an edit puts at another address; a server before 0.4.0, as here): a menu, its question and a
-    // box opened for a machine the wall shows at another address since go; and what was confirmed and waits (for
-    // keyboard and mouse to be given back, for its turn in a run) is not sent where the wall shows its machine
-    // elsewhere by then, and is not offered again.
+    // machine it was confirmed for"), held here of every wall, also where the mark of the machine at a tile stays (this
+    // PC's own, whose KVM an edit puts at another address; a server's, as here, whose wall shows it at another address
+    // with the same `target`): a menu, its question and a box opened for a machine the wall shows at another address
+    // since go; and what was confirmed and waits (for keyboard and mouse to be given back, for its turn in a run) is
+    // not sent where the wall shows its machine elsewhere by then, and is not offered again.
     void whatWasAskedOfAMachineTheWallShowsElsewhereSinceDoesNotGo()
     {
         Pretended pretended;
@@ -3364,7 +3430,6 @@ private slots:
     void keysAreNotSentWhereWhichComputerIsOnScreenIsNotKnown()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.kvmShows = -1;
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -3389,7 +3454,6 @@ private slots:
     void keysGoForTheComputerThatWasOnScreenWhenTheyWereAsked()
     {
         Pretended pretended;
-        pretended.targets = true;
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
         desk.view.open(u"kvm"_s);
@@ -3409,7 +3473,6 @@ private slots:
     void keysAskedForAKvmOfOneInputAreNotSentOnceItShowsSeveral()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.more = 1;
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -3440,7 +3503,6 @@ private slots:
     {
         QFETCH(const QByteArray, code);
         Pretended pretended;
-        pretended.targets = true;
         pretended.onAction = [code](const QJsonObject&) {
             return Answered{409, "{\"code\": \"" + code +
                                      "\", \"message\": \"NAS is not as you saw it. Nothing was sent: look at it "
@@ -3465,7 +3527,6 @@ private slots:
     void aRunSendsEachWhatItsQuestionWasShownForAndOffersNoneAgainThatIsAnotherNow()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.more = 2;
         pretended.severalUnknown.insert(u"n2"_s);
         // As the server decides, as it takes each: by the machine and the computer on screen the run named (`target`,
@@ -3546,7 +3607,6 @@ private slots:
     void whatWasOpenedForTheMachineATileWasAtGoesOnceTheTileIsAtAnother()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.more = 1;
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -3655,7 +3715,6 @@ private slots:
     void theBoxesSendForTheComputerOnScreenAsTheyOpenedAndTheQuestionsNameIt()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.more = 1;
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -3726,7 +3785,6 @@ private slots:
     void aBoxThatCouldNameNoComputerIsNotOpenedAndOneThatWouldNameNoneGoes()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.more = 1;
         pretended.kvmShows = -1;
         Desk desk(pretended);
@@ -3776,7 +3834,6 @@ private slots:
     void theLargeViewsCtrlAltDelAndAltF4GoAsActionsNamedForTheComputerOnScreen()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.serverCapabilities = QStringList{u"power_state"_s};
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -3854,10 +3911,11 @@ private slots:
     }
 
     // Against a server before 0.4.0 the large view's Ctrl+Alt+Del and Alt+F4 are its own, over its line, as 0.2.0 sends
-    // them: nothing is asked or sent here.
+    // them (a line that keeps to looking there: LiveLink, 8-F2): nothing is asked or sent here.
     void theLargeViewsKeysOfAServerBefore040AreTheViewsOwn()
     {
         Pretended pretended;
+        pretended.before040();
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
         QVERIFY(!desk.view.askViewKeys(u"kvm"_s, u"ctrlAltDel"_s, {}));
@@ -3875,7 +3933,6 @@ private slots:
     void theLargeViewsKeysGoOnlyForTheMachineInItsPicture()
     {
         Pretended pretended;
-        pretended.targets = true;
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
         QString shown = u"0123456789abcdef0123456789abcdef"_s;
@@ -3903,7 +3960,6 @@ private slots:
     void theLargeViewsKeysAreHeldToItsMachineAndAKnownInputWhicheverWayTheyGo()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.capabilities = QStringList{u"power"_s, u"ports"_s};
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -3938,7 +3994,6 @@ private slots:
     void aConsoleAnsweredAfterItsTileWasPointedElsewhereOpensNothing()
     {
         Pretended pretended;
-        pretended.targets = true;
         // (The outside re-check of 0.2.1, n4.7e: its answer is held by the case until the wall shows the machine now at
         // its tile, never by a clock that a loaded PC may outrun: it came, once, while the old one was still there.)
         const auto answerHeld = std::make_shared<std::atomic<bool>>(true);
@@ -3971,7 +4026,6 @@ private slots:
     void aLateRefusalForOneMachineLeavesAMenuOpenedSinceForAnother()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.onAction = [](const QJsonObject&) {
             Answered refused{409, "{\"code\": \"input_changed\", \"message\": \"NAS is not as you saw it. Nothing was "
                                   "sent: look at it again.\"}"};
@@ -3996,7 +4050,6 @@ private slots:
     void whatTheLargeViewOpensOrSendsIsForTheMachineInItsPicture()
     {
         Pretended pretended;
-        pretended.targets = true;
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
         bool sameMachine = false;
@@ -4035,7 +4088,6 @@ private slots:
     void aWakeListFillsOnlyTheMenuItWasAskedFor()
     {
         Pretended pretended;
-        pretended.targets = true;
         int asked = 0;
         pretended.onWake = [&asked] {
             const bool first = ++asked == 1;
@@ -4073,7 +4125,6 @@ private slots:
     void aMachineNamedInAShapeNotKnownIsRefusedBeforeAnythingIsAsked()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.more = 1;
         pretended.marks.insert(u"kvm"_s, u"a mark of a later server"_s);
         Desk desk(pretended);
@@ -4169,6 +4220,220 @@ private slots:
         QTest::qWait(150);
         QCOMPARE(pretended.consoleAsked, 0);
         QVERIFY(desk.told.isEmpty());
+    }
+
+    // (0.4.0, B10r) "Open in", as the page's menu has it (app.js, openInLinks): a row for each link the server lists of
+    // the machine, which opens that link alone and leaves the menu where it is: MeshCentral's https page and RustDesk's
+    // app at the ID, by whatever Windows opens them with; Remote Desktop as an .rdp file of the host alone, written in
+    // the program's folder for them and handed to Windows. Where none opens, that is said. What the server sends that
+    // is no such link is no row, and none is offered where it lists none.
+    void aServersMachineIsOpenedInWhatItsServerListsAndInNothingElse()
+    {
+        const QTemporaryDir folder;
+        QVERIFY(folder.isValid());
+        {
+            Pretended pretended;
+            Desk desk(pretended);
+            QTRY_VERIFY(desk.isReady());
+            desk.view.open(u"srv"_s);
+            QVERIFY(desk.offers(u"console"_s));
+            QVERIFY(!desk.offers(u"openIn:meshcentral"_s));
+            QVERIFY(!desk.offers(u"openIn:rustdesk"_s));
+            QVERIFY(!desk.offers(u"openIn:rdp"_s));
+        }
+        {
+            Pretended pretended;
+            pretended.openIn = QJsonObject{{u"meshcentral"_s, u"https://mesh.example.org/?gotonode=abc"_s},
+                                           {u"rustdesk"_s, u"123456789"_s},
+                                           {u"rdp"_s, u"pc-7.example.org:3390"_s}};
+            Desk desk(pretended);
+            desk.actions.saveRdpFilesIn(folder.filePath(u"rdp"_s));
+            QTRY_VERIFY(desk.isReady());
+            desk.view.open(u"srv"_s);
+            QVERIFY(desk.offers(u"openIn:meshcentral"_s));
+            QVERIFY(desk.offers(u"openIn:rustdesk"_s));
+            QVERIFY(desk.offers(u"openIn:rdp"_s));
+            desk.view.choose(u"openIn:meshcentral"_s);
+            desk.view.choose(u"openIn:rustdesk"_s);
+            desk.view.choose(u"openIn:rdp"_s);
+            QCOMPARE(desk.opened.size(), 3);
+            QCOMPARE(desk.opened.mid(0, 2), (QList<QUrl>{QUrl(u"https://mesh.example.org/?gotonode=abc"_s),
+                                                         QUrl(u"rustdesk://connection/new/123456789"_s)}));
+            // The file in a folder of its own under the folder for them, named as the machine is.
+            const QFileInfo rdp(desk.opened[2].toLocalFile());
+            QVERIFY(desk.opened[2].isLocalFile());
+            QCOMPARE(rdp.fileName(), u"Rack-server.rdp"_s);
+            QCOMPARE(QFileInfo(rdp.absolutePath()).absolutePath(),
+                     QFileInfo(folder.filePath(u"rdp"_s)).absoluteFilePath());
+            QFile file(rdp.absoluteFilePath());
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), "full address:s:pc-7.example.org:3390\r\n"_ba);
+            file.close();
+            // Opened again before the first Remote Desktop read its file: another file, and the first one still there
+            // as it was (the outside review of 0.4.0's Open in, F1: two machines of one name shared one file).
+            desk.view.choose(u"openIn:rdp"_s);
+            QCOMPARE(desk.opened.size(), 4);
+            QVERIFY2(desk.opened[3] != desk.opened[2], qPrintable(desk.opened[3].toString()));
+            QCOMPARE(QFileInfo(desk.opened[3].toLocalFile()).fileName(), u"Rack-server.rdp"_s);
+            QVERIFY(file.open(QIODevice::ReadOnly));
+            QCOMPARE(file.readAll(), "full address:s:pc-7.example.org:3390\r\n"_ba);
+            file.close();
+            QCOMPARE(desk.view.menu().value(u"title"_s).toString(), u"Rack server"_s);
+            QVERIFY(desk.told.isEmpty());
+            // Where nothing opens them, each says so.
+            desk.opens = false;
+            desk.view.choose(u"openIn:meshcentral"_s);
+            desk.view.choose(u"openIn:rustdesk"_s);
+            desk.view.choose(u"openIn:rdp"_s);
+            QCOMPARE(desk.told,
+                     (QStringList{u"error: Rack server: no browser could be opened for its MeshCentral page."_s,
+                                  u"error: Rack server: RustDesk could not be opened. Is it installed on this PC?"_s,
+                                  u"error: Rack server: Remote Desktop could not be opened."_s}));
+            QTest::qWait(150);
+            QVERIFY(pretended.acted.isEmpty());
+        }
+        {
+            // Of what is not one: a page over plain HTTP, or with a sign-in in it; an ID too short; a host with more
+            // than a host in it, which an .rdp file would take as a setting of its own.
+            Pretended pretended;
+            pretended.openIn = QJsonObject{{u"meshcentral"_s, u"http://mesh.example.org/"_s},
+                                           {u"rustdesk"_s, u"12345"_s},
+                                           {u"rdp"_s, u"pc-7\r\nusername:s:admin"_s}};
+            Desk desk(pretended);
+            QTRY_VERIFY(desk.isReady());
+            desk.view.open(u"srv"_s);
+            QVERIFY(!desk.offers(u"openIn:meshcentral"_s));
+            QVERIFY(!desk.offers(u"openIn:rustdesk"_s));
+            QVERIFY(!desk.offers(u"openIn:rdp"_s));
+            desk.view.choose(u"openIn:rdp"_s);
+            QVERIFY(desk.opened.isEmpty());
+        }
+    }
+
+    // A Remote Desktop file is written in this program's own data folder, never in the account's temporary folder,
+    // which another account may be let write in: each opening's folder only its user's (this user, SYSTEM and the
+    // administrators, nothing taken from the folder above), and the file handed to Windows only where no other account
+    // can change it or its folder, or put another folder in their place, up to the data folder; otherwise nothing is
+    // opened, and that is said (the outside security review of 0.4.0, F2). The folders of openings a day old go.
+    void aRemoteDesktopFileIsOnlyItsUsersToChange()
+    {
+        using core::testing::onlyYours;
+        using core::testing::setList;
+        const QTemporaryDir data;
+        QVERIFY(data.isValid());
+        Pretended pretended;
+        pretended.openIn = QJsonObject{{u"rdp"_s, u"pc-7.example.org:3390"_s}};
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"srv"_s);
+        QVERIFY(desk.offers(u"openIn:rdp"_s));
+        // Told nothing else: in a folder for them in the program's own data folder.
+        desk.view.choose(u"openIn:rdp"_s);
+        QCOMPARE(desk.opened.size(), 1);
+        const QFileInfo usual(desk.opened[0].toLocalFile());
+        const QString ownData = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        QCOMPARE(QFileInfo(usual.absolutePath()).absolutePath(),
+                 QFileInfo(QDir(ownData).filePath(u"remote-desktop"_s)).absoluteFilePath());
+        QVERIFY(QDir(usual.absolutePath()).removeRecursively());
+        // A folder for them that lets other accounts add to it, as a shared one may: what is made in it takes nothing
+        // of that.
+        const QString root = data.filePath(u"remote-desktop"_s);
+        QVERIFY(QDir().mkpath(root));
+        QVERIFY(setList(data.path(), onlyYours));
+        QVERIFY(setList(root, onlyYours + u"(A;OICI;0x1200af;;;BU)"_s));
+        desk.actions.saveRdpFilesIn(root);
+        desk.view.choose(u"openIn:rdp"_s);
+        QCOMPARE(desk.opened.size(), 2);
+        const QFileInfo rdp(desk.opened[1].toLocalFile());
+        QCOMPARE(QFileInfo(rdp.absolutePath()).absolutePath(), QFileInfo(root).absoluteFilePath());
+        QCOMPARE(core::changedBy(rdp.absoluteFilePath()), core::ChangedBy::OnlyYou);
+        QCOMPARE(core::changedBy(rdp.absolutePath()), core::ChangedBy::OnlyYou);
+        QVERIFY2(desk.told.isEmpty(), qPrintable(desk.told.join(u" | "_s)));
+        // One that lets another account take a thing in it away, and so put another folder in the place of an
+        // opening's: nothing is opened, and that is said; nor where the data folder above it does.
+        QVERIFY(setList(root, onlyYours + u"(A;;0x40;;;BU)"_s));
+        desk.view.choose(u"openIn:rdp"_s);
+        QVERIFY(setList(root, onlyYours));
+        QVERIFY(setList(data.path(), onlyYours + u"(A;;0x40;;;BU)"_s));
+        desk.view.choose(u"openIn:rdp"_s);
+        QVERIFY(setList(data.path(), onlyYours));
+        QCOMPARE(desk.opened.size(), 2);
+        const QString notOpened =
+            u"error: Rack server: Remote Desktop was not opened: other accounts of this PC can change where its file "
+            "would be (%1)."_s;
+        QCOMPARE(desk.told, (QStringList{notOpened.arg(QDir::toNativeSeparators(root)),
+                                         notOpened.arg(QDir::toNativeSeparators(data.path()))}));
+        // The folder of an opening a day old, with its one file, goes at the next opening; one of today stays. So does
+        // what is no such folder: one of another name, one that holds another file, and a junction of an opening's
+        // name (what it leads to is not gone into).
+        const auto oldFolder = [](const QString& folder, const QStringList& names) {
+            if (!QDir().mkpath(folder)) {
+                return false;
+            }
+            for (const QString& name : names) {
+                QFile one(QDir(folder).filePath(name));
+                if (!one.open(QIODevice::WriteOnly) || one.write("full address:s:pc-7.example.org:3390\r\n") != 38 ||
+                    !one.setFileTime(QDateTime::currentDateTimeUtc().addDays(-2), QFileDevice::FileModificationTime)) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const QString old = QDir(root).filePath(u"open-Ab12Cd"_s);
+        const QString otherName = QDir(root).filePath(u"kept-Ab12Cd"_s);
+        const QString otherFile = QDir(root).filePath(u"open-Ef34Gh"_s);
+        const QString elsewhere = data.filePath(u"elsewhere"_s);
+        const QString linked = QDir(root).filePath(u"open-Ij56Kl"_s);
+        QVERIFY(oldFolder(old, {u"Rack-server.rdp"_s}));
+        QVERIFY(oldFolder(otherName, {u"Rack-server.rdp"_s}));
+        QVERIFY(oldFolder(otherFile, {u"Rack-server.rdp"_s, u"notes.txt"_s}));
+        QVERIFY(oldFolder(elsewhere, {u"Rack-server.rdp"_s}));
+        QVERIFY(core::testing::junction(linked, elsewhere));
+        const auto unlinked = qScopeGuard([linked] { QDir().rmdir(linked); });
+        desk.view.choose(u"openIn:rdp"_s);
+        QCOMPARE(desk.opened.size(), 3);
+        QVERIFY(!QFileInfo::exists(old));
+        QVERIFY(QFileInfo::exists(rdp.absoluteFilePath()));
+        QVERIFY(QFileInfo::exists(desk.opened[2].toLocalFile()));
+        QVERIFY(QFileInfo::exists(otherName + u"/Rack-server.rdp"_s));
+        QVERIFY(QFileInfo::exists(otherFile + u"/Rack-server.rdp"_s));
+        QVERIFY(QFileInfo::exists(elsewhere + u"/Rack-server.rdp"_s));
+        QVERIFY(QFileInfo(linked).isJunction());
+    }
+
+    // And every folder above the data folder, up to the drive's root, before anything is made in them, as a copy's are
+    // judged (the outside review of 0.4.0, A4): a data folder only its user's, in a folder of the drive's root that
+    // takes Authenticated Users' right to change it from the root (made as Explorer makes one there), is refused, with
+    // that folder named, and nothing is made in it. (The data folders of aRemoteDesktopFileIsOnlyItsUsersToChange, the
+    // program's own and one in the account's temporary folder, are under the user's own folder, as Windows gives it,
+    // and are not refused.)
+    void aRemoteDesktopFileIsNotWrittenBelowAFolderOthersCanChange()
+    {
+        const QString drive = QDir::fromNativeSeparators(qEnvironmentVariable("SystemDrive", u"C:"_s)) + u"/"_s;
+        const QString shared =
+            QDir(drive).filePath(u"qkvm-rdp-%1"_s.arg(QRandomGenerator::global()->generate(), 8, 16, u'0'));
+        if (!QDir(drive).mkdir(QFileInfo(shared).fileName())) {
+            QSKIP(qPrintable(u"no folder could be made in "_s + drive));
+        }
+        const auto removed = qScopeGuard([shared] { QDir(shared).removeRecursively(); });
+        const QString data = shared + u"/data"_s;
+        QVERIFY(QDir().mkpath(data));
+        QVERIFY(core::testing::setList(data, core::testing::onlyYours));
+        QCOMPARE(core::aboveChangedBy(data), core::ChangedBy::OnlyYou);
+        QCOMPARE(core::aboveChangedBy(shared), core::ChangedBy::Others);
+        Pretended pretended;
+        pretended.openIn = QJsonObject{{u"rdp"_s, u"pc-7.example.org:3390"_s}};
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(u"srv"_s);
+        const QString root = data + u"/remote-desktop"_s;
+        desk.actions.saveRdpFilesIn(root);
+        desk.view.choose(u"openIn:rdp"_s);
+        QVERIFY(desk.opened.isEmpty());
+        QCOMPARE(desk.told,
+                 QStringList{u"error: Rack server: Remote Desktop was not opened: other accounts of this PC "
+                             "can change where its file would be (%1)."_s.arg(QDir::toNativeSeparators(shared))});
+        QVERIFY(!QFileInfo::exists(root));
     }
 
     void aServersConsoleIsEnteredSignedIn()
@@ -4372,7 +4637,9 @@ private slots:
         QCOMPARE(pretended.acted[1], (QJsonObject{{u"machine"_s, u"kvm"_s},
                                                   {u"action"_s, u"keys"_s},
                                                   {u"keys"_s, u"ShiftLeft"_s},
-                                                  {u"watching"_s, true}}));
+                                                  {u"watching"_s, true},
+                                                  {u"target"_s, pretended.markOf(u"kvm"_s)},
+                                                  {u"input"_s, 0}}));
         // Of another machine than the one shown large: not watched.
         QTRY_VERIFY(!desk.view.busy());
         desk.view.close();
@@ -4635,8 +4902,10 @@ private slots:
         QTRY_COMPARE(desk.wall.enlarged(), u"srv"_s);
         QVERIFY(desk.view.menu().isEmpty());
         QTRY_COMPARE(pretended.acted.size(), 1);
-        QCOMPARE(pretended.acted[0],
-                 (QJsonObject{{u"machine"_s, u"srv"_s}, {u"action"_s, u"bios_setup"_s}, {u"watching"_s, true}}));
+        QCOMPARE(pretended.acted[0], (QJsonObject{{u"machine"_s, u"srv"_s},
+                                                  {u"action"_s, u"bios_setup"_s},
+                                                  {u"watching"_s, true},
+                                                  {u"target"_s, pretended.markOf(u"srv"_s)}}));
         QTRY_COMPARE(desk.told.constLast(), u"ok: Rack server: starting into BIOS setup"_s);
 
         // No answer of the server's: it may have been done, and the setup boot may be set.
@@ -4749,8 +5018,10 @@ private slots:
         ask(u"Switch on into setup"_s);
         desk.view.answer(true);
         QTRY_COMPARE(pretended.acted.size(), 1);
-        QCOMPARE(pretended.acted[0],
-                 (QJsonObject{{u"machine"_s, u"srv"_s}, {u"action"_s, u"bios_setup"_s}, {u"watching"_s, true}}));
+        QCOMPARE(pretended.acted[0], (QJsonObject{{u"machine"_s, u"srv"_s},
+                                                  {u"action"_s, u"bios_setup"_s},
+                                                  {u"watching"_s, true},
+                                                  {u"target"_s, pretended.markOf(u"srv"_s)}}));
         QCOMPARE(desk.wall.enlarged(), u"srv"_s);
     }
 
@@ -4760,7 +5031,6 @@ private slots:
     void aStartIntoSetupWhoseTileIsPointedElsewhereWhileItsPowerIsReadAnewOpensNoLargeView()
     {
         Pretended pretended;
-        pretended.targets = true;
         pretended.serverCapabilities =
             QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"locator"_s, u"bios_setup"_s};
         pretended.serverIsOn = false;
@@ -5031,8 +5301,8 @@ private slots:
         QCOMPARE(question.value(u"danger"_s).toBool(), false);
         QCOMPARE(question.value(u"tick"_s).toString(), QString());
         QCOMPARE(question.value(u"paces"_s).toList().size(), 5);
-        // The machines it is about, each with how it is, in the wall's order.
-        QCOMPARE(question.value(u"targets"_s).toList(), (QVariantList{QVariantMap{{u"name"_s, u"NAS"_s},
+        // The machines it is about, each with how it is, in the wall's order (and the port the key goes to).
+        QCOMPARE(question.value(u"targets"_s).toList(), (QVariantList{QVariantMap{{u"name"_s, u"NAS, port 1"_s},
                                                                                   {u"host"_s, u"192.168.1.22"_s},
                                                                                   {u"state"_s, u"online"_s},
                                                                                   {u"label"_s, u"Online"_s}},

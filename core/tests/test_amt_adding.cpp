@@ -131,6 +131,24 @@ quint16 nobodyListens()
     return port;
 }
 
+// How long Windows takes, now, to say that a line called to a port of this PC where nothing listens is refused (it
+// calls again, twice, first: probeRoomMs below); -1 where it is not refused.
+qint64 refusalTakesMs()
+{
+    QTcpSocket held;
+    if (!held.bind(QHostAddress(QHostAddress::LocalHost), 0, QAbstractSocket::DontShareAddress)) {
+        return -1;
+    }
+    QTcpSocket caller;
+    QElapsedTimer took;
+    took.start();
+    caller.connectToHost(QHostAddress(QHostAddress::LocalHost), held.localPort());
+    if (caller.waitForConnected(20'000) || caller.error() != QAbstractSocket::ConnectionRefusedError) {
+        return -1;
+    }
+    return took.elapsed();
+}
+
 // What answers at an address and is no engine (and no KVM): a page, whatever is asked of it.
 Answered asAPage(const Asked&)
 {
@@ -1035,6 +1053,95 @@ private slots:
         QCOMPARE(codeOf(result), std::string("plain_only"));
         QVERIFY2(QString::fromStdString(result.error().message).contains(u"did not answer in time"_s),
                  result.error().message.c_str());
+    }
+
+    // 030e, P5's let-in: the second asking of an engine's TLS port is given its whole let-in. Qt's quiet for a question
+    // runs from the call too, and was the probe's own (8 s against the 9 s let-in): a refusal that came after the
+    // probe's quiet, within the let-in, was a port that "did not answer in time". Here the probe's quiet is 1 s, the
+    // let-in 12 s, and the port is refused 2.5 s into the second asking, or near the let-in's end; and a port that is
+    // neither let in nor refused is waited for the whole let-in, from the second asking's start (F11 of the outside
+    // code review of 0.4.0: a quiet of 6 s for it, against the let-in of 8 s, passed, the port refused before it ran
+    // out; and the refusal was timed from the case's start, not the asking's). The times are those of the asking and
+    // of the refusal themselves, each by a precise timer, and what is allowed short of the let-in is what its timer may
+    // come early, a twentieth (F14 of the second outside code review of 0.4.0: 7.4 s of 8 was allowed, a let-in of
+    // 7.5 s passed, and the refusal was a coarse timer's, which may come early itself). A refusal is seen as long after
+    // the port stops listening as Windows takes to say so, measured here (refusalTakesMs): near the end is that, and
+    // two twentieths, short of the let-in.
+    void anEnginesTlsPortAskedAgainIsGivenItsWholeLetIn_data()
+    {
+        QTest::addColumn<int>("refusedAfterMs"); // into the second asking; 0: never; -1: near the let-in's end
+        QTest::newRow("refused within it") << 2500;
+        QTest::newRow("refused near its end") << -1;
+        QTest::newRow("neither let in nor refused") << 0;
+    }
+    void anEnginesTlsPortAskedAgainIsGivenItsWholeLetIn()
+    {
+        QFETCH(const int, refusedAfterMs);
+        constexpr int letInMs = 12'000;
+        constexpr int earlyMs = letInMs / 20;
+        const qint64 refusalMs = refusalTakesMs();
+        QVERIFY2(refusalMs >= 0, "a port where nothing listens was not refused");
+        const auto refusedAfter =
+            static_cast<int>(refusedAfterMs >= 0 ? refusedAfterMs : letInMs - (2 * earlyMs) - refusalMs);
+        QVERIFY2(refusedAfter >= 0, qPrintable(u"Windows takes %1 ms to refuse a line"_s.arg(refusalMs)));
+        OwnWall own;
+        AmtByHand plain;
+        QVERIFY(plain.isListening());
+        const std::unique_ptr<QTcpServer> late = core::testing::heldInTheClear();
+        QVERIFY(late);
+        late->pauseAccepting();
+        const quint16 port = late->serverPort();
+        // (Its port held by this program alone once it listens no more, as nobodyListens holds one.)
+        QTcpSocket kept;
+        std::optional<bool> boundThere;
+        QElapsedTimer clock;
+        qint64 askedAgainAtMs = -1;
+        qint64 refusedAtMs = -1;
+        KvmAdding::Pace pace = pacedFor(port, plain.port());
+        pace.probe.connectWithinMs = 1000;
+        pace.probe.quietMs = 1000;
+        pace.tlsRefusedWithinMs = letInMs;
+        pace.askingAgain = [&] {
+            askedAgainAtMs = clock.elapsed();
+            if (refusedAfterMs != 0) {
+                QTimer::singleShot(refusedAfter, Qt::PreciseTimer, late.get(),
+                                   [&late, &kept, &boundThere, &refusedAtMs, &clock, port] {
+                                       refusedAtMs = clock.elapsed();
+                                       late->close();
+                                       boundThere = kept.bind(QHostAddress(QHostAddress::LocalHost), port,
+                                                              QAbstractSocket::DontShareAddress);
+                                   });
+            }
+        };
+        KvmAdding adding(own.wall, pace);
+        clock.start();
+        const auto result = addedBy(adding, typedAt(u"127.0.0.1"_s));
+        const qint64 endedAtMs = clock.elapsed();
+        QVERIFY2(askedAgainAtMs >= 0, "its TLS port was not asked once more");
+        QCOMPARE(codeOf(result), std::string("plain_only"));
+        if (refusedAfterMs != 0) {
+            QVERIFY2(refusedAtMs >= 0, "the port was not refused");
+            QVERIFY2(boundThere.value_or(false), "its port could not be held once it listened no more");
+            // (Seen refused within the let-in less what its timer may come early: the case stands.)
+            const qint64 seenMs = refusedAtMs - askedAgainAtMs + refusalMs;
+            QVERIFY2(seenMs < letInMs - earlyMs,
+                     qPrintable(u"refused %1 ms into the asking, and seen so some %2 ms later"_s.arg(
+                         refusedAtMs - askedAgainAtMs, refusalMs)));
+            QVERIFY2(QString::fromStdString(result.error().message).startsWith(u"Nothing answers over TLS"_s),
+                     qPrintable(u"refused %1 ms into the asking, Windows taking %2 ms to say so, ended %3 ms into it: "
+                                u"%4"_s.arg(refusedAtMs - askedAgainAtMs)
+                                    .arg(refusalMs)
+                                    .arg(endedAtMs - askedAgainAtMs)
+                                    .arg(QString::fromStdString(result.error().message))));
+            QVERIFY2(endedAtMs >= refusedAtMs,
+                     qPrintable(u"ended %1 ms before the refusal"_s.arg(refusedAtMs - endedAtMs)));
+            return;
+        }
+        QVERIFY2(QString::fromStdString(result.error().message).contains(u"did not answer in time"_s),
+                 result.error().message.c_str());
+        const qint64 givenMs = endedAtMs - askedAgainAtMs;
+        QVERIFY2(givenMs >= letInMs - earlyMs,
+                 qPrintable(u"given %1 ms of the let-in's %2"_s.arg(givenMs).arg(letInMs)));
     }
 
     // 2-N4: P5's asks of an engine's TLS port, counted at a port that lets every line in and answers no TLS handshake
@@ -2133,6 +2240,71 @@ private slots:
         QCOMPARE(found.size(), 1);
         QCOMPARE(qvariant_cast<Discovery::Device>(found.constFirst().constFirst()).address.toString(QUrl::FullyEncoded),
                  secure);
+    }
+
+    // 030e-N1: listed once by its kind and its address. A KVM of a known family that answers at an engine's TLS port,
+    // typed so, and the engine a range over its host infers there, are two finds, and each is listed. (By the address
+    // alone, whichever came second was not.)
+    void aKvmAndAnEngineAtOneAddressAreEachListed()
+    {
+        const QString secure = u"https://192.168.1.20:16993"_s;
+        Seam seam;
+        seam.atEngines.insert(secure, foundAs(Kind::Amt));
+        const Discovery::Probe families = [&secure](const QUrl& place, QObject*,
+                                                    const std::function<void(KvmProbe::Found)>& done) {
+            done(place.toString(QUrl::FullyEncoded) == secure ? foundAs(Kind::Kvmd) : foundAs(Kind::Nothing, true));
+        };
+        Discovery discovery(families, seam.engines());
+        QSignalSpy found(&discovery, &Discovery::found);
+        QSignalSpy finished(&discovery, &Discovery::finished);
+        QVERIFY(discovery.start({u"192.168.1.20"_s, secure}));
+        QTRY_COMPARE(finished.size(), 1);
+        QList<Kind> kinds;
+        for (const QList<QVariant>& one : found) {
+            const auto device = qvariant_cast<Discovery::Device>(one.constFirst());
+            QCOMPARE(device.address.toString(QUrl::FullyEncoded), secure);
+            kinds.append(device.kind);
+        }
+        std::ranges::sort(kinds);
+        QCOMPARE(kinds, (QList<Kind>{Kind::Kvmd, Kind::Amt}));
+    }
+
+    // F5 of the outside code review of 0.4.0: a target is counted done once each of its finds is said. Its KVM was
+    // said, a handler turned the event loop meanwhile (a box that opened), the last other target ended the search in
+    // it, and the engine found at the same address was never said.
+    void aSearchEndsOnlyOnceEveryFindOfATargetIsSaid()
+    {
+        const QString secure = u"https://192.168.1.20:16993"_s;
+        Seam seam;
+        seam.atEngines.insert(secure, foundAs(Kind::Amt));
+        const Discovery::Probe families = [&secure](const QUrl& place, QObject* context,
+                                                    const std::function<void(KvmProbe::Found)>& done) {
+            const QString at = place.toString(QUrl::FullyEncoded);
+            const bool first = at == secure;
+            const KvmProbe::Found found =
+                first || at.startsWith(u"https://192.168.1.21"_s) ? foundAs(Kind::Kvmd) : foundAs(Kind::Nothing, true);
+            QTimer::singleShot(first ? 20 : 150, context, [done, found] { done(found); });
+        };
+        Discovery discovery(families, seam.engines());
+        QList<std::pair<QString, Kind>> said;
+        int finished = 0;
+        int saidWhenFinished = -1;
+        connect(&discovery, &Discovery::found, this, [&said](const Discovery::Device& device) {
+            said.append({device.address.toString(QUrl::FullyEncoded), device.kind});
+            if (said.size() == 1) {
+                QTest::qWait(500);
+            }
+        });
+        connect(&discovery, &Discovery::finished, this, [&] {
+            ++finished;
+            saidWhenFinished = static_cast<int>(said.size());
+        });
+        QVERIFY(discovery.start({secure, u"192.168.1.21"_s}));
+        QTRY_COMPARE_WITH_TIMEOUT(finished, 1, 10'000);
+        QVERIFY2(said.contains(std::pair{secure, Kind::Amt}), "the engine at the first target's address was not said");
+        QVERIFY(said.contains(std::pair{secure, Kind::Kvmd}));
+        QCOMPARE(said.size(), 3);
+        QCOMPARE(saidWhenFinished, 3);
     }
 };
 

@@ -3,6 +3,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
 #include <QByteArray>
@@ -220,6 +221,14 @@ public:
         int boardAnswerMs = 8000;
         int seenWithinMs = 20'000;
         int seenEveryMs = 1000;
+        // A reset is judged by the screen (kvmd_reset.cpp; the web's RESET_BEFORE_WITHIN and RESET_LOOK_EVERY, C9l):
+        // read just before the press, this long at the most, and looked at after it this often, seenWithinMs at the
+        // most. How a picture is shrunk to the screen watch's squares (ScreenWatch::Times::shrink), asked at each
+        // reading of the screen: the wall's screen watch's as it is then (the wall makes its drivers before it is told
+        // how). None, and nothing is read: a reset is done when its button is let go.
+        int resetBeforeWithinMs = 2000;
+        int resetLookEveryMs = 1000;
+        std::function<std::function<std::optional<QByteArray>(const QByteArray& jpeg)>()> shrinkBy;
         // While its line for events is held (the one that keeps its video awake), the KVM is asked on it this often
         // whether it is there, in kvmd's own words; and what its board said there counts while the line was heard from
         // within the second (the web's EVENTS_PING and EVENTS_QUIET).
@@ -792,8 +801,12 @@ private:
     void stillThere(std::function<void(std::optional<base::Error>)> then);
     // A picture has come: what it says of the computer's video. `signal`: whether the computer
     // sends a picture, where the picture came with kvmd's word on that. `size`: of the computer's
-    // own picture, where this one came as captured and is the computer's; else none.
-    void pictureSays(std::optional<bool> signal, QSize size);
+    // own picture, where this one came as captured and is the computer's; else none. `order`: the
+    // reading of the signal it was asked as (writeSignal).
+    void pictureSays(quint64 order, std::optional<bool> signal, QSize size);
+    // What a reading of the signal begun as `order` (m_signalReads, taken as it began) says of it, written as the KVM's
+    // last word (m_signalSaid) where no reading begun after it was written first; dropped otherwise.
+    void writeSignal(quint64 order, std::optional<bool> signal);
     // Puts what the last picture said where the state of a look said nothing; true: it did.
     bool standIn(Status& status) const;
     // Another computer is on the KVM's screen than what was seen showed: the pictures that are
@@ -836,28 +849,52 @@ private:
     // The power board (kvmd_board.cpp). Where its holds are kept, and what this KVM is found by there.
     BoardHolds& boards() const;
     BoardHolds::Of boardOf() const;
+    // Which button of the power board a press presses, chosen by what its board says of the computer at the press's
+    // own read (on, off, or not said): the restart after a mount's (4-F2 of the outside security review of 0.3.0).
+    using ChosenByTheBoard = std::function<QString(std::optional<bool> on)>;
     // act(), with a read first (Ask::readFirst) of a question that goes as a plain one, a press of its power board
-    // among them: the press of a restart after a mount (restartForMedia).
+    // among them: the press of a restart after a mount (restartForMedia), its button chosen by the board (`chosen`;
+    // none: `what` as it is).
     void actAfterARead(const Action& what, std::function<void(const Ask::ReadThen&)> readFirst,
-                       std::function<void(base::Result<Done>)> done);
+                       std::function<void(base::Result<Done>)> done, ChosenByTheBoard chosen = {});
     // A press, from the asking to the answer; and after the board answered yes and the button's hold is over, the
-    // change it must bring looked for (`before`: whether the computer was on before it, where that is known).
-    void pressBoard(const QString& kind, Ask click, std::function<void(base::Result<Done>)> done);
-    // The click itself, once the board said it is not busy: `before`, whether the computer was on before it.
+    // change it must bring looked for (`before`: whether the computer was on before it, where that is known). Where
+    // `chosen` is given, `kind` is what it says at the board's read, and `click` presses that button.
+    void pressBoard(const QString& kind, Ask click, std::function<void(base::Result<Done>)> done,
+                    ChosenByTheBoard chosen = {});
+    // The computer's screen at a moment, for a reset (kvmd_reset.cpp, C9l): as its streamer says it and as its newest
+    // picture shows it, shrunk to the screen watch's squares (none where it has no signal or none could be read); and
+    // which computer was on it as it was asked (m_screen then: F6 of the outside code review of 0.4.0). On a KVM of
+    // several inputs, the one its switch said was on screen as it was read just before the press, by its number and
+    // name (`input`: F4 of the outside code review of 0.4.0); where that could not be read, why its restart is not
+    // looked for (`unjudged`: said when the button is let go).
+    struct ScreenThen {
+        std::optional<bool> signal;
+        QSize size;
+        QByteArray squares;
+        quint64 screen = 0;
+        std::optional<std::pair<int, QString>> input;
+        QString unjudged;
+    };
+    // The click itself, once the board said it is not busy: `before`, whether the computer was on before it; `screen`,
+    // a reset's screen just before it; `chosen`, what chose its button. The board is read once more right before it
+    // where anything was read after the board's own read (its switch; a reset's screen, `screenRead`), and before it
+    // goes again signed in anew.
     void sendTheClick(const QString& kind, Ask click, std::optional<bool> before,
-                      const std::function<void(base::Result<Done>)>& over);
+                      const std::function<void(base::Result<Done>)>& over, const std::optional<ScreenThen>& screen,
+                      const ChosenByTheBoard& chosen, bool screenRead);
     // `then`, once the board's hold as BoardHolds keeps it is over.
     void afterTheButtonsHold(const BoardHolds::Of& board, const std::function<void()>& then);
     // What the board says at this moment, before a press: asked all the same where its line says it (a Comet's line
     // says its board as it read it last, and `busy`, half a second long, was never seen there), a second time where
     // the first answer says there is no board; busy where either says so; the computer's power by the answer, else by
-    // the line. (The web's `_board_now(ask=True)`.)
+    // the line, as it says it once the answer is in (not said where the line said otherwise while it was read). (The
+    // web's `_board_now(ask=True)`.)
     void askTheBoard(const std::function<void(std::optional<bool> on, bool busy)>& then);
-    void askTheBoardAgain(int left, const std::optional<QJsonObject>& heard,
-                          const std::function<void(std::optional<bool> on, bool busy)>& then);
+    void askTheBoardAgain(int left, const std::function<void(std::optional<bool> on, bool busy)>& then);
     // `words`: how many words the board had said on its line when the click was answered.
     void afterTheHold(const QString& kind, std::optional<bool> before, quint64 words,
-                      const std::function<void(base::Result<Done>)>& over);
+                      const std::function<void(base::Result<Done>)>& over, const std::optional<ScreenThen>& screen);
     // One look for the change a press must bring, and the answer once it is seen or the time is up.
     struct Watch {
         bool wanted = true;   // the computer's power, as it is to be after the press
@@ -869,6 +906,48 @@ private:
         void settle(const base::Result<Done>& result);
     };
     void lookForTheChange(const std::shared_ptr<Watch>& watch);
+    // A reset judged by the screen (kvmd_reset.cpp, C9l): read just before the press (none where it cannot tell a
+    // change, or not in time); and looked at after it until it changes.
+    // (`read`: whether anything of its screen after the press was read that a change could be told by: F7 of the
+    // outside code review of 0.4.0. `began`: when it began, by now(): its streamer is read every
+    // Pace::resetLookEveryMs from then, on a timer of its own. `streamerOut`, `pictureOut`, `judging`: a read of its
+    // streamer, a picture of its screen, a read of its switch for a change seen, under way: one of each at a time, and
+    // none of the first two while the third is: F7 of the outside code review of 0.4.0.)
+    struct RestartWatch {
+        ScreenThen before;
+        bool settled = false;
+        bool read = false;
+        qint64 began = 0;
+        bool streamerOut = false;
+        bool pictureOut = false;
+        bool judging = false;
+        std::function<void(base::Result<Done>)> over;
+        void settle(const QString& note);
+    };
+    // What its streamer says of its screen now (`then`): nothing where the read is not wanted any more as it answers
+    // (`wanted`), or where a reading of the signal begun after it was written first (writeSignal), and then nothing
+    // starts from it; else what it said (nothing of it where it failed), its signal written as the KVM's last word
+    // where it is of the computer whose video is known to be on screen (D5).
+    void streamerNow(const std::function<bool()>& wanted, const std::function<void(std::optional<ScreenThen>)>& then);
+    // Its picture now, shrunk to the screen watch's squares beside the interface, as `now` with them (`then`, only
+    // while it is wanted).
+    void pictureNow(const ScreenThen& now, const std::function<bool()>& wanted,
+                    const std::function<void(const ScreenThen&)>& then);
+    // Which input its switch says is on screen, by its number and name (a newer read of it shown already: that one's
+    // word); none where that could not be read.
+    void inputNow(const std::function<void(const std::optional<std::pair<int, QString>>&)>& then);
+    void screenBefore(const std::function<void(const std::optional<ScreenThen>&)>& then);
+    // Whether a reset's screen is read here at all (a picture of it can be: Pace::shrinkBy).
+    bool screenReadable() const;
+    static bool restarted(const ScreenThen& before, const ScreenThen& now);
+    void watchTheRestart(const ScreenThen& before, const std::function<void(base::Result<Done>)>& over);
+    // The watch's timer: its streamer read at every Pace::resetLookEveryMs from when it began (the `count`th),
+    // where none is out and no change is being judged.
+    void tickTheRestart(const std::shared_ptr<RestartWatch>& watch, qint64 count);
+    void readTheRestart(const std::shared_ptr<RestartWatch>& watch);
+    // A change read after the press, judged: the restart, and on a KVM of several inputs only where its switch says the
+    // same input is on screen as before the press.
+    void judgeTheRestart(const std::shared_ptr<RestartWatch>& watch);
     void sawTheBoard(const std::shared_ptr<Watch>& watch, std::optional<bool> on);
     // A message on the line for events: kept where it is the board's state and says something new (boardSaid).
     void heardOnTheLine(const QByteArray& message);
@@ -894,7 +973,8 @@ private:
     // Its battery asked in the background, where one is paired and it is time (Pace::batteryEveryMs).
     void batterySoon();
 
-    // Its virtual media (kvmd_media.cpp). What its notes of images carried there know it by: its address.
+    // Its virtual media (kvmd_media.cpp). What its notes of images carried there know it by: its address, and its
+    // certificate where it is known by one.
     QString mediaKey() const;
     // Whether a look asks the state of its drive (the web's `_msd_look`).
     bool driveIsDue() const;
@@ -1032,6 +1112,21 @@ private:
     std::optional<Sight> m_sight;
     bool m_stateSaysSignal = false;
     bool m_stateSaysSize = false;
+    // Whether the computer on screen sends a picture, as the KVM last said it: in its state, at a look whose word was
+    // of that computer, or with a picture of it (none: not said of it yet). Stock kvmd runs its streamer only while
+    // somebody watches, and says nothing of the signal while it rests: what it said last stands then, and the card says
+    // "no signal" on, rather than "online" each time nobody watches and "no signal" each time somebody does, an alert
+    // and its end in pairs (the web's _signal_said, 0.4.0; D5). Let go of with what was seen of the screen
+    // (forgetWhatWasSeen).
+    std::optional<bool> m_signalSaid;
+    // The readings of the signal, a look's, a picture's and a reset's read of its streamer, in one order: a number
+    // taken as each begins (m_signalReads); what one says is written only where none begun after it was written first
+    // (m_signalWritten, the number of the last written), and is dropped otherwise, and so is every one begun before
+    // another computer came onto its screen (forgetWhatWasSeen). F6 of the outside code review of 0.4.0 (F2 of its
+    // security review): a reset's read that answered after its time wrote over a newer look's word.
+    quint64 m_signalReads = 0;
+    quint64 m_signalWritten = 0;
+    quint64 m_lookOrder = 0; // the look under way's
     bool m_looking = false;
     quint64 m_look = 0; // counts the looks
     // Another computer came onto its screen (forgetWhatWasSeen), or this driver of a KVM kept as one of several inputs

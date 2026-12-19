@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <unordered_map>
+#include <utility>
 
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -46,9 +47,11 @@ public:
         // address names another `listed` is refused at once, 409 "moved", before a byte of it is read; one that names
         // none is served as before. Empty: a server 0.3.1, which reads no `listed`.
         QByteArray listed;
-        // What answers is asked (GET /healthz, after contact was lost) and says it is a QKVM this program speaks to.
-        // Otherwise that is answered as any other question it does not know.
-        bool answersHealth = false;
+        // What answers is asked (GET /healthz: right before each upload, and after contact was lost) and says it is a
+        // qKVM this program speaks to, of this version; an upload goes only to one 0.4.0 or later (ServerClient,
+        // olderServer). Otherwise that is answered as any other question it does not know. Not among `asked`.
+        bool answersHealth = true;
+        QByteArray version = "0.4.0";
     };
 
     explicit UploadByHand(Way way) : m_way(std::move(way))
@@ -108,11 +111,31 @@ public:
         const std::scoped_lock held(m_lock);
         return m_sha256;
     }
-    // The first line of every question, as it came ("POST /api/v1/...").
+    // The first line of every question, as it came ("POST /api/v1/..."), but those of what it is (healthAsked).
     QList<QByteArray> asked() const
     {
         const std::scoped_lock held(m_lock);
         return m_asked;
+    }
+    int healthAsked() const { return m_healthAsked; }
+    // What it is, asked from now on, is answered only once it is let go of (holdHealth(false)): then each asking held,
+    // in the order it came.
+    void holdHealth(bool held)
+    {
+        QMetaObject::invokeMethod(
+            &m_home,
+            [this, held] {
+                m_healthHeld = held;
+                if (held) {
+                    return;
+                }
+                for (const QPointer<QTcpSocket>& line : std::exchange(m_heldHealth, {})) {
+                    if (line != nullptr) {
+                        answerHealth(line);
+                    }
+                }
+            },
+            Qt::BlockingQueuedConnection);
     }
     // Whether the line the last image came on was closed by whoever sent it before all of it came.
     bool cutBySender() const { return m_cutBySender; }
@@ -173,6 +196,11 @@ private:
         return {};
     }
 
+    void answerHealth(QTcpSocket* line)
+    {
+        answer(line, 200, R"({"status": "ok", "version": ")" + m_way.version + R"(", "api": ["v1"]})");
+    }
+
     void answer(QTcpSocket* line, int status, const QByteArray& body)
     {
         const bool stalls = m_way.refusalStalls && status == m_way.refusal;
@@ -200,6 +228,15 @@ private:
             const QByteArray rest = at.head.mid(end + 4);
             at.head.truncate(end);
             const QByteArray first = at.head.left(at.head.indexOf("\r\n"));
+            if (m_way.answersHealth && first.startsWith("GET /healthz")) {
+                ++m_healthAsked;
+                if (m_healthHeld) {
+                    m_heldHealth.append(line);
+                } else {
+                    answerHealth(line);
+                }
+                return;
+            }
             {
                 const std::scoped_lock held(m_lock);
                 m_asked.append(first);
@@ -216,10 +253,6 @@ private:
             // this came after the 404 once, and was never reached.)
             if (first.startsWith("GET /api/v1/status")) {
                 line->abort();
-                return;
-            }
-            if (m_way.answersHealth && first.startsWith("GET /healthz")) {
-                answer(line, 200, R"({"status": "ok", "version": "0.3.1", "api": ["v1"]})");
                 return;
             }
             if (!first.startsWith("POST ") || !first.contains("/media/upload?")) {
@@ -301,6 +334,10 @@ private:
     std::atomic<qint64> m_received = 0;
     std::atomic<qint64> m_length = 0;
     std::atomic<int> m_uploads = 0;
+    std::atomic<int> m_healthAsked = 0;
+    // (Of its own thread alone: holdHealth.)
+    bool m_healthHeld = false;
+    QList<QPointer<QTcpSocket>> m_heldHealth;
     std::atomic<bool> m_uploading = false;
     std::atomic<bool> m_cutBySender = false;
     QByteArray m_name;

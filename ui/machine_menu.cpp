@@ -670,6 +670,26 @@ Menu menuFor(const MenuOf& of)
             status.opensSignedIn && core::supports(machine, &status, u"console"_s) ? words("signed in") : QString();
         ways.rows.append(console);
     }
+    // (0.4.0) Where else it is opened, where its server lists that (to its operators and admins), as the page's menu
+    // has it (app.js, openInLinks): its MeshCentral page and RustDesk ID as links, its Remote Desktop host as an .rdp
+    // file of that host alone. Each only as core::openInFrom took it.
+    const auto openIn = [&](const QString& kind, const QString& icon, const QString& label, const QString& hint) {
+        MenuRow row;
+        row.id = u"openIn:"_s + kind;
+        row.icon = icon;
+        row.label = label;
+        row.hint = hint;
+        ways.rows.append(row);
+    };
+    if (!machine.openIn.meshCentral.isEmpty()) {
+        openIn(u"meshcentral"_s, u"external"_s, words("MeshCentral"), QString());
+    }
+    if (!machine.openIn.rustDesk.isEmpty()) {
+        openIn(u"rustdesk"_s, u"external"_s, words("RustDesk"), machine.openIn.rustDesk);
+    }
+    if (!machine.openIn.rdp.isEmpty()) {
+        openIn(u"rdp"_s, u"download"_s, words("Remote Desktop"), u".rdp"_s);
+    }
     if (!of.enlarged) {
         MenuRow enlarge;
         enlarge.id = u"enlarge"_s;
@@ -697,6 +717,24 @@ Menu menuFor(const MenuOf& of)
     }
     if (std::optional<MenuRow> kvmSwitch = kvmSwitchOf(machine, of.status ? &*of.status : nullptr)) {
         ways.rows.append(std::move(*kvmSwitch));
+    }
+    // A machine of a qKVM server that does not say it is 0.4.0 or later is only looked at: the way to its console's
+    // page (not signed in: that pass acts on it), where else it is opened, and its large view, and why nothing more
+    // (the outside security review of 0.3.0, 8-F2).
+    if (!of.keptToLooking.isEmpty()) {
+        menu.keptToLooking = of.keptToLooking;
+        ways.rows.removeIf([](const MenuRow& row) {
+            return row.id != "console"_L1 && row.id != "enlarge"_L1 && !row.id.startsWith("openIn:"_L1);
+        });
+        for (MenuRow& row : ways.rows) {
+            if (row.id == "console"_L1) {
+                row.hint.clear();
+            }
+        }
+        if (!ways.rows.isEmpty()) {
+            menu.sections.append(ways);
+        }
+        return menu;
     }
     if (!ways.rows.isEmpty()) {
         menu.sections.append(ways);
@@ -829,6 +867,15 @@ Menu menuForSeveral(const QList<MenuOf>& of)
     menu.sections.append(itself);
     if (std::ranges::any_of(of, saysWhatItCan))
         limitToCapabilities(menu, of);
+    // Machines of a qKVM server that does not say it is 0.4.0 or later among them: said, and each of them refuses what
+    // is chosen (core::olderServer); of nothing but such machines, nothing is offered (8-F2).
+    const auto kept = [](const MenuOf& one) { return !one.keptToLooking.isEmpty(); };
+    if (const auto first = std::ranges::find_if(of, kept); first != of.end()) {
+        menu.keptToLooking = first->keptToLooking;
+        if (std::ranges::all_of(of, kept)) {
+            menu.sections.clear();
+        }
+    }
     return menu;
 }
 
@@ -850,8 +897,13 @@ QVariantMap shown(const Menu& menu)
         sections.append(QVariantMap{{u"title"_s, section.title}, {u"note"_s, section.note}, {u"rows"_s, rows}});
     }
     return {
-        {u"title"_s, menu.title},       {u"about"_s, menu.about},     {u"warning"_s, menu.warning},
-        {u"kindNote"_s, menu.kindNote}, {u"battery"_s, menu.battery}, {u"sections"_s, sections},
+        {u"title"_s, menu.title},
+        {u"about"_s, menu.about},
+        {u"warning"_s, menu.warning},
+        {u"kindNote"_s, menu.kindNote},
+        {u"battery"_s, menu.battery},
+        {u"sections"_s, sections},
+        {u"keptToLooking"_s, menu.keptToLooking},
     };
 }
 

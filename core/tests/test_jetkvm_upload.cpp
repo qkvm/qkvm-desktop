@@ -152,16 +152,18 @@ Tls tls(const char* name)
 
 // A JetKVM by hand with its storage (one image on it), its viewer, and a driver of it, its card's connection up. Over
 // HTTPS where it is given a certificate, and known by that one; at a name where it is given one (its port its own).
+// Over HTTP, its card may be known by a certificate all the same (`knownBy`: one that card was added with).
 struct Rig {
     explicit Rig(const JetKvmDevice::Pace& pace = quick(), const std::optional<Tls>& over = std::nullopt,
-                 const QString& named = QString())
-        : jet(over), device(where(jet, over, named), u"secret"_s, pace)
+                 const QString& named = QString(), const QByteArray& knownBy = {})
+        : jet(over), device(where(jet, over, named, knownBy), u"secret"_s, pace)
     {
         viewer.storage = &images;
         jet.storage = &images;
         images.add(u"there.iso"_s, 700'000);
     }
-    static JetKvmDevice::Where where(const JetKvmByHand& jet, const std::optional<Tls>& over, const QString& named)
+    static JetKvmDevice::Where where(const JetKvmByHand& jet, const std::optional<Tls>& over, const QString& named,
+                                     const QByteArray& knownBy = {})
     {
         JetKvmDevice::Where at;
         at.address = jet.address();
@@ -171,10 +173,14 @@ struct Rig {
         if (over) {
             at.knownByCertificate = true;
             at.certificate = StandIn::certificateIn(over->certificateFile).digest(QCryptographicHash::Sha256);
+        } else if (!knownBy.isEmpty()) {
+            at.knownByCertificate = true;
+            at.certificate = knownBy;
         }
         return at;
     }
-    bool connected()
+    bool connected() { return connectedOf(device); }
+    static bool connectedOf(JetKvmDevice& device)
     {
         QElapsedTimer waited;
         waited.start();
@@ -349,6 +355,37 @@ private slots:
         QVERIFY(std::ranges::all_of(again.value().images,
                                     [](const core::MediaImage& one) { return one.sha256.isEmpty(); }));
         QVERIFY(rig.images.neverAsked().isEmpty());
+    }
+
+    // 4-F6 of the outside security review of 0.3.0: what this program carried to a JetKVM whose card is known by a
+    // certificate is said of that card's images alone. A card at the address known by another certificate, or by none,
+    // is told nothing of it, though the same JetKVM, by the same number, answer it; a card known by the same is.
+    void whatWasCarriedIsSaidOfTheCardItWasCarriedByAlone()
+    {
+        Rig rig(quick(), std::nullopt, QString(), QByteArray(32, 'a'));
+        QVERIFY(rig.connected());
+        const base::Result<MediaUploaded> done =
+            rig.upload(opened(fileOf(u"b.iso"_s, 1000)), u"debian 13+netinst.iso"_s);
+        QVERIFY2(done, qPrintable(saidOf(done)));
+        const QString sha = done.value().sha256;
+        QVERIFY(!sha.isEmpty());
+        const auto listedBy = [&rig](const QByteArray& knownBy) {
+            JetKvmDevice other(Rig::where(rig.jet, std::nullopt, QString(), knownBy), u"secret"_s, quick());
+            if (!Rig::connectedOf(other)) {
+                return u"(not connected)"_s;
+            }
+            const base::Result<core::MediaList> list =
+                answerTo<core::MediaList>([&](auto then) { other.askMedia(std::move(then)); });
+            if (!list) {
+                return u"(not listed)"_s;
+            }
+            const auto image = std::ranges::find_if(
+                list.value().images, [](const core::MediaImage& one) { return one.id == "debian 13+netinst.iso"_L1; });
+            return image != list.value().images.end() ? image->sha256 : u"(no image)"_s;
+        };
+        QCOMPARE(listedBy(QByteArray(32, 'b')), QString());
+        QCOMPARE(listedBy(QByteArray()), QString());
+        QCOMPARE(listedBy(QByteArray(32, 'a')), sha);
     }
 
     // Done only where every byte went and the hash is of every byte read: one the JetKVM answered "Upload completed" to

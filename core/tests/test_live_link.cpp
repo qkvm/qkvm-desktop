@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <functional>
 #ifdef _DEBUG
 #include <crtdbg.h>
 #endif
@@ -225,6 +226,17 @@ private:
         }
         m_heard[line] += line->readAll();
         const QByteArray& heard = m_heard[line];
+        // (What it is, a qKVM 0.4.0, as the program asks it before it opens a line, Line: said whatever it does with
+        // its lines, on a line that is none of them.)
+        if (!m_answered.contains(line) && heard.startsWith("GET /healthz ") && heard.contains("\r\n\r\n")) {
+            const QByteArray itself(core::testing::aQkvm040);
+            m_lines.removeOne(line);
+            m_answered.insert(line);
+            line->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                        QByteArray::number(itself.size()) + "\r\n\r\n" + itself);
+            line->disconnectFromHost();
+            return;
+        }
         if (does == Does::NeverAnswers || m_answered.contains(line) || !heard.contains("\r\n\r\n")) {
             return;
         }
@@ -279,7 +291,17 @@ struct Line {
         client.setKnownCertificate(knownCertificate);
         // A session there is, and it is not what the line is opened with.
         client.setSession("s1");
+        // What answers there says what it is first, as the program asks it before a wall: a qKVM 0.4.0 (the stand-ins
+        // in the clear, and SilentServer), on whose lines keyboard and mouse are asked for. (Where nothing says so,
+        // they are not, and the line keeps to looking: ServerClient::openLive.)
+        bool heard = false;
+        client.askHealth([&heard](const base::Result<core::Health>&) { heard = true; });
+        static_cast<void>(QTest::qWaitFor([&heard] { return heard; }, 10000));
         link = client.openLive(machine, pass, LiveLink::Need{1280, 20}, watch);
+        // (Keyboard and mouse asked for on the line as it is, without the server's word asked first at each asking:
+        // that is held by keyboardAndMouseWaitForTheServersWordOneAskingAtATime here, and by test_server_client_older
+        // through the client. The stand-ins give them at once, which would come before an asking that waits.)
+        link->askFirst({});
         opened = std::make_unique<QSignalSpy>(link.get(), &LiveLink::opened);
         closed = std::make_unique<QSignalSpy>(link.get(), &LiveLink::closed);
         video = std::make_unique<QSignalSpy>(link.get(), &LiveLink::videoChanged);
@@ -602,6 +624,8 @@ private slots:
         });
         server.handsLinesOver = false;
         server.keepsLines = true;
+        // (What it is, a qKVM 0.4.0, is said apart: only the live line meets the challenge.)
+        server.saysItIs = core::testing::aQkvm040;
         const Line line(server.address(), {}, LiveLink::Watch{60000, 60000, 60000});
         QTRY_COMPARE_WITH_TIMEOUT(line.closed->count(), 1, 1500);
         QTest::qWait(100);
@@ -1589,6 +1613,167 @@ private slots:
         QVERIFY(line.link->isOpen());
     }
 
+    // Keyboard and mouse asked for on a line of a server whose word is asked first (ServerClient::openLive, the outside
+    // review of 0.4.0, F3): one asking at a time, in the order asked, a giving back behind the asking before it; each
+    // by the word that answers it, once, however often that is answered; and nothing asked once the line has ended. A
+    // taking over from one who no longer holds them by the time the word came is not sent, and is answered here, in
+    // the words the windows that share a line answer it in (shared_live.cpp; the outside review of 0.4.0, A2).
+    void keyboardAndMouseWaitForTheServersWordOneAskingAtATime()
+    {
+        LiveStandIn server;
+        const Line line(server.address());
+        QTRY_COMPARE(line.opened->count(), 1);
+        QTRY_VERIFY(server.isConnected());
+        QList<std::function<void(LiveLink::Refusal)>> asked;
+        line.link->askFirst([&asked](std::function<void(LiveLink::Refusal)> told) { asked.append(std::move(told)); });
+        const auto refusals = [&line] {
+            return std::ranges::count_if(
+                *line.control, [](const QList<QVariant>& one) { return one.at(1).toString() == u"older_server"_s; });
+        };
+        const auto takenBy = [&server](const QString& name, const QString& reference) {
+            server.say({{u"t"_s, u"control"_s},
+                        {u"on"_s, false},
+                        {u"code"_s, u"taken"_s},
+                        {u"by"_s, name},
+                        {u"from"_s, reference}});
+        };
+        takenBy(u"Someone"_s, u"ref-1"_s);
+        QTRY_COMPARE(line.link->controlOwner().reference, u"ref-1"_s);
+        line.link->takeOver(u"ref-1"_s);
+        QCOMPARE(asked.size(), 1);
+        takenBy(u"Another"_s, u"ref-2"_s);
+        QTRY_COMPARE(line.link->controlOwner().reference, u"ref-2"_s);
+        const qsizetype heard = line.control->count();
+        asked[0](std::nullopt);
+        QTRY_COMPARE(line.control->count(), heard + 1);
+        QCOMPARE(line.control->last().at(0).toBool(), false);
+        QCOMPARE(line.control->last().at(1).toString(), u"desktop:owner_changed"_s);
+        QCOMPARE(line.control->last().at(2).toString(), u"The control holder changed. Ask for control again."_s);
+        line.link->askControl(true);
+        line.link->askControl(true);
+        line.link->askControl(false);
+        QCOMPARE(asked.size(), 2);
+        QTest::qWait(100);
+        QVERIFY(server.saidOf(u"control"_s).isEmpty());
+        // Yes: the first goes; then the next asking is asked, and the giving back waits behind it.
+        asked[1](std::nullopt);
+        QCOMPARE(asked.size(), 3);
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 1);
+        QCOMPARE(server.saidOf(u"control"_s).at(0), (QJsonObject{{u"t"_s, u"control"_s}, {u"on"_s, true}}));
+        // Answered twice: taken once.
+        asked[1](std::nullopt);
+        // No: refused in its words, and nothing said on the line; nor of the giving back, which is answered here.
+        const qsizetype toldThen = line.control->count();
+        asked[2](LiveLink::Refusal{std::pair{u"older_server"_s, u"Update this qKVM server."_s}});
+        QTRY_COMPARE(refusals(), 1);
+        QTRY_COMPARE(line.control->count(), toldThen + 2);
+        QVERIFY(line.control->last().at(1).toString().isEmpty());
+        QTest::qWait(100);
+        QCOMPARE(server.saidOf(u"control"_s).size(), 1);
+        QCOMPARE(asked.size(), 3);
+        // Asked, and the line ended before the answer came: nothing goes, nothing is said; and nothing is asked after.
+        line.link->askControl(true);
+        QCOMPARE(asked.size(), 4);
+        const qsizetype toldBefore = line.control->count();
+        line.link->close();
+        asked[3](std::nullopt);
+        line.link->askControl(true);
+        line.link->takeOver(u"someone"_s);
+        QTest::qWait(100);
+        QCOMPARE(asked.size(), 4);
+        QCOMPARE(server.saidOf(u"control"_s).size(), 1);
+        QCOMPARE(line.control->count(), toldBefore);
+    }
+
+    // A taking over that cannot go when the server's word comes is answered here, never left without an answer (the
+    // outside review of 0.4.0, A2): on a line not open yet, in the words the windows that share a line say it in; where
+    // the line holds keyboard and mouse already, with yes.
+    void aTakingOverThatCannotGoIsAnsweredHere()
+    {
+        LiveStandIn server;
+        const Line line(server.address());
+        QList<std::function<void(LiveLink::Refusal)>> asked;
+        line.link->askFirst([&asked](std::function<void(LiveLink::Refusal)> told) { asked.append(std::move(told)); });
+        QVERIFY(!line.link->isOpen());
+        line.link->takeOver(u"ref-1"_s);
+        QCOMPARE(asked.size(), 1);
+        asked[0](std::nullopt);
+        QCOMPARE(line.control->count(), 0);
+        QTRY_COMPARE(line.control->count(), 1);
+        QCOMPARE(line.control->at(0).at(0).toBool(), false);
+        QCOMPARE(line.control->at(0).at(1).toString(), u"desktop:owner_changed"_s);
+        QTRY_COMPARE(line.opened->count(), 1);
+        QTRY_VERIFY(server.isConnected());
+        // Held: asked, and given by the server.
+        line.link->askControl(true);
+        asked[1](std::nullopt);
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 1);
+        server.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        QTRY_VERIFY(line.link->hasControl());
+        QCOMPARE(line.control->count(), 2);
+        line.link->takeOver(u"ref-1"_s);
+        asked[2](std::nullopt);
+        QTRY_COMPARE(line.control->count(), 3);
+        QCOMPARE(line.control->at(2).at(0).toBool(), true);
+        QVERIFY(line.link->hasControl());
+        QTest::qWait(100);
+        QCOMPARE(server.saidOf(u"control"_s).size(), 1);
+    }
+
+    // A giving back that comes while its own asking still waits for the server's word calls that asking off: neither
+    // goes, and both are answered here, a turn later, in order, the asking with no; the word, when it comes, is
+    // nobody's (the outside review of 0.4.0, A3: a word slow to come held the giving back past the time the windows
+    // that share a line wait for it, and that ended the line). So for a taking over. The next asking goes as ever.
+    void aGivingBackCallsOffItsAskingThatWaitsForTheServersWord()
+    {
+        LiveStandIn server;
+        const Line line(server.address());
+        QTRY_COMPARE(line.opened->count(), 1);
+        QTRY_VERIFY(server.isConnected());
+        QList<std::function<void(LiveLink::Refusal)>> asked;
+        line.link->askFirst([&asked](std::function<void(LiveLink::Refusal)> told) { asked.append(std::move(told)); });
+        const auto calledOff = [&line](qsizetype from) {
+            for (qsizetype one = from; one < from + 2; ++one) {
+                if (line.control->at(one).at(0).toBool() || !line.control->at(one).at(1).toString().isEmpty()) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        line.link->askControl(true);
+        line.link->askControl(false);
+        QCOMPARE(asked.size(), 1);
+        QCOMPARE(line.control->count(), 0);
+        QTRY_COMPARE(line.control->count(), 2);
+        QVERIFY(calledOff(0));
+        asked[0](std::nullopt);
+        QTest::qWait(100);
+        QVERIFY(server.saidOf(u"control"_s).isEmpty());
+        QCOMPARE(line.control->count(), 2);
+        // The next asking is asked anew, and goes by its word.
+        line.link->askControl(true);
+        QCOMPARE(asked.size(), 2);
+        asked[1](std::nullopt);
+        QTRY_COMPARE(server.saidOf(u"control"_s).size(), 1);
+        // Refused by the server: somebody holds them. Taken over from them, and given back before the word came.
+        server.say({{u"t"_s, u"control"_s},
+                    {u"on"_s, false},
+                    {u"code"_s, u"taken"_s},
+                    {u"by"_s, u"Someone"_s},
+                    {u"from"_s, u"ref-1"_s}});
+        QTRY_COMPARE(line.link->controlOwner().reference, u"ref-1"_s);
+        QCOMPARE(line.control->count(), 3);
+        line.link->takeOver(u"ref-1"_s);
+        line.link->askControl(false);
+        QCOMPARE(asked.size(), 3);
+        QTRY_COMPARE(line.control->count(), 5);
+        QVERIFY(calledOff(3));
+        asked[2](std::nullopt);
+        QTest::qWait(100);
+        QCOMPARE(server.saidOf(u"control"_s).size(), 1);
+        QCOMPARE(line.control->count(), 5);
+    }
+
     void aLineThatIsEndedFromHereSaysNothingMore()
     {
         LiveStandIn server;
@@ -1718,6 +1903,8 @@ private slots:
             return Answered{status, {}, "text/plain", {challenge}};
         });
         server.handsLinesOver = false;
+        // (What it is, a qKVM 0.4.0, is said apart: only the live line meets the challenge.)
+        server.saysItIs = core::testing::aQkvm040;
         LiveLink::Watch watch;
         watch.openWithinMs = 500;
         const Line line(server.address(), {}, watch);

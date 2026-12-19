@@ -450,12 +450,11 @@ private slots:
             }
         }
         // Each action, the view and each change of media carry what their question was shown for, whole, as written
-        // here (the file has them optional, for older clients: one left out would pass it): against a server 0.4.0 the
-        // machine (`target`), and of keys, a text and a saved action the input on screen or that the KVM has one, never
-        // both; the list's mark with a change picked from it (`listed`). Against a server before 0.4.0 none of them
-        // but `listed`, which it has since 0.3.2 (the outside review of 0.2.1, 3.11): sent to a server of 0.3.2 as to
-        // one of 0.4.0, and to one before 0.3.2, whose list has none, not at all. (Each written whole, its fields in
-        // one order, as what came is: a body left out reads as {}.)
+        // here (the file has them optional, for older clients: one left out would pass it): the machine (`target`), and
+        // of keys, a text and a saved action the input on screen or that the KVM has one, never both; the list's mark
+        // with a change picked from it (`listed`). A server before 0.4.0 is sent none of what acts on a machine, nor a
+        // way into a console (the outside security review of 0.3.0, 8-F2). (Each written whole, its fields in one
+        // order, as what came is: a body left out reads as {}.)
         const auto asWritten = [](const QList<QJsonObject>& bodies) {
             QStringList all;
             for (const QJsonObject& body : bodies) {
@@ -465,24 +464,27 @@ private slots:
         };
         const auto bodiesTo = [&server, &asWritten](const QByteArray& path) {
             QList<QJsonObject> bodies;
-            // (Of what sends a body: a list asked of a server before 0.4.0 is at the same address.)
+            // (Of what sends a body: a list of images is at the same address. Whatever its query: a way into a console
+            // names its machine in it.)
             for (const Asked& one : std::as_const(server.asked)) {
-                if (one.path == path && one.method != "GET") {
+                const qsizetype query = one.path.indexOf('?');
+                if ((query < 0 ? one.path : one.path.first(query)) == path && one.method != "GET") {
                     bodies.append(QJsonDocument::fromJson(one.body).object());
                 }
             }
             return asWritten(bodies);
         };
         const auto shown = [&](QJsonObject body, std::optional<int> input = std::nullopt, bool oneInput = false) {
-            if (named) {
-                body[u"target"_s] = mark;
-                if (input) {
-                    body[u"input"_s] = *input;
-                } else if (oneInput) {
-                    body[u"one_input"_s] = true;
-                }
+            body[u"target"_s] = mark;
+            if (input) {
+                body[u"input"_s] = *input;
+            } else if (oneInput) {
+                body[u"one_input"_s] = true;
             }
             return body;
+        };
+        const auto onlyTo040 = [named](const QList<QJsonObject>& bodies) {
+            return named ? bodies : QList<QJsonObject>{};
         };
         const QList<QJsonObject> sent{
             shown({{u"action"_s, u"reboot"_s}}),
@@ -498,31 +500,33 @@ private slots:
             shown({{u"action"_s, u"custom"_s}, {u"custom_id"_s, u"a1b2"_s}, {u"custom_changed"_s, 3}}, std::nullopt,
                   true),
         };
-        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/actions"), asWritten(sent));
-        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/view"), asWritten({shown({{u"view"_s, u"health"_s}})}));
-        const auto withList = [&](QJsonObject body) {
-            if (listing) {
-                body[u"listed"_s] = listed;
-            }
-            return body;
-        };
-        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/media"), asWritten({withList({{u"image"_s, u"debian-13.iso"_s},
-                                                                               {u"machine"_s, u"NAS"_s},
-                                                                               {u"drive"_s, u"flash"_s},
-                                                                               {u"writable"_s, true},
-                                                                               {u"boot"_s, u"once"_s},
-                                                                               {u"restart"_s, true}})}));
-        const QJsonObject unmounted{{u"image"_s, u"debian-13.iso"_s}, {u"machine"_s, u"NAS"_s}};
-        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/media/unmount"), asWritten({withList(unmounted)}));
-        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/media/delete"), asWritten({withList(unmounted)}));
+        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/actions"), asWritten(onlyTo040(sent)));
+        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/view"), asWritten(onlyTo040({shown({{u"view"_s, u"health"_s}})})));
+        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/console"), asWritten(onlyTo040({QJsonObject{}})));
+        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/media"), asWritten(onlyTo040({{{u"image"_s, u"debian-13.iso"_s},
+                                                                                {u"machine"_s, u"NAS"_s},
+                                                                                {u"listed"_s, listed},
+                                                                                {u"drive"_s, u"flash"_s},
+                                                                                {u"writable"_s, true},
+                                                                                {u"boot"_s, u"once"_s},
+                                                                                {u"restart"_s, true}}})));
+        const QJsonObject unmounted{{u"image"_s, u"debian-13.iso"_s}, {u"machine"_s, u"NAS"_s}, {u"listed"_s, listed}};
+        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/media/unmount"), asWritten(onlyTo040({unmounted})));
+        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/media/delete"), asWritten(onlyTo040({unmounted})));
         const auto upload = std::ranges::find_if(server.asked, [](const Asked& one) {
             return one.method == "POST" && one.path.startsWith("/api/v1/devices/a%20b/media/upload?");
         });
-        QVERIFY(upload != server.asked.end());
-        const QUrlQuery uploadQuery(QString::fromLatin1(upload->path).section(u'?', 1));
-        QCOMPARE(uploadQuery.hasQueryItem(u"listed"_s), listing);
-        QCOMPARE(uploadQuery.queryItemValue(u"listed"_s), listed);
+        QCOMPARE(upload != server.asked.end(), named);
+        if (named) {
+            const QUrlQuery uploadQuery(QString::fromLatin1(upload->path).section(u'?', 1));
+            QCOMPARE(uploadQuery.queryItemValue(u"listed"_s), listed);
+        }
         QVERIFY(static_cast<bool>(stop));
+        // (Of a server before 0.4.0, what it is was asked before each of those, and nothing else went: the rest of
+        // this case, every address of the client, is of one 0.4.0, which is sent each.)
+        if (!named) {
+            return;
+        }
 
         // And this was every request: each address the client's source writes, of the server and of a machine there,
         // is one of those that came, so that a request added to the client and not to this case fails here.

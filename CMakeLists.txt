@@ -50,7 +50,7 @@ endif()
 # it, and a crash in one can still be read.
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT ProgramDatabase)
 
-project(QkvmDesktop VERSION 0.3.0 LANGUAGES CXX)
+project(QkvmDesktop VERSION 0.4.0 LANGUAGES CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT MSVC_CXX_ARCHITECTURE_ID MATCHES "^(x64|ARM64)$")
     message(FATAL_ERROR "QKVM Desktop is built for Windows x64 and ARM64 with Microsoft's compiler, and for nothing "
@@ -240,10 +240,23 @@ qkvm_test_runs(test_review_guards NOTHING) # (PowerShell's)
 # And the guards as the gate runs them (tools/test_review_guards_as_gate.ps1): tools/check.ps1's own step, under the
 # strict mode its common.ps1 sets, which the line above does not run them under (gate box31, 2026-11-28, stopped at a
 # property strict mode refuses, which every build's own run had passed). Held letter for letter by the guards too.
+# (Its limit measured: some 32 s on x64, 53 to 65 s on ARM64 beside three other programs, where 60 ended it once.)
 add_test(NAME test_review_guards_as_gate
     COMMAND "${QKVM_PWSH}" -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_review_guards_as_gate.ps1")
-set_tests_properties(test_review_guards_as_gate PROPERTIES TIMEOUT 60)
+set_tests_properties(test_review_guards_as_gate PROPERTIES TIMEOUT 120)
 qkvm_test_runs(test_review_guards_as_gate NOTHING) # (PowerShell's)
+# The joint test's check of the test wall by the web's own checker (tools/joint_conformance.ps1, release step 0), with a
+# made-up checker: only its exit 0 lets a release go on, and the token is never on a command line or kept.
+add_test(NAME test_joint_conformance
+    COMMAND "${QKVM_PWSH}" -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_joint_conformance.ps1")
+set_tests_properties(test_joint_conformance PROPERTIES TIMEOUT 120)
+qkvm_test_runs(test_joint_conformance NOTHING) # (PowerShell's)
+# A release's SBOM (tools/release_sbom.ps1, which tools/release_files.ps1 runs), of made-up release files: every shipped
+# file of its part by its SHA-256, the versions the build record names, and what it refuses.
+add_test(NAME test_release_sbom
+    COMMAND "${QKVM_PWSH}" -NoProfile -NonInteractive -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_release_sbom.ps1")
+set_tests_properties(test_release_sbom PROPERTIES TIMEOUT 120)
+qkvm_test_runs(test_release_sbom NOTHING) # (PowerShell's)
 
 # The VM scripts' helpers, as a VM runs them (tools/test_vm_scripts.ps1): the upgrade step's, in Windows PowerShell 5.1
 # under strict mode, on none, one and several of what each finds, and the titles its steps expect, nothing of its guard

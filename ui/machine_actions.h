@@ -104,6 +104,9 @@ public:
     // How an address is opened in the browser of whoever sits here, and whether that went. Without
     // one nothing is opened, and that is said: a test opens no browser.
     void openPagesWith(std::function<bool(const QUrl&)> opener);
+    // Where a machine's Remote Desktop file is written before it is handed to Windows ("Open in", openIn): a folder of
+    // this program's in its own data folder, unless told otherwise (a test's); each opening a folder of its own in it.
+    void saveRdpFilesIn(const QString& folder) { m_rdpFolder = folder; }
     // Of which source whoever sits here may have the machines' virtual media, and where they are asked for: through
     // the client of a qKVM, for an admin of it signed in in person; this PC's own wall, for its kvmd KVMs; and neither
     // while the program only shows (the windows' wall says: MergedWall). Nothing: of none, as without this. Asked
@@ -195,6 +198,10 @@ private:
     // changes it, or to that box's look at its certificate (cardWayOf).
     void cardAction(const QString& machine);
     void browseTo(const core::Machine& machine, const QUrl& address);
+    // (0.4.0) A row of "Open in": the machine's MeshCentral page, or its RustDesk ID, handed on as a link of that
+    // scheme alone; or its Remote Desktop host, written alone into an .rdp file that is handed to Windows. Only what
+    // core::openInFrom took, and checked again here; where it does not go, that is said.
+    void openIn(const core::Machine& machine, const QString& kind);
     // The box for keys of one's own choosing, or for a text: opened for the machine whose menu led
     // there, which is closed for it, as on the page. What it sends is taken as it opens, as the page
     // takes its picks when its editor opens: for the machine its tile is at then, and of a KVM with
@@ -383,6 +390,7 @@ private:
     quint64 m_still = 0;
     quint64 m_lastSent = 0;
     std::function<bool(const QUrl&)> m_opener;
+    QString m_rdpFolder;
     // A pass into a console is being made out, of a machine of this source: a second click
     // meanwhile would have a second one made.
     bool m_entering = false;

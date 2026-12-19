@@ -325,9 +325,8 @@ private slots:
         QCOMPARE(got(now).name, u"an image from a browser, mounted at the JetKVM's own page"_s);
         // (No SHA-256 of an image of its storage that a name it does not hand back reads as.)
         core::kvmd::MediaNotes carried;
-        carried.carried(u"key"_s, debian, u"ab"_s, 7, std::nullopt);
-        const QHash<QString, core::jetkvm::Files::Listed> listedDebian{
-            {debian, core::jetkvm::Files::Listed{7, std::nullopt}}};
+        carried.carried(u"key"_s, debian, u"ab"_s, 7, 1.5);
+        const QHash<QString, core::jetkvm::Files::Listed> listedDebian{{debian, core::jetkvm::Files::Listed{7, 1.5}}};
         QCOMPARE(got(core::jetkvm::mountedOf(parsed(R"({"source":"Storage","filename":"debian-13.iso","size":7})"_ba),
                                              listedDebian, carried, u"key"_s))
                      .sha256,
@@ -833,9 +832,9 @@ private slots:
         QCOMPARE(got(rig.images.mountedNow()).value(u"source"_s).toString(), u"HTTP"_s);
         // Read as the web reads it, but for the hash.
         core::kvmd::MediaNotes notes;
-        notes.carried(u"key"_s, u"(an address)"_s, u"ab"_s, 700'000, std::nullopt);
+        notes.carried(u"key"_s, u"(an address)"_s, u"ab"_s, 700'000, 1.5);
         const QHash<QString, core::jetkvm::Files::Listed> listed{
-            {u"(an address)"_s, core::jetkvm::Files::Listed{700'000, std::nullopt}}};
+            {u"(an address)"_s, core::jetkvm::Files::Listed{700'000, 1.5}}};
         const std::optional<core::MountedMedia> fromAnAddress =
             core::jetkvm::mountedOf(parsed(R"({"source":"HTTP","mode":"CDROM","size":1})"_ba), listed, notes, u"key"_s);
         QVERIFY(got(fromAnAddress).image.startsWith(u"(an address)/"_s));

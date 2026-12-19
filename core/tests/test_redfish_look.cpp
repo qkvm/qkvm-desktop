@@ -186,7 +186,7 @@ private slots:
         qkvm::core::Status status = lookedAt(device);
         QCOMPARE(status.state, u"error"_s);
         QCOMPARE(status.errorCode, u"health"_s);
-        QCOMPARE(status.errorMessage, u"The server reports a critical fault (CPU0_TEMP, CPU1_FAN)"_s);
+        QCOMPARE(status.errorMessage, u"The server reports a critical fault (TEMP_CPU_A, FAN_CPU_B)"_s);
         QCOMPARE(status.power, std::optional<bool>(true)); // (still told how it is)
         bmc.health = u"Warning"_s;
         status = lookedAt(device);
@@ -194,7 +194,7 @@ private slots:
         QVERIFY(status.errorMessage.contains(u"comes and goes"_s));
         QCOMPARE(readingsOf(status).health, u"Warning"_s);
         bmc.health = u"Critical"_s;
-        QCOMPARE(lookedAt(device).errorMessage, u"The server reports a critical fault (CPU0_TEMP, CPU1_FAN)"_s);
+        QCOMPARE(lookedAt(device).errorMessage, u"The server reports a critical fault (TEMP_CPU_A, FAN_CPU_B)"_s);
         bmc.health = u"Warning"_s;
         QCOMPARE(lookedAt(device).state, u"error"_s);
         QTest::qWait(pace.faultHoldMs + 200);
@@ -313,7 +313,7 @@ private slots:
         QCOMPARE(readingsOf(status).fans, 2);
         QCOMPARE(readingsOf(status).fansNotWell, 1);
         QVERIFY(bmc.requests.contains(u"GET /redfish/v1/Chassis/chassis/ThermalSubsystem/ThermalMetrics"_s));
-        QVERIFY(bmc.requests.contains(u"GET /redfish/v1/Chassis/chassis/ThermalSubsystem/Fans/fan_CPU1_FAN"_s));
+        QVERIFY(bmc.requests.contains(u"GET /redfish/v1/Chassis/chassis/ThermalSubsystem/Fans/fan_FAN_CPU_B"_s));
         QVERIFY(!bmc.requests.contains(u"GET /redfish/v1/Chassis/chassis/Thermal"_s));
         QCOMPARE(status.version, u"1.42.0"_s);
     }
@@ -571,7 +571,7 @@ private slots:
             QTimer::singleShot(0, &bmc, [&] {
                 bmc.sessions.clear(); // (what it is is signed in anew; the fans after this go under that session)
                 bmc.systemTakesMs = 1200;
-                bmc.unauthorizedAt = u"/redfish/v1/Chassis/chassis/ThermalSubsystem/Fans/fan_CPU1_FAN"_s;
+                bmc.unauthorizedAt = u"/redfish/v1/Chassis/chassis/ThermalSubsystem/Fans/fan_FAN_CPU_B"_s;
                 device.identify(
                     [&identity](base::Result<RedfishDevice::Identity> said) { identity.append(std::move(said)); });
             });

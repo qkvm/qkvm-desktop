@@ -393,12 +393,31 @@ bool WebRtcOffer::candidate(const QByteArray& text)
     if (m_peer < 0 || !m_mailbox) {
         return false;
     }
-    const JudgedAddress judged = text.size() > largestCandidate || text.contains('\0')
-                                     ? JudgedAddress{}
-                                     : judgeAddress(text, m_setup.loopbackAllowed);
-    const AddressFault fault = judged.fault;
-    const bool beyond = fault == AddressFault::None && m_candidates >= m_setup.mostCandidates;
-    if (fault != AddressFault::None || beyond) {
+    // Every address said counts toward the most said, taken or refused, before anything of it is read: past it, none
+    // is read at all, and that is said once (F1 of the outside security review of 0.4.0).
+    if (m_received >= m_setup.mostReceived) {
+        bool first = false;
+        {
+            const Held lock(m_mailbox->mutex);
+            Refused& refused = m_mailbox->refused;
+            ++refused.candidates;
+            first = refused.candidatesPastBudget++ == 0;
+        }
+        if (first) {
+            VideoDiagnostics::record("rtc_addresses_past_budget", {{"most", m_setup.mostReceived}});
+        }
+        return false;
+    }
+    ++m_received;
+    // Judged by its own text first, and this PC's own addresses read only for one that would be taken, as they are now
+    // each time (rtc_sdp.h, judgeFarAddress: F2 of the outside security review of 0.4.0, F13 of the outside code
+    // review of 0.4.0).
+    const bool fit = text.size() <= largestCandidate && !text.contains('\0');
+    const FarAddress far = fit ? judgeFarAddress(text, m_setup.loopbackAllowed, m_candidates < m_setup.mostCandidates,
+                                                 m_setup.ownAddresses)
+                               : FarAddress{};
+    const AddressFault fault = far.judged.fault;
+    if (fault != AddressFault::None || far.beyond) {
         const Held lock(m_mailbox->mutex);
         Refused& refused = m_mailbox->refused;
         ++refused.candidates;
@@ -406,14 +425,14 @@ bool WebRtcOffer::candidate(const QByteArray& text)
         refused.candidatesNotUdp += fault == AddressFault::NotUdp ? 1 : 0;
         refused.namedCandidates += fault == AddressFault::Named ? 1 : 0;
         refused.unreachableCandidates += fault == AddressFault::Unreachable ? 1 : 0;
-        refused.candidatesBeyond += beyond ? 1 : 0;
+        refused.candidatesBeyond += far.beyond ? 1 : 0;
         return false;
     }
     ++m_candidates;
     // As it was judged, made anew (never the far end's own text: 2e, the second reading). Its mid is the
     // bundle's, which the library takes where none is given: the far end's is not trusted.
     intoLibrary();
-    return rtcAddRemoteCandidate(m_peer, judged.candidate.constData(), nullptr) >= 0;
+    return rtcAddRemoteCandidate(m_peer, far.judged.candidate.constData(), nullptr) >= 0;
 }
 
 bool WebRtcOffer::send(int channel, const QByteArray& bytes)

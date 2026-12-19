@@ -37,7 +37,7 @@ QJsonObject aComputer()
         parsed(R"({ )"
                R"("IndicatorLED": "Off", "IndicatorLED@Redfish.AllowableValues": ["Lit", "Blinking", "Off"], )"
                R"("Id": "Self", "Model": "SRV-2200", "Manufacturer": "Example Systems", )"
-               R"("HostName": null, "PowerState": "On", "BiosVersion": "F12", "SerialNumber": "SN0000000000", )"
+               R"("HostName": null, "PowerState": "On", "BiosVersion": "X07", "SerialNumber": "SN0000000000", )"
                R"("UUID": "4c4c4544-0042-3510-8054-b9c04f4a3532", )"
                R"("Status": {"Health": "OK", "HealthRollup": "OK", "State": "Enabled"}, )"
                R"("ProcessorSummary": {"Count": 2, "Model": "Example Processor 4000"}, )"
@@ -59,15 +59,15 @@ QJsonObject itsThermal(const QJsonValue& cpu = 61, const QString& cpuHealth = u"
     QJsonObject thermal = parsed(
         R"({ )"
         R"("Temperatures": [ )"
-        R"({"Name": "CPU0_TEMP", "ReadingCelsius": 61, "UpperThresholdCritical": 98, "Status": {"Health": "OK", "State": "Enabled"}}, )"
-        R"({"Name": "CPU1_TEMP", "ReadingCelsius": 55, "UpperThresholdCritical": 98, "Status": {"Health": "OK", "State": "Enabled"}}, )"
-        R"({"Name": "DIMM_A_TEMP", "ReadingCelsius": 45, "UpperThresholdCritical": 98, "Status": {"Health": "OK", "State": "Enabled"}}, )"
-        R"({"Name": "M2_TEMP", "ReadingCelsius": null, "UpperThresholdCritical": 98, "Status": {"State": "Absent"}} )"
+        R"({"Name": "TEMP_CPU_A", "ReadingCelsius": 61, "UpperThresholdCritical": 98, "Status": {"Health": "OK", "State": "Enabled"}}, )"
+        R"({"Name": "TEMP_CPU_B", "ReadingCelsius": 55, "UpperThresholdCritical": 98, "Status": {"Health": "OK", "State": "Enabled"}}, )"
+        R"({"Name": "TEMP_MEM_A", "ReadingCelsius": 45, "UpperThresholdCritical": 98, "Status": {"Health": "OK", "State": "Enabled"}}, )"
+        R"({"Name": "TEMP_SSD_A", "ReadingCelsius": null, "UpperThresholdCritical": 98, "Status": {"State": "Absent"}} )"
         R"(], )"
         R"("Fans": [ )"
-        R"({"Name": "CPU0_FAN", "Reading": 1650, "ReadingUnits": "RPM", "Status": {"Health": "OK", "State": "Enabled"}}, )"
-        R"({"Name": "CPU1_FAN", "Reading": 450, "ReadingUnits": "RPM", "Status": {"Health": "Warning", "State": "Enabled"}}, )"
-        R"({"Name": "SYS_FAN5", "Reading": null, "ReadingUnits": "RPM", "Status": {"State": "Absent"}} )"
+        R"({"Name": "FAN_CPU_A", "Reading": 1650, "ReadingUnits": "RPM", "Status": {"Health": "OK", "State": "Enabled"}}, )"
+        R"({"Name": "FAN_CPU_B", "Reading": 450, "ReadingUnits": "RPM", "Status": {"Health": "Warning", "State": "Enabled"}}, )"
+        R"({"Name": "FAN_REAR_5", "Reading": null, "ReadingUnits": "RPM", "Status": {"State": "Absent"}} )"
         R"(] )"
         R"(} )");
     QJsonArray temperatures = thermal.value("Temperatures"_L1).toArray();
@@ -246,8 +246,8 @@ private slots:
         QVERIFY(seen.status.model.size() <= 60);
         QCOMPARE(seen.status.temperature, std::optional<double>(55));
         const QList<redfish::Temperature> temperatures = redfish::temperaturesOf(itsThermal(u"hot"_s));
-        QVERIFY(temperatures.contains(redfish::Temperature{u"CPU1_TEMP"_s, 55, true}));
-        QVERIFY(std::ranges::none_of(temperatures, [](const auto& one) { return one.name == u"CPU0_TEMP"_s; }));
+        QVERIFY(temperatures.contains(redfish::Temperature{u"TEMP_CPU_B"_s, 55, true}));
+        QVERIFY(std::ranges::none_of(temperatures, [](const auto& one) { return one.name == u"TEMP_CPU_A"_s; }));
         QCOMPARE(redfish::named({u""_s, u"Default string"_s, u" n/a "_s, u"SRV-1100"_s}), u"SRV-1100"_s);
         for (const QString& nobody : {u"to be filled by o.e.m."_s, u"TO BE FILLED BY OEM"_s, u"System Product Name"_s,
                                       u"Not Specified"_s, u"NA"_s, u"N/A"_s, u"Unknown"_s, u"   "_s}) {
@@ -294,8 +294,8 @@ private slots:
         seen = redfish::statusFrom(lookedAt(system, itsThermal(61, u"Critical"_s)));
         QCOMPARE(seen.status.state, u"error"_s);
         QCOMPARE(seen.status.errorCode, u"health"_s);
-        QCOMPARE(seen.status.errorMessage, u"The server reports a critical fault (CPU0_TEMP, CPU1_FAN)"_s);
-        QCOMPARE(seen.fault, std::optional<QString>(u" (CPU0_TEMP, CPU1_FAN)"_s));
+        QCOMPARE(seen.status.errorMessage, u"The server reports a critical fault (TEMP_CPU_A, FAN_CPU_B)"_s);
+        QCOMPARE(seen.fault, std::optional<QString>(u" (TEMP_CPU_A, FAN_CPU_B)"_s));
         // Still told how it is, and still switchable.
         QCOMPARE(seen.status.power, std::optional<bool>(true));
         QVERIFY(seen.status.capabilities.value_or(QStringList()).contains(u"reset"_s));
@@ -307,7 +307,7 @@ private slots:
         seen = redfish::statusFrom(held);
         QCOMPARE(seen.status.state, u"error"_s);
         QCOMPARE(seen.status.errorMessage,
-                 u"The server reported a critical fault (CPU0_TEMP, CPU1_FAN) a moment ago: it comes and goes"_s);
+                 u"The server reported a critical fault (TEMP_CPU_A, FAN_CPU_B) a moment ago: it comes and goes"_s);
         QVERIFY(!seen.fault);
         // A critical fault with no sensor to name, and no more than three named.
         system.insert(u"Status"_s, QJsonObject{{u"HealthRollup"_s, u"Critical"_s}});
@@ -322,7 +322,7 @@ private slots:
         }
         many.insert(u"Temperatures"_s, temperatures);
         QCOMPARE(redfish::statusFrom(lookedAt(system, many)).status.errorMessage,
-                 u"The server reports a critical fault (CPU0_TEMP, CPU1_TEMP, DIMM_A_TEMP)"_s);
+                 u"The server reports a critical fault (TEMP_CPU_A, TEMP_CPU_B, TEMP_MEM_A)"_s);
     }
 
     void itsHealthIsTakenAsAWholeBeforeItsOwnPart()
@@ -554,9 +554,9 @@ private slots:
         const QList<redfish::Temperature> temperatures = redfish::temperaturesOf(itsThermal());
         QCOMPARE(temperatures,
                  (QList<redfish::Temperature>{
-                     {u"CPU0_TEMP"_s, 61, true}, {u"CPU1_TEMP"_s, 55, true}, {u"DIMM_A_TEMP"_s, 45, true}}));
+                     {u"TEMP_CPU_A"_s, 61, true}, {u"TEMP_CPU_B"_s, 55, true}, {u"TEMP_MEM_A"_s, 45, true}}));
         const QList<redfish::Fan> fans = redfish::fansOf(itsThermal());
-        QCOMPARE(fans, (QList<redfish::Fan>{{u"CPU0_FAN"_s, 1650, false, true}, {u"CPU1_FAN"_s, 450, false, false}}));
+        QCOMPARE(fans, (QList<redfish::Fan>{{u"FAN_CPU_A"_s, 1650, false, true}, {u"FAN_CPU_B"_s, 450, false, false}}));
         // Held to reason, and their names to a line.
         const QJsonObject odd = parsed(
             R"({ )"
@@ -580,26 +580,26 @@ private slots:
         // is; no name. The first carries its health as the older shape does.
         const QJsonObject metrics = parsed(
             R"({"Id": "ThermalMetrics", "TemperatureReadingsCelsius": [ )"
-            R"({"Reading": 61, "DataSourceUri": "/redfish/v1/Chassis/chassis/Sensors/temperature_CPU0_TEMP", "Status": {"Health": "Critical"}}, )"
-            R"({"Reading": 55, "DataSourceUri": "/redfish/v1/Chassis/chassis/Sensors/temperature_CPU1_TEMP/"}, )"
+            R"({"Reading": 61, "DataSourceUri": "/redfish/v1/Chassis/chassis/Sensors/temperature_TEMP_CPU_A", "Status": {"Health": "Critical"}}, )"
+            R"({"Reading": 55, "DataSourceUri": "/redfish/v1/Chassis/chassis/Sensors/temperature_TEMP_CPU_B/"}, )"
             R"({"Reading": 45, "DataSourceUri": "https://elsewhere.example/redfish/v1/Chassis/chassis/Sensors/x", "DeviceName": "DIMM A"}, )"
             R"({"Reading": 40, "DataSourceUri": "https://elsewhere.example/redfish/v1/Sensors/y"}, )"
-            R"({"Reading": null, "DataSourceUri": "/redfish/v1/Chassis/chassis/Sensors/temperature_M2_TEMP"}]} )");
-        QCOMPARE(redfish::readingsOf(metrics), (QList<redfish::Temperature>{{u"temperature_CPU0_TEMP"_s, 61, false},
-                                                                            {u"temperature_CPU1_TEMP"_s, 55, true},
+            R"({"Reading": null, "DataSourceUri": "/redfish/v1/Chassis/chassis/Sensors/temperature_TEMP_SSD_A"}]} )");
+        QCOMPARE(redfish::readingsOf(metrics), (QList<redfish::Temperature>{{u"temperature_TEMP_CPU_A"_s, 61, false},
+                                                                            {u"temperature_TEMP_CPU_B"_s, 55, true},
                                                                             {u"DIMM A"_s, 45, true},
                                                                             {QString(), 40, true}}));
         // (fake_redfish.py, FANS) A fan says its speed as a share of its most, as revolutions, or both.
         QCOMPARE(
             redfish::fanOf(parsed(
-                R"({"Name": "CPU0_FAN", "SpeedPercent": {"SpeedRPM": 1650}, "Status": {"Health": "OK", "State": "Enabled"}})")),
-            std::optional<redfish::Fan>(redfish::Fan{u"CPU0_FAN"_s, 1650, false, true}));
+                R"({"Name": "FAN_CPU_A", "SpeedPercent": {"SpeedRPM": 1650}, "Status": {"Health": "OK", "State": "Enabled"}})")),
+            std::optional<redfish::Fan>(redfish::Fan{u"FAN_CPU_A"_s, 1650, false, true}));
         QCOMPARE(
             redfish::fanOf(parsed(
-                R"({"Name": "CPU1_FAN", "SpeedPercent": {"Reading": 18}, "Status": {"Health": "Warning", "State": "Enabled"}})")),
-            std::optional<redfish::Fan>(redfish::Fan{u"CPU1_FAN"_s, 18, true, false}));
+                R"({"Name": "FAN_CPU_B", "SpeedPercent": {"Reading": 18}, "Status": {"Health": "Warning", "State": "Enabled"}})")),
+            std::optional<redfish::Fan>(redfish::Fan{u"FAN_CPU_B"_s, 18, true, false}));
         QCOMPARE(redfish::fanOf(parsed(
-                     R"({"Name": "SYS_FAN5", "SpeedPercent": {"SpeedRPM": null}, "Status": {"State": "Absent"}})")),
+                     R"({"Name": "FAN_REAR_5", "SpeedPercent": {"SpeedRPM": null}, "Status": {"State": "Absent"}})")),
                  std::nullopt);
     }
 

@@ -1,8 +1,8 @@
+#include <qkvm/core/folder_rights.h>
 #include <qkvm/core/update_cache.h>
 #include <qkvm/core/updates.h>
 
 #include <algorithm>
-#include <array>
 #include <cwchar>
 #include <string>
 #include <utility>
@@ -188,50 +188,11 @@ std::vector<wchar_t> environmentWithTemp(const std::wstring& temp)
 // Whether nobody but this user, SYSTEM and the administrators may change a folder: one of them owns it, and its list
 // of who may do what lets nobody else add to it, take from it, or change the list or the owner (also of what is made in
 // it). An entry of a kind this does not read counts against it, and so does no list at all (everybody may do
-// everything).
+// everything); and so do rights that could not be read (folder_rights.h, which a copy from the ZIP asks of its own
+// folder as well).
 bool onlyThisUserMayChange(const QString& folder)
 {
-    auto user = userOfThisProgram();
-    std::array<unsigned char, SECURITY_MAX_SID_SIZE> system{};
-    std::array<unsigned char, SECURITY_MAX_SID_SIZE> administrators{};
-    DWORD size = static_cast<DWORD>(system.size());
-    if (user.empty() || CreateWellKnownSid(WinLocalSystemSid, nullptr, system.data(), &size) == FALSE) {
-        return false;
-    }
-    size = static_cast<DWORD>(administrators.size());
-    if (CreateWellKnownSid(WinBuiltinAdministratorsSid, nullptr, administrators.data(), &size) == FALSE) {
-        return false;
-    }
-    const auto trusted = [&](PSID sid) {
-        return EqualSid(sid, sidIn(user)) != FALSE || EqualSid(sid, system.data()) != FALSE ||
-               EqualSid(sid, administrators.data()) != FALSE;
-    };
-    PSID owner = nullptr;
-    PACL entries = nullptr;
-    PSECURITY_DESCRIPTOR descriptor = nullptr;
-    const std::wstring path = native(folder);
-    if (GetNamedSecurityInfoW(path.c_str(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
-                              &owner, nullptr, &entries, nullptr, &descriptor) != ERROR_SUCCESS) {
-        return false;
-    }
-    constexpr ACCESS_MASK changes = FILE_ADD_FILE | FILE_ADD_SUBDIRECTORY | FILE_WRITE_EA | FILE_DELETE_CHILD |
-                                    FILE_WRITE_ATTRIBUTES | DELETE | WRITE_DAC | WRITE_OWNER | GENERIC_WRITE |
-                                    GENERIC_ALL;
-    bool only = owner != nullptr && trusted(owner) && entries != nullptr;
-    for (DWORD index = 0; only && index < entries->AceCount; ++index) {
-        void* entry = nullptr;
-        if (GetAce(entries, index, &entry) == FALSE) {
-            only = false;
-        } else if (const auto* header = static_cast<const ACE_HEADER*>(entry);
-                   header->AceType == ACCESS_ALLOWED_ACE_TYPE) {
-            auto* allowed = static_cast<ACCESS_ALLOWED_ACE*>(entry);
-            only = (allowed->Mask & changes) == 0 || trusted(&allowed->SidStart);
-        } else {
-            only = header->AceType == ACCESS_DENIED_ACE_TYPE;
-        }
-    }
-    LocalFree(descriptor);
-    return only;
+    return changedBy(folder) == ChangedBy::OnlyYou;
 }
 
 // The whole name of the file a handle holds, through no junction or link: each folder in it holds the file, and none
@@ -398,6 +359,11 @@ Updates::Updates(UpdateChannel channel, Settings& settings, QNetworkAccessManage
     // And Setup's own TEMP folders that were left, a week on.
     pruneUpdateCache(m_cacheFolder, u"setup-temp-"_s, QString(), QDateTime::currentDateTimeUtc());
     m_state = configured() ? State::Idle : State::Unavailable;
+    // (Setup's marker there and not read: no feed, so nothing is asked, and the person is told why, 10-F5.)
+    if (m_channel.kindUnread) {
+        m_problem = tr("qKVM could not read the note qKVM Setup leaves in its folder, so it cannot tell how it was "
+                       "installed. Updates are off until qKVM is started again and can read it.");
+    }
     m_deadline.setSingleShot(true);
     connect(&m_deadline, &QTimer::timeout, this,
             [this] { fail(tr("The update request timed out. Try again later.")); });
@@ -626,17 +592,62 @@ void Updates::finished()
             fail(tr("The update information is invalid, expired or not signed by qKVM."));
             return;
         }
-        auto remembered = m_settings.remembered();
-        remembered.lastUpdateCheck = now;
-        if (!m_settings.remember(remembered)) {
-            m_problem = tr("The check succeeded, but its date could not be saved.");
-        }
         // A later version; or this very version where this copy is not of the PC's own kind (an x64 copy on Windows on
         // Arm), whose release is then the same program of the PC's kind. Never an older one, and never the same to a
         // copy of the PC's kind.
         const QVersionNumber offered = updateVersion(verified.value().version);
         const QVersionNumber current = updateVersion(m_channel.currentVersion);
-        if (offered > current || (offered == current && m_channel.machine != m_channel.program)) {
+        const bool newer = offered > current || (offered == current && m_channel.machine != m_channel.program);
+        // And never one older than a verified feed offered before on this channel: an older feed still in its time,
+        // sent again by whoever answers for the feed's host, offered a release of its time (the outside security review
+        // of 0.3.0, 10-F3); nor does one say the copy is the latest, where it offers nothing newer than the copy (the
+        // outside security pass of 0.4.0, F1). Kept by channel, in a file of its own (highestOffered).
+        const QString record = highestOfferedFile(m_settings.file());
+        const QString channel = updateChannelName(m_channel.kind, m_channel.machine);
+        // A note that is there and is not as this version writes it (of a later version, say) is kept as it is, and
+        // nothing is offered (F5 of the second outside code review of 0.4.0, F2 of its security pass: it was taken
+        // for none, and written anew).
+        const base::Result<QString> seen = highestOffered(record, channel);
+        if (!seen && seen.error().code == "unread") {
+            fail(tr("The update check could not be made: qKVM's note of the newest version it was offered (%1, beside "
+                    "its settings) is not one this version reads. It is kept as it is, and nothing is offered until it "
+                    "can be read: a later version of qKVM may have written it.")
+                     .arg(QFileInfo(record).fileName()));
+            return;
+        }
+        if (!seen) {
+            fail(tr("The update check could not be made: qKVM could not read its note of the newest version it was "
+                    "offered. Try again later."));
+            return;
+        }
+        if (offered < updateVersion(seen.value())) {
+            fail(tr("The update information is older than what qKVM was offered before. Try again later."));
+            return;
+        }
+        // A newer one is written down before anything comes of it: where it cannot be, nothing is offered, and the
+        // check says so (F4 of the outside code review of 0.4.0, F2 of its security pass: it was offered, and lost
+        // with the program's end, and an older feed sent again after a restart was offered).
+        // (Looked at again as it is kept: one higher kept meanwhile, by another copy on this profile, holds this one
+        // back as one read before would have.)
+        if (offered > updateVersion(seen.value())) {
+            const base::Result<void> kept = keepHighestOffered(record, channel, verified.value().version);
+            if (!kept && kept.error().code == "older") {
+                fail(tr("The update information is older than what qKVM was offered before. Try again later."));
+                return;
+            }
+            if (!kept) {
+                fail(tr("The update check could not be kept: qKVM could not save the newest version it was offered, "
+                        "beside its settings. Nothing is offered until it can. Check the free space and the folder of "
+                        "qKVM's settings, and try again."));
+                return;
+            }
+        }
+        auto remembered = m_settings.remembered();
+        remembered.lastUpdateCheck = now;
+        if (!m_settings.remember(remembered)) {
+            m_problem = tr("The check succeeded, but its date could not be saved.");
+        }
+        if (newer) {
             m_release = verified.value();
             m_state = State::Available;
             if (m_notifiedVersion != m_release->version) {
@@ -819,7 +830,15 @@ bool Updates::runSetup()
         return false;
     }
     // Setup installs into the folder the program runs from, which must still be the one Setup installed.
-    if (updateKindOf(m_channel.programFolder, false) != UpdateKind::Setup) {
+    // (One that is there and cannot be read now, another program holding it, is said so, and not to be gone: F12 of
+    // the outside code review of 0.4.0.)
+    const std::optional<UpdateKind> kind = updateKindOf(m_channel.programFolder, false);
+    if (!kind) {
+        fail(tr("qKVM could not read the mark of qKVM Setup in its folder: another program may hold it. Nothing was "
+                "installed. Try again in a moment, or start qKVM again."));
+        return false;
+    }
+    if (*kind != UpdateKind::Setup) {
         fail(tr("qKVM's folder no longer holds the mark of qKVM Setup. Nothing was installed."));
         return false;
     }

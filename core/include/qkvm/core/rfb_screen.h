@@ -203,6 +203,10 @@ public:
         // within this (REDIRECTION_WITHIN).
         int beforeStepMs = 8000;
         int beforeWithinMs = 30000;
+        // For a test: told on the reader's thread after each piece of the line it read, and as it makes each still
+        // (`still`), what its client had read whole by then: updates, those of them that drew something, and the
+        // rectangles of the update under way left to read.
+        std::function<void(std::uint64_t updates, std::uint64_t frames, int rectanglesLeft, bool still)> readSeen;
     };
     // How long after a session that came to nothing (its code, whether it had served a while, and how long it was let
     // in: -1 where it never was) the next may be asked for, where a family keeps a ladder of its own (a VNC server's,

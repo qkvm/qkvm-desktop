@@ -2,7 +2,9 @@
 #include <QCryptographicHash>
 #include <QDeadlineTimer>
 #include <QFile>
+#include <QHostAddress>
 #include <QNetworkDatagram>
+#include <QNetworkInterface>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
@@ -1069,6 +1071,33 @@ private slots:
         receiver.close();
     }
 
+    // 5-F3 of the outside security review of 0.3.0: an address of this PC's own on a network is refused as its
+    // loopback is, where the KVM is not on loopback (each as this PC's interfaces say it, without its interface's
+    // name; refused before it is handed on, and one handed on stays on this PC).
+    void aJanusAddressOfThisPcsOwnIsRefusedAsItsLoopbackIs()
+    {
+        QList<QByteArray> own;
+        for (QHostAddress one : QNetworkInterface::allAddresses()) {
+            if (!one.isLoopback()) {
+                one.setScopeId(QString());
+                own.append(one.toString().toLatin1());
+            }
+        }
+        QVERIFY2(!own.isEmpty(), "This PC says no address of its own on a network.");
+        for (const QByteArray& address : own) {
+            JanusOfferByHand janus;
+            core::WebRtcReceiver receiver(core::WebRtcReceiver::Setup{});
+            const QByteArray offer = janus.offer();
+            QVERIFY(!offer.isEmpty());
+            QVERIFY(receiver.offer(offer));
+            const core::WebRtcReceiver::Refused before = receiver.refused();
+            QVERIFY2(!receiver.candidate("candidate:1 1 udp 2015363327 " + address + " 9 typ host"),
+                     address.constData());
+            QCOMPARE(receiver.refused().unreachableCandidates - before.unreachableCandidates, quint64(1));
+            receiver.close();
+        }
+    }
+
     // The addresses inside Janus's offer are taken out of it and go the way every address goes, after it: judged,
     // and counted toward the 64 with those trickled after it. Here its own, then one by a name, one of TCP, one
     // unspecified, 70 more of loopback and an end of candidates.
@@ -1145,6 +1174,100 @@ private slots:
             }
             receiver.close();
         }
+    }
+
+    // F2 of the outside security review of 0.4.0: this PC's own addresses are read as each address of the KVM's is
+    // judged, and not once as the receiver is made: one this PC was given after that is refused as its own. Where they
+    // cannot be read (not one said, its loopback's neither), every one is refused. (Each address said is one of this
+    // PC's own, so that one handed on stays on this PC.)
+    void aJanusAddressIsJudgedByThisPcsAddressesAsTheyAreNow_data()
+    {
+        QTest::addColumn<bool>("unread");
+        QTest::newRow("given to this PC after the receiver was made") << false;
+        QTest::newRow("its addresses unread") << true;
+    }
+    void aJanusAddressIsJudgedByThisPcsAddressesAsTheyAreNow()
+    {
+        QFETCH(bool, unread);
+        QList<QByteArray> own;
+        for (QHostAddress one : QNetworkInterface::allAddresses()) {
+            if (!one.isLoopback()) {
+                one.setScopeId(QString());
+                own.append(one.toString().toLatin1());
+            }
+        }
+        QVERIFY2(!own.isEmpty(), "This PC says no address of its own on a network.");
+        for (const QByteArray& address : own) {
+            JanusOfferByHand janus;
+            core::WebRtcReceiver::Setup setup;
+            auto given = std::make_shared<bool>(false);
+            setup.ownAddresses = [given, unread] {
+                if (unread) {
+                    return QList<QHostAddress>();
+                }
+                return *given ? QNetworkInterface::allAddresses() : QList<QHostAddress>{QHostAddress::LocalHost};
+            };
+            core::WebRtcReceiver receiver(setup);
+            const QByteArray offer = janus.offer();
+            QVERIFY(!offer.isEmpty());
+            QVERIFY(receiver.offer(offer));
+            *given = true;
+            const core::WebRtcReceiver::Refused before = receiver.refused();
+            QVERIFY2(!receiver.candidate("candidate:1 1 udp 2015363327 " + address + " 9 typ host"),
+                     address.constData());
+            QCOMPARE(receiver.refused().unreachableCandidates - before.unreachableCandidates, quint64(1));
+            receiver.close();
+        }
+    }
+
+    // F13 of the outside code review of 0.4.0, and F1 of its security review, for Janus's: this PC's own addresses
+    // are read only for an address that would be taken, never for one its own text refuses or one beyond the most
+    // taken; every address said counts toward the most said, taken or refused, past which none is read at all. (None
+    // is taken here: one that would be is beyond.)
+    void thisPcsAddressesAreReadOnlyForAJanusAddressThatWouldBeTaken()
+    {
+        QList<QByteArray> own;
+        for (QHostAddress one : QNetworkInterface::allAddresses()) {
+            if (!one.isLoopback()) {
+                one.setScopeId(QString());
+                own.append(one.toString().toLatin1());
+            }
+        }
+        QVERIFY2(!own.isEmpty(), "This PC says no address of its own on a network.");
+        const QByteArray ours = "candidate:1 1 udp 2015363327 " + own.first() + " 9 typ host";
+        JanusOfferByHand janus;
+        core::WebRtcReceiver::Setup setup;
+        setup.mostCandidates = 0;
+        const auto reads = std::make_shared<int>(0);
+        setup.ownAddresses = [reads] {
+            ++*reads;
+            return QNetworkInterface::allAddresses();
+        };
+        core::WebRtcReceiver receiver(setup);
+        const QByteArray offer = janus.offer();
+        QVERIFY(!offer.isEmpty());
+        QVERIFY(receiver.offer(offer));
+        QCOMPARE(*reads, 0); // (its own, in its offer: none taken)
+        const quint64 before = receiver.refused().candidates;
+        const QList<QByteArray> refusedByTheirText{
+            "candidate:1 1 UDP 1 0.0.0.0 9 typ host", "candidate:x", "candidate:1 1 TCP 1 192.0.2.1 9 typ host",
+            "candidate:1 1 UDP 1 n1.example 9 typ host", "candidate:1 1 UDP 1 127.0.0.1 9 typ host"};
+        for (const QByteArray& text : refusedByTheirText) {
+            QVERIFY2(!receiver.candidate(text), text.constData());
+        }
+        QVERIFY(!receiver.candidate(ours));
+        QCOMPARE(*reads, 0);
+        for (quint64 said = before + 6; said < quint64(setup.mostReceived); ++said) {
+            QVERIFY(!receiver.candidate(refusedByTheirText.first()));
+        }
+        QCOMPARE(receiver.refused().candidates, quint64(setup.mostReceived));
+        QCOMPARE(receiver.refused().candidatesPastBudget, quint64{0});
+        QVERIFY(!receiver.candidate(ours));
+        QVERIFY(!receiver.candidate(refusedByTheirText.at(1)));
+        QCOMPARE(*reads, 0);
+        QCOMPARE(receiver.refused().candidatesPastBudget, quint64{2});
+        QCOMPARE(receiver.refused().candidates, quint64(setup.mostReceived + 2));
+        receiver.close();
     }
 
     // A Janus that says addresses the rule refuses, in its offer and trickled after it, more than 64 among

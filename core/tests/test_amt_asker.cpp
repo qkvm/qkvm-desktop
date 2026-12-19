@@ -1865,7 +1865,9 @@ private slots:
         const QByteArray now = asker.answeredUnder();
         QVERIFY(!now.isEmpty() && now != under);
         QCOMPARE(codeOf(commandOf(asker, under)), std::string(AmtAsker::notBoundCode));
-        // Refused without a challenge (the password changed on the engine meanwhile): said, and not signed in for.
+        // Refused without a challenge (the password changed on the engine meanwhile): said, and not signed in for;
+        // and that the command went signed, with a Digest answer made with the password (F15 of the outside code
+        // review of 0.4.0: what refused it may be no engine).
         engine.password = "changed";
         engine.bareNoes = 1;
         const int signedLast = engine.signIns;
@@ -1873,7 +1875,8 @@ private slots:
         const base::Result<amt::Soap> bare = commandOf(asker, now);
         QCOMPARE(codeOf(bare), std::string("action_failed"));
         QCOMPARE(bare.error().message, std::string("It was not done: the machine refused the command without saying "
-                                                   "how it is to be signed in to"));
+                                                   "how it is to be signed in to. The command went with a Digest "
+                                                   "answer made with the password, not the password itself"));
         // (The password as it was again. The bare no left no challenge behind it (T2): the engine is asked without the
         // password once, in the realm it was signed in in, and the question goes under the nonce that hands out; only
         // it was signed since (R14). Nothing signed in for the command.)
@@ -1883,6 +1886,40 @@ private slots:
         QCOMPARE(engine.signIns, signedLast + 2);
         QCOMPARE(engine.powerChanges.size(), 1);
         QCOMPARE(commandsIn(engine), 1);
+    }
+
+    // 1-N3's variant (030e-1-N3): a command refused by what says it is no engine went
+    // with a Digest answer made with the password, signed for the engine that was there. What is said after it, at the
+    // next question that meets what is no engine, says so (not that nothing of the password went to it); nothing more
+    // goes signed. Once an engine answers there again, it is as before: a new line where nothing signed went says so.
+    void aCommandRefusedByWhatIsNoEngineIsSaidToHaveGoneSigned()
+    {
+        AmtByHand engine;
+        const QByteArray realm = engine.realm;
+        const Run run;
+        AmtAsker asker(whereOf(engine), u"secret"_s, run.pace());
+        QCOMPARE(codeOf(askOf(asker, chassis())), std::string("answered"));
+        const QByteArray under = asker.answeredUnder();
+        engine.saysWhatItIs = false;
+        engine.realm = "Router";
+        QCOMPARE(codeOf(commandOf(asker, under)), std::string(AmtAsker::refusedBoundCode));
+        QCOMPARE(engine.powerChanges.size(), 0);
+        const int signIns = engine.signIns;
+        const base::Result<amt::Soap> after = askOf(asker, chassis());
+        QCOMPARE(codeOf(after), std::string("bad_response"));
+        QCOMPARE(after.error().message, aSignedOneWent);
+        QCOMPARE(engine.signIns, signIns);
+        // The engine back: signed in again; then a new line, on which what answers says it is no engine.
+        engine.saysWhatItIs = true;
+        engine.realm = realm;
+        QCOMPARE(codeOf(askOf(asker, chassis())), std::string("answered"));
+        engine.stand->endLines();
+        QTest::qWait(300);
+        engine.saysWhatItIs = false;
+        engine.realm = "Router";
+        const base::Result<amt::Soap> fresh = askOf(asker, chassis());
+        QCOMPARE(codeOf(fresh), std::string("bad_response"));
+        QCOMPARE(fresh.error().message, nothingWent);
     }
 
     // A command whose answer did not come back, or came and cannot be read, may have been done: said so (code

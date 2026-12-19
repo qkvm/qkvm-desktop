@@ -51,7 +51,11 @@ base::Error connectionEnded()
 
 QString JetKvmDevice::mediaKey() const
 {
-    return u"jetkvm\n"_s + m_where.address.toString(QUrl::FullyEncoded) + u'\n' + m_machine;
+    // (And by its certificate where it is known by one: a card at the address known by another, or by none, is told
+    // nothing of the images this program carried to this one, whatever number its JetKVM says. 4-F6 of the outside
+    // security review of 0.3.0, as a kvmd's.)
+    return u"jetkvm\n"_s + m_where.address.toString(QUrl::FullyEncoded) + u'\n' + m_machine +
+           (m_where.knownByCertificate ? u'\n' + QString::fromLatin1(m_where.certificate.toHex()) : QString());
 }
 
 std::optional<MediaOffer> JetKvmDevice::mediaOffer() const

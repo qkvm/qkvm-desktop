@@ -26,12 +26,12 @@ using core::testing::StandIn;
 
 namespace {
 
-// A QKVM as far as these tests go: one KVM on its wall, and whoever asks is signed in already as
-// an admin, or nobody is.
+// A QKVM 0.4.0 as far as these tests go: one KVM on its wall, at a tile it marks, and whoever asks is signed in
+// already as an admin, or nobody is.
 Answered aQkvm(const Asked& asked, bool signedIn)
 {
     if (asked.path == "/healthz") {
-        return {200, R"({"status": "ok", "version": "0.1.0", "api": ["v1"], "page": "3f2a9c", "locked": false})"};
+        return {200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"], "page": "3f2a9c", "locked": false})"};
     }
     if (asked.path == "/api/v1/session") {
         return {200, signedIn ? QByteArray(R"({"initialized": true, "authenticated": true, "ask_name": false,
@@ -41,10 +41,11 @@ Answered aQkvm(const Asked& asked, bool signedIn)
     }
     if (asked.path == "/api/v1/wall") {
         return {200, R"({"interval": 0.25, "devices": [
-            {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true}]})"};
+            {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true,
+             "target": "0123456789abcdef0123456789abcdef"}]})"};
     }
     if (asked.path == "/api/v1/status") {
-        return {200, R"({"a": {"state": "online"}})"};
+        return {200, R"({"a": {"state": "online", "target": "0123456789abcdef0123456789abcdef"}})"};
     }
     return {200, core::testing::aPicture(), "image/jpeg"};
 }
@@ -217,9 +218,10 @@ private slots:
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/api/v1/wall") {
                 return Answered{200, R"({"interval": 1, "devices": [{"id": "a", "name": "Build server", "host": ")" +
-                                         host.toLatin1() + R"(", "kind": "kvmd", "picture": true}]})"};
+                                         host.toLatin1() + R"(", "kind": "kvmd", "picture": true, "target": ")" +
+                                         core::testing::aTarget + R"("}]})"};
             }
-            if (asked.path == "/api/v1/devices/a/live") {
+            if (asked.path.startsWith("/api/v1/devices/a/live")) {
                 return Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"};
             }
             if (asked.path == "/api/v1/devices/a/actions") {
@@ -239,22 +241,28 @@ private slots:
 
         // The tile is edited to another machine, and its live line ends so.
         std::unique_ptr<core::Live> live;
-        source.place().openLive(u"a"_s, {}, {800, 30}, [&](base::Result<std::unique_ptr<core::Live>> made) {
-            if (made) {
-                live = std::move(made).value();
-            }
-        });
+        source.place().openLive(u"a"_s, QString::fromLatin1(core::testing::aTarget), {800, 30},
+                                [&](base::Result<std::unique_ptr<core::Live>> made) {
+                                    if (made) {
+                                        live = std::move(made).value();
+                                    }
+                                });
         QTRY_VERIFY(live != nullptr && live->isOpen());
         host = u"192.168.1.99"_s;
         server.live.hangUp(u"gone"_s, u"This machine was changed or removed"_s);
         QTRY_COMPARE(source.feed().machines().value(0).host, u"192.168.1.99"_s);
         QCOMPARE(server.count("/api/v1/wall"), 2);
 
-        // Something asked for the machine that was there before: refused, and the wall is asked for again.
+        // Something asked for the machine that was there before: refused, and the wall is asked for again. (Each
+        // names the machine, as the program's do: nothing that names none goes to a server.)
+        const auto named = [](core::Action action) {
+            action.target = QString::fromLatin1(core::testing::aTarget);
+            return action;
+        };
         host = u"192.168.1.100"_s;
         refusal = "machine_changed";
         bool answered = false;
-        source.place().act(u"a"_s, core::Action::plain(u"atx_power"_s),
+        source.place().act(u"a"_s, named(core::Action::plain(u"atx_power"_s)),
                            [&](const base::Result<core::Done>& done) { answered = !done.ok(); });
         QTRY_VERIFY(answered);
         QTRY_COMPARE(source.feed().machines().value(0).host, u"192.168.1.100"_s);
@@ -264,8 +272,9 @@ private slots:
         const int looks = server.count("/api/v1/status");
         refusal = "input_changed";
         answered = false;
-        source.place().act(u"a"_s, core::Action::press(u"ShiftLeft"_s),
-                           [&](const base::Result<core::Done>& done) { answered = !done.ok(); });
+        core::Action shift = named(core::Action::press(u"ShiftLeft"_s));
+        shift.input = 0;
+        source.place().act(u"a"_s, shift, [&](const base::Result<core::Done>& done) { answered = !done.ok(); });
         QTRY_VERIFY(answered);
         QTRY_COMPARE(server.count("/api/v1/status"), looks + 1);
         QTest::qWait(200);
@@ -273,7 +282,7 @@ private slots:
         // Any other refusal asks neither.
         refusal = "busy";
         answered = false;
-        source.place().act(u"a"_s, core::Action::plain(u"atx_power"_s),
+        source.place().act(u"a"_s, named(core::Action::plain(u"atx_power"_s)),
                            [&](const base::Result<core::Done>& done) { answered = !done.ok(); });
         QTRY_VERIFY(answered);
         QTest::qWait(200);

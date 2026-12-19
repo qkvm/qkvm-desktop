@@ -208,9 +208,9 @@ private slots:
 
     void whatAKvmSaysItIs()
     {
-        const kvmd::About about = kvmd::aboutFrom({{u"model"_s, u"RM10"_s}, {u"version"_s, u"V1.10.1 release2"_s}});
+        const kvmd::About about = kvmd::aboutFrom({{u"model"_s, u"RM10"_s}, {u"version"_s, u"V0.98.3 release7"_s}});
         QCOMPARE(about.model, u"RM10"_s);
-        QCOMPARE(about.version, u"V1.10.1 release2"_s);
+        QCOMPARE(about.version, u"V0.98.3 release7"_s);
         QCOMPARE(kvmd::aboutFrom({{u"model"_s, QString(100, u'm')}}).model, QString(40, u'm'));
         QCOMPARE(kvmd::aboutFrom({{u"model"_s, QJsonArray{1}}}), kvmd::About{});
         QCOMPARE(kvmd::hostnameFrom({{u"hostname"_s, u"glkvm\n"_s}, {u"success"_s, true}}), u"glkvm"_s);
@@ -382,7 +382,7 @@ private slots:
         looked.info = QJsonObject{{u"health"_s, QJsonObject{{u"temp"_s, QJsonObject{{u"cpu"_s, 42.5}}}}}};
         looked.hid = QJsonObject{{u"keyboard"_s, QJsonObject{{u"online"_s, true}}}};
         looked.atx = QJsonObject{{u"enabled"_s, true}, {u"leds"_s, QJsonObject{{u"power"_s, true}}}};
-        looked.about = {u"RM10"_s, u"V1.10.1"_s};
+        looked.about = {u"RM10"_s, u"V0.98.3"_s};
         looked.ports = kvmd::portsFrom(switchOf({true, true, false}, 1));
         const Status status = kvmd::statusFrom(looked);
         QCOMPARE(status.state, u"online"_s);
@@ -395,7 +395,7 @@ private slots:
         QCOMPARE(status.power, std::optional<bool>(true));
         QCOMPARE(status.temperature, std::optional<double>(42.5));
         QCOMPARE(status.model, u"RM10"_s);
-        QCOMPARE(status.version, u"V1.10.1"_s);
+        QCOMPARE(status.version, u"V0.98.3"_s);
         QCOMPARE(status.ports.size(), 3);
         QCOMPARE(status.shownPort, 1);
         QVERIFY(status.hasPicture);

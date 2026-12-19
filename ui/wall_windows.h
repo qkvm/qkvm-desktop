@@ -155,6 +155,8 @@ private slots:
 private:
     struct One;
 
+    // A file of the window is still being written beside it, with its box closed or its screenshot let go of.
+    static bool writesAFile(const One& one);
     // One more. Where nothing is remembered of where it was, and it was asked for in a window that
     // is of its own size: a step down and to the right of that one, of its size, where both are
     // seen; and otherwise where Windows puts it.

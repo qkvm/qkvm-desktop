@@ -42,10 +42,8 @@ constexpr int portOfHttp = 80;
 constexpr int largestPort = 65535;
 constexpr qsizetype mostPortDigits = 5;
 constexpr int noPort = -1; // as QUrl has it
-// How long the walk of a name's addresses waits for a line to the address it asks to be let in before it asks the next
-// beside it (NameWalk; RFC 8305's wait between attempts, a little longer: a line to a device on the local network is
-// let in within a few milliseconds, and a busy PC is not to ask a name's every address for that alone).
-constexpr int nextAddressAfterMs = 500;
+// (How long the walk of a name's addresses waits before it asks the next beside one: KvmProbe::nextAddressAfterMs.)
+constexpr int nextAddressAfterMs = KvmProbe::nextAddressAfterMs;
 
 // Numbers as an address is made of them: four of at most three digits and 255, or eight groups of
 // at most four digits to the base of sixteen, with one "::" for groups that are nothing.

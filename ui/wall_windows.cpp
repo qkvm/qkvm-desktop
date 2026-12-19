@@ -112,13 +112,18 @@ struct WallWindows::One {
     bool closed = false;
 };
 
+bool WallWindows::writesAFile(const One& one)
+{
+    return one.files.isWriting() || one.ownFiles.isWriting() || one.actions.isWritingFiles();
+}
+
 bool WallWindows::readyForUpdate() const
 {
     return std::ranges::all_of(m_windows, [](const std::unique_ptr<One>& one) {
         return !one->control.isOn() && !one->control.isAsking() && !one->control.isBusy() && !one->actions.busy() &&
                !one->actions.run().value(QStringLiteral("running")).toBool() && !one->files.holdsItsWindow() &&
                !one->ownFiles.holdsItsWindow() && !one->adding.busy() && !one->editing.busy() &&
-               !one->window->property("screenshotHoldsWindow").toBool();
+               !one->window->property("screenshotHoldsWindow").toBool() && !writesAFile(*one);
     });
 }
 
@@ -434,6 +439,9 @@ bool WallWindows::open(const QWindow* beside)
     m_pace.add(one->wall);
     source.add(one->wall, one->actions, one->video.get());
     source.serve(one->files);
+    // What came of a file whose box was closed while it was written: said where the window is seen.
+    connect(&one->files, &FilesView::endedUnwatched, &one->actions, &ActionsView::tellWhenSeen);
+    connect(&one->ownFiles, &OwnFilesView::endedUnwatched, &one->actions, &ActionsView::tellWhenSeen);
     // (Its box that changes a KVM of this PC's own wall changes none while the program only shows.)
     source.serve(one->editing);
     // Keyboard and mouse of the machine it shows large, where keys can be had for it. Only a
@@ -511,14 +519,34 @@ bool WallWindows::eventFilter(QObject* watched, QEvent* event)
     // over it and would be left standing over nothing, and what the server answers would be told
     // to nobody. It is closed when that is over. (Not held: the program ending as a whole.) So
     // for a file of a server's wall, and so for one of this PC's own.
+    // And one that is still writing a file whose box was closed, or whose screenshot was let go of, which a place that
+    // has not answered may still put in place (F1 of the second outside code review of 0.4.0): what came of it is told
+    // in it, and it stays until then. Said, as nothing else in it shows why it stays, with the way out that is there
+    // now, which ends the program (B1 of the release review of 0.4.0): Quit in the icon's menu where the icon is, and
+    // otherwise signing out of Windows. (Nothing closes it by itself once the file has ended: it is closed again.)
     if (event->type() == QEvent::Close && !m_ending) {
-        const bool isBusy = std::ranges::any_of(m_windows, [&](const std::unique_ptr<One>& one) {
-            return one->window.get() == watched && (one->files.holdsItsWindow() || one->ownFiles.holdsItsWindow() ||
-                                                    one->window->property("screenshotHoldsWindow").toBool());
-        });
-        if (isBusy) {
-            event->ignore();
-            return true;
+        for (const std::unique_ptr<One>& one : m_windows) {
+            if (one->window.get() != watched) {
+                continue;
+            }
+            if (one->files.holdsItsWindow() || one->ownFiles.holdsItsWindow() ||
+                one->window->property("screenshotHoldsWindow").toBool()) {
+                event->ignore();
+                return true;
+            }
+            if (writesAFile(*one)) {
+                one->actions.notices()->tell(
+                    Notices::Kind::Info,
+                    m_tray.iconIsThere()
+                        ? words("This window stays open until the file it is writing is kept or refused, as the place "
+                                "it goes to has not answered yet. What came of it is said here. Quit in qKVM's menu by "
+                                "its icon ends it now, and the file may then not be kept.")
+                        : words("This window stays open until the file it is writing is kept or refused, as the place "
+                                "it goes to has not answered yet. What came of it is said here. Signing out of Windows "
+                                "ends it now, and the file may then not be kept."));
+                event->ignore();
+                return true;
+            }
         }
     }
     return QObject::eventFilter(watched, event);

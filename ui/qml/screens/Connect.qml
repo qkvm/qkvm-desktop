@@ -236,6 +236,18 @@ Item {
                 checked: true
                 text: Words.keepSignedIn
             }
+            // (0.4.0) Who signs in through the qKVM's identity provider has no password there, and the wall answers such a
+            // name as it does a wrong password, counting the try: said before anybody tries, with what to ask for.
+            Text {
+                textFormat: Text.PlainText
+                objectName: "providerAccounts"
+                width: parent.width
+                visible: screen.signingIn
+                text: Words.providerAccounts
+                color: Theme.muted
+                font.pixelSize: Theme.smallSize
+                wrapMode: Text.WordWrap
+            }
 
             Text {
                 textFormat: Text.PlainText

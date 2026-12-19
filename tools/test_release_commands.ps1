@@ -215,7 +215,7 @@ $good = New-Release 'good'
 $result = Invoke-Commands $good
 Check ($result.Ended -eq 0) "a signed release's commands are said ($($result.Lines -join ' | '))"
 $puts = @($result.Lines | Where-Object { $_ -match '^(if .* \{ )?npx --yes wrangler@4\.152\.0 r2 object put ' })
-Check ($puts.Count -eq 11) "one upload for each of the seven files and the four feeds ($($puts.Count))"
+Check ($puts.Count -eq 12) "one upload for each of the eight files and the four feeds ($($puts.Count))"
 foreach ($name in Get-ReleaseFileNames '0.1.0' -Signed) {
     Check (@($puts | Where-Object { $_.Contains("`"qkvm-downloads/desktop/0.1.0/$name`"") -and $_.Contains('immutable') -and $_.Contains(' --remote } else { throw ') }).Count -eq 1) "$name goes to desktop/0.1.0/, kept for good"
     # (And only where nothing is at its address yet, or that line uploads nothing: outside review of 0.2.1, 5.10. Its

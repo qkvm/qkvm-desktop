@@ -1072,18 +1072,23 @@ private slots:
 
     void noMoreThanAFewPicturesAreOutAtOnce()
     {
-        // Twelve machines on the screen, and a server that takes its time over each picture.
+        // Twelve machines on the screen, and a server 0.4.0 that takes its time over each picture; its wall names
+        // each machine (`target`, here its number written out), and so does each row of how they are, as a server
+        // 0.4.0 says them (a row that named none was dropped, and the wall asked for again: the outside review of
+        // 0.4.0, F11).
         QJsonArray devices;
         QJsonObject how;
         QHash<QString, int> shown;
+        const auto markOf = [](int number) { return u"%1"_s.arg(number, 32, 10, u'0'); };
         for (int number = 1; number <= 12; ++number) {
             const QString id = u"m%1"_s.arg(number);
             devices.append(QJsonObject{{u"id"_s, id},
                                        {u"name"_s, u"Machine %1"_s.arg(number)},
                                        {u"host"_s, u"192.168.1.%1"_s.arg(20 + number)},
                                        {u"kind"_s, u"kvmd"_s},
-                                       {u"picture"_s, true}});
-            how.insert(id, QJsonObject{{u"state"_s, u"online"_s}});
+                                       {u"picture"_s, true},
+                                       {u"target"_s, markOf(number)}});
+            how.insert(id, QJsonObject{{u"state"_s, u"online"_s}, {u"target"_s, markOf(number)}});
             shown.insert(id, 320);
         }
         const QByteArray wallSaid = QJsonDocument(QJsonObject{{u"interval"_s, 0.25}, {u"devices"_s, devices}}).toJson();
@@ -1109,11 +1114,22 @@ private slots:
             picture.afterMs = 300;
             return picture;
         });
+        // (What it is, as a qKVM 0.4.0 says it: asked right before what is done to a machine, which goes only there.)
+        server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
         feed.setShown(shown);
         feed.start();
+        // How all twelve are, taken as their wall's, before anything is measured: what follows is the wall's steady
+        // pictures and rows, the wall asked for once.
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::all_of(shown.keys(),
+                                                     [&](const QString& id) {
+                                                         const auto row = feed.status().constFind(id);
+                                                         return row != feed.status().constEnd() &&
+                                                                row->target == markOf(id.mid(1).toInt());
+                                                     }),
+                                 10000);
         // Two rounds of them.
         QTRY_VERIFY_WITH_TIMEOUT(arrived.size() >= 24, 10000);
         // Each takes 300 ms. Had five been on their way at once, the fifth would have gone out
@@ -1131,19 +1147,23 @@ private slots:
         QVERIFY2(server.count("/api/v1/status") >= 8, qPrintable(QString::number(server.count("/api/v1/status"))));
 
         // What somebody does to a machine while the pictures flow does not wait behind them: it is
-        // answered in less time than one picture takes. (The quickest of three: the PC may be busy.)
+        // answered in less time than one picture takes, the server's word of what it is asked first among it. (The
+        // quickest of three: the PC may be busy.)
+        core::Action jiggler = core::Action::plain(u"jiggler_on"_s);
+        jiggler.target = markOf(1);
         qint64 quickest = 10'000;
         for (int time = 0; time < 3; ++time) {
             QElapsedTimer waited;
             waited.start();
             bool done = false;
-            client.act(u"m1"_s, core::Action::plain(u"jiggler_on"_s),
-                       [&done](const base::Result<core::Done>& took) { done = took.ok(); });
+            client.act(u"m1"_s, jiggler, [&done](const base::Result<core::Done>& took) { done = took.ok(); });
             QTRY_VERIFY(done);
             quickest = std::min(quickest, waited.elapsed());
             QTest::qWait(130);
         }
         QVERIFY2(quickest < 200, qPrintable(u"%1 ms"_s.arg(quickest)));
+        QCOMPARE(server.count("/api/v1/wall"), 1);
+        QCOMPARE(feed.status().size(), 12);
     }
 
     void whoeverWaitsForAFreeQuestionGoesAsSoonAsOneIs()

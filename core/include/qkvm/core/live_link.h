@@ -1,5 +1,10 @@
 #pragma once
 
+#include <functional>
+#include <memory>
+#include <optional>
+#include <utility>
+
 #include <QByteArray>
 #include <QJsonObject>
 #include <QList>
@@ -95,6 +100,21 @@ public:
     // Keyboard and mouse: asked for, or given back. Whether the line holds them is the server's
     // to say (`controlChanged`); until then it does not.
     void askControl(bool on) override;
+    // Keyboard and mouse are never asked for on this line: each asking, and each giving back, is answered here, a turn
+    // later and in the order said, nothing of it going to the server, an asking with no and `code` and `sentence` (a
+    // line of a server that does not say 0.4.0 or later, whose machines are only looked at: ServerClient::openLive,
+    // olderServer; the outside security review of 0.3.0, 8-F2).
+    void keepToLooking(const QString& code, const QString& sentence);
+    // Why keyboard and mouse may not be had now: a code and a sentence; nothing, where they may be.
+    using Refusal = std::optional<std::pair<QString, QString>>;
+    // Asked before each asking for keyboard and mouse, and each taking over, goes (or is answered here, as above):
+    // whether they may be had now, told to the function it is handed, once. Asked anew each time, as an action asks the
+    // server's word anew: a line that stays open while its server is put to 0.4.0 or later in place lets them be had
+    // on it, and one put back before 0.4.0 refuses them, as above (the outside review of 0.4.0, F3). The askings, and
+    // the givings back, go on in the order said; a giving back that comes while the asking before it, the last, waits
+    // for that word calls the asking off, and both are answered here. Without it, each goes as the line was told at
+    // its start.
+    void askFirst(std::function<void(std::function<void(Refusal)> told)> ask);
     ControlOwner controlOwner() const override { return m_owner; }
     void takeOver(const QString& expectedOwner) override;
     bool hasControl() const override { return m_control; }
@@ -135,6 +155,25 @@ private:
     enum class Asked : quint8 { on, off, givenBackByItself };
     QList<Asked> m_asked;
     ControlOwner m_owner;
+    // Why keyboard and mouse are not asked for on it (keepToLooking, or the last word of askFirst): a code and a
+    // sentence; nothing: they may be.
+    Refusal m_lookOnly;
+    // Asked before each asking (askFirst), and what waits behind the one it is asked for, in the order said: an
+    // asking (`on`), a giving back, or a taking over from `from`.
+    struct Turn {
+        bool on = false;
+        bool take = false;
+        QString from;
+    };
+    std::function<void(std::function<void(Refusal)>)> m_askFirst;
+    QList<Turn> m_turns;
+    // The asking whose word is asked for now: whether it was answered, or called off; none where none is.
+    std::shared_ptr<bool> m_askingFirst;
+    void nextTurn();
+    void control(bool on);
+    void takeOverNow(const QString& expectedOwner);
+    // An asking that does not go answered here instead (controlChanged), a turn later.
+    void answerHere(bool on, const QString& code, const QString& message);
     Pointer m_pointer = Pointer::Unknown;
     // The server's last word before it closed the line.
     QString m_byeCode;

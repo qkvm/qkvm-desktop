@@ -4,10 +4,8 @@
 #include <array>
 #include <chrono>
 #include <condition_variable>
-#include <filesystem>
 #include <mutex>
 #include <span>
-#include <system_error>
 #include <utility>
 
 #include <QCoreApplication>
@@ -23,6 +21,7 @@
 #include <QSaveFile>
 #include <QThreadPool>
 
+#include <qkvm/core/data_folder.h>
 #include <qkvm/core/sealing.h>
 
 using namespace Qt::StringLiterals;
@@ -50,7 +49,14 @@ struct Line {
     bool stands = false; // a hold that has not run out, or a sign-in that is out: written first (contentOf)
 };
 
-QByteArray contentOf(const QList<Line>& lines)
+// What is written down: the lines, and until when every one that is not among them waits on the PC's clock (0: none
+// does). SignInPacing::overflowLeftMs, and a hold that stands and is left out for want of room here (the longest).
+struct Content {
+    QList<Line> lines;
+    qint64 overflowUntilMs = 0;
+};
+
+QByteArray contentOf(const QList<Line>& lines, qint64 overflowUntilMs)
 {
     // As many as fit in PacingFile::mostWrittenBytes (no bound held it below what is read back: the outside security
     // review of 0.3.0, 1-F3): first those that stand, a hold that has not run out and a sign-in that is out, then the
@@ -59,10 +65,22 @@ QByteArray contentOf(const QList<Line>& lines)
     // program started again: 1-F3 still.)
     QList<QByteArray> written(lines.size());
     qsizetype bytes = 0;
-    const auto take = [&lines, &written, &bytes](bool standing) {
+    // (One that stands and is left out holds every one left out as long: F7 of the second outside code review of
+    // 0.4.0. Room is kept for that number.)
+    qint64 overflow = std::max<qint64>(0, overflowUntilMs);
+    constexpr qsizetype overflowBytes = 40;
+    const auto take = [&lines, &written, &bytes, &overflow](bool standing) {
+        bool full = false;
         for (qsizetype at = lines.size() - 1; at >= 0; --at) {
             const Line& one = lines.at(at);
             if (one.stands != standing) {
+                continue;
+            }
+            if (full) {
+                // (Left out, as every older one is once one did not fit.)
+                if (standing) {
+                    overflow = std::max(overflow, one.untilMs);
+                }
                 continue;
             }
             QByteArray entry = QJsonDocument(QJsonObject{{u"digest"_s, QString::fromLatin1(one.mark.digest.toHex())},
@@ -73,8 +91,12 @@ QByteArray contentOf(const QList<Line>& lines)
                                                          {u"silent"_s, one.silent},
                                                          {u"until"_s, static_cast<double>(one.untilMs)}})
                                    .toJson(QJsonDocument::Compact);
-            if (bytes + entry.size() + 1 > PacingFile::mostWrittenBytes) {
-                return;
+            if (bytes + entry.size() + 1 > PacingFile::mostWrittenBytes - overflowBytes) {
+                full = true;
+                if (standing) {
+                    overflow = std::max(overflow, one.untilMs);
+                }
+                continue;
             }
             bytes += entry.size() + 1;
             written[at] = std::move(entry);
@@ -83,7 +105,11 @@ QByteArray contentOf(const QList<Line>& lines)
     take(true);
     take(false);
     written.removeIf([](const QByteArray& entry) { return entry.isEmpty(); });
-    return "{\"kept\":[" + written.join(',') + "]}";
+    QByteArray content = "{\"kept\":[" + written.join(',') + "]";
+    if (overflow > 0) {
+        content += ",\"overflowUntil\":" + QByteArray::number(overflow);
+    }
+    return content + "}";
 }
 
 // A whole number in a JSON value, within [0, most]; none otherwise.
@@ -99,15 +125,24 @@ std::optional<qint64> wholeIn(const QJsonValue& value, qint64 most)
     return static_cast<qint64>(number);
 }
 
-// What was written down, every line of it whole; none where anything of it is not.
-std::optional<QList<Line>> linesIn(QByteArrayView content)
+// What was written down, every line of it whole; none where anything of it is not. (No "overflowUntil": none, as a
+// version before 0.4.0 writes it.)
+std::optional<Content> contentIn(QByteArrayView content)
 {
     QJsonParseError error{};
     const QJsonDocument read = QJsonDocument::fromJson(content.toByteArray(), &error);
     if (error.error != QJsonParseError::NoError || !read.isObject() || !read.object().value("kept"_L1).isArray()) {
         return std::nullopt;
     }
-    QList<Line> lines;
+    Content whole;
+    if (const QJsonValue overflow = read.object().value("overflowUntil"_L1); !overflow.isUndefined()) {
+        const std::optional<qint64> until = wholeIn(overflow, qint64{1} << 52);
+        if (!until) {
+            return std::nullopt;
+        }
+        whole.overflowUntilMs = *until;
+    }
+    QList<Line>& lines = whole.lines;
     const QJsonArray all = read.object().value("kept"_L1).toArray();
     for (const QJsonValue each : all) {
         const QJsonObject one = each.toObject();
@@ -130,7 +165,7 @@ std::optional<QList<Line>> linesIn(QByteArrayView content)
         line.untilMs = *until;
         lines.append(std::move(line));
     }
-    return lines;
+    return whole;
 }
 
 // What the pacing keeps, as it is written down, `at` being now on the PC's clock.
@@ -145,12 +180,12 @@ QList<Line> linesOf(const QList<SignInPacing::Saved>& kept, qint64 at)
 }
 
 // The file written: sealed under `key`, and put in the place of the one before as a whole (QSaveFile).
-void writeDown(const QString& file, const QList<Line>& lines, const SecretKey& key)
+void writeDown(const QString& file, const QList<Line>& lines, qint64 overflowUntilMs, const SecretKey& key)
 {
     std::array<quint8, sealing::nonceBytes> nonce{};
     bool done = false;
     if (sealing::random(nonce)) {
-        const QByteArray content = contentOf(lines);
+        const QByteArray content = contentOf(lines, overflowUntilMs);
         const base::Result<QByteArray> sealed =
             sealing::seal(key, QByteArrayView(nonce.data(), nonce.size()), content, sealedFor);
         if (sealed) {
@@ -209,7 +244,7 @@ PacingFile::~PacingFile()
         }
     }
     if (more && m_key) {
-        writeDown(m_file, linesOf(m_pacing.saved(), wallNow()), *m_key);
+        writeDown(m_file, linesOf(m_pacing.saved(), wallNow()), overflowUntil(), *m_key);
     }
 }
 
@@ -252,7 +287,9 @@ void PacingFile::read()
     // From here on, what changes is written down (also where what is there now cannot be read).
     m_pacing.whenChanged([this] { changed(); });
     QFile file(m_file);
-    if (!file.exists()) {
+    // (Nothing there only where Windows says so; one it could not tell of is tried, and put aside where it cannot be
+    // read: F1 of the outside code review of 0.4.0.)
+    if (whatStandsAt(m_file) == StandsAt::Nothing) {
         return;
     }
     if (!fitting) {
@@ -261,6 +298,8 @@ void PacingFile::read()
         return;
     }
     if (!file.open(QIODevice::ReadOnly) || file.size() > largestFile) {
+        // (Let go of first: Windows does not move a file this holds open, F8 of the outside code review of 0.4.0.)
+        file.close();
         setAside("it cannot be read");
         return;
     }
@@ -280,8 +319,8 @@ void PacingFile::read()
     const QByteArray nonce = QByteArray::fromBase64(top.value("nonce"_L1).toString().toLatin1());
     const QByteArray sealed = QByteArray::fromBase64(top.value("sealed"_L1).toString().toLatin1());
     const base::Result<SecretBytes> opened = sealing::open(*m_key, nonce, sealed, sealedFor);
-    const std::optional<QList<Line>> lines = opened ? linesIn(opened.value().view()) : std::nullopt;
-    if (!lines) {
+    const std::optional<Content> content = opened ? contentIn(opened.value().view()) : std::nullopt;
+    if (!content) {
         setAside("it is damaged, or was sealed under another key");
         return;
     }
@@ -289,34 +328,37 @@ void PacingFile::read()
     // (a clock set back since).
     const qint64 at = wallNow();
     QList<SignInPacing::Saved> kept;
-    kept.reserve(lines->size());
-    for (const Line& one : *lines) {
+    kept.reserve(content->lines.size());
+    for (const Line& one : content->lines) {
         kept.append(SignInPacing::Saved{one.mark, one.noes, one.silent,
                                         std::clamp<qint64>(one.untilMs - at, 0, m_pace.longestHoldMs), false});
     }
-    m_pacing.restore(kept);
+    m_pacing.restore(kept, content->overflowUntilMs > 0
+                               ? std::clamp<qint64>(content->overflowUntilMs - at, 0, m_pace.longestHoldMs)
+                               : 0);
+}
+
+qint64 PacingFile::overflowUntil() const
+{
+    const qint64 left = m_pacing.overflowLeftMs();
+    return left > 0 ? wallNow() + left : 0;
 }
 
 void PacingFile::setAside(const char* why)
 {
     const QFileInfo was(m_file);
+    // (Under the first name that is free, never over one put aside before: movedAside.)
+    QStringList names;
     for (int number = 1; number <= mostPutAside; ++number) {
-        const QString aside = was.dir().filePath(number == 1 ? was.fileName() + u".unreadable"_s
-                                                             : was.fileName() + u".unreadable-%1"_s.arg(number));
-        if (QFile::exists(aside)) {
-            continue;
-        }
-        std::error_code refused;
-        std::filesystem::rename(std::filesystem::path(m_file.toStdU16String()),
-                                std::filesystem::path(aside.toStdU16String()), refused);
-        if (!refused) {
-            m_putAside = aside;
-            qWarning("qKVM: the wrong-password counts kept on disk could not be read (%s): put aside as %s, and the "
-                     "program starts with nothing held",
-                     why, qPrintable(QDir::toNativeSeparators(aside)));
-            return;
-        }
-        break;
+        names.append(was.dir().filePath(number == 1 ? was.fileName() + u".unreadable"_s
+                                                    : was.fileName() + u".unreadable-%1"_s.arg(number)));
+    }
+    if (const QString aside = movedAside(m_file, names); !aside.isEmpty()) {
+        m_putAside = aside;
+        qWarning("qKVM: the wrong-password counts kept on disk could not be read (%s): put aside as %s, and the "
+                 "program starts with nothing held",
+                 why, qPrintable(QDir::toNativeSeparators(aside)));
+        return;
     }
     // (Not put aside: nothing is written over it either, and nothing of it is held.)
     qWarning("qKVM: the wrong-password counts kept on disk could not be read (%s), nor put aside: they are kept in "
@@ -347,9 +389,9 @@ void PacingFile::write()
     auto writing = std::make_shared<Writing>();
     m_writingNow = writing;
     QThreadPool::globalInstance()->start([here = QPointer<PacingFile>(this), file = m_file,
-                                          lines = linesOf(m_pacing.saved(), wallNow()),
+                                          lines = linesOf(m_pacing.saved(), wallNow()), overflow = overflowUntil(),
                                           key = std::make_shared<SecretKey>(m_key->copy()), writing] {
-        writeDown(file, lines, *key);
+        writeDown(file, lines, overflow, *key);
         {
             const std::lock_guard<std::mutex> over(writing->mutex);
             writing->done = true;

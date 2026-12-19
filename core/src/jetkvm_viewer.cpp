@@ -48,7 +48,8 @@ int sizeOf(const json::Value* value)
 } // namespace
 
 JetKvmViewer::JetKvmViewer(JetKvmDevice& device, std::shared_ptr<JetKvmKept> kept, Pace pace, QObject* parent)
-    : QObject(parent), m_device(&device), m_kept(kept ? std::move(kept) : std::make_shared<JetKvmKept>()), m_pace(pace)
+    : QObject(parent), m_device(&device), m_kept(kept ? std::move(kept) : std::make_shared<JetKvmKept>()),
+      m_pace(std::move(pace))
 {
     m_clock.start();
     m_tick.setInterval(m_pace.unwatchedEveryMs);
@@ -107,6 +108,10 @@ void JetKvmViewer::want()
     if (m_kept->notThrough && m_windows == 0) {
         return;
     }
+    // ...and after an offer it refused, a card's next waits its pause (offerAgainFirstMs; D15).
+    if (m_windows == 0 && now() < m_offerAgainAt) {
+        return;
+    }
     if (now() < m_retryAt) {
         if (m_windows > 0 && !m_retry.isActive()) {
             m_retry.start(static_cast<int>(m_retryAt - now()));
@@ -158,6 +163,8 @@ void JetKvmViewer::begin()
         m_lastError.reset();
         m_cameAbout = true;
         m_kept->notThrough = false;
+        m_offersRefused = 0;
+        m_offerAgainAt = 0;
         tellResumed(Done{});
         tellInputReady(made, std::nullopt, false);
     });
@@ -212,6 +219,13 @@ void JetKvmViewer::asked(bool keys, std::function<void(base::Result<QPointer<Jet
         return;
     }
     m_wantedAt = now();
+    // (A person asks: tried now, whatever an offer the JetKVM refused left for the cards, D15; and not after the pause
+    // that follows any end either, which no window or card might end for it: F5 of the outside code review of
+    // 0.4.0.)
+    m_offerAgainAt = 0;
+    if (m_offersRefused > 0) {
+        m_retryAt = 0;
+    }
     // A person asks (keys, a press, its media) while another JetKVM answers at its address: asked again at once, as a
     // window that is opened is (the web's _run: "a button pressed asks at once, and is refused as long as it is so"),
     // and not only at the cards' sameJetKvmEveryMs.
@@ -299,7 +313,20 @@ void JetKvmViewer::ended(quint64 serial, const QString& code, const QString& mes
     // Its offer went, and it never came about (the JetKVM hears offers, and its video does not come through from this
     // PC): that offer took the JetKVM's one viewer from whoever had it, and the program never heard of them. No card
     // makes another (want); a window that is opened, and "Show here", do (from the second reading of c7ec58c, B).
-    if (m_kept->newest == serial && m_kept->newestOfferWent && !m_cameAbout) {
+    // An offer the JetKVM refused in so many words took its viewer from nobody: cards offer again by themselves after a
+    // pause that doubles with each such refusal in a row, offerAgainMostMs at the longest, and say so meanwhile (the
+    // web's _note_offer, 0.4.1; D15).
+    if (m_kept->newest == serial && m_kept->newestOfferWent && !m_cameAbout && m_connection->offerRefused()) {
+        ++m_offersRefused;
+        const qint64 pause = qint64{m_pace.offerAgainFirstMs} << std::min(m_offersRefused - 1, 10);
+        m_offerAgainAt = now() + std::min<qint64>(m_pace.offerAgainMostMs, pause);
+        m_lastError = base::Error{
+            code.toStdString(),
+            u"No video connection to the JetKVM came about (%1). Its card tries again by itself, less often each time "
+            "(every %2 minutes at the longest): open it large to try now"_s
+                .arg(message, QString::number(m_pace.offerAgainMostMs / 60'000.0, 'g', 3))
+                .toStdString()};
+    } else if (m_kept->newest == serial && m_kept->newestOfferWent && !m_cameAbout) {
         m_kept->notThrough = true;
     }
     letGo();
@@ -379,7 +406,7 @@ base::Result<Snapshot> JetKvmViewer::stillForACard()
         if (std::optional<base::Error> held = m_device != nullptr ? m_device->heldBack() : std::nullopt) {
             return *held;
         }
-        if (m_lastError && now() < m_retryAt) {
+        if (m_lastError && (now() < m_retryAt || (m_windows == 0 && now() < m_offerAgainAt))) {
             return *m_lastError;
         }
         return base::Error{"no_stream", "Connecting to the JetKVM"};
@@ -565,6 +592,7 @@ void JetKvmViewer::resume(std::function<void(base::Result<Done>)> done)
     m_kept->notThrough = false;
     m_lastError.reset();
     m_retryAt = 0;
+    m_offerAgainAt = 0;
     // (A person is waiting: tried now, whatever hold stands.)
     if (m_device != nullptr) {
         m_device->tryNow();

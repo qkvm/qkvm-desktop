@@ -43,12 +43,17 @@ namespace qkvm::core {
 // KVM, replaced by the next alert's, deleted after Times::keepDays days (looked for at the first round, and every hour
 // from then) and when the KVM leaves the wall; and which watches went off and are not over, with the last of what was
 // told of each KVM, so that "back to normal" is told after a restart too, and its Details can say it. Read and written
-// in threads of their own, never on this one (review 4's LOW 5): what stands is read in one, written in a second (one
-// content waiting at a time, the newest) and each KVM's pictures kept in a third of its own, one thing at a time in
-// each (the sixth re-check of the outside review of 0.2.1, u5.1, u5.2, w5.5). Until what stands is read back, no round
-// is made and nothing is written, and it is said (readBack) once it is in. As this goes, a round's comparing stops
-// after the picture in hand, and its file threads are waited for Times::filesWithinMs at the most in all; what is left
-// there then is the program's application object's to see to the end of.
+// in threads of their own, never on this one (review 4's LOW 5): what stands is written in one (one content waiting at
+// a time, the newest) and each KVM's pictures kept in a second of its own, one thing at a time in each (the sixth
+// re-check of the outside review of 0.2.1, u5.1, u5.2, w5.5); and everything that is only read (what stands, a picture
+// for Details, whether the newest pictures are there) in a thread of the reads alone, behind what was queued for the
+// file it reads, so that no change waits behind a read that stalls (F3 of the second outside code review of 0.4.0).
+// Until what stands is read back, no round is made and nothing is written, and it is said (readBack) once it is in. As
+// this goes, a round's comparing stops after the picture in hand, and its file threads are waited for
+// Times::filesWithinMs at the most in all; what is left there then is the program's application object's to see to the
+// end of, where a file is written or deleted there, and the process's own end's where it is read (a quit while one was
+// read from a stalled disk or share left the program running unseen until the read ended: z5.4; F1 of the second
+// outside security pass of 0.4.0).
 //
 // On the interface thread.
 class ScreenWatch : public QObject {
@@ -62,7 +67,8 @@ public:
     static constexpr int squares = 2;    // how many squares that moved further make a picture another one
     static constexpr int linesRead = 10; // lines of a row of squares read at the most, spread over it
     static constexpr qint64 mostPixels = qint64{3840} * 2160;
-    static constexpr int mostTold = 20; // of what was told, the last of each KVM is kept
+    static constexpr int mostTold = 20;             // of what was told, the last of each KVM is kept
+    static constexpr int mostMachinesKept = 10'000; // KVMs a history holds at the most
     static constexpr qint64 mostPictureBytes = qint64{32} * 1024 * 1024;
 
     struct Times {
@@ -140,6 +146,8 @@ public:
     QString folder() const { return m_folder; }
     // How a JPEG is decoded and shrunk (Times::shrink), from now on. Called in a thread of the pool.
     void shrinkWith(std::function<std::optional<QByteArray>(const QByteArray& jpeg)> shrink);
+    // ...as it is now: for a kvmd driver's reset judged by the screen (KvmdDevice::Pace::shrinkBy, C9l).
+    std::function<std::optional<QByteArray>(const QByteArray& jpeg)> shrinker() const { return m_times.shrink; }
     // Who is watched, asked at the start of each round; and the rounds begin.
     void watch(std::function<QList<Watched>()> watched);
     // A picture of a KVM the wall has just handed out: kept (a reference) where the KVM is watched, for the next
@@ -298,9 +306,15 @@ private:
     // The pictures of a KVM that left the wall, up to the stamp `upTo`, removed in `where` (its own thread where one of
     // its pictures may be being kept: x5.2).
     void removeKept(const QString& machine, qint64 upTo, QThreadPool* where);
-    // `task` in a file thread (`where`: the KVM's own for its pictures; none: the common one), after
-    // Times::whileFiling.
+    // A change of its files, `task`, in a file thread (`where`: the KVM's own for its pictures; none: the common one),
+    // after Times::whileFiling: counted (m_changing), and waited for at the end.
     void filing(std::function<void()> task, QThreadPool* where = nullptr);
+    // A read of its files, `task` (a picture for Details, the history, whether the newest pictures are there): in the
+    // reads' own thread, after Times::whileFiling, behind what is queued in `after` as it is asked for, where given (it
+    // is handed on from there at once, and holds nothing there). Never in a thread that changes need, and never waited
+    // for at the end (F3 of the second outside code review of 0.4.0, F1 of its security pass: a read that stalled held
+    // the changes queued behind it, and the program's end waited for them for as long as the disk did not answer).
+    void reading(std::function<void()> task, QThreadPool* after = nullptr);
     // The thread that keeps one KVM's pictures, in the order they were found: a picture slow to keep holds up that
     // KVM's alerts and no other's (u5.2), and not those of one put back under its id (the seventh, u5.2: it is the
     // thread of the KVM and of how often it had left the wall).
@@ -362,7 +376,13 @@ private:
     QHash<std::pair<QString, quint64>, QThreadPool*> m_lanes; // (this watch's children: ended with it, or handed over)
     QList<QThreadPool*> m_retired; // (the same, let go of, until what they were given is done: dropLane)
     std::shared_ptr<Snapshot> m_snapshot = std::make_shared<Snapshot>();
+    // The reads' own thread (reading), shared with what hands it a read from another thread for as long as this is
+    // there.
+    struct Reads;
+    std::shared_ptr<Reads> m_reads;
     std::shared_ptr<std::atomic<int>> m_outstanding = std::make_shared<std::atomic<int>>(0);
+    // Of those, the ones that write or delete a file (all but the reads): what the end hands on (z5.4).
+    std::shared_ptr<std::atomic<int>> m_changing = std::make_shared<std::atomic<int>>(0);
     std::shared_ptr<std::atomic<bool>> m_stop = std::make_shared<std::atomic<bool>>(false);
 };
 

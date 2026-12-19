@@ -59,10 +59,10 @@ private:
 // Its keyboard and its two mice (fake_jetkvm.py's, from the JetKVM's source at 0.5.9), across every connection, as
 // the computer behind it has them: `hidrpc`'s handshake (`01 1` answered `01 hidVersion`, unheard for hidDeafForMs
 // after the channel opened), `02` the whole keyboard, `05` one key (one that is no modifier let go of 100 ms after it
-// was pressed or last kept alive by a `09`), `03` and `06` the absolute and the relative mouse, each with buttons of
-// its own; and after every change of the keyboard `33 m k1..k6` to whoever has the viewer, on hidrpc where it shook
-// hands, else as `keysDownState` on rpc. At a hand-over and as the viewer's connection ends it lets go of the
-// keyboard, never of a mouse button; what an old connection still sends is done all the same.
+// was pressed or last kept alive by a `09`, or releaseAfterMs), `03` and `06` the absolute and the relative mouse,
+// each with buttons of its own; and after every change of the keyboard `33 m k1..k6` to whoever has the viewer, on
+// hidrpc where it shook hands, else as `keysDownState` on rpc. At a hand-over and as the viewer's connection ends it
+// lets go of the keyboard, never of a mouse button; what an old connection still sends is done all the same.
 class JetKvmViewerByHand {
 public:
     explicit JetKvmViewerByHand(JetKvmByHand& jet, const char* film = "jetkvm-1080p60.h264") : m_jet(jet), m_film(film)
@@ -126,6 +126,11 @@ public:
     std::atomic<int> hidVersion{1};          // ...with this version
     std::atomic<int> hidDeafForMs{0};        // ...but not within so long of the channel's opening
     std::atomic<bool> hidAnswersAgain{true}; // ...and answers a handshake asked again later
+    std::atomic<bool> saysKeysLetGo{true};   // ...and says its keyboard where nothing is down (false: never then)
+    // ...but not the next so many times nothing is down (each one said counted); and where it says that, so long after.
+    std::atomic<int> lettingsGoUnsaid{0};
+    std::atomic<int> lettingGoSaidAfterMs{0};
+    std::atomic<int> releaseAfterMs{100}; // a keypress message's key let go of so long after its last `05` or `09`
     // Its JSON-RPC reports (keyboardReport, absMouseReport, relMouseReport, wheelReport): answered so long after they
     // came (0: at once), and done as they are answered (a JetKVM does each in a task of its own); where answersReports
     // is false, done as they came and never answered. handOverAtPress: at that press from now (1: the next report that
@@ -452,7 +457,7 @@ private:
             } else if (kind == 0x09) {
                 ++m_keepAlives;
                 for (auto key = m_releaseAt.begin(); key != m_releaseAt.end(); ++key) {
-                    key.value() = now + releaseAfterUs;
+                    key.value() = now + releaseAfterUs();
                 }
             } else if (kind == 0x03 && bytes.size() >= 10) {
                 const auto x = static_cast<qint32>((quint32{byte(1)} << 24) | (quint32{byte(2)} << 16) |
@@ -493,7 +498,7 @@ private:
             if (!next.down.contains(key) && next.down.size() < 6) {
                 next.down.append(key);
             }
-            m_releaseAt[key] = now + releaseAfterUs;
+            m_releaseAt[key] = now + releaseAfterUs();
         } else {
             next.down.removeAll(key);
             m_releaseAt.remove(key);
@@ -547,31 +552,48 @@ private:
                     shaken = m_shaken.contains(number);
                 }
                 JetKvmPeerByHand* peer = current();
-                if (peer == nullptr || number == 0 || currentNumber() != number) {
+                if (peer == nullptr || number == 0 || currentNumber() != number ||
+                    (!saysKeysLetGo && now == Keyboard{})) {
                     return;
                 }
-                if (shaken) {
-                    QByteArray said = QByteArray::fromHex("33");
-                    said.append(static_cast<char>(now.modifier));
-                    for (int at = 0; at < 6; ++at) {
-                        said.append(static_cast<char>(at < now.down.size() ? now.down.at(at) : 0));
-                    }
-                    peer->sendBinary("hidrpc", said);
-                } else {
-                    QJsonArray keys;
-                    for (const int key : now.down) {
-                        keys.append(key);
-                    }
-                    peer->sendText(
-                        "rpc", QJsonDocument(QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
-                                                         {QStringLiteral("method"), QStringLiteral("keysDownState")},
-                                                         {QStringLiteral("params"),
-                                                          QJsonObject{{QStringLiteral("modifier"), now.modifier},
-                                                                      {QStringLiteral("keys"), keys}}}})
-                                   .toJson(QJsonDocument::Compact));
+                if (now == Keyboard{} && lettingsGoUnsaid > 0) {
+                    --lettingsGoUnsaid;
+                    return;
                 }
+                if (const int late = lettingGoSaidAfterMs; now == Keyboard{} && late > 0) {
+                    QTimer::singleShot(late, &m_context, [this, now, number, shaken] { sayKeys(now, number, shaken); });
+                    return;
+                }
+                sayKeys(now, number, shaken);
             },
             Qt::QueuedConnection);
+    }
+    // ...as it was then, where the viewer is still with that connection.
+    void sayKeys(const Keyboard& now, int number, bool shaken)
+    {
+        JetKvmPeerByHand* peer = current();
+        if (peer == nullptr || currentNumber() != number) {
+            return;
+        }
+        if (shaken) {
+            QByteArray said = QByteArray::fromHex("33");
+            said.append(static_cast<char>(now.modifier));
+            for (int at = 0; at < 6; ++at) {
+                said.append(static_cast<char>(at < now.down.size() ? now.down.at(at) : 0));
+            }
+            peer->sendBinary("hidrpc", said);
+            return;
+        }
+        QJsonArray keys;
+        for (const int key : now.down) {
+            keys.append(key);
+        }
+        peer->sendText("rpc", QJsonDocument(QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                                        {QStringLiteral("method"), QStringLiteral("keysDownState")},
+                                                        {QStringLiteral("params"),
+                                                         QJsonObject{{QStringLiteral("modifier"), now.modifier},
+                                                                     {QStringLiteral("keys"), keys}}}})
+                                  .toJson(QJsonDocument::Compact));
     }
     QByteArray videoState(const char* method, bool ready) const
     {
@@ -813,7 +835,7 @@ private:
     std::string m_slowOn;
     int m_slowByMs = 0;
     // Its keyboard and mice (above), across its connections, and what came on hidrpc.
-    static constexpr qint64 releaseAfterUs = 100'000;
+    qint64 releaseAfterUs() const { return qint64{releaseAfterMs.load()} * 1000; }
     std::mutex m_hidLock;
     Keyboard m_keyboard;
     QHash<int, qint64> m_releaseAt; // keys pressed by a keypress message: when each is let go of

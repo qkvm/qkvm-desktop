@@ -9,13 +9,18 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonValue>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <qkvm/core/data_folder.h>
 #include <qkvm/core/exchange.h>
 #include <qkvm/core/server_types.h>
 #include <qkvm/core/settings.h>
+#include <qkvm/core/setup_overrides.h>
 
+#include "deny_this_user.h"
 #include "exchange_by_hand.h"
 
 #include <qt_windows.h>
@@ -119,6 +124,48 @@ private:
     }
 
 private slots:
+    // (030e-N3.) What could not be read is put aside under the first name that is free, and never over a file that
+    // stands under one, also one made there in the instant after a look (std::filesystem::rename replaced it, as MSVC's
+    // does). A file that something holds is neither moved nor copied, and nothing more is tried.
+    void whatIsPutAsideGoesUnderAFreeNameAndNeverOverAFile()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto write = [](const QString& name, const QByteArray& bytes) {
+            QFile file(name);
+            return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size();
+        };
+        const auto read = [](const QString& name) {
+            QFile file(name);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
+        };
+        const QString path = dir.filePath(u"settings.json"_s);
+        const QString first = dir.filePath(u"settings.unreadable.json"_s);
+        const QString second = dir.filePath(u"settings.unreadable-2.json"_s);
+        QVERIFY(write(path, "not read"));
+        QVERIFY(write(first, "put aside before"));
+        QCOMPARE(core::movedAside(path, {first, second}), second);
+        QCOMPARE(read(first), QByteArray("put aside before"));
+        QCOMPARE(read(second), QByteArray("not read"));
+        QVERIFY(!QFileInfo::exists(path));
+        // Every name taken: it stays where it is.
+        QVERIFY(write(path, "not read either"));
+        QCOMPARE(core::movedAside(path, {first, second}), QString());
+        QCOMPARE(read(path), QByteArray("not read either"));
+        QCOMPARE(read(first), QByteArray("put aside before"));
+        // Held by a program that lets nobody take it away: neither moved nor copied.
+        const QString third = dir.filePath(u"settings.unreadable-3.json"_s);
+        HANDLE held =
+            CreateFileW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(path).utf16()), GENERIC_READ,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const QString went = core::movedAside(path, {third});
+        CloseHandle(held);
+        QCOMPARE(went, QString());
+        QVERIFY(QFileInfo::exists(path));
+        QVERIFY(!QFileInfo::exists(third));
+    }
+
     void workspacesKeepWindowSourcesAndRejectUnsafeOrUnboundedInput()
     {
         QTemporaryDir dir;
@@ -660,6 +707,276 @@ private slots:
         QVERIFY(settings.remember(other).ok());
         QCOMPARE(read(settings.putAside()), written);
         QCOMPARE(core::Settings(file).remembered(), other);
+    }
+
+    // F1 of the outside code review of 0.4.0: a file Windows cannot tell of (a share gone for a moment, a folder this
+    // user may not look into, a file whose own list shuts them out: Qt's look says "not there" for each) is not taken
+    // for none, for the next writing to put a file of its own over it; nor is one that could not be read taken for
+    // gone where it cannot be looked at as it is put aside. Each is kept as it was, beside what is written.
+    void aFileThatCannotBeLookedAtIsNotTakenForNone()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::Remembered what;
+        what.theme = u"light"_s;
+        QVERIFY(core::Settings(file).remember(what).ok());
+        const QByteArray written = read(file);
+        core::Remembered other;
+        other.theme = u"dark"_s;
+        {
+            std::optional<core::Settings> settings;
+            {
+                const core::testing::DenyThisUser listing(folder.path(), FILE_LIST_DIRECTORY);
+                const core::testing::DenyThisUser looking(file, FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA);
+                QVERIFY(listing.ok() && looking.ok());
+                QVERIFY2(!QFileInfo::exists(file), "the file could still be looked at: the case does not stand");
+                settings.emplace(file, core::Settings::Patience{2, 10});
+                QVERIFY2(settings->wasUnreadable(), "a file that could not be looked at was taken for none");
+            }
+            QVERIFY(settings->remember(other).ok());
+            QCOMPARE(read(settings->putAside()), written);
+            QCOMPARE(core::Settings(file).remembered(), other);
+        }
+        // One that could not be read, and could not be looked at as it was put aside: still in the way.
+        const QByteArray damaged = "{";
+        write(file, damaged);
+        core::Settings settings(file);
+        QVERIFY(settings.wasUnreadable());
+        {
+            const core::testing::DenyThisUser listing(folder.path(), FILE_LIST_DIRECTORY);
+            const core::testing::DenyThisUser looking(file, FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA);
+            QVERIFY(listing.ok() && looking.ok());
+            QVERIFY(!QFileInfo::exists(file));
+            static_cast<void>(settings.putAsideWhatCouldNotBeRead());
+        }
+        static_cast<void>(settings.remember(what));
+        QVERIFY2(read(file) == damaged || read(settings.putAside()) == damaged,
+                 "a file that could not be read was written over");
+    }
+
+    // F1 for the note of which servers' BIOS setup may be started (SetupOverrides): the same.
+    void aNoteOfBiosSetupsThatCannotBeLookedAtIsNotTakenForNone()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.setup-overrides"_s);
+        const QUrl first(u"https://127.0.0.1:8443"_s);
+        const QUrl second(u"https://127.0.0.1:9443"_s);
+        const QDateTime until = QDateTime::currentDateTimeUtc().addSecs(300);
+        QVERIFY(core::SetupOverrides(file).mayBeSet(first, QString(), until).written);
+        {
+            std::optional<core::SetupOverrides> kept;
+            {
+                const core::testing::DenyThisUser listing(folder.path(), FILE_LIST_DIRECTORY);
+                const core::testing::DenyThisUser looking(file, FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA);
+                QVERIFY(listing.ok() && looking.ok());
+                QVERIFY2(!QFileInfo::exists(file), "the file could still be looked at: the case does not stand");
+                kept.emplace(file, std::function<QDateTime()>{}, std::function<qint64()>{},
+                             core::Settings::Patience{2, 10});
+                QVERIFY2(kept->wasUnreadable(), "a note that could not be looked at was taken for none");
+            }
+            QVERIFY(kept->mayBeSet(second, QString(), until).written);
+            const core::SetupOverrides after(file);
+            QVERIFY(after.standing(first, QString()).has_value());
+            QVERIFY(after.standing(second, QString()).has_value());
+        }
+        // One that could not be read, and could not be looked at as it was put aside: still in the way.
+        const QByteArray damaged = "{";
+        write(file, damaged);
+        core::SetupOverrides kept(file);
+        QVERIFY(kept.wasUnreadable());
+        {
+            const core::testing::DenyThisUser listing(folder.path(), FILE_LIST_DIRECTORY);
+            const core::testing::DenyThisUser looking(file, FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA);
+            QVERIFY(listing.ok() && looking.ok());
+            QVERIFY(!QFileInfo::exists(file));
+            static_cast<void>(kept.putAsideWhatCouldNotBeRead());
+        }
+        static_cast<void>(kept.mayBeSet(second, QString(), until));
+        QVERIFY2(read(file) == damaged || read(kept.putAside()) == damaged,
+                 "a note that could not be read was written over");
+    }
+
+    // F7 of the outside code review of 0.4.0: a record of the note of BIOS setups whose mark that the controller queued
+    // a change is there and of another kind than true or false is a record that is none, as one of no address is: its
+    // bytes are put aside, never read as unmarked (an unmarked one goes at a look that shows the override off, and its
+    // card stops saying the controller queued a change). One with no mark is unmarked, as a version before 0.1.2 wrote
+    // it.
+    void aQueuedMarkOfAnotherKindIsNotReadAsNone_data()
+    {
+        QTest::addColumn<QJsonValue>("mark");
+        QTest::addColumn<bool>("whole");
+        QTest::addColumn<bool>("queued");
+        QTest::newRow("marked") << QJsonValue(true) << true << true;
+        QTest::newRow("not marked") << QJsonValue(false) << true << false;
+        QTest::newRow("no mark") << QJsonValue(QJsonValue::Undefined) << true << false;
+        QTest::newRow("a number") << QJsonValue(1) << false << false;
+        QTest::newRow("a word") << QJsonValue(u"true"_s) << false << false;
+        QTest::newRow("null") << QJsonValue(QJsonValue::Null) << false << false;
+        QTest::newRow("a list") << QJsonValue(QJsonArray{true}) << false << false;
+    }
+    void aQueuedMarkOfAnotherKindIsNotReadAsNone()
+    {
+        QFETCH(const QJsonValue, mark);
+        QFETCH(const bool, whole);
+        QFETCH(const bool, queued);
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.setup-overrides"_s);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        QJsonObject record{{u"address"_s, u"https://127.0.0.1:8443"_s},
+                           {u"since"_s, now.addSecs(-600).toString(Qt::ISODateWithMs)},
+                           {u"doubtUntil"_s, now.addSecs(-300).toString(Qt::ISODateWithMs)}};
+        if (!mark.isUndefined()) {
+            record.insert(u"queued"_s, mark);
+        }
+        const QByteArray bytes =
+            QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"servers"_s, QJsonArray{record}}}).toJson();
+        write(file, bytes);
+        core::SetupOverrides kept(file);
+        QCOMPARE(kept.wasUnreadable(), !whole);
+        const QUrl address(u"https://127.0.0.1:8443"_s);
+        if (!whole) {
+            QVERIFY(!kept.standing(address, QString()).has_value());
+            QVERIFY(kept.putAsideWhatCouldNotBeRead().ok());
+            QCOMPARE(read(kept.putAside()), bytes);
+            return;
+        }
+        const std::optional<core::SetupOverrides::Left> standing = kept.standing(address, QString());
+        QVERIFY(standing.has_value());
+        QCOMPARE(standing.value_or(core::SetupOverrides::Left{}).queued, queued);
+        // (A look that shows the override off, after its doubt: an unmarked one goes, a marked one stays.)
+        QCOMPARE(kept.seenOff(address, QString(), now), !queued);
+    }
+
+    // F15 of the outside code review of 0.4.0: a full note of BIOS setups that was in the way at the start (another
+    // program held it) and can be read when one more is asked for is taken in before the room for one more is judged:
+    // one more than the reader takes was written, and the next start put the program's own note aside.
+    void aFullNoteThatWasInTheWayKeepsToItsLimit()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.setup-overrides"_s);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        QJsonArray servers;
+        for (int number = 0; number < core::SetupOverrides::mostKept; ++number) {
+            servers.append(QJsonObject{{u"address"_s, u"https://127.0.0.1:%1"_s.arg(10'000 + number)},
+                                       {u"since"_s, now.toString(Qt::ISODateWithMs)},
+                                       {u"doubtUntil"_s, now.addSecs(300).toString(Qt::ISODateWithMs)}});
+        }
+        write(file, QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"servers"_s, servers}}).toJson());
+        QVERIFY2(!core::SetupOverrides(file).wasUnreadable(), "a full note is not read whole: the case does not stand");
+        const QByteArray full = read(file);
+        std::optional<core::SetupOverrides> kept;
+        {
+            const HANDLE held = holdAlone(file);
+            QVERIFY(held != INVALID_HANDLE_VALUE);
+            kept.emplace(file, std::function<QDateTime()>{}, std::function<qint64()>{},
+                         core::Settings::Patience{2, 10});
+            CloseHandle(held);
+        }
+        QVERIFY(kept->wasUnreadable());
+        const core::SetupOverrides::Noted noted =
+            kept->mayBeSet(QUrl(u"https://127.0.0.1:9443"_s), QString(), now.addSecs(300));
+        QVERIFY2(noted.full, "one more than the note keeps was noted");
+        QVERIFY(!noted.written);
+        QCOMPARE(read(file), full);
+        QVERIFY2(!core::SetupOverrides(file).wasUnreadable(), "the program's own note was not read whole");
+    }
+
+    // F6 of the second outside code review of 0.4.0: a full note that is still held by another program as a press would
+    // note one more server (it can be neither read nor put aside then). Nothing is noted: the press does not go, and
+    // once the note can be read, what is written of it holds no more than the reader takes.
+    void aNoteStillInTheWayNotesNothingMore()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.setup-overrides"_s);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        QJsonArray servers;
+        for (int number = 0; number < core::SetupOverrides::mostKept; ++number) {
+            servers.append(QJsonObject{{u"address"_s, u"https://127.0.0.1:%1"_s.arg(10'000 + number)},
+                                       {u"since"_s, now.toString(Qt::ISODateWithMs)},
+                                       {u"doubtUntil"_s, now.addSecs(300).toString(Qt::ISODateWithMs)}});
+        }
+        write(file, QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"servers"_s, servers}}).toJson());
+        QVERIFY2(!core::SetupOverrides(file).wasUnreadable(), "a full note is not read whole: the case does not stand");
+        std::optional<core::SetupOverrides> kept;
+        {
+            const HANDLE held = holdAlone(file);
+            QVERIFY(held != INVALID_HANDLE_VALUE);
+            const auto letGo = qScopeGuard([held] { CloseHandle(held); });
+            kept.emplace(file, std::function<QDateTime()>{}, std::function<qint64()>{},
+                         core::Settings::Patience{2, 10});
+            QVERIFY(kept->wasUnreadable());
+            const core::SetupOverrides::Noted noted =
+                kept->mayBeSet(QUrl(u"https://127.0.0.1:9443"_s), QString(), now.addSecs(300));
+            QVERIFY(!noted.written);
+        }
+        // Readable again: a press for a server it holds writes the note, which still holds no more than the reader
+        // takes, and the one that was not noted is not in it.
+        const core::SetupOverrides::Noted again =
+            kept->mayBeSet(QUrl(u"https://127.0.0.1:10000"_s), QString(), now.addSecs(300));
+        QVERIFY(again.written);
+        QVERIFY2(!core::SetupOverrides(file).wasUnreadable(), "the program's own note was not read whole");
+        QVERIFY(!read(file).contains("9443"));
+    }
+
+    // F6 of the second outside code review of 0.4.0: nor is a note ever written larger than it is read, by its size
+    // (long addresses) or by its count (one noted with no file, then the file taken in).
+    void aNoteIsNeverWrittenLargerThanItIsRead()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.setup-overrides"_s);
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        core::SetupOverrides kept(file);
+        const QString path = u"/"_s + QString(1900, u'a');
+        int noted = 0;
+        for (; noted < core::SetupOverrides::mostKept; ++noted) {
+            const QUrl address(u"https://127.0.0.1:%1%2"_s.arg(10'000 + noted).arg(path));
+            if (!kept.mayBeSet(address, QString(), now.addSecs(300)).written) {
+                break;
+            }
+        }
+        QVERIFY2(noted < core::SetupOverrides::mostKept, "every one fitted: the case does not stand");
+        QCOMPARE(kept.all().size(), noted);
+        QVERIFY(QFileInfo(file).size() <= core::SetupOverrides::mostFileBytes);
+        const core::SetupOverrides reader(file);
+        QVERIFY2(!reader.wasUnreadable(), "the program's own note was not read whole");
+        QCOMPARE(reader.all().size(), noted);
+
+        // By its count: one noted where there is no file yet, and a full one taken in.
+        const QString full = folder.filePath(u"full.setup-overrides"_s);
+        QJsonArray servers;
+        for (int number = 0; number < core::SetupOverrides::mostKept; ++number) {
+            servers.append(QJsonObject{{u"address"_s, u"https://127.0.0.1:%1"_s.arg(20'000 + number)},
+                                       {u"since"_s, now.toString(Qt::ISODateWithMs)},
+                                       {u"doubtUntil"_s, now.addSecs(300).toString(Qt::ISODateWithMs)}});
+        }
+        const QByteArray asItWas = QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"servers"_s, servers}}).toJson();
+        write(full, asItWas);
+        core::SetupOverrides inMemory{QString()};
+        QVERIFY(inMemory.mayBeSet(QUrl(u"https://127.0.0.1:9443"_s), QString(), now.addSecs(300)).written);
+        inMemory.keepIn(full);
+        QCOMPARE(read(full), asItWas);
+        QVERIFY(!core::SetupOverrides(full).wasUnreadable());
+    }
+
+    // F11 of the second outside code review of 0.4.0: a copy put aside that Windows cannot tell of just now (no access
+    // to look at it) is not taken for none: the wall's records are not pruned as though no such copy were there.
+    void aCopyPutAsideThatCannotBeLookedAtIsNotTakenForNone()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::Remembered what;
+        what.theme = u"light"_s;
+        QVERIFY(core::Settings(file).remember(what).ok());
+        const QString aside = folder.filePath(u"settings.unreadable.json"_s);
+        write(aside, "a copy put aside");
+        const core::Settings settings(file);
+        QVERIFY(!settings.wasUnreadable());
+        QVERIFY(settings.keepsAsideWhatCouldNotBeRead());
+        const core::testing::DenyThisUser listing(folder.path(), FILE_LIST_DIRECTORY);
+        const core::testing::DenyThisUser looking(aside, FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA);
+        QVERIFY(listing.ok() && looking.ok());
+        QVERIFY2(!QFileInfo(aside).isFile(), "the copy could still be looked at: the case does not stand");
+        QVERIFY2(settings.keepsAsideWhatCouldNotBeRead(), "a copy that could not be looked at was taken for none");
     }
 
     void whereAsManyWerePutAsideAsAreNothingMoreIsWrittenOver()

@@ -1,7 +1,7 @@
-#Requires -Version 7.2
+#Requires -Version 7.6
 <#
-tools/release_files.ps1 on a made-up run (a record, its two ZIPs and setup, the sources it was built from, an export): the six
-release files and nothing else, and every run, ZIP, export and folder it refuses. Every failed check is a "FAIL:"
+tools/release_files.ps1 on a made-up run (a record, its two ZIPs and setup, the sources it was built from, an export): the seven
+release files and nothing else, the SBOM among them, and every run, ZIP, export and folder it refuses. Every failed check is a "FAIL:"
 line, and the script then fails. Nothing is fetched; the byte scan is a stand-in that says what it is told to.
 #>
 Set-StrictMode -Version Latest
@@ -13,6 +13,8 @@ $failures = 0
 function Check([bool] $Condition, [string] $Message) {
     if (-not $Condition) { Write-Host "FAIL: $Message"; $script:failures++ }
 }
+# (The SHA-256 of a text as WriteAllText writes it: UTF-8, no mark.)
+function Get-Sha256Text([string] $Text) { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($Text))).ToLowerInvariant() }
 $work = Join-Path (Split-Path -Parent $PSScriptRoot) "build/release-tests/$([guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Path $work | Out-Null
 $git = (Get-Command git -CommandType Application | Select-Object -First 1).Source
@@ -143,11 +145,19 @@ function New-Case([string] $Name, [scriptblock] $Change = {}, [scriptblock] $Evi
                 [ordered]@{ archive = 'zlib-1.3.2.tar.gz'; bytes = (Get-Item "$root/downloads/ffmpeg/zlib-1.3.2.tar.gz").Length; sha256 = Get-Sha256 "$root/downloads/ffmpeg/zlib-1.3.2.tar.gz" })
                 builds = @(foreach ($kind in 'x64', 'arm64') {
                     [ordered]@{ architecture = $kind; pins = [ordered]@{
+                        # (The toolchains each kind was built with, by the names of what was installed: the SBOM reads
+                        # their versions there.)
+                        toolchain = $(if ($kind -ceq 'x64') { @("gcc-mingw-w64-x86-64-win32_13.2.0-6ubuntu1+26.1_amd64.deb 1 $('1' * 64)", "mingw-w64-x86-64-dev_11.0.1-3build1_all.deb 1 $('2' * 64)", "make_4.3-4.1build2_amd64.deb 1 $('3' * 64)") } else { @("llvm-mingw-20261104-msvcrt-ubuntu-22.04-x86_64.tar.xz 1 $('4' * 64)") })
                         ffmpeg = "ffmpeg-9.0.2.tar.xz $((Get-Item "$root/downloads/ffmpeg/ffmpeg-9.0.2.tar.xz").Length) $(Get-Sha256 "$root/downloads/ffmpeg/ffmpeg-9.0.2.tar.xz")"
                         zlib = "zlib-1.3.2.tar.gz $((Get-Item "$root/downloads/ffmpeg/zlib-1.3.2.tar.gz").Length) $(Get-Sha256 "$root/downloads/ffmpeg/zlib-1.3.2.tar.gz")" } }
                 }) } }
             webrtc = [ordered]@{ libdatachannel = $datachannel; submodules = $submodules; mbedtls = $mbedtlsSha256 }
+            # (Qt's archives and Inno Setup, as build_release.ps1 records them: the SBOM reads their versions.)
+            qt = @([ordered]@{ archive = '6.12.0-0-202609280346qtbase-Windows-X86_64.7z'; bytes = 1; sha256 = '5' * 64 }
+                [ordered]@{ archive = '6.12.0-0-202609280346qtbase-Windows-ARM64.7z'; bytes = 1; sha256 = '6' * 64 })
+            inno = [ordered]@{ version = '6.7.4' }
         }
+        tools = [ordered]@{ x64 = [ordered]@{ vcRedist = '14.44.35112' }; arm64 = [ordered]@{ vcRedist = '14.44.35112' } }
         setup = [ordered]@{ name = 'qKVM-Desktop-0.1.0-windows-setup.exe'; file = 'setup/qKVM-Desktop-0.1.0-windows-setup.exe'
             bytes = (Get-Item $setup).Length; sha256 = Get-Sha256 $setup }
         checks = [ordered]@{ betaAudit = 'accepted'; betaRefused = @(); privateScan = 'clean'; setupTest = 'passed'
@@ -218,14 +228,27 @@ $good = New-Case 'good'
 $result = Invoke-Files $good
 Check ($result.Ended -eq 0) "a run that passed is released ($($result.Said))"
 $names = @(Get-ChildItem -LiteralPath $good.Out -Force | ForEach-Object Name | Sort-Object -CaseSensitive)
-Check (($names -join '|') -ceq ((Get-ReleaseFileNames '0.1.0' | Sort-Object -CaseSensitive) -join '|') -and $names.Count -eq 6) "the six release files and nothing else ($($names -join ', '))"
+Check (($names -join '|') -ceq ((Get-ReleaseFileNames '0.1.0' | Sort-Object -CaseSensitive) -join '|') -and $names.Count -eq 7) "the seven release files and nothing else ($($names -join ', '))"
 Check ((Get-Sha256 "$($good.Out)/qKVM-Desktop-0.1.0-windows-x64.zip") -ceq $good.Record.packages[0].sha256) 'the x64 ZIP is the one built'
 Check ((Get-Sha256 "$($good.Out)/qKVM-Desktop-0.1.0-windows-arm64.zip") -ceq $good.Record.packages[1].sha256) 'the ARM64 ZIP is the one built'
 Check ((Get-Sha256 "$($good.Out)/qKVM-Desktop-0.1.0-windows-setup.exe") -ceq $good.Record.setup.sha256) 'the setup is the one built'
 $sums = [IO.File]::ReadAllText("$($good.Out)/SHA256SUMS")
 $wanted = ((@('qKVM-Desktop-0.1.0-source.zip', 'qKVM-Desktop-0.1.0-third-party-sources.zip', 'qKVM-Desktop-0.1.0-windows-x64.zip',
-    'qKVM-Desktop-0.1.0-windows-arm64.zip', 'qKVM-Desktop-0.1.0-windows-setup.exe') | Sort-Object -CaseSensitive | ForEach-Object { "$(Get-Sha256 "$($good.Out)/$_")  $_`n" }) -join '')
+    'qKVM-Desktop-0.1.0-windows-arm64.zip', 'qKVM-Desktop-0.1.0-windows-setup.exe', 'qKVM-Desktop-0.1.0-sbom.cdx.json') | Sort-Object -CaseSensitive | ForEach-Object { "$(Get-Sha256 "$($good.Out)/$_")  $_`n" }) -join '')
 Check ($sums -ceq $wanted) 'SHA256SUMS is as sha256sum writes it'
+# The SBOM (tools/release_sbom.ps1, whose own test holds the rest): of this version and commit, each ZIP's file by its
+# SHA-256 as shipped, and the versions the build record names.
+$sbom = Get-Content -LiteralPath "$($good.Out)/qKVM-Desktop-0.1.0-sbom.cdx.json" -Raw | ConvertFrom-Json
+Check ($sbom.bomFormat -ceq 'CycloneDX' -and $sbom.specVersion -ceq '1.5' -and $sbom.metadata.component.version -ceq '0.1.0' -and
+    @($sbom.metadata.component.properties | Where-Object { $_.name -ceq 'qkvm:commit' -and $_.value -ceq $good.Record.source.commit }).Count -eq 1) 'the SBOM is a CycloneDX 1.5 one of this version and commit'
+$program = @($sbom.metadata.component.components | Where-Object name -ceq 'x64/qkvm-desktop.exe')
+Check ($program.Count -eq 1 -and $program[0].hashes[0].content -ceq (Get-Sha256Text 'made-up program')) 'the SBOM names the x64 program by its SHA-256 as shipped'
+$plugin = @(@($sbom.components | Where-Object name -ceq 'Qt')[0].components | Where-Object name -ceq 'arm64/plugins/platforms/qwindows.dll')
+Check ($plugin.Count -eq 1 -and $plugin[0].hashes[0].content -ceq (Get-Sha256Text 'ARM64 plugin')) 'and the ARM64 package''s Qt plugin as Qt''s'
+Check (@($sbom.components | Where-Object { $_.name -ceq 'FFmpeg' -and $_.version -ceq '9.0.2' }).Count -eq 1 -and
+    @($sbom.components | Where-Object { $_.name -ceq 'Inno Setup' -and $_.version -ceq '6.7.4' }).Count -eq 1) 'with the versions the build record names'
+$named = @($sbom.metadata.component.externalReferences | Where-Object { $_.url -clike '*/qKVM-Desktop-0.1.0-windows-setup.exe' })
+Check ($named.Count -eq 1 -and $named[0].hashes[0].content -ceq $good.Record.setup.sha256) 'and the setup by its SHA-256'
 $source = [IO.Compression.ZipFile]::OpenRead("$($good.Out)/qKVM-Desktop-0.1.0-source.zip")
 $entries = @($source.Entries | ForEach-Object FullName)
 # As committed, byte for byte, whatever this PC's git does with line ends on the way out (it is told to make them
@@ -243,7 +266,20 @@ foreach ($part in 'README.txt', 'ffmpeg-9.0.2.tar.xz', 'zlib-1.3.2.tar.gz', 'mbe
 Check (-not ($entries -match '^libdatachannel/deps/json/.')) 'the third-party sources hold nothing of a submodule the build does not use'
 Check (-not ($entries -match '\.deb$')) 'the third-party sources hold no tool'
 $listed = Get-Content -LiteralPath "$($good.Run)/release-files.json" -Raw | ConvertFrom-Json
-Check (@($listed.files).Count -eq 6 -and $listed.commit -ceq $good.Record.source.commit) 'release-files.json names the six and the commit'
+Check (@($listed.files).Count -eq 7 -and $listed.commit -ceq $good.Record.source.commit) 'release-files.json names the seven and the commit'
+# Made again from the same run, into another folder seconds later: the same bytes, the SBOM and SHA256SUMS too (a
+# README written then was dated then, and the third-party sources, the SBOM that names them and its serial number
+# changed with it; the outside review of 0.4.0's SBOM, F14).
+$firstOut = $good.Out
+$good.Out = "$firstOut-again"
+Start-Sleep -Seconds 3
+$again = Invoke-Files $good
+Check ($again.Ended -eq 0) "the same run is released again ($($again.Said))"
+foreach ($name in $names) {
+    $same = (Test-Path -LiteralPath "$($good.Out)/$name") -and (Get-Sha256 "$firstOut/$name") -ceq (Get-Sha256 "$($good.Out)/$name")
+    Check $same "$name made again from the same run is the same bytes"
+}
+$good.Out = $firstOut
 # (The record of the ARM64 ZIP's start checks, kept with the run for release_commands.ps1, and named by its SHA-256.)
 Check ((Test-Path -LiteralPath "$($good.Run)/arm64-startup.json") -and (Get-Sha256 "$($good.Run)/arm64-startup.json") -ceq (Get-Sha256 $good.Evidence) -and
     $listed.arm64Startup -ceq (Get-Sha256 $good.Evidence)) 'the record of the ARM64 start checks is kept with the run, and release-files.json names it'
@@ -350,6 +386,10 @@ Expect-Refusal (New-Case 'module-other-commit' { param($c) $c.Record.dependencie
 Expect-Refusal (New-Case 'module-not-recorded' { param($c) $c.Record.dependencies.webrtc.submodules = @($c.Record.dependencies.webrtc.submodules | Where-Object { $_ -notmatch ' deps/plog' }) }) 'deps/plog is not as the build record names it' 'a submodule the build record does not name is refused'
 Expect-Refusal (New-Case 'module-recorded-moved' { param($c) $c.Record.dependencies.webrtc.submodules = @($c.Record.dependencies.webrtc.submodules | ForEach-Object { $_ -replace '^([0-9a-f]{40} deps/libjuice)', '+$1' }) }) 'deps/libjuice is not as the build record names it' 'a submodule the build had at another commit ("+" in its record) is refused'
 Expect-Refusal (New-Case 'module-recorded-only' { param($c) $c.Record.dependencies.webrtc.submodules = @($c.Record.dependencies.webrtc.submodules) + ('2' * 40 + ' deps/extra (v1)') }) 'names deps/extra, which libdatachannel has not' 'a submodule only the build record names is refused'
+# (Named twice, the same both times: no record of one checkout, and two parts of one name in the SBOM; the outside
+# review of 0.4.0's SBOM, F9. Refused as the record is read, before anything is made: the SBOM's own refusal of it,
+# which starts "No SBOM was made", comes after the sources were.)
+Expect-Refusal (New-Case 'module-recorded-twice' { param($c) $c.Record.dependencies.webrtc.submodules = @($c.Record.dependencies.webrtc.submodules) + @($c.Record.dependencies.webrtc.submodules | Where-Object { $_ -match ' deps/plog' }) }) '(?-i)The build record names the submodule deps/plog more than once' 'a submodule the build record names twice is refused' -Without 'No SBOM was made'
 Expect-Refusal (New-Case 'module-used-unknown' { param($c)
     [IO.File]::WriteAllText("$($c.Export)/experiments/webrtc/dependencies.json", '{"cpp": {"gitlinks": {"libjuice": "x", "plog": "y", "usrsctp": "z"}}}')
     Invoke-Git $c.Export @('add', '-A'); Invoke-Git $c.Export @('commit', '-q', '-m', 'manifest')
@@ -507,9 +547,9 @@ function Refuses([scriptblock] $Action, [string] $Expected, [string] $Message) {
     catch { Check ($_.Exception.Message -match $Expected) "$Message (refused for another reason: $($_.Exception.Message))" }
 }
 $five = Get-ReleaseFileNames '0.1.0'
-Check ($five -ccontains 'qKVM-Desktop-0.1.0-windows-setup.exe' -and $five -ccontains 'qKVM-Desktop-0.1.0-windows-arm64.zip' -and $five.Count -eq 6) "the release files are six, the setup and both ZIPs among them ($($five -join ', '))"
+Check ($five -ccontains 'qKVM-Desktop-0.1.0-windows-setup.exe' -and $five -ccontains 'qKVM-Desktop-0.1.0-windows-arm64.zip' -and $five.Count -eq 7) "the release files are seven, the setup and both ZIPs among them ($($five -join ', '))"
 Reset-Folder $five
-try { Assert-ReleaseFolder $folder '0.1.0' } catch { Check $false "the six are a release ($($_.Exception.Message))" }
+try { Assert-ReleaseFolder $folder '0.1.0' } catch { Check $false "the seven are a release ($($_.Exception.Message))" }
 foreach ($stray in 'qkvm-setup.exe', 'qkvm-desktop.exe', 'qKVM-Desktop-0.1.1-windows-setup.exe', 'qKVM-Desktop-0.1.0-windows-x64-setup.exe', 'qKVM-Desktop-0.1.0-windows-setup-2.exe',
     'qKVM-Desktop-0.1.0-windows-arm64-setup.exe', 'qKVM-Desktop-0.1.1-windows-arm64.zip', 'qKVM-Desktop-0.1.0-windows-aarch64.zip',
     'qkvm-desktop.pdb', 'latest.json', 'latest-arm64.json', 'LATEST.JSON', 'notes.txt', 'SHA256SUMS.sig') {
@@ -528,4 +568,4 @@ Refuses { Assert-ReleaseFolder $folder '0.1.0' } 'no folder' 'a folder among the
 
 if ($failures) { Write-Host "$failures release files check(s) failed."; exit 1 }
 Remove-Item -LiteralPath $work -Recurse -Force
-Write-Output 'Release files checks passed: the six files of a run of both kinds that passed, and every run, ZIP, export and folder that is refused.'
+Write-Output 'Release files checks passed: the seven files of a run of both kinds that passed, and every run, ZIP, export and folder that is refused.'

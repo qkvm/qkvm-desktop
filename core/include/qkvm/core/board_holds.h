@@ -39,7 +39,10 @@ namespace qkvm::core {
 //   holds it (`By`), for the words of a refusal.
 // * Beside the hold, what the KVM said last of a Fingerbot paired with it, and its battery (Fingerbot): the web keeps
 //   them in the same place (its Paced), for the same reason. A KVM says whether one is paired only on a line to its
-//   events, which is not opened for that alone: a driver made anew would not know until somebody watched again.
+//   events, which is not opened for that alone: a driver made anew would not know until somebody watched again. That
+//   word is the KVM's that said it, by its certificate where it is known by one, else by its address: another KVM
+//   found by the same hold (another certificate at that address, or one known by none there) is told nothing of it
+//   (4-F3 of the outside security review of 0.3.0).
 // * Room is made of what holds nothing any more, once more than `most` are kept; what holds is never let go of.
 //
 // On the interface thread.
@@ -124,20 +127,28 @@ private:
         qint64 outUntilMs = 0;     // while it is out, held until then at least: twice its time from when it went
         qint64 settledUntilMs = 0; // what held it before that click went out
         bool settledUnclear = false;
+        By settledBy = By::board;
         By by = By::board;    // whose press holds it until untilMs (not changed while a click is out)
         By outBy = By::board; // whose the click that is out is
         Fingerbot bot;
+        QString botSaidBy; // which KVM said `bot` (saidBy)
         // Whether it holds nothing any more, and keeps no word of the KVM's (room may be made of it).
         bool idle(qint64 at) const;
     };
     // The keys it is found by.
     static QString byAddress(const Of& kvm);
     static QString byCertificate(const Of& kvm);
-    // What holds it, where anything is kept; none where nothing is.
+    // The one key its own word is kept by: its certificate's where it is known by one, else its address's.
+    static QString saidBy(const Of& kvm);
+    // What holds it, where anything is kept; none where nothing is. (Two found, one under each of its keys: the one
+    // that holds it longer from now, a click out or a press reserved counted.)
     std::shared_ptr<Hold> find(const Of& kvm) const;
     // What holds it, kept from now on under both its keys (one found under one of them is put under the other too;
-    // two found, one under each, become one, the longer hold of the two standing).
+    // two found, one under each, become one: a click out under either the one out, its holder's, and what held each
+    // apart from it the longer of the two, which settles back as that click is answered).
     std::shared_ptr<Hold> of(const Of& kvm);
+    // `there`'s holds joined into `mine` (of's two records of one KVM), its word of a Fingerbot aside.
+    static void joinInto(Hold& mine, const Hold& there);
     void makeRoom();
     qint64 now() const;
 

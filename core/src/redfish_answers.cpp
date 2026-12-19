@@ -418,6 +418,13 @@ Offered offeredKinds(const QJsonObject& resource, QLatin1StringView action)
     const QJsonValue described = at(resource, {"Actions"_L1, action});
     Offered offered;
     offered.target = link(at(described, {"target"_L1}));
+    // (Said, and not read: its actions, the action, or its place, there and in no shape read. Not said at all: none.)
+    const QJsonValue actions = resource.value("Actions"_L1);
+    const QJsonValue itsOwn = actions.toObject().value(action);
+    const QJsonValue place = itsOwn.toObject().value("target"_L1);
+    offered.targetUnreadable = (!actions.isUndefined() && !actions.isObject()) ||
+                               (!itsOwn.isUndefined() && !itsOwn.isObject()) ||
+                               (!place.isUndefined() && offered.target.isEmpty());
     if (const QJsonValue kinds = at(described, {"ResetType@Redfish.AllowableValues"_L1}); kinds.isArray()) {
         QStringList texts;
         for (const QJsonValue kind : kinds.toArray()) {

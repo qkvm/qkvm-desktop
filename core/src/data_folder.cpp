@@ -73,4 +73,42 @@ QString whyDataCannotBeRead(const QString& settingsFile)
     return {};
 }
 
+QString movedAside(const QString& path, const QStringList& names)
+{
+    const std::wstring from = native(path);
+    for (const QString& name : names) {
+        if (MoveFileExW(from.c_str(), native(name).c_str(), 0) != 0) {
+            return name;
+        }
+        const DWORD error = GetLastError();
+        if (error != ERROR_ALREADY_EXISTS && error != ERROR_FILE_EXISTS) {
+            break;
+        }
+    }
+    return {};
+}
+
+StandsAt whatStandsAt(const QString& path)
+{
+    const std::wstring at = native(path);
+    WIN32_FILE_ATTRIBUTE_DATA said{};
+    DWORD attributes = INVALID_FILE_ATTRIBUTES;
+    if (GetFileAttributesExW(at.c_str(), GetFileExInfoStandard, &said) != FALSE) {
+        attributes = said.dwFileAttributes;
+    } else {
+        const DWORD error = GetLastError();
+        if (plainlyNotThere(error)) {
+            return StandsAt::Nothing;
+        }
+        WIN32_FIND_DATAW listed{};
+        const HANDLE look = FindFirstFileW(at.c_str(), &listed);
+        if (look == INVALID_HANDLE_VALUE) {
+            return StandsAt::Untold;
+        }
+        FindClose(look);
+        attributes = listed.dwFileAttributes;
+    }
+    return (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0 ? StandsAt::Folder : StandsAt::File;
+}
+
 } // namespace qkvm::core

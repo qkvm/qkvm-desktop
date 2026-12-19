@@ -4,6 +4,9 @@
 #include <array>
 #include <cstdlib>
 #include <filesystem>
+#include <limits>
+#include <mutex>
+#include <new>
 #include <span>
 #include <system_error>
 #include <tuple>
@@ -20,8 +23,11 @@
 #include <QPointer>
 #include <QRegularExpression>
 #include <QSaveFile>
+#include <QThread>
 
+#include <qkvm/core/data_folder.h>
 #include <qkvm/core/kvmd_answers.h>
+#include <qkvm/core/strict_json.h>
 
 using namespace Qt::StringLiterals;
 
@@ -32,7 +38,6 @@ namespace {
 const QString noSignalWatch = u"no_signal"_s;
 const QString unchangedWatch = u"unchanged"_s;
 const QString stateFile = u"screens.json"_s;
-constexpr int mostMachinesKept = 10'000;
 // The most a stamp may be to be one a start reads back (sixteen digits) with room for the next to be: a restored one
 // above it (a clock gives 13 digits) is no reason for the next to be one that cannot be read (x5.3).
 constexpr qint64 mostStamp = 999'999'999'999'999;
@@ -49,6 +54,39 @@ public:
 
 private:
     std::atomic<int>& m_count;
+};
+
+// What a watch that went with changes of its files still under way leaves to the program's application object
+// (~ScreenWatch): those of its threads that are not done. Its end waits for the changes, however long a disk takes,
+// and for nothing else. (F3 of the outside code review of 0.4.0: every thread was handed over, and the application's
+// end waited for a stalled read of a picture behind a write that ended a moment after the watch had waited as long as
+// it does. The reads have a thread of their own since, which is never handed over, and no change waits behind a read:
+// F3 of the second outside code review of 0.4.0.)
+class ChangesLeft final : public QObject {
+public:
+    ChangesLeft(std::shared_ptr<std::atomic<int>> changing, QList<QThreadPool*> threads, QObject* program)
+        : QObject(program), m_changing(std::move(changing)), m_threads(std::move(threads))
+    {}
+    ChangesLeft(const ChangesLeft&) = delete;
+    ChangesLeft& operator=(const ChangesLeft&) = delete;
+    ChangesLeft(ChangesLeft&&) = delete;
+    ChangesLeft& operator=(ChangesLeft&&) = delete;
+    ~ChangesLeft() override
+    {
+        while (m_changing->load() > 0) {
+            QThread::msleep(10);
+        }
+        for (QThreadPool* const threads : std::as_const(m_threads)) {
+            // (One not done is never deleted, which would wait for it.)
+            if (threads->waitForDone(0)) {
+                delete threads; // NOLINT(cppcoreguidelines-owning-memory): handed over by the watch
+            }
+        }
+    }
+
+private:
+    std::shared_ptr<std::atomic<int>> m_changing;
+    QList<QThreadPool*> m_threads;
 };
 
 bool isAnId(const QString& id)
@@ -78,25 +116,19 @@ bool isSurelyAbsent(const QString& path)
            std::filesystem::file_type::not_found;
 }
 
-// `path` renamed to `path` with `suffix`, and -2, -3 and so on after that, under the first such name that is surely
-// not taken: one put aside before is the only copy of what it held, and stays (the eighth re-check of the outside
-// review of 0.2.1, y5.2). False where it is not.
+// `path` renamed to `path` with `suffix`, and -2, -3 and so on after that, under the first such name that is not
+// taken: one put aside before is the only copy of what it held, and stays (the eighth re-check of the outside review of
+// 0.2.1, y5.2), also one made in the instant before the move (movedAside, 030e-N3). A plain move, which Windows refuses
+// for a file that something holds (Qt's own would copy it first, a history too big to read among them): 4-F6. False
+// where it is not.
 bool putAside(const QString& path, const QString& suffix)
 {
     constexpr int mostAside = 100;
+    QStringList names;
     for (int number = 1; number <= mostAside; ++number) {
-        const QString aside = path + suffix + (number == 1 ? QString() : u'-' + QString::number(number));
-        if (!isSurelyAbsent(aside)) {
-            continue;
-        }
-        // A plain move, which Windows refuses for a file that something holds (Qt's own would copy it first, a history
-        // too big to read among them), as setup_overrides.cpp moves one: 4-F6.
-        std::error_code refused;
-        std::filesystem::rename(std::filesystem::path(path.toStdWString()), std::filesystem::path(aside.toStdWString()),
-                                refused);
-        return !refused;
+        names.append(path + suffix + (number == 1 ? QString() : u'-' + QString::number(number)));
     }
-    return false;
+    return !movedAside(path, names).isEmpty();
 }
 
 // The pictures kept of a KVM in `folder`: "<id>-<stamp>.jpg". (Those with the hidden attribute too: askPicture opens
@@ -131,6 +163,27 @@ QJsonObject written(const ScreenWatch::Event& event)
         {u"pictureAt"_s, event.pictureAt.isValid() ? event.pictureAt.toUTC().toString(Qt::ISODateWithMs) : QString()}};
 }
 
+// No object of a history names a member twice, at any depth (F4 of the second outside code review of 0.4.0: Qt's
+// reader keeps the last of two, and a file with a KVM, an entry or a part of one written twice was read as one this
+// wrote, and written again without the other). As the strict reader reads it, which keeps each member in the order it
+// was written, escapes read: a name written with an escape and the same name written plainly are one. Nested no
+// deeper than that reader takes.
+bool namesEachOnce(const json::Value& value)
+{
+    if (value.isObject()) {
+        QSet<QString> names;
+        for (const json::Member& member : value.members) {
+            if (names.contains(member.name) || !namesEachOnce(member.value)) {
+                return false;
+            }
+            names.insert(member.name);
+        }
+    } else if (value.isList()) {
+        return std::ranges::all_of(value.list, namesEachOnce);
+    }
+    return true;
+}
+
 std::optional<ScreenWatch::Event> eventFrom(const QString& machine, const QJsonValue& value)
 {
     const QJsonObject said = value.toObject();
@@ -153,10 +206,20 @@ std::optional<ScreenWatch::Event> eventFrom(const QString& machine, const QJsonV
 
 ScreenWatch::ScreenWatch(QObject* parent) : ScreenWatch(Times{}, parent) {}
 
-ScreenWatch::ScreenWatch(Times times, QObject* parent) : QObject(parent), m_times(std::move(times))
+// The reads' own thread: one, as they are all of one folder. Taken away as the watch goes (none from then on: what is
+// handed to it after that is of nobody).
+struct ScreenWatch::Reads {
+    std::mutex lock;
+    QThreadPool* pool = nullptr;
+};
+
+ScreenWatch::ScreenWatch(Times times, QObject* parent)
+    : QObject(parent), m_times(std::move(times)), m_reads(std::make_shared<Reads>())
 {
     m_files->setMaxThreadCount(1);
     m_state->setMaxThreadCount(1);
+    m_reads->pool = new QThreadPool; // NOLINT(cppcoreguidelines-owning-memory): deleted or let go of as this goes
+    m_reads->pool->setMaxThreadCount(1);
     m_rounds.setInterval(std::max(50, m_times.roundMs));
     connect(&m_rounds, &QTimer::timeout, this, &ScreenWatch::round);
     m_writeTimer.setSingleShot(true);
@@ -186,7 +249,9 @@ ScreenWatch::~ScreenWatch()
     // most in all, on this thread (a disk that hangs holds it no longer). What is left then is the program's
     // application object's to see to the end of, after everything else of it is gone; its answers find nobody here.
     // (Each KVM's thread, and those let go of whose work is not done yet: the eighth re-check of the outside review of
-    // 0.2.1, y5.1.)
+    // 0.2.1, y5.1.) A read that is left (a picture, the history) loses nothing: it is left to the process's own end,
+    // which ends its thread, and never waited for (z5.4: the application object's end waited for it, and the program
+    // stayed, unseen, until a stalled disk or share answered).
     const QList<QThreadPool*> lanes = m_lanes.values() + m_retired;
     QList<QThreadPool*> pools{m_files.get(), m_state.get()};
     pools.append(lanes);
@@ -197,41 +262,111 @@ ScreenWatch::~ScreenWatch()
         const qint64 left = std::max<qint64>(0, m_times.filesWithinMs - waited.elapsed());
         done = pool->waitForDone(static_cast<int>(left)) && done;
     }
-    if (done) {
+    // The reads: within the same time at the most, and then let go of, with no parent, for the process's end to end
+    // (never deleted, which would wait for them). Nothing is handed to them from now on.
+    QThreadPool* reads = nullptr;
+    {
+        const std::lock_guard hold(m_reads->lock);
+        reads = std::exchange(m_reads->pool, nullptr);
+    }
+    const bool readsDone =
+        reads->waitForDone(static_cast<int>(std::max<qint64>(0, m_times.filesWithinMs - waited.elapsed())));
+    if (readsDone) {
+        delete reads; // NOLINT(cppcoreguidelines-owning-memory): made by this watch, with nothing left to do
+    }
+    if (done && readsDone) {
+        return;
+    }
+    if (m_changing->load() == 0) {
+        qWarning("qKVM: the screen watches' files were still being read (a picture or the history, nothing written): "
+                 "not waited for");
+        // (Never deleted, which would wait for it: let go of, with no parent, for the process's end to end.)
+        for (std::unique_ptr<QThreadPool>* const pool : {&m_files, &m_state}) {
+            if (!(*pool)->waitForDone(0)) {
+                pool->release()->setParent(nullptr);
+            }
+        }
+        for (QThreadPool* const lane : lanes) {
+            if (!lane->waitForDone(0)) {
+                lane->setParent(nullptr);
+            }
+        }
         return;
     }
     qWarning(
         "qKVM: the screen watches' files were still being read or written as they went: left to end by themselves");
+    // (Its threads that are not done, to the application object, whose end waits for the changes alone: ChangesLeft.)
     QCoreApplication* const program = QCoreApplication::instance();
-    const auto leave = [program](std::unique_ptr<QThreadPool>& pool) {
-        if (program != nullptr && !pool->waitForDone(0)) {
-            pool.release()->setParent(program);
-        } else {
-            pool->waitForDone(); // (no program to hand them to)
+    QList<QThreadPool*> left;
+    for (std::unique_ptr<QThreadPool>* const pool : {&m_files, &m_state}) {
+        if (!(*pool)->waitForDone(0)) {
+            left.append(pool->release());
         }
-    };
-    leave(m_files);
-    leave(m_state);
+    }
     for (QThreadPool* const lane : lanes) {
-        if (program != nullptr && !lane->waitForDone(0)) {
-            lane->setParent(program);
-        } else {
-            lane->waitForDone();
+        if (!lane->waitForDone(0)) {
+            lane->setParent(nullptr);
+            left.append(lane);
         }
+    }
+    if (program != nullptr) {
+        try {
+            new ChangesLeft(m_changing, left, program); // NOLINT(cppcoreguidelines-owning-memory): the program's child
+            return;
+        } catch (const std::bad_alloc&) {
+            // (No memory for it: the changes are waited for here instead, and the threads not done are let go of.)
+            while (*m_changing > 0) {
+                QThread::msleep(10);
+            }
+            return;
+        }
+    }
+    // (No program to hand them to: waited for here.)
+    for (QThreadPool* const threads : std::as_const(left)) {
+        threads->waitForDone();
+        delete threads; // NOLINT(cppcoreguidelines-owning-memory): let go of by the watch above
     }
 }
 
 void ScreenWatch::filing(std::function<void()> task, QThreadPool* where)
 {
+    // (Counted as it is queued, and until it is done.)
     ++*m_outstanding;
+    ++*m_changing;
     (where != nullptr ? where : m_files.get())
-        ->start([told = m_times.whileFiling, outstanding = m_outstanding, task = std::move(task)] {
-            const Counted counted(*outstanding);
-            if (told) {
-                told();
-            }
-            task();
-        });
+        ->start(
+            [told = m_times.whileFiling, outstanding = m_outstanding, changing = m_changing, task = std::move(task)] {
+                const Counted counted(*outstanding);
+                const Counted changed(*changing);
+                if (told) {
+                    told();
+                }
+                task();
+            });
+}
+
+void ScreenWatch::reading(std::function<void()> task, QThreadPool* after)
+{
+    ++*m_outstanding;
+    auto read = [told = m_times.whileFiling, outstanding = m_outstanding, task = std::move(task)] {
+        const Counted counted(*outstanding);
+        if (told) {
+            told();
+        }
+        task();
+    };
+    if (after == nullptr) {
+        m_reads->pool->start(std::move(read));
+        return;
+    }
+    // (Behind what is queued there now; handed on from there at once. Where the watch is gone by then, its answer is of
+    // nobody, and it is not read.)
+    after->start([reads = m_reads, read = std::move(read)]() mutable {
+        const std::lock_guard hold(reads->lock);
+        if (reads->pool != nullptr) {
+            reads->pool->start(std::move(read));
+        }
+    });
 }
 
 QThreadPool* ScreenWatch::laneOf(const QString& machine)
@@ -368,11 +503,15 @@ void ScreenWatch::keepIn(const QString& folder)
 
 void ScreenWatch::readIn(bool again)
 {
-    // Read in its thread, and taken in on this one (review 4's LOW 5: up to a megabyte of JSON at a start). In the
-    // thread the state is written in, behind what is queued for it: a KVM taken off the wall just before is not read
-    // back from the file as it stood before (the seventh re-check of the outside review of 0.2.1, x5.5).
+    // Read in its thread, and taken in on this one (review 4's LOW 5: up to a megabyte of JSON at a start). Behind what
+    // is queued for the thread the state is written in: a KVM taken off the wall just before is not read back from the
+    // file as it stood before (the seventh re-check of the outside review of 0.2.1, x5.5). A read, which nothing that
+    // changes a file waits behind, and the program's end does not wait for (F1 of the second outside security pass of
+    // 0.4.0). (Nothing writes the file while it is read: write waits for it, m_reading, or this run's file is left as
+    // it is, m_leftAsItIs. What stateIn puts aside it moves, at once and whole, or not at all: a program that ends
+    // first puts it aside at its next start.)
     const QPointer<ScreenWatch> self(this);
-    filing(
+    reading(
         [self, folder = m_folder, mostBytes = m_times.mostReadBytes, again] {
             Read read = stateIn(folder, mostBytes, again);
             QMetaObject::invokeMethod(
@@ -469,37 +608,40 @@ void ScreenWatch::takeIn(const QString& folder, Read read, bool again)
     if (self == nullptr) {
         return;
     }
-    // The pictures are looked for after the start's reading is told, in the file thread, and not before it: a folder
-    // that is slow to list does not hold back the watches meanwhile (the seventh re-check, x5.6).
+    // The pictures are looked for after the start's reading is told, behind what is queued in the file thread, and not
+    // before it: a folder that is slow to list does not hold back the watches meanwhile (the seventh re-check, x5.6). A
+    // read (reading).
     if (!newest.isEmpty()) {
-        filing([self, folder, newest] {
-            // A folder that cannot be looked into is not taken for one that is empty; one that is looked into and holds
-            // no picture names none (the seventh, w5.3).
-            const QDir dir(folder);
-            if (!QFileInfo(folder).isDir() || !dir.isReadable()) {
-                return;
-            }
-            // Each by its own name, as askPicture opens it, and only one surely not there: a listing of the folder
-            // leaves out a picture that has the hidden attribute, which askPicture opens all the same, and one that
-            // fails is not told from an empty one (the eighth re-check of the outside review of 0.2.1, y5.5).
-            QList<std::pair<QString, QString>> missing;
-            for (const auto& [machine, stamp] : newest) {
-                if (isSurelyAbsent(dir.filePath(machine + u'-' + stamp + u".jpg"_s))) {
-                    missing.append({machine, stamp});
+        reading(
+            [self, folder, newest] {
+                // A folder that cannot be looked into is not taken for one that is empty; one that is looked into and
+                // holds no picture names none (the seventh, w5.3).
+                const QDir dir(folder);
+                if (!QFileInfo(folder).isDir() || !dir.isReadable()) {
+                    return;
                 }
-            }
-            if (missing.isEmpty()) {
-                return;
-            }
-            QMetaObject::invokeMethod(
-                QCoreApplication::instance(),
-                [self, folder, missing] {
-                    if (self != nullptr) {
-                        self->dropMissing(folder, missing);
+                // Each by its own name, as askPicture opens it, and only one surely not there: a listing of the folder
+                // leaves out a picture that has the hidden attribute, which askPicture opens all the same, and one
+                // that fails is not told from an empty one (the eighth re-check of the outside review of 0.2.1, y5.5).
+                QList<std::pair<QString, QString>> missing;
+                for (const auto& [machine, stamp] : newest) {
+                    if (isSurelyAbsent(dir.filePath(machine + u'-' + stamp + u".jpg"_s))) {
+                        missing.append({machine, stamp});
                     }
-                },
-                Qt::QueuedConnection);
-        });
+                }
+                if (missing.isEmpty()) {
+                    return;
+                }
+                QMetaObject::invokeMethod(
+                    QCoreApplication::instance(),
+                    [self, folder, missing] {
+                        if (self != nullptr) {
+                            self->dropMissing(folder, missing);
+                        }
+                    },
+                    Qt::QueuedConnection);
+            },
+            m_files.get());
     }
 }
 
@@ -1214,6 +1356,10 @@ QByteArray ScreenWatch::snapshotBytes(qsizetype dropOldest) const
     }
     QJsonObject machines;
     for (auto one = m_machines.cbegin(); one != m_machines.cend(); ++one) {
+        // (A KVM by its id alone: a file with anything else is not read back, stateIn, 030c-4-F1.)
+        if (!isAnId(one.key())) {
+            continue;
+        }
         // What stands, and the history, are written as one: every alert found is in the history as it is found, tell.
         // What stands is what was said: an outage found and not said yet does not stand in the file, and a recovery
         // found and not said does (w5.2: the next start tells what was not).
@@ -1319,10 +1465,12 @@ void ScreenWatch::write()
         }
     }
     ++*m_outstanding;
+    ++*m_changing;
     const std::function<void()>& saving = m_times.whileSaving;
     const std::function<void()>& saved = m_times.whenSaved;
-    m_state->start([snapshot = m_snapshot, saving, saved, outstanding = m_outstanding] {
+    m_state->start([snapshot = m_snapshot, saving, saved, outstanding = m_outstanding, changing = m_changing] {
         const Counted counted(*outstanding);
+        const Counted changed(*changing);
         QByteArray content;
         QString path;
         QString folder;
@@ -1392,51 +1540,83 @@ ScreenWatch::Read ScreenWatch::stateIn(const QString& folder, qint64 mostBytes, 
     QJsonParseError parsed{};
     const QJsonDocument document = QJsonDocument::fromJson(bytes, &parsed);
     const QJsonObject root = document.object();
-    if (!whole || parsed.error != QJsonParseError::NoError || !document.isObject() ||
-        root.value("version"_L1) != QJsonValue(1)) {
-        // Opened, and not what this reads: not read whole (a part of it locked, the disk), not such a file, or one of
-        // another version (a later program's). Not taken for none either, for the next write to put a file of its own
-        // over it: put aside as one that is too big is, or left as it is (the review of the eighth re-check's fixes,
-        // w5.1: what is there and cannot be read is never taken for none). A look again would read it all again: none.
+    // Opened, and not what this reads: not read whole (a part of it locked, the disk), not such a file, or one of
+    // another version (a later program's), or one whose parts are not as this program writes them (below). Not taken
+    // for none either, for the next write to put a file of its own over it: put aside as one that is too big is, or
+    // left as it is (the review of the eighth re-check's fixes, w5.1: what is there and cannot be read is never taken
+    // for none). A look again would read it all again: none.
+    const auto notRead = [&file, &path]() -> Read {
         file.close();
         if (putAside(path, u".not-read"_s)) {
             qWarning("qKVM: the file of what the screen watches kept could not be read: put aside");
-            return {machines, false, true};
+            return {QHash<QString, Machine>(), false, true};
         }
         qWarning("qKVM: the file of what the screen watches kept could not be read, nor put aside: it is left as it "
                  "is");
         return {std::nullopt, false};
+    };
+    if (!whole || parsed.error != QJsonParseError::NoError || !document.isObject() ||
+        root.value("version"_L1) != QJsonValue(1) || !root.value("machines"_L1).isObject()) {
+        return notRead();
     }
+    // Nothing in it named twice (namesEachOnce), as the strict reader reads it. (Which reads every file this program
+    // writes: no more than Times::mostWriteBytes, a million bytes, and so no more values than it takes, a quarter of a
+    // million, as each value but the whole takes four bytes at the least with its name. One that it refuses is not one
+    // this wrote, and is not read either.)
+    const base::Result<json::Value> strictly = json::parse(bytes);
+    if (!strictly.ok() || !namesEachOnce(strictly.value())) {
+        return notRead();
+    }
+    // Each part as this program writes it, or the file is not read: a part of another shape was passed over, and the
+    // file read short, which the next write then replaced (030c-4-F1: w5.1's rule held for the file, not its parts).
+    // What it says of a KVM is an object, whose "told" is a list of the watches' names, whose "said" a list of entries
+    // each as this writes one, and whose "unsaid" (where there is one) counts by a watch's name.
+    // No more KVMs than this keeps, nor of a KVM more entries than it writes: a file past either is not one this wrote,
+    // and was read short, and the next write replaced the rest (the outside code review of 0.4.0, F2; the outside
+    // security pass of 0.4.0, F4).
     const QJsonObject kept = root.value("machines"_L1).toObject();
-    int taken = 0;
-    for (auto one = kept.begin(); one != kept.end() && taken < mostMachinesKept; ++one) {
-        if (!isAnId(one.key())) {
-            continue;
+    if (kept.size() > mostMachinesKept) {
+        return notRead();
+    }
+    for (auto one = kept.begin(); one != kept.end(); ++one) {
+        if (!isAnId(one.key()) || !one.value().isObject()) {
+            return notRead();
         }
-        ++taken;
         Machine machine;
         const QJsonObject card = one.value().toObject();
-        for (const QJsonValue watch : one.value().toObject().value("told"_L1).toArray()) {
-            if (isAWatch(watch.toString())) {
-                machine.told.insert(watch.toString());
-            }
+        const QJsonValue told = card.value("told"_L1);
+        const QJsonValue saidOf = card.value("said"_L1);
+        const QJsonValue unsaid = card.value("unsaid"_L1);
+        if (!told.isArray() || !saidOf.isArray() || !(unsaid.isUndefined() || unsaid.isObject()) ||
+            saidOf.toArray().size() > mostTold) {
+            return notRead();
         }
-        for (const QJsonValue said : one.value().toObject().value("said"_L1).toArray()) {
-            if (machine.said.size() >= mostTold) {
-                break;
+        for (const QJsonValue watch : told.toArray()) {
+            // (Each once: a watch told twice is not what this writes, F4 of the second outside code review of 0.4.0.)
+            if (!isAWatch(watch.toString()) || machine.told.contains(watch.toString())) {
+                return notRead();
             }
-            if (const std::optional<Event> event = eventFrom(one.key(), said)) {
-                machine.said.append(*event);
+            machine.told.insert(watch.toString());
+        }
+        for (const QJsonValue said : saidOf.toArray()) {
+            const std::optional<Event> event = eventFrom(one.key(), said);
+            if (!event) {
+                return notRead();
             }
+            machine.said.append(*event);
         }
         // Found and not said when it was written (the newest of each watch): it does not stand, as the file does not
         // say it does, and is told when the next round finds it again, as that entry and not a second one (the
         // seventh, x5.4); and it is kept, its time and picture with it (the eighth, y5.3: it was taken out here, and
         // one that was over by the start was lost).
-        const QJsonObject notSaid = card.value("unsaid"_L1).toObject();
+        const QJsonObject notSaid = unsaid.toObject();
         for (auto watch = notSaid.cbegin(); watch != notSaid.cend(); ++watch) {
-            if (watch.value().toInteger() <= 0) {
-                continue;
+            // (A count as this writes one: a whole number, one at the least, that an int holds. One of 1.5 was taken
+            // for none, as were none and fewer, and the next write dropped it: F6 of the code review, F4 of the
+            // security pass.)
+            const qint64 count = watch.value().isDouble() ? watch.value().toInteger(0) : 0;
+            if (!isAWatch(watch.key()) || count < 1 || count > std::numeric_limits<int>::max()) {
+                return notRead();
             }
             for (const Event& event : std::as_const(machine.said)) {
                 if (event.watch == watch.key()) {
@@ -1455,14 +1635,16 @@ void ScreenWatch::askPicture(const QString& machine, const QString& stamp,
                              std::function<void(std::optional<QByteArray>)> done)
 {
     if (m_folder.isEmpty() || !isAnId(machine) || !isAStamp(stamp)) {
-        QMetaObject::invokeMethod(
-            QCoreApplication::instance(), [done = std::move(done)] { done(std::nullopt); }, Qt::QueuedConnection);
+        // (On a later turn of the loop, and not at all where this is gone by then: F13 of the outside code review of
+        // 0.4.0.)
+        QMetaObject::invokeMethod(this, [done = std::move(done)] { done(std::nullopt); }, Qt::QueuedConnection);
         return;
     }
     const QPointer<ScreenWatch> self(this);
     // Behind the pictures of that KVM being kept, in its own thread, where it has one: a picture asked for while it is
-    // being saved is not answered as none (the seventh re-check of the outside review of 0.2.1, x5.7).
-    filing(
+    // being saved is not answered as none (the seventh re-check of the outside review of 0.2.1, x5.7). A read
+    // (reading): nothing that changes a file waits behind it (F3 of the second outside code review of 0.4.0).
+    reading(
         [self, path = QDir(m_folder).filePath(machine + u'-' + stamp + u".jpg"_s), done = std::move(done)] {
             std::optional<QByteArray> read;
             QFile file(path);
@@ -1478,7 +1660,7 @@ void ScreenWatch::askPicture(const QString& machine, const QString& stamp,
                 },
                 Qt::QueuedConnection);
         },
-        laneIfAny(machine));
+        laneIfAny(machine) != nullptr ? laneIfAny(machine) : m_files.get());
 }
 
 } // namespace qkvm::core

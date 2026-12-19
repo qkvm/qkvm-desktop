@@ -38,7 +38,19 @@
 - `Qt-bundled-parts.md`: the parts of other projects inside the Qt files that ship, with their
   licences, versions, copyright lines and sources, made from Qt 6.12.0's own SPDX bills of materials
   (the `qt-sbom` files the package carries) on 2026-11-06, for the Qt libraries and plugins
-  `tools/package.ps1` deploys.
+  `tools/package.ps1` deploys. At its end, added on 2026-12-15, the texts of MIT, BSD-2-Clause and
+  BSD-3-Clause, which those parts' licences ask to go with a copy of the program: MIT's permission
+  notice as `Feather-MIT.txt` has it, BSD's conditions and disclaimer as the PCRE2 licence in the same
+  file has them. After them, unchanged, the texts of the other six that ask the same: `LICENSES/<id>.txt` of
+  Qt's qtbase repository at tag v6.12.0 for MIT-open-group, Imlib2, X11, HPND and Unicode-3.0, and of its
+  qtsvg repository at that tag for HPND-sell-variant, which qtbase has no text of. Their SHA-256, in that
+  order: `c55d2ab72d8a4f9e9cd8fbd1379268e575e8cfa16874affa5899b75a6d754514`,
+  `8846f2baba1a7f4c36f7ca19a923a000d8a21afa37cf0fe006f6ce88a6058a89`,
+  `e2936c6509784b4f0ec27bac74182393866fad9422b29a70e085ff14aba87193`,
+  `67ac968431270291f5e9cd3ed76705e1169f57082ee102093b2543b28cef63cf`,
+  `80bb6294022d8764adb36a9d65ebb6bd94efb1865918a71e31e6c247607d7634`,
+  `3a946598a9f674d44df764279ca0b85b5d6faba08f3bc75d8e0fcf6cd729a9bd`. `tools/test_review_guards.ps1` checks
+  that every licence of every part there has its text in the file, in a file it names, or asks for none.
 
 The packaging script also copies the installed Qt software bills of materials and
 the pinned native transport's original license/notice files. The component inventory

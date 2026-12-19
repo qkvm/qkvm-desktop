@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <functional>
 
 #include <QObject>
@@ -113,6 +114,12 @@ public:
     // The same, of what was done while nobody may have been looking at this window: where it is
     // out of sight, the notice stays until somebody sees the window (Notices::tellWhenSeen).
     Q_INVOKABLE void tellWhenSeen(const QString& said, bool good);
+    // A file of this window is being written beside it, where it may outlast what asked for it (a screenshot whose
+    // place has not answered within a minute, F1 of the second outside code review of 0.4.0): the window stays until
+    // it has ended (WallWindows), and what came of it is told here.
+    void beganWritingAFile() { ++m_writingFiles; }
+    void endedWritingAFile() { m_writingFiles = std::max(0, m_writingFiles - 1); }
+    bool isWritingFiles() const { return m_writingFiles > 0; }
 
     // What they are told to show.
     void setAllowed(bool allowed);
@@ -153,6 +160,7 @@ signals:
     void editAsked(const QString& machine, bool review);
 
 private:
+    int m_writingFiles = 0;
     bool m_allowed = false;
     QVariantMap m_menu;
     bool m_busy = false;

@@ -3,6 +3,7 @@
 #include <qkvm/core/screen_watch.h>
 
 #include <qkvm/core/amt_answers.h>
+#include <qkvm/core/data_folder.h>
 #include <qkvm/core/exchange.h>
 #include <qkvm/core/kvm_probe.h>
 #include <qkvm/core/own_actions.h>
@@ -15,7 +16,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
 #include <iterator>
 #include <optional>
 #include <utility>
@@ -543,10 +543,17 @@ QJsonObject written(const OwnAction& action)
 std::optional<Remembered> readFrom(const QString& file, Settings::Patience patience, bool& listWhole)
 {
     // (What is there and is no file, a folder of that name, is not one that could not be read:
-    // nothing is lost with it, and it is in the way of the writing, which says so.)
-    if (!QFileInfo(file).isFile()) {
+    // nothing is lost with it, and it is in the way of the writing, which says so. One Windows
+    // could not tell of is one that could not be read: F1 of the outside code review of 0.4.0.)
+    switch (whatStandsAt(file)) {
+    case StandsAt::Nothing:
+    case StandsAt::Folder:
         listWhole = true; // (no list: nothing of it left aside)
         return Remembered{};
+    case StandsAt::Untold:
+        return std::nullopt;
+    case StandsAt::File:
+        break;
     }
     QFile kept(file);
     bool open = kept.open(QIODevice::ReadOnly);
@@ -856,6 +863,7 @@ QJsonObject Settings::documentOf(const Remembered& what)
         {u"settings_section"_s,
          Remembered::namesASettingsSection(what.settingsSection) ? what.settingsSection : QString()},
     };
+    // (Only where there is one, of the feed's shape: a profile with none is written as before 0.4.0. 10-F3.)
     // (Only where there is one: a profile with none is written as before 0.3.0. 1-C3.)
     if (!what.secretsLeft.isEmpty()) {
         said.insert(u"secrets_left"_s, QJsonArray::fromStringList(what.secretsLeft.first(
@@ -984,7 +992,10 @@ bool Settings::keepsAsideWhatCouldNotBeRead() const
         const QString name = number == 1
                                  ? u"%1.unreadable.%2"_s.arg(was.completeBaseName(), was.suffix())
                                  : u"%1.unreadable-%3.%2"_s.arg(was.completeBaseName(), was.suffix()).arg(number);
-        if (QFileInfo(was.dir().filePath(name)).isFile()) {
+        // (One Windows cannot tell of just now, no access to look at it, is not taken for none: what it holds may be
+        // the cards a list read whole lacks. F11 of the second outside code review of 0.4.0.)
+        if (const StandsAt there = whatStandsAt(was.dir().filePath(name));
+            there == StandsAt::File || there == StandsAt::Untold) {
             return true;
         }
     }
@@ -997,27 +1008,22 @@ base::Result<void> Settings::putAsideWhatCouldNotBeRead()
         return {};
     }
     const QFileInfo was(m_file);
-    // (Gone meanwhile, moved by whoever looks after the PC: nothing is in the way any more.)
-    if (!was.exists()) {
+    // (Gone meanwhile, moved by whoever looks after the PC: nothing is in the way any more. Only where Windows says
+    // so: F1.)
+    if (whatStandsAt(m_file) == StandsAt::Nothing) {
         m_inTheWay = false;
         return {};
     }
+    // (Under the first name that is free, never over one put aside before: movedAside. A plain move, which Windows
+    // refuses for a file that something holds: Qt's own would copy the file then, megabytes of it, and try the next
+    // name.)
+    QStringList names;
     for (int number = 1; number <= mostPutAside; ++number) {
-        const QString name = number == 1
-                                 ? u"%1.unreadable.%2"_s.arg(was.completeBaseName(), was.suffix())
-                                 : u"%1.unreadable-%3.%2"_s.arg(was.completeBaseName(), was.suffix()).arg(number);
-        const QString aside = was.dir().filePath(name);
-        if (QFile::exists(aside)) {
-            continue;
-        }
-        // A plain move, which Windows refuses for a file that something holds. (Qt's own would
-        // copy the file then, megabytes of it, and try the next name.)
-        std::error_code refused;
-        std::filesystem::rename(std::filesystem::path(m_file.toStdU16String()),
-                                std::filesystem::path(aside.toStdU16String()), refused);
-        if (refused) {
-            break;
-        }
+        names.append(was.dir().filePath(
+            number == 1 ? u"%1.unreadable.%2"_s.arg(was.completeBaseName(), was.suffix())
+                        : u"%1.unreadable-%3.%2"_s.arg(was.completeBaseName(), was.suffix()).arg(number)));
+    }
+    if (const QString aside = movedAside(m_file, names); !aside.isEmpty()) {
         m_putAside = aside;
         m_inTheWay = false;
         return {};

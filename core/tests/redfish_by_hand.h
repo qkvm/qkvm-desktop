@@ -167,6 +167,19 @@ public:
     QStringList offered{QStringLiteral("On"), QStringLiteral("ForceOff"), QStringLiteral("GracefulShutdown"),
                         QStringLiteral("ForceRestart")};
     bool offeredOnTheAction = false; // said on the action itself, and no ActionInfo
+    // Where set, the place its computer's reset, or its controller's own restart, says it is done at, in place of its
+    // own (one of another's, say; what is done at a place is as ever).
+    QString resetTargetInstead;
+    QString managerResetTargetInstead;
+    // Where set, either says no place for it at all (no "target"): Redfish's own is taken.
+    bool resetTargetUnsaid = false;
+    bool managerResetTargetUnsaid = false;
+    // Where set, its computer's reset is said in a shape that is not read: its place a number, the action a text, or
+    // its actions a text. And its controller's own restart with its choices on a page of their own (not served).
+    bool resetTargetNotText = false;
+    bool resetActionNotAnObject = false;
+    bool resetActionsNotAnObject = false;
+    bool managerChoicesOnTheirOwnPage = false;
     QStringList drops;
     int powerTakesMs = 0;
     int resetStatus = 0;
@@ -599,7 +612,15 @@ private:
         for (auto part = light.cbegin(); part != light.cend(); ++part) {
             said.insert(part.key(), part.value());
         }
-        QJsonObject reset{{QStringLiteral("target"), system() + QStringLiteral("/Actions/ComputerSystem.Reset")}};
+        QJsonObject reset{{QStringLiteral("target"), !resetTargetInstead.isEmpty()
+                                                         ? resetTargetInstead
+                                                         : system() + QStringLiteral("/Actions/ComputerSystem.Reset")}};
+        if (resetTargetUnsaid) {
+            reset.remove(QStringLiteral("target"));
+        }
+        if (resetTargetNotText) {
+            reset.insert(QStringLiteral("target"), 42);
+        }
         if (offeredOnTheAction) {
             QJsonArray kinds;
             for (const QString& kind : std::as_const(offered)) {
@@ -610,6 +631,13 @@ private:
             reset.insert(QStringLiteral("@Redfish.ActionInfo"), system() + QStringLiteral("/ResetActionInfo"));
         }
         said.insert(QStringLiteral("Actions"), QJsonObject{{QStringLiteral("#ComputerSystem.Reset"), reset}});
+        if (resetActionNotAnObject) {
+            said.insert(QStringLiteral("Actions"),
+                        QJsonObject{{QStringLiteral("#ComputerSystem.Reset"), system() + QStringLiteral("/Actions")}});
+        }
+        if (resetActionsNotAnObject) {
+            said.insert(QStringLiteral("Actions"), system() + QStringLiteral("/Actions"));
+        }
         if (!putsNoMark && !marksInItsHeaderOnly) {
             said.insert(QStringLiteral("@odata.etag"), shownMark());
         }
@@ -938,12 +966,12 @@ private:
     // (name, reading, status) of every temperature, in whichever shape it is then said.
     QList<std::tuple<QString, QJsonValue, QJsonObject>> temperatures() const
     {
-        return {{QStringLiteral("CPU0_TEMP"), cpuTemperature,
+        return {{QStringLiteral("TEMP_CPU_A"), cpuTemperature,
                  QJsonObject{{QStringLiteral("Health"), temperatureHealth},
                              {QStringLiteral("State"), QStringLiteral("Enabled")}}},
-                {QStringLiteral("CPU1_TEMP"), 55, fine()},
-                {QStringLiteral("DIMM_A_TEMP"), 45, fine()},
-                {QStringLiteral("M2_TEMP"), QJsonValue(),
+                {QStringLiteral("TEMP_CPU_B"), 55, fine()},
+                {QStringLiteral("TEMP_MEM_A"), 45, fine()},
+                {QStringLiteral("TEMP_SSD_A"), QJsonValue(),
                  QJsonObject{{QStringLiteral("State"), QStringLiteral("Absent")}}}};
     }
 
@@ -956,14 +984,14 @@ private:
                                {QStringLiteral("Status"), status}};
         };
         QList<std::pair<QString, QJsonObject>> fans{
-            {QStringLiteral("fan_CPU0_FAN"),
-             fan(QStringLiteral("CPU0_FAN"), QJsonObject{{QStringLiteral("SpeedRPM"), 1650}}, fine())},
-            {QStringLiteral("fan_CPU1_FAN"),
-             fan(QStringLiteral("CPU1_FAN"), QJsonObject{{QStringLiteral("Reading"), 18}},
+            {QStringLiteral("fan_FAN_CPU_A"),
+             fan(QStringLiteral("FAN_CPU_A"), QJsonObject{{QStringLiteral("SpeedRPM"), 1650}}, fine())},
+            {QStringLiteral("fan_FAN_CPU_B"),
+             fan(QStringLiteral("FAN_CPU_B"), QJsonObject{{QStringLiteral("Reading"), 18}},
                  QJsonObject{{QStringLiteral("Health"), QStringLiteral("Warning")},
                              {QStringLiteral("State"), QStringLiteral("Enabled")}})},
-            {QStringLiteral("fan_SYS_FAN5"),
-             fan(QStringLiteral("SYS_FAN5"), QJsonObject{{QStringLiteral("SpeedRPM"), QJsonValue()}},
+            {QStringLiteral("fan_FAN_REAR_5"),
+             fan(QStringLiteral("FAN_REAR_5"), QJsonObject{{QStringLiteral("SpeedRPM"), QJsonValue()}},
                  QJsonObject{{QStringLiteral("State"), QStringLiteral("Absent")}})}};
         for (int index = 0; index < moreFans; ++index) {
             const bool unwell = lastFanUnwell && index == moreFans - 1;
@@ -1014,17 +1042,17 @@ private:
                                             {QStringLiteral("UpperThresholdCritical"), 98},
                                             {QStringLiteral("Status"), status}});
             }
-            const QJsonArray fans{QJsonObject{{QStringLiteral("Name"), QStringLiteral("CPU0_FAN")},
+            const QJsonArray fans{QJsonObject{{QStringLiteral("Name"), QStringLiteral("FAN_CPU_A")},
                                               {QStringLiteral("Reading"), 1650},
                                               {QStringLiteral("ReadingUnits"), QStringLiteral("RPM")},
                                               {QStringLiteral("Status"), fine()}},
-                                  QJsonObject{{QStringLiteral("Name"), QStringLiteral("CPU1_FAN")},
+                                  QJsonObject{{QStringLiteral("Name"), QStringLiteral("FAN_CPU_B")},
                                               {QStringLiteral("Reading"), 450},
                                               {QStringLiteral("ReadingUnits"), QStringLiteral("RPM")},
                                               {QStringLiteral("Status"),
                                                QJsonObject{{QStringLiteral("Health"), QStringLiteral("Warning")},
                                                            {QStringLiteral("State"), QStringLiteral("Enabled")}}}},
-                                  QJsonObject{{QStringLiteral("Name"), QStringLiteral("SYS_FAN5")},
+                                  QJsonObject{{QStringLiteral("Name"), QStringLiteral("FAN_REAR_5")},
                                               {QStringLiteral("Reading"), QJsonValue()},
                                               {QStringLiteral("ReadingUnits"), QStringLiteral("RPM")},
                                               {QStringLiteral("Status"),
@@ -1091,6 +1119,21 @@ private:
                           QJsonObject{{QStringLiteral("target"), manager() + QStringLiteral("/Actions/Manager.Reset")},
                                       {QStringLiteral("ResetType@Redfish.AllowableValues"),
                                        QJsonArray{QStringLiteral("ForceRestart")}}}}}}};
+        if (!managerResetTargetInstead.isEmpty() || managerResetTargetUnsaid || managerChoicesOnTheirOwnPage) {
+            QJsonObject itsActions = said.value(QStringLiteral("Actions")).toObject();
+            QJsonObject reset = itsActions.value(QStringLiteral("#Manager.Reset")).toObject();
+            if (managerResetTargetUnsaid) {
+                reset.remove(QStringLiteral("target"));
+            } else if (!managerResetTargetInstead.isEmpty()) {
+                reset.insert(QStringLiteral("target"), managerResetTargetInstead);
+            }
+            if (managerChoicesOnTheirOwnPage) {
+                reset.remove(QStringLiteral("ResetType@Redfish.AllowableValues"));
+                reset.insert(QStringLiteral("@Redfish.ActionInfo"), manager() + QStringLiteral("/ResetActionInfo"));
+            }
+            itsActions.insert(QStringLiteral("#Manager.Reset"), reset);
+            said.insert(QStringLiteral("Actions"), itsActions);
+        }
         const QJsonValue entry = entryUuid.value_or(rootUuid);
         if (!entry.isNull()) {
             said.insert(QStringLiteral("ServiceEntryPointUUID"), entry);

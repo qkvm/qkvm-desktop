@@ -125,6 +125,11 @@ class KvmProbe : public QObject {
     Q_OBJECT
 
 public:
+    // How long the walk of a name's addresses waits for a line to the address it asks to be let in before it asks the
+    // next beside it (NameWalk; RFC 8305's wait between attempts, a little longer: a line to a device on the local
+    // network is let in within a few milliseconds, and a busy PC is not to ask a name's every address for that alone).
+    static constexpr int nextAddressAfterMs = 500;
+
     enum class Kind {
         Kvmd,    // a KVM that runs kvmd (PiKVM, GL.iNet Comet): it answered in kvmd's own shape
         JetKvm,  // a JetKVM: it says so itself

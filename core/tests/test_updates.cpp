@@ -1,11 +1,13 @@
 #include <algorithm>
 #include <array>
+#include <string>
 #include <vector>
 
 #include <QDirIterator>
 #include <QNetworkProxy>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
@@ -14,6 +16,7 @@
 #include <qkvm/core/update_cache.h>
 #include <qkvm/core/updates.h>
 
+#include "deny_this_user.h"
 #include "update_by_hand.h"
 
 #include <aclapi.h>
@@ -34,6 +37,13 @@ QByteArray standInSetup()
 {
     QFile program(QCoreApplication::applicationDirPath() + u"/qkvm-test-stand-in-setup.exe"_s);
     return program.open(QIODevice::ReadOnly) ? program.readAll() : QByteArray();
+}
+
+// A file's bytes as they are (none where it cannot be opened).
+QByteArray bytesOf(const QString& path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray();
 }
 
 struct Desk {
@@ -79,6 +89,11 @@ struct Desk {
     {
         network.next = {signer.seal(release.isEmpty() ? this->release() : release)};
         updates.check();
+    }
+    // The highest version this copy's channel was offered, as the file beside the settings keeps it.
+    QString seen() const
+    {
+        return highestOffered(highestOfferedFile(settings.file()), updateChannelName(kind, pc)).value();
     }
     void download()
     {
@@ -286,62 +301,6 @@ bool keepToThisUserAsSetupsIs(const QString& folder)
     LocalFree(descriptor);
     return kept;
 }
-
-// Denies this user `what` of a file or folder while it lives (an entry that denies, first in its list); what was there
-// before is put back after.
-class DenyThisUser {
-public:
-    DenyThisUser(const QString& path, DWORD what) : m_path(QDir::toNativeSeparators(path).toStdWString())
-    {
-        PACL entries = nullptr;
-        HANDLE token = nullptr;
-        if (GetNamedSecurityInfoW(m_path.c_str(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, &entries,
-                                  nullptr, &m_kept) != ERROR_SUCCESS ||
-            OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
-            return;
-        }
-        DWORD size = 0;
-        GetTokenInformation(token, TokenUser, nullptr, 0, &size);
-        std::vector<unsigned char> user(size);
-        const bool told = size > 0 && GetTokenInformation(token, TokenUser, user.data(), size, &size) != FALSE;
-        CloseHandle(token);
-        EXPLICIT_ACCESS_W deny{};
-        deny.grfAccessPermissions = what;
-        deny.grfAccessMode = DENY_ACCESS;
-        deny.grfInheritance = NO_INHERITANCE;
-        deny.Trustee.TrusteeForm = TRUSTEE_IS_SID;
-        deny.Trustee.ptstrName =
-            told ? static_cast<LPWSTR>(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid) : nullptr;
-        PACL denied = nullptr;
-        m_ok = told && SetEntriesInAclW(1, &deny, entries, &denied) == ERROR_SUCCESS &&
-               SetNamedSecurityInfoW(m_path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr, denied,
-                                     nullptr) == ERROR_SUCCESS;
-        LocalFree(denied);
-    }
-    DenyThisUser(const DenyThisUser&) = delete;
-    DenyThisUser& operator=(const DenyThisUser&) = delete;
-    DenyThisUser(DenyThisUser&&) = delete;
-    DenyThisUser& operator=(DenyThisUser&&) = delete;
-    ~DenyThisUser()
-    {
-        if (m_kept != nullptr) {
-            BOOL present = FALSE;
-            BOOL defaulted = FALSE;
-            PACL entries = nullptr;
-            if (GetSecurityDescriptorDacl(m_kept, &present, &entries, &defaulted) != FALSE) {
-                SetNamedSecurityInfoW(m_path.data(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, nullptr, nullptr,
-                                      entries, nullptr);
-            }
-            LocalFree(m_kept);
-        }
-    }
-    bool ok() const { return m_ok; }
-
-private:
-    std::wstring m_path;
-    PSECURITY_DESCRIPTOR m_kept = nullptr;
-    bool m_ok = false;
-};
 
 // Lets `who` (a SID as text) also do `may` to a folder.
 bool letAlsoChange(const QString& folder, const QString& who, DWORD may)
@@ -621,14 +580,73 @@ private slots:
             QVERIFY(file.open(QIODevice::WriteOnly));
             QCOMPARE(file.write(marker), marker.size());
         }
-        QCOMPARE(updateKindOf(folder.path(), packaged), kind);
+        QCOMPARE(updateKindOf(folder.path(), packaged), std::optional(kind));
     }
 
     void aFolderNamedAsTheMarkerIsNoMarker()
     {
         QTemporaryDir folder;
         QVERIFY(QDir(folder.path()).mkdir(QString::fromLatin1(setupMarkerName)));
-        QCOMPARE(updateKindOf(folder.path(), false), UpdateKind::Portable);
+        QCOMPARE(updateKindOf(folder.path(), false), std::optional(UpdateKind::Portable));
+    }
+
+    // (The outside security review of 0.3.0, 10-F5.) A marker that is there and cannot be read, held by another program
+    // that lets nobody read it, is never taken for none: the copy's kind is not known, so it has no feed and asks
+    // nothing, listens for no Setup, never runs one, and says why. Let go of, it is Setup's again.
+    void aMarkerThatCannotBeReadIsNeverTakenForNone()
+    {
+        QTemporaryDir folder;
+        QVERIFY(folder.isValid());
+        const QString name = folder.filePath(QString::fromLatin1(setupMarkerName));
+        {
+            QFile marker(name);
+            QVERIFY(marker.open(QIODevice::WriteOnly));
+            QCOMPARE(marker.write(setupMarkerContent), 6);
+        }
+        HANDLE held = CreateFileW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(name).utf16()),
+                                  GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const auto letGo = qScopeGuard([&held] {
+            if (held != INVALID_HANDLE_VALUE) {
+                CloseHandle(held);
+            }
+        });
+        QCOMPARE(updateKindOf(folder.path(), false), std::optional<UpdateKind>());
+        QCOMPARE(updateKindOf(folder.path(), true), std::optional<UpdateKind>());
+        const QUrl builtIn(u"https://download.qkvm.com/desktop/stable.json"_s);
+        const UpdateChannel channel = updateChannelFor(builtIn, QByteArray(64, 'k'), u"0.1.0"_s, folder.path(), false,
+                                                       folder.filePath(u"data"_s), qkvm::base::programArchitecture());
+        QVERIFY(channel.kindUnread);
+        QVERIFY(channel.feed.isEmpty());
+        QVERIFY(channel.kind != UpdateKind::Setup);
+        Settings settings(folder.filePath(u"settings.json"_s));
+        UpdateNetwork network;
+        Updates updates(channel, settings, network, folder.filePath(u"downloads"_s));
+        QCOMPARE(updates.state(), Updates::State::Unavailable);
+        QVERIFY(updates.kindUnread());
+        QVERIFY(updates.problem().contains(u"Updates are off"_s));
+        updates.check();
+        QCOMPARE(updates.state(), Updates::State::Unavailable);
+        QVERIFY(network.requests.isEmpty());
+        CloseHandle(held);
+        held = INVALID_HANDLE_VALUE;
+        QCOMPARE(updateKindOf(folder.path(), false), std::optional(UpdateKind::Setup));
+        QVERIFY(!updateChannelFor(builtIn, QByteArray(64, 'k'), u"0.1.0"_s, folder.path(), false, {},
+                                  qkvm::base::programArchitecture())
+                     .kindUnread);
+        // And one that opens and cannot be read (its bytes locked by the program that holds it): the same.
+        HANDLE locker =
+            CreateFileW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(name).utf16()),
+                        GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(locker != INVALID_HANDLE_VALUE);
+        OVERLAPPED where{};
+        const auto unlock = qScopeGuard([&locker, &where] {
+            UnlockFileEx(locker, 0, 1000, 0, &where);
+            CloseHandle(locker);
+        });
+        QVERIFY(LockFileEx(locker, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1000, 0, &where) != FALSE);
+        QCOMPARE(updateKindOf(folder.path(), false), std::optional<UpdateKind>());
     }
 
     // The test program has no marker beside it: a portable copy, whose channel names the folder it runs from.
@@ -1182,6 +1200,338 @@ private slots:
         desk.download();
         QCOMPARE(desk.network.requests.size(), 1);
         QVERIFY(!desk.updates.runSetup());
+    }
+
+    // The outside security review of 0.3.0, 10-F3: an older feed than one a check took before, still in its time (sent
+    // again by whoever answers for the feed's host), offers nothing: it is said to be older, and the date of the last
+    // check stays. The highest version offered is kept beside the settings, for the next start too; a feed that
+    // offers nothing newer than the copy is taken as before, and a newer one is offered and kept.
+    void anOlderFeedThanOneOfferedBeforeOffersNothing()
+    {
+        Desk desk;
+        auto payload = desk.release();
+        payload[u"version"_s] = u"0.3.0"_s;
+        desk.check(payload);
+        QTRY_COMPARE(desk.updates.state(), Updates::State::Available);
+        QCOMPARE(desk.seen(), u"0.3.0"_s);
+        const QDateTime successful = desk.updates.lastChecked();
+        for (const QString& older : {u"0.2.0"_s, u"0.2.9"_s}) {
+            payload[u"version"_s] = older;
+            desk.check(payload);
+            QTRY_COMPARE(desk.updates.state(), Updates::State::Error);
+            QCOMPARE(desk.updates.problem(),
+                     u"The update information is older than what qKVM was offered before. Try again later."_s);
+            QCOMPARE(desk.updates.lastChecked(), successful);
+            QCOMPARE(desk.seen(), u"0.3.0"_s);
+        }
+        // (The next start reads it back, and refuses it all the same.)
+        {
+            Settings again(desk.folder.filePath(u"settings.json"_s));
+            UpdateNetwork network;
+            Updates next(desk.channel(u"0.1.0"_s), again, network, desk.folder.filePath(u"downloads"_s));
+            payload[u"version"_s] = u"0.2.0"_s;
+            network.next = {desk.signer.seal(payload)};
+            next.check();
+            QTRY_COMPARE(next.state(), Updates::State::Error);
+            QVERIFY(!next.release());
+        }
+        // Nor one no newer than the copy: it is as old a feed, and does not say the copy is the latest (the outside
+        // security pass of 0.4.0, F1: it was taken as a feed that offers nothing, "You have the latest").
+        for (const QString& notNewer : {u"0.1.0"_s, u"0.0.9"_s}) {
+            payload[u"version"_s] = notNewer;
+            desk.check(payload);
+            QTRY_COMPARE(desk.updates.state(), Updates::State::Error);
+            QCOMPARE(desk.updates.problem(),
+                     u"The update information is older than what qKVM was offered before. Try again later."_s);
+            QCOMPARE(desk.updates.lastChecked(), successful);
+        }
+        // The same again, and a newer one, are offered; the newer one kept.
+        payload[u"version"_s] = u"0.3.0"_s;
+        desk.check(payload);
+        QTRY_COMPARE(desk.updates.state(), Updates::State::Available);
+        payload[u"version"_s] = u"0.10.0"_s;
+        desk.check(payload);
+        QTRY_COMPARE(desk.updates.state(), Updates::State::Available);
+        QVERIFY(desk.updates.release().has_value());
+        QCOMPARE(desk.updates.release().value_or(UpdateRelease{}).version, u"0.10.0"_s);
+        QCOMPARE(desk.seen(), u"0.10.0"_s);
+        QVERIFY(!QJsonDocument::fromJson(bytesOf(desk.folder.filePath(u"settings.json"_s)))
+                     .object()
+                     .contains(u"update_seen"_s));
+    }
+
+    // The note of the highest version offered (highestOffered), beside the settings and not in them (the outside
+    // security pass of 0.4.0, F3): by channel, a version of the feed's shape alone. A note with anything else in it is
+    // not one this version reads: an error, and kept as it is (F5 of the second outside code review of 0.4.0, F2 of its
+    // security pass: it was taken for none, and the next keeping wrote it anew); so is one that cannot be read.
+    void theHighestOfferedIsReadInTheFeedsShapeAlone_data()
+    {
+        QTest::addColumn<QJsonValue>("said");
+        QTest::addColumn<bool>("readable");
+        QTest::newRow("a version") << QJsonValue(u"0.4.1"_s) << true;
+        QTest::newRow("a large one") << QJsonValue(u"65535.0.10"_s) << true;
+        QTest::newRow("none") << QJsonValue(QJsonValue::Undefined) << true;
+        QTest::newRow("two parts") << QJsonValue(u"0.4"_s) << false;
+        QTest::newRow("a word") << QJsonValue(u"newest"_s) << false;
+        QTest::newRow("a nought first") << QJsonValue(u"0.04.1"_s) << false;
+        QTest::newRow("too large") << QJsonValue(u"65536.0.0"_s) << false;
+        QTest::newRow("a number") << QJsonValue(4) << false;
+        QTest::newRow("blank") << QJsonValue(QString()) << false;
+    }
+    void theHighestOfferedIsReadInTheFeedsShapeAlone()
+    {
+        QFETCH(const QJsonValue, said);
+        QFETCH(const bool, readable);
+        const QTemporaryDir folder;
+        const QString file = highestOfferedFile(folder.filePath(u"settings.json"_s));
+        QCOMPARE(file, folder.filePath(u"settings.json.updates-seen"_s));
+        const QString channel = updateChannelName(UpdateKind::Setup, x64);
+        QCOMPARE(channel, u"windows-x64-setup"_s);
+        QCOMPARE(updateChannelName(UpdateKind::Portable, arm64), u"windows-arm64-portable"_s);
+        const auto writeAs = [&file](const QByteArray& bytes) {
+            QFile written(file);
+            return written.open(QIODevice::WriteOnly | QIODevice::Truncate) && written.write(bytes) == bytes.size();
+        };
+        QJsonObject seen{{u"windows-arm64-portable"_s, u"0.3.0"_s}};
+        if (!said.isUndefined()) {
+            seen.insert(channel, said);
+        }
+        const QByteArray note = QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"seen"_s, seen}}).toJson();
+        QVERIFY(writeAs(note));
+        if (!readable) {
+            const qkvm::base::Result<QString> read = highestOffered(file, channel);
+            QVERIFY(!read.ok());
+            QCOMPARE(read.error().code, std::string("unread"));
+            QVERIFY(!highestOffered(file, u"windows-arm64-portable"_s).ok());
+            QVERIFY(!keepHighestOffered(file, u"windows-x64-portable"_s, u"0.5.0"_s).ok());
+            QCOMPARE(bytesOf(file), note);
+            return;
+        }
+        const QString read = said.toString();
+        QCOMPARE(highestOffered(file, channel).value(), read);
+        QCOMPARE(highestOffered(file, u"windows-arm64-portable"_s).value(), u"0.3.0"_s);
+        QCOMPARE(highestOffered(file, u"not a channel"_s).value(), QString());
+        QVERIFY(keepHighestOffered(file, u"windows-x64-portable"_s, u"0.5.0"_s).ok());
+        QCOMPARE(highestOffered(file, channel).value(), read);
+        QCOMPARE(highestOffered(file, u"windows-arm64-portable"_s).value(), u"0.3.0"_s);
+        QCOMPARE(highestOffered(file, u"windows-x64-portable"_s).value(), u"0.5.0"_s);
+        QVERIFY(!keepHighestOffered(file, channel, u"later"_s).ok());
+        QVERIFY(!keepHighestOffered(file, u"not a channel"_s, u"0.6.0"_s).ok());
+        // A note of another shape, or of another version: an error, and kept as it is.
+        for (const QByteArray& other :
+             {"not a note"_ba, R"({"version": 2, "seen": {"windows-x64-setup": "0.4.1"}})"_ba,
+              R"({"version": 1, "seen": ["0.4.1"]})"_ba,
+              R"({"version": 1.0, "seen": {"windows-x64-setup": "0.4.1"}})"_ba,
+              R"({"version": 1, "seen": {}, "more": 1})"_ba, R"({"version": 1, "version": 1, "seen": {}})"_ba}) {
+            QVERIFY(writeAs(other));
+            const qkvm::base::Result<QString> unread = highestOffered(file, channel);
+            QVERIFY2(!unread.ok(), other.constData());
+            QCOMPARE(unread.error().code, std::string("unread"));
+            QVERIFY(!keepHighestOffered(file, channel, u"0.4.2"_s).ok());
+            QCOMPARE(bytesOf(file), other);
+        }
+        // Where there is none, it is written anew.
+        QVERIFY(QFile::remove(file));
+        QCOMPARE(highestOffered(file, channel).value(), QString());
+        QVERIFY(keepHighestOffered(file, channel, u"0.4.2"_s).ok());
+        QCOMPARE(highestOffered(file, channel).value(), u"0.4.2"_s);
+        // One that cannot be read is never taken for none, nor written over.
+        const QByteArray asItIs = bytesOf(file);
+        const HANDLE held = CreateFileW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(file).utf16()),
+                                        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        auto letGo = qScopeGuard([held] { CloseHandle(held); });
+        QVERIFY(!highestOffered(file, channel).ok());
+        QVERIFY(!keepHighestOffered(file, channel, u"0.5.0"_s).ok());
+        CloseHandle(held);
+        letGo.dismiss();
+        QCOMPARE(bytesOf(file), asItIs);
+    }
+
+    // Q4 of the outside code review of 0.4.0, as decided: the highest offered is kept by channel, the feed's kind of
+    // Windows and kind of package, so that the offer of one kind of copy never holds back another's on the same
+    // profile (a ZIP and a Setup copy, or an x64 and an ARM64 one, whose releases are published one after another).
+    void theHighestOfferedIsKeptByChannel()
+    {
+        Desk desk; // (a ZIP copy)
+        auto payload = desk.release();
+        payload[u"version"_s] = u"0.3.0"_s;
+        desk.check(payload);
+        QTRY_COMPARE(desk.updates.state(), Updates::State::Available);
+        const auto checkedAs = [&desk](UpdateKind kind, Architecture pc, const QString& version) {
+            UpdateChannel channel = desk.channel(u"0.1.0"_s);
+            channel.kind = kind;
+            channel.machine = pc;
+            UpdateNetwork network;
+            Updates other(channel, desk.settings, network, desk.folder.filePath(u"downloads"_s));
+            auto offered = releaseFor(desk.package, QDateTime::currentDateTimeUtc(), kind, pc);
+            offered[u"version"_s] = version;
+            network.next = {desk.signer.seal(offered)};
+            other.check();
+            static_cast<void>(QTest::qWaitFor([&other] { return !other.busy(); }, 10'000));
+            return other.state();
+        };
+        const Architecture otherPc = desk.pc == x64 ? arm64 : x64;
+        QCOMPARE(checkedAs(UpdateKind::Setup, desk.pc, u"0.2.0"_s), Updates::State::Available);
+        QCOMPARE(checkedAs(UpdateKind::Portable, otherPc, u"0.2.0"_s), Updates::State::Available);
+        // Each channel keeps its own: the Setup copy's 0.2.0 holds an older one back there, and the ZIP's 0.3.0 its.
+        QCOMPARE(checkedAs(UpdateKind::Setup, desk.pc, u"0.1.5"_s), Updates::State::Error);
+        QCOMPARE(checkedAs(UpdateKind::Portable, desk.pc, u"0.2.0"_s), Updates::State::Error);
+    }
+
+    // F4 of the outside code review of 0.4.0, F2 of its security pass: where the highest offered cannot be kept (a disk
+    // that is full, a folder in which nothing new may be made), nothing is offered, and the check says so: offered,
+    // and then lost with the program's end, an older feed sent again after a restart was offered.
+    void anOfferWhoseVersionCannotBeKeptIsNotMade()
+    {
+        Desk desk;
+        auto payload = desk.release();
+        payload[u"version"_s] = u"0.3.0"_s;
+        {
+            const DenyThisUser making(desk.folder.path(), FILE_ADD_FILE);
+            QVERIFY(making.ok());
+            desk.check(payload);
+            QTRY_VERIFY(!desk.updates.busy());
+            QCOMPARE(desk.updates.state(), Updates::State::Error);
+            QVERIFY(!desk.updates.release());
+            QVERIFY2(desk.updates.problem().contains(u"could not be kept"_s), qPrintable(desk.updates.problem()));
+        }
+        // Once it can be kept, the same check offers it, and the next start refuses an older one.
+        desk.check(payload);
+        QTRY_COMPARE(desk.updates.state(), Updates::State::Available);
+        Settings again(desk.folder.filePath(u"settings.json"_s));
+        UpdateNetwork network;
+        Updates next(desk.channel(u"0.1.0"_s), again, network, desk.folder.filePath(u"downloads"_s));
+        payload[u"version"_s] = u"0.2.0"_s;
+        network.next = {desk.signer.seal(payload)};
+        next.check();
+        QTRY_COMPARE(next.state(), Updates::State::Error);
+    }
+
+    // F3 of the outside security pass of 0.4.0: the published 0.3.0, run in between, writes the settings with what it
+    // knows, and the highest offered was lost with them. It is kept in a file of its own, which no version before 0.4.0
+    // writes, and an older feed is refused after that all the same.
+    void theHighestOfferedOutlivesAnOlderVersionsSettings()
+    {
+        Desk desk;
+        auto payload = desk.release();
+        payload[u"version"_s] = u"0.3.0"_s;
+        desk.check(payload);
+        QTRY_COMPARE(desk.updates.state(), Updates::State::Available);
+        // (0.3.0 writes back the settings it reads, and drops what it does not know.)
+        const QString settings = desk.folder.filePath(u"settings.json"_s);
+        QFile file(settings);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QJsonObject asItWrites = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        asItWrites.remove(u"update_seen"_s);
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        file.write(QJsonDocument(asItWrites).toJson());
+        file.close();
+        Settings again(settings);
+        UpdateNetwork network;
+        Updates next(desk.channel(u"0.1.0"_s), again, network, desk.folder.filePath(u"downloads"_s));
+        payload[u"version"_s] = u"0.2.0"_s;
+        network.next = {desk.signer.seal(payload)};
+        next.check();
+        QTRY_VERIFY(!next.busy());
+        QCOMPARE(next.state(), Updates::State::Error);
+        QVERIFY(!next.release());
+    }
+
+    // F5 of the second outside code review of 0.4.0, F2 of its security pass: a note of the highest offered that cannot
+    // be read (it opens, and its bytes cannot be read; or it is not as this version writes it: of a later version, too
+    // large, not of this shape, a channel named twice) is never taken for none: nothing is offered, and the note is
+    // kept as it is, byte for byte. (Taken for none, an older feed sent again was offered, and the note was written
+    // anew with that one: the higher mark of a later version was lost.)
+    void aNoteOfOffersThatCannotBeReadIsKeptAndNothingIsOffered_data()
+    {
+        QTest::addColumn<QByteArray>("note");
+        QTest::addColumn<bool>("locked");
+        QTest::addColumn<bool>("unread"); // (read whole, and not as this version writes it)
+        const QByteArray asWritten = R"({"version":1,"seen":{"windows-x64-portable":"0.9.0","windows-arm64-portable":)"
+                                     R"("0.9.0","windows-x64-setup":"0.9.0","windows-arm64-setup":"0.9.0"}})";
+        QTest::newRow("its bytes locked") << asWritten << true << false;
+        QTest::newRow("of a later version")
+            << R"({"version":2,"seen":{"windows-x64-portable":"0.9.0"}})"_ba << false << true;
+        QTest::newRow("no note") << "not a note"_ba << false << true;
+        QTest::newRow("its seen no object") << R"({"version":1,"seen":["0.9.0"]})"_ba << false << true;
+        QTest::newRow("a version that is none")
+            << R"({"version":1,"seen":{"windows-x64-portable":"newest","windows-arm64-portable":"newest"}})"_ba << false
+            << true;
+        QTest::newRow("something that is no channel")
+            << R"({"version":1,"seen":{"linux-x64-deb":"0.9.0"}})"_ba << false << true;
+        QTest::newRow("a channel named twice")
+            << R"({"version":1,"seen":{"windows-x64-portable":"0.9.0","windows-x64-portable":"0.1.0",)"
+               R"("windows-arm64-portable":"0.9.0","windows-arm64-portable":"0.1.0"}})"_ba
+            << false << true;
+        QTest::newRow("too large") << asWritten + QByteArray(qsizetype{70} * 1024, ' ') << false << true;
+    }
+    void aNoteOfOffersThatCannotBeReadIsKeptAndNothingIsOffered()
+    {
+        QFETCH(const QByteArray, note);
+        QFETCH(const bool, locked);
+        QFETCH(const bool, unread);
+        Desk desk;
+        const QString record = highestOfferedFile(desk.settings.file());
+        {
+            QFile file(record);
+            QVERIFY(file.open(QIODevice::WriteOnly) && file.write(note) == note.size());
+        }
+        HANDLE locker = INVALID_HANDLE_VALUE;
+        OVERLAPPED where{};
+        const auto unlock = qScopeGuard([&locker, &where] {
+            if (locker != INVALID_HANDLE_VALUE) {
+                UnlockFileEx(locker, 0, 1000, 0, &where);
+                CloseHandle(locker);
+            }
+        });
+        if (locked) {
+            locker = CreateFileW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(record).utf16()),
+                                 GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                 nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            QVERIFY(locker != INVALID_HANDLE_VALUE);
+            QVERIFY(LockFileEx(locker, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1000, 0, &where) !=
+                    FALSE);
+        }
+        auto payload = desk.release();
+        payload[u"version"_s] = u"0.3.0"_s;
+        desk.check(payload);
+        QTRY_VERIFY(!desk.updates.busy());
+        QCOMPARE(desk.updates.state(), Updates::State::Error);
+        QVERIFY(!desk.updates.release());
+        QCOMPARE(desk.updates.problem(),
+                 unread
+                     ? u"The update check could not be made: qKVM's note of the newest version it was offered "
+                       u"(settings.json.updates-seen, beside its settings) is not one this version reads. It is kept "
+                       u"as it is, and nothing is offered until it can be read: a later version of qKVM may have "
+                       u"written it."_s
+                     : u"The update check could not be made: qKVM could not read its note of the newest version it "
+                       u"was offered. Try again later."_s);
+        if (locker != INVALID_HANDLE_VALUE) {
+            UnlockFileEx(locker, 0, 1000, 0, &where);
+            CloseHandle(std::exchange(locker, INVALID_HANDLE_VALUE));
+        }
+        QCOMPARE(bytesOf(record), note);
+    }
+
+    // F5 of the second outside code review of 0.4.0: the version kept is looked at again as it is kept. A higher one
+    // kept meanwhile (by another copy on the same profile, between this one's reading and its keeping) stays, and the
+    // lower one is not kept.
+    void aLowerVersionIsNotKeptOverAHigherOne()
+    {
+        const QTemporaryDir folder;
+        const QString file = highestOfferedFile(folder.filePath(u"settings.json"_s));
+        const QString channel = updateChannelName(UpdateKind::Setup, x64);
+        QVERIFY(keepHighestOffered(file, channel, u"0.6.0"_s).ok());
+        const QByteArray higher = bytesOf(file);
+        const qkvm::base::Result<void> kept = keepHighestOffered(file, channel, u"0.5.0"_s);
+        QVERIFY2(!kept.ok(), "a lower version was kept over a higher one");
+        QCOMPARE(bytesOf(file), higher);
+        QCOMPARE(highestOffered(file, channel).value(), u"0.6.0"_s);
+        // The same one again is kept as it is.
+        QVERIFY(keepHighestOffered(file, channel, u"0.6.0"_s).ok());
+        QCOMPARE(highestOffered(file, channel).value(), u"0.6.0"_s);
     }
 
     // A release of the copy's own version is offered only to a copy that is not of the PC's own kind of Windows (an
@@ -1770,6 +2120,24 @@ private slots:
         QVERIFY(QFile::remove(desk.program() + u'/' + QString::fromLatin1(setupMarkerName)));
         QVERIFY(!desk.updates.runSetup());
         QVERIFY(!QFileInfo::exists(desk.folder.filePath(u"data/updates/setup-0.2.0.log"_s)));
+        QVERIFY(desk.updates.problem().contains(u"no longer holds the mark"_s));
+    }
+
+    // F12 of the outside code review of 0.4.0: a marker that another program holds as Install is chosen is not run
+    // over, and is not said to be gone either: the words say it could not be read, and what to do.
+    void aMarkerHeldAsSetupIsToRunIsNotSaidToBeGone()
+    {
+        Desk desk(UpdateKind::Setup);
+        QVERIFY(desk.readyToRun());
+        const QString marker = desk.program() + u'/' + QString::fromLatin1(setupMarkerName);
+        const HANDLE held = CreateFileW(reinterpret_cast<const wchar_t*>(QDir::toNativeSeparators(marker).utf16()),
+                                        GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(held != INVALID_HANDLE_VALUE);
+        const auto letGo = qScopeGuard([held] { CloseHandle(held); });
+        QVERIFY(!desk.updates.runSetup());
+        QVERIFY(!QFileInfo::exists(desk.folder.filePath(u"data/updates/setup-0.2.0.log"_s)));
+        QVERIFY2(!desk.updates.problem().contains(u"no longer holds the mark"_s), qPrintable(desk.updates.problem()));
+        QVERIFY2(desk.updates.problem().contains(u"could not read the mark"_s), qPrintable(desk.updates.problem()));
     }
 
     // Setup runs with Inno's RedirectionGuard, and crosses no junction the person made: every path it is given, its

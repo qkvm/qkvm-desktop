@@ -2737,10 +2737,12 @@ Test-Data $failures -ProgramStarted
 Write-Step '26' 'closed-then-refused' $began $failures ([ordered]@{ run = $run; held = $heldName; resultLines = $resultLines; ended = $how })
 
 # --- 27 a copy that does not hear the setup (the request's name taken first by another program): cannot be asked, never
-# "did not answer"; a silent install changes nothing, and /FORCECLOSE=1 ends it only saying so plainly (review L2)
+# "did not answer"; a silent install changes nothing, and /FORCECLOSE=1 ends it only saying so plainly (review L2). From
+# 0.4.0 the name is this Windows account's own, the SID after it (10-C2): that one taken.
 $began = [DateTime]::UtcNow
 $failures = New-Object System.Collections.ArrayList
-$squatter = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\qKVM-Desktop-Quit')
+$quitSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+$squatter = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, "Local\qKVM-Desktop-Quit-$quitSid")
 try {
     $started = Start-Program
     $deafId = $started.Process.Id
@@ -2772,6 +2774,39 @@ try {
 }
 Test-Data $failures -ProgramStarted
 Write-Step '27' 'cannot-be-asked' $began $failures ([ordered]@{ run = $run; resultLines = $resultLines; forced = $forced; ended = $how })
+
+# --- 27a (0.4.0; the second security review of 0.3.0, 10-C2) the names a copy before 0.4.0 asks by, and its ticket's,
+# taken first in this session as another account's copy before 0.4.0 makes them (with rules that let anybody at them):
+# this account's copy still hears the setup under its own, and is closed the orderly way, never by force, and started
+# again; the event and the ticket the other made are never set
+$began = [DateTime]::UtcNow
+$failures = New-Object System.Collections.ArrayList
+$othersEvent = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\qKVM-Desktop-Quit')
+$othersTicket = New-Object System.Threading.EventWaitHandle($false, [System.Threading.EventResetMode]::AutoReset, 'Local\qKVM-Desktop-Quit-Wanted')
+try {
+    $started = Start-Program
+    $ownId = $started.Process.Id
+    if (-not $started.Up) { [void] $failures.Add('the program did not start') }
+    Start-Sleep -Seconds 5
+    if (-not [QkvmVm]::TitleOf([uint32] $ownId, 'qKVM Desktop quit answer')) { [void] $failures.Add('a copy beside another account''s names has no answer window') }
+    $run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$(Get-Log '27a-names-of-the-account')`"" 180
+    if ($run.Exit -ne 0) { [void] $failures.Add("the setup ended with $($run.Exit)") }
+    $said = Read-Log '27a-names-of-the-account'
+    if ($said -notmatch 'Asked qKVM Desktop to close, the orderly way\.') { [void] $failures.Add('the setup''s log does not say it asked the program to close') }
+    if ($said -notmatch 'qKVM Desktop closed after \d+ ms\.') { [void] $failures.Add('the setup''s log does not say the program closed') }
+    if ($said -match 'ended by force') { [void] $failures.Add('the program was ended by force') }
+    if (Get-Process -Id $ownId -ErrorAction SilentlyContinue) { [void] $failures.Add('the program is still running') }
+    if ($othersEvent.WaitOne(0)) { [void] $failures.Add('the setup set the event of the names alone, which another account''s copy made') }
+    if ($othersTicket.WaitOne(0)) { [void] $failures.Add('the setup set the ticket of the names alone, which another account''s copy made') }
+    $state = Test-Installed $newVersion $failures
+    Test-StartedAgain '27a-names-of-the-account' $failures $true
+    $how = Stop-Program
+} finally {
+    $othersEvent.Dispose()
+    $othersTicket.Dispose()
+}
+Test-Data $failures -ProgramStarted
+Write-Step '27a' 'names-of-the-account' $began $failures ([ordered]@{ run = $run; ended = $how })
 # --- 28 the interface busy for 6 s while the setup still waits, on a silent install told /FORCECLOSE=1: the request
 # still stands, and the program ends the orderly way, never by force (review N1)
 $began = [DateTime]::UtcNow

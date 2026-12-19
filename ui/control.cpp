@@ -151,27 +151,7 @@ MachineControl::MachineControl(ControlView& view, KeySource& keys, KeysKept* sha
         tell();
     });
     m_inputLooks.setInterval(m_pace.inputLookEveryMs);
-    connect(&m_inputLooks, &QTimer::timeout, this, [this] {
-        // (The KVM's word may come inside the look and take them again, and what looks at that, or at their giving back
-        // here, end this control: nothing of it is read after that. The review of the eighth re-check's fixes, t4.1.)
-        const QPointer<MachineControl> guard(this);
-        if (m_lookAtInput && m_on && looksAtInput()) {
-            if (heldOnAnOldWord()) {
-                // (A look that takes longer than this has the next wait behind it: given back, not held on what was
-                // known before it. Taken by whoever sits here, they have that long from their own taking for the
-                // first word; taken again, none: the review of the 0.2.1 re-check's fixes, M1 of its third round.)
-                stop(inputNotKnown());
-            } else {
-                m_lookAtInput(m_machine);
-            }
-        } else if (m_lookAtInput && m_againOn.has_value()) {
-            // (Keyboard and mouse wait to be had again once it says which input it shows: asked as while held.)
-            m_lookAtInput(m_machine);
-        }
-        if (guard != nullptr) {
-            watchInput();
-        }
-    });
+    connect(&m_inputLooks, &QTimer::timeout, this, &MachineControl::timeToLookAtTheInput);
     m_againWait.setSingleShot(true);
     m_againWait.setTimerType(Qt::PreciseTimer);
     m_againWait.setInterval(m_pace.inputWordOldAfterMs);
@@ -511,6 +491,29 @@ void MachineControl::useInputLook(std::function<void(const QString& machine)> lo
 {
     m_lookAtInput = std::move(look);
     watchInput();
+}
+
+void MachineControl::timeToLookAtTheInput()
+{
+    // (The KVM's word may come inside the look and take them again, and what looks at that, or at their giving back
+    // here, end this control: nothing of it is read after that. The review of the eighth re-check's fixes, t4.1.)
+    const QPointer<MachineControl> guard(this);
+    if (m_lookAtInput && m_on && looksAtInput()) {
+        if (heldOnAnOldWord()) {
+            // (A look that takes longer than this has the next wait behind it: given back, not held on what was
+            // known before it. Taken by whoever sits here, they have that long from their own taking for the
+            // first word; taken again, none: the review of the 0.2.1 re-check's fixes, M1 of its third round.)
+            stop(inputNotKnown());
+        } else {
+            m_lookAtInput(m_machine);
+        }
+    } else if (m_lookAtInput && m_againOn.has_value()) {
+        // (Keyboard and mouse wait to be had again once it says which input it shows: asked as while held.)
+        m_lookAtInput(m_machine);
+    }
+    if (guard != nullptr) {
+        watchInput();
+    }
 }
 
 bool MachineControl::looksAtInput() const
@@ -2574,6 +2577,11 @@ QString MachineControl::note() const
     // kept back since they were taken (down then; gone to Windows; pressed under another that
     // is kept back, or under the leave-key), each until it is let go.
     QStringList notes;
+    // A KVM whose mouse is set to move by steps only: where that is changed is said (the web's focus note, 0.4.0: a
+    // Comet on GL.iNet's newer firmware was set so in its own settings; C7).
+    if (m_live != nullptr && m_live->pointerMode() == core::Live::Pointer::Relative) {
+        notes.append(words("This KVM's mouse moves by steps only: it can be set to absolute on the KVM's own page."));
+    }
     QStringList fromBefore;
     std::set<std::uint16_t> since;
     for (const auto& key : m_fromBefore) {

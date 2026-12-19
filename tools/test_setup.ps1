@@ -30,7 +30,8 @@ Then, with -SetupDirectory, the setup made from the package named:
 - a running copy closed for the person (0.1.2): outside update mode the setup's start does not refuse for the
   mutex, and gives it once installing (the uninstall log keeps it: the uninstaller refuses); the copy of {app} found by the window of its icon (ui/win/tray.cpp's class)
   and taken only where its process's file is {app}\qkvm-desktop.exe; asked by the program's event
-  (ui/win/quit_requests.h's name, in this session's names, with the right to set it alone); its answer read only
+  (ui/win/quit_requests.h's name, in this session's names, from 0.4.0 the account's SID after it, a copy before 0.4.0
+  by the name alone; with the right to set it alone); its answer read only
   from a window of that process; about 10 s waited, 60 s once it says it is ending; the forced end in one place,
   reached only from End it now and a silent install's /FORCECLOSE=1; Cancel back to the Ready page; a silent
   install's refusal through Preparing to Install; the first page naming the installed version and this one, no
@@ -147,6 +148,10 @@ $AnswerWindow = $answerNamed.Groups[1].Value
 $WantedEvent = $wantedNamed.Groups[1].Value.Replace('\\', '\')
 $IconWindow = $iconNamed.Groups[1].Value
 Check ($freshNamed.Success -and $eventNamed.Success -and $answerNamed.Success -and $wantedNamed.Success -and $iconNamed.Success -and $QuitEvent.StartsWith('Local\') -and $WantedEvent.StartsWith('Local\')) 'the program''s quit request and its windows are read from ui/win/quit_requests.h and ui/win/tray.cpp, the request in this session''s names'
+# (And from 0.4.0 the program asks by its Windows account's own: the request's event and the ticket each followed by "-"
+# and the account's SID, ofThisAccount in ui/win/quit_requests.cpp, given to the copy by ui/main.cpp; 10-C2.)
+$quitCode = [IO.File]::ReadAllText((Join-Path $desktop 'ui/win/quit_requests.cpp'))
+Check ($main.Contains('qkvm::ui::ofThisAccount(qkvm::ui::QuitNames{') -and $quitCode.Contains("    shared.event += u'-' + account;") -and $quitCode.Contains("    shared.wanted += u'-' + account;")) 'the program asks by its Windows account''s names: ui/main.cpp gives them through ofThisAccount, which adds "-" and the SID to both events'
 # The marker of an update that did not finish and the ending of what it set aside, as the program looks for them at its
 # start (0.2.0, ui/win/unfinished_update.h).
 $unfinishedFile = Join-Path $desktop 'ui/win/unfinished_update.h'
@@ -371,7 +376,7 @@ function Get-SetupFailures([string] $Setup, [string[]] $Packages, [string] $Publ
         # a program whose interface answers later stays; review M1.)
         # (A ticket of its own making, which takes itself back as it is waited for, set once for each request; withdrawn
         # by taking it back, which tells whether the program took it first; never a reset, a lock or a wait; review R1.)
-        "    Wanted := CreateEventW(0, 0, 0, QuitWantedEvent);`n    if (Wanted <> 0) and (DLLGetLastError = ErrorAlreadyExists) then begin`n      CloseHandle(Wanted);`n      Wanted := 0;`n    end;`n    if Wanted = 0 then begin`n      Log('qKVM Desktop cannot be asked to close: this setup could not make its event of a request that stands (another program may hold its name).');`n      Result := False;`n      Exit;`n    end;`n    SetEvent(Wanted);`n  end;`n  Event := OpenEventW(EventModifyState, 0, QuitRequestEvent);",
+        "    Wanted := CreateEventW(0, 0, 0, AskedWanted);`n    if (Wanted <> 0) and (DLLGetLastError = ErrorAlreadyExists) then begin`n      CloseHandle(Wanted);`n      Wanted := 0;`n    end;`n    if Wanted = 0 then begin`n      Log('qKVM Desktop cannot be asked to close: this setup could not make its event of a request that stands (another program may hold its name).');`n      Result := False;`n      Exit;`n    end;`n    SetEvent(Wanted);`n  end;`n  Event := OpenEventW(EventModifyState, 0, AskedEvent);",
         "  if Wanted <> 0 then begin`n    Result := WaitForSingleObject(Wanted, 0) <> WaitObject0;`n    CloseHandle(Wanted);`n    Wanted := 0;",
         '  ErrorAlreadyExists = 183;',
         "      if (Elapsed >= Most) and (Result = NoAnswer) and not Withdrawn then begin`n        if WithdrawRequest then begin`n          Result := Ending;`n          Most := UpdateWaitMs;",
@@ -393,7 +398,10 @@ function Get-SetupFailures([string] $Setup, [string[]] $Packages, [string] $Publ
         "  if (InstalledFolder <> '') and FindProgramAt(AddBackslash(InstalledFolder) + 'qkvm-desktop.exe') then",
         "    Window := FindWindowExW(0, Window, IconWindow, 0);",
         "  Window := FindWindowExW(0, 0, QuitAnswerWindow, 0);`n  while Window <> 0 do begin`n    Id := 0;`n    GetWindowThreadProcessId(Window, Id);`n    if Id = ProgramId then begin",
-        "  Event := OpenEventW(EventModifyState, 0, QuitRequestEvent);",
+        "  Event := OpenEventW(EventModifyState, 0, AskedEvent);",
+        # (By the names of this Windows account's where the copy's event is there under them, a copy of 0.4.0 or later;
+        # by the names alone otherwise, as a copy before 0.4.0 makes them; chosen once for each request: 10-C2.)
+        "    AskedEvent := QuitRequestEvent;`n    AskedWanted := QuitWantedEvent;`n    Account := OwnAccount;`n    if Account <> '' then begin`n      Event := OpenEventW(EventModifyState, 0, QuitRequestEvent + '-' + Account);`n      if Event <> 0 then begin`n        CloseHandle(Event);`n        AskedEvent := QuitRequestEvent + '-' + Account;`n        AskedWanted := QuitWantedEvent + '-' + Account;`n      end;`n    end;",
         "  try`n    if not AskProgram then begin`n      Result := CannotBeAsked;",
         "      end else if (Said <> '') and (AnswerNumber(Said) <> Before) then begin`n        if AnswerWords(Said) <> '' then begin",
         # (An answer to a request heard too late is never this wait's, nor staying open: asked again; review N1.)
@@ -2064,11 +2072,11 @@ if ($result.Ended -eq 0) {
     # (Its request that stands is a state of its own making, set and reset, and withdrawn under its lock: review C4.)
     Expect-Failure 'that never sets its request that stands' { param($c) Edit-Script $c "    SetEvent(Wanted);`r`n  end;" '  end;' } 'closing of a running copy lacks'
     Expect-Failure 'that withdraws by letting go of its ticket alone' { param($c) Edit-Script $c '    Result := WaitForSingleObject(Wanted, 0) <> WaitObject0;' '    Result := False;' } 'closing of a running copy lacks'
-    Expect-Failure 'that keeps a ticket that stays set' { param($c) Edit-Script $c '    Wanted := CreateEventW(0, 0, 0, QuitWantedEvent);' '    Wanted := CreateEventW(0, 1, 0, QuitWantedEvent);' } 'closing of a running copy lacks'
+    Expect-Failure 'that keeps a ticket that stays set' { param($c) Edit-Script $c '    Wanted := CreateEventW(0, 0, 0, AskedWanted);' '    Wanted := CreateEventW(0, 1, 0, AskedWanted);' } 'closing of a running copy lacks'
     Expect-Failure 'that takes an event of the name made by another' { param($c) Edit-Script $c "    if (Wanted <> 0) and (DLLGetLastError = ErrorAlreadyExists) then begin" "    if False then begin" } 'closing of a running copy lacks'
     Expect-Failure 'that sets its ticket again for a request asked again' { param($c) Edit-Script $c "    SetEvent(Wanted);`r`n  end;`r`n  Event := OpenEventW(" "  end;`r`n  SetEvent(Wanted);`r`n  Event := OpenEventW(" } 'closing of a running copy lacks'
     Expect-Failure 'that tells a program that took the request that it did not answer' { param($c) Edit-Script $c "        if WithdrawRequest then begin`r`n          Result := Ending;" "        if WithdrawRequest and False then begin`r`n          Result := Ending;" } 'closing of a running copy lacks'
-    Expect-Failure 'that asks without a request that stands' { param($c) Edit-Script $c "    Wanted := CreateEventW(0, 0, 0, QuitWantedEvent);`r`n" '' } 'closing of a running copy lacks'
+    Expect-Failure 'that asks without a request that stands' { param($c) Edit-Script $c "    Wanted := CreateEventW(0, 0, 0, AskedWanted);`r`n" '' } 'closing of a running copy lacks'
     Expect-Failure 'that asks though its request that stands could not be made' { param($c) Edit-Script $c "    if Wanted = 0 then begin`r`n      Log('qKVM Desktop cannot be asked to close: this setup could not make its event" "    if False then begin`r`n      Log('qKVM Desktop cannot be asked to close: this setup could not make its event" } 'closing of a running copy lacks'
     Expect-Failure 'that asks again without end after giving up' { param($c) Edit-Script $c "          AskedAgain := True;`r`n" '' } 'closing of a running copy lacks'
     Expect-Failure 'that asks again after giving up with no second of its own' { param($c) Edit-Script $c "          Most := Elapsed + 1000;`r`n" '' } 'closing of a running copy lacks'
@@ -2108,6 +2116,10 @@ if ($result.Ended -eq 0) {
     Expect-Failure 'whose first page names a constant that says {app}' { param($c) Edit-Script $c "`r`nprocedure InitializeWizard;" "`r`nconst`r`n  EarlyPath = '{app}\qkvm-desktop.exe';`r`n`r`nprocedure InitializeWizard;"; Edit-Script $c "FindProgramAt(AddBackslash(InstalledFolder) + 'qkvm-desktop.exe')" 'FileExists(ExpandConstant(EarlyPath))' } 'expands \{app\} before Inno Setup knows it: InitializeWizard -> EarlyPath'
     Expect-Failure 'whose first page calls after a quote in a comment' { param($c) Edit-Script $c "FindProgramAt(AddBackslash(InstalledFolder) + 'qkvm-desktop.exe')" "{ it's early } FindProgram and (InstalledFolder <> 'x')" } 'expands \{app\} before Inno Setup knows it: InitializeWizard -> FindProgram -> ProgramPath'
     Expect-Failure 'that puts the earlier version back however early it ends' { param($c) Edit-Script $c "  if SetAside and not PostInstalled then`r`n    if PutPackageBack" "  if not PostInstalled then`r`n    if PutPackageBack" } 'DeinitializeSetup does not reach what expands'
+    Expect-Failure 'that asks a copy of 0.4.0 by the session''s name alone' { param($c) Edit-Script $c "        AskedEvent := QuitRequestEvent + '-' + Account;" "        AskedEvent := QuitRequestEvent;" } 'closing of a running copy lacks'
+    Expect-Failure 'whose ticket for a copy of 0.4.0 is the session''s' { param($c) Edit-Script $c "        AskedWanted := QuitWantedEvent + '-' + Account;" "        AskedWanted := QuitWantedEvent;" } 'closing of a running copy lacks'
+    Expect-Failure 'that looks for the copy''s event by another account''s name' { param($c) Edit-Script $c "      Event := OpenEventW(EventModifyState, 0, QuitRequestEvent + '-' + Account);" "      Event := OpenEventW(EventModifyState, 0, QuitRequestEvent + '-S-1-5-18');" } 'closing of a running copy lacks'
+    Expect-Failure 'that asks a copy before 0.4.0 by no name' { param($c) Edit-Script $c "    AskedEvent := QuitRequestEvent;`r`n    AskedWanted := QuitWantedEvent;`r`n" "    AskedEvent := '';`r`n    AskedWanted := '';`r`n" } 'closing of a running copy lacks'
     Expect-Failure 'whose request stands under another name' { param($c) Edit-Script $c "QuitWantedEvent = '$WantedEvent';" "QuitWantedEvent = 'Global\qKVM-Desktop-Quit-Wanted';" } 'closing of a running copy lacks'
     Expect-Failure 'that waits less' { param($c) Edit-Script $c 'CloseWaitMs = 10000;' 'CloseWaitMs = 1000;' } 'closing of a running copy lacks'
     Expect-Failure 'that never offers to close it' { param($c) Edit-Script $c '  if WizardSilent or UpdateMode or not FindProgram then' '  if True or WizardSilent or UpdateMode or not FindProgram then' } 'closing of a running copy lacks'

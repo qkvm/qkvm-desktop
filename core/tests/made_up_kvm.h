@@ -114,6 +114,11 @@ public:
     // Told of every press its board takes, with the button, before it answers: for a test whose computer comes on or
     // goes off a while after a press.
     std::function<void(const QByteArray& button)> whenPressed;
+    // Told of every read of its board (/api/atx), before it answers: for a test whose computer comes on between two.
+    std::function<void()> whenBoardAsked;
+    // Its board (/api/atx) is answered only after this long: a board that answers late. Taken as the question comes,
+    // after whenBoardAsked.
+    int boardAfterMs = 0;
     // A GL.iNet Fingerbot paired with it, as a real Comet answers for one: a press is taken ("success") and its battery
     // said (a real one said 101). Whether one is paired, a Comet says only on a line to its events
     // (LiveStandIn::greeting).
@@ -409,16 +414,21 @@ private:
                          {u"mouse"_s, QJsonObject{{u"online"_s, keyboard}, {u"absolute"_s, true}}}});
         }
         if (path == "/api/atx") {
+            if (whenBoardAsked) {
+                whenBoardAsked();
+            }
             QJsonObject board{{u"enabled"_s, atx},
                               {u"busy"_s, boardBusy},
                               {u"leds"_s, QJsonObject{{u"power"_s, powerLight.value_or(atx)}, {u"hdd"_s, diskLight}}}};
             if (powerWord) {
                 board.insert(u"power"_s, *powerWord);
             }
-            return good(board);
+            Answered said = good(board);
+            said.afterMs = boardAfterMs;
+            return said;
         }
         if (path == "/api/upgrade/version") {
-            return good({{u"model"_s, u"RM10"_s}, {u"version"_s, u"V1.10.1 release2"_s}});
+            return good({{u"model"_s, u"RM10"_s}, {u"version"_s, u"V0.98.3 release7"_s}});
         }
         if (path == "/api/system/get_hostname") {
             return good({{u"hostname"_s, u"glkvm"_s}, {u"success"_s, true}});

@@ -200,7 +200,13 @@ private slots:
     void theDriverOfAKvmSpeaksPlainHttpAsEver()
     {
         MadeUpKvm kvm;
-        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // (Its sign-in waits as a real KVM's does: the short times are for the refusals above, where nothing goes
+        // out at all, and 1.5 s to be let in was too short for a loaded test run.)
+        KvmdDevice::Pace patient = quick();
+        patient.connectWithinMs = 10'000;
+        patient.quietMs = 10'000;
+        patient.transferMs = 10'000;
+        KvmdDevice device(kvm.where(), u"secret"_s, patient);
         const auto who = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); });
         QVERIFY2(who.ok(), who.ok() ? "" : who.error().code.c_str());
         QCOMPARE(kvm.signIns, 1);

@@ -553,7 +553,7 @@ void RfbScreen::entered(WayIn way)
     };
     session.reader = std::make_shared<RfbReader>(
         this, [this] { takeReads(); }, std::move(options),
-        way.vncAuthentication ? std::move(way.password) : SecretText());
+        way.vncAuthentication ? std::move(way.password) : SecretText(), m_limits.readSeen);
     // RFB on a WebSocket (a controller's console, a Proxmox guest's with its subprotocol), or straight on the
     // connection (a VNC server's).
     if (way.raw) {

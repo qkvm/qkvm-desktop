@@ -1,10 +1,13 @@
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <source_location>
+#include <thread>
 #include <utility>
 
 #include <QDateTime>
@@ -17,6 +20,7 @@
 #include <QJsonObject>
 #include <QPoint>
 #include <QPointer>
+#include <QProcess>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -43,11 +47,138 @@ using core::ScreenWatch;
 using core::testing::MadeUpKvm;
 using core::testing::MemorySecrets;
 
+namespace {
+
+// The program's end while a picture is read from a disk or share that stalls (z5.4), in a program of its own that this
+// test starts: a watch that reads one, gone with the application object after it as the program's main does at a
+// quit. Its read is held for as long as the process is there.
+constexpr char endWhileAPictureIsRead[] = "QKVM_TEST_END_WHILE_A_PICTURE_IS_READ";
+
+int endingWhileAPictureIsRead()
+{
+    int argc = 1;
+    char name[] = "test_core_screen_watch";
+    char* argv[] = {name, nullptr};
+    auto application = std::make_unique<QCoreApplication>(argc, argv);
+    const QTemporaryDir folder;
+    static std::atomic<bool> hold = false;
+    static std::atomic<bool> held = false;
+    ScreenWatch::Times times;
+    times.filesWithinMs = 300;
+    times.whileFiling = [] {
+        while (hold) {
+            held = true;
+            QThread::msleep(50);
+        }
+    };
+    auto watch = std::make_unique<ScreenWatch>(times);
+    watch->keepIn(folder.path());
+    if (!QTest::qWaitFor([&watch] { return !watch->isReading() && !watch->isFiling(); }, 20'000)) {
+        return 2;
+    }
+    hold = true;
+    watch->askPicture(u"k1"_s, u"1793000000000"_s, [](const std::optional<QByteArray>&) {});
+    if (!QTest::qWaitFor([] { return held.load(); }, 20'000)) {
+        return 3;
+    }
+    watch.reset();
+    application.reset();
+    std::puts("ENDED");
+    static_cast<void>(std::fflush(stdout));
+    return 0;
+}
+
+// And the same with a write of the history under way as the watch goes, which ends a moment after the watch has
+// waited as long as it does (F3 of the outside code review of 0.4.0): the program's end waits for that write, and for
+// no read. (The application object's end waited for the read too, for as long as the process was there.)
+constexpr char endWhileAWriteEnds[] = "QKVM_TEST_END_WHILE_A_WRITE_ENDS";
+
+int endingWhileAWriteEnds()
+{
+    int argc = 1;
+    char name[] = "test_core_screen_watch";
+    char* argv[] = {name, nullptr};
+    auto application = std::make_unique<QCoreApplication>(argc, argv);
+    const QTemporaryDir folder;
+    static std::atomic<bool> holdRead = false;
+    static std::atomic<bool> readHeld = false;
+    static std::atomic<bool> holdWrite = false;
+    static std::atomic<bool> writeHeld = false;
+    ScreenWatch::Times times;
+    times.filesWithinMs = 300;
+    times.whileFiling = [] {
+        while (holdRead) {
+            readHeld = true;
+            QThread::msleep(50);
+        }
+    };
+    times.whileSaving = [] {
+        while (holdWrite) {
+            writeHeld = true;
+            QThread::msleep(20);
+        }
+    };
+    auto watch = std::make_unique<ScreenWatch>(times);
+    watch->keepIn(folder.path());
+    if (!QTest::qWaitFor([&watch] { return !watch->isReading() && !watch->isFiling(); }, 20'000)) {
+        return 2;
+    }
+    holdRead = true;
+    watch->askPicture(u"k1"_s, u"1793000000000"_s, [](const std::optional<QByteArray>&) {});
+    if (!QTest::qWaitFor([] { return readHeld.load(); }, 20'000)) {
+        return 3;
+    }
+    const QString history = QDir(folder.path()).filePath(u"screens.json"_s);
+    QFile::remove(history);
+    holdWrite = true;
+    watch->forget(u"not one of its KVMs"_s); // (no id, and nothing of it: a write of the history alone)
+    if (!QTest::qWaitFor([] { return writeHeld.load(); }, 20'000)) {
+        return 4;
+    }
+    std::thread([] {
+        QThread::msleep(1000);
+        holdWrite = false;
+    }).detach();
+    watch.reset();
+    application.reset();
+    std::puts(QFile::exists(history) ? "ENDED, WRITTEN" : "ENDED, NOT WRITTEN");
+    static_cast<void>(std::fflush(stdout));
+    return 0;
+}
+
+// F3 of the second outside code review of 0.4.0: a KVM's own thread, where its pictures are kept, a read of one of them
+// for Details that stalls, and then changes of that KVM behind the read (a new alert's picture to keep, and the KVM
+// taken off the wall). And the security pass of the same round, F1: the history itself read from a share that stops
+// answering, at the start. In a program of its own each (TestScreenWatch::endingWithAChangeBehindAStalledRead and
+// endingWhileTheHistoryIsRead), whose read is held for as long as the process is there.
+constexpr char endWithAChangeBehindARead[] = "QKVM_TEST_END_WITH_A_CHANGE_BEHIND_A_READ";
+constexpr char endWhileTheHistoryIsRead[] = "QKVM_TEST_END_WHILE_THE_HISTORY_IS_READ";
+
+} // namespace
+
 // The screen watches of this PC's own wall (c7; the web's screens.py): no signal, or a screen unchanged, for N minutes,
 // told once with the picture that set it off, kept beside the settings; back to normal when it is over, also after a
 // restart; pictures compared off the interface thread; kept 30 days, and gone with their KVM.
 class TestScreenWatch : public QObject {
     Q_OBJECT
+
+public:
+    // (Before the test's own application is made: the program of a case of the program's end, z5.4.)
+    static void initMain()
+    {
+        if (qEnvironmentVariableIsSet(endWhileAPictureIsRead)) {
+            std::exit(endingWhileAPictureIsRead());
+        }
+        if (qEnvironmentVariableIsSet(endWhileAWriteEnds)) {
+            std::exit(endingWhileAWriteEnds());
+        }
+        if (qEnvironmentVariableIsSet(endWithAChangeBehindARead)) {
+            std::exit(endingWithAChangeBehindAStalledRead());
+        }
+        if (qEnvironmentVariableIsSet(endWhileTheHistoryIsRead)) {
+            std::exit(endingWhileTheHistoryIsRead());
+        }
+    }
 
 private:
     // A screen of one shade, with a light box where one is asked for (a pointer, a window): the beginning of a JPEG
@@ -90,6 +221,143 @@ private:
         times.filesWithinMs = 60'000;
         times.writeWithinMs = 100;
         return times;
+    }
+    // F3 of the second outside code review of 0.4.0, the program of that case: a KVM whose screen stood still is told
+    // (its pictures kept in its own thread); a read of its picture, for Details, stalls there; the screen moves, and
+    // stands still again, whose alert's picture is to be kept in that thread; and the KVM is taken off the wall
+    // meanwhile, whose pictures go in that thread too. Then the program ends, as its main ends it.
+    static int endingWithAChangeBehindAStalledRead()
+    {
+        int argc = 1;
+        char name[] = "test_core_screen_watch";
+        char* argv[] = {name, nullptr};
+        auto application = std::make_unique<QCoreApplication>(argc, argv);
+        const QTemporaryDir folder;
+        Clocks clocks;
+        ScreenWatch::Times times = timesOf(clocks);
+        times.filesWithinMs = 300;
+        // (The first thing a file thread begins once armed is held: the read.)
+        static std::atomic<bool> armed = false;
+        static std::atomic<bool> holdRead = false;
+        static std::atomic<bool> readHeld = false;
+        times.whileFiling = [] {
+            if (armed.exchange(false)) {
+                while (holdRead) {
+                    readHeld = true;
+                    QThread::msleep(50);
+                }
+            }
+        };
+        auto watch = std::make_unique<ScreenWatch>(times);
+        QList<ScreenWatch::Event> told;
+        QObject::connect(watch.get(), &ScreenWatch::alerted, watch.get(),
+                         [&told](const ScreenWatch::Event& event) { told.append(event); });
+        const auto idle = [&watch] {
+            return QTest::qWaitFor(
+                [&watch] {
+                    return !watch->isReading() && !watch->isComparing() && !watch->isTelling() && !watch->isFiling();
+                },
+                20'000);
+        };
+        watch->keepIn(folder.path());
+        watch->watch([] { return QList<ScreenWatch::Watched>{{u"k1"_s, u"online"_s, 0, 2}}; });
+        if (!idle()) {
+            return 2;
+        }
+        watch->roundNow();
+        const QByteArray still = screen(40);
+        for (int second = 0; second < 3; ++second) {
+            if (!idle()) {
+                return 3;
+            }
+            watch->saw(u"k1"_s, still, true);
+            watch->roundNow();
+            clocks.ms += 1000;
+        }
+        if (!idle() || told.size() != 1 || told.constFirst().stamp.isEmpty()) {
+            return 4;
+        }
+        holdRead = true;
+        armed = true;
+        watch->askPicture(u"k1"_s, told.constFirst().stamp, [](const std::optional<QByteArray>&) {});
+        if (!QTest::qWaitFor([] { return readHeld.load(); }, 20'000)) {
+            return 5;
+        }
+        // (The screen moves, which is said at once; and then stands still again for its minutes, whose alert's picture
+        // is kept in the KVM's thread, behind the read.)
+        const QByteArray moved = screen(40, QPoint(100, 100));
+        for (int second = 0; second < 3; ++second) {
+            watch->saw(u"k1"_s, moved, true);
+            watch->roundNow();
+            if (!QTest::qWaitFor([&watch] { return !watch->isComparing(); }, 20'000)) {
+                return 6;
+            }
+            clocks.ms += 1000;
+        }
+        if (!watch->isTelling() || told.size() != 2) {
+            return 7; // (the case does not stand: nothing waits behind the read)
+        }
+        watch->forget(u"k1"_s);
+        watch.reset();
+        application.reset();
+        std::puts("ENDED");
+        static_cast<void>(std::fflush(stdout));
+        return 0;
+    }
+
+    // The security pass's F1, the program of that case: the history read at the start, held, and the program ending.
+    static int endingWhileTheHistoryIsRead()
+    {
+        int argc = 1;
+        char name[] = "test_core_screen_watch";
+        char* argv[] = {name, nullptr};
+        auto application = std::make_unique<QCoreApplication>(argc, argv);
+        const QTemporaryDir folder;
+        static std::atomic<bool> hold = true;
+        static std::atomic<bool> held = false;
+        ScreenWatch::Times times;
+        times.filesWithinMs = 300;
+        times.whileFiling = [] {
+            while (hold) {
+                held = true;
+                QThread::msleep(50);
+            }
+        };
+        auto watch = std::make_unique<ScreenWatch>(times);
+        watch->keepIn(folder.path());
+        if (!QTest::qWaitFor([] { return held.load(); }, 20'000)) {
+            return 2;
+        }
+        watch.reset();
+        application.reset();
+        std::puts("ENDED");
+        static_cast<void>(std::fflush(stdout));
+        return 0;
+    }
+    // A program of a case of the program's end, run to its end or for 30 s at the most: whether it ended, and what it
+    // said.
+    static std::pair<bool, QByteArray> ranInItsOwnProgram(const char* mode)
+    {
+        QProcess program;
+        program.setProgram(QCoreApplication::applicationFilePath());
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QString::fromLatin1(mode), u"1"_s);
+        program.setProcessEnvironment(environment);
+        program.start();
+        if (!program.waitForStarted(10'000)) {
+            return {false, "it did not start"};
+        }
+        const bool ended = program.waitForFinished(30'000);
+        if (!ended) {
+            program.kill();
+            program.waitForFinished(5000);
+        }
+        QByteArray said = program.readAllStandardOutput() + program.readAllStandardError();
+        if (ended && (program.exitStatus() != QProcess::NormalExit || program.exitCode() != 0)) {
+            said += "\n(it ended with " + QByteArray::number(program.exitCode()) + ")";
+            return {false, said};
+        }
+        return {ended, said};
     }
     // A round, once what stands is read back (none is made before), and whatever it tells once it is over: its
     // comparing done and its alerts, pictures kept first, said (ScreenWatch::isTelling), taken then and not after a
@@ -285,11 +553,8 @@ private slots:
 
     // A watch that goes while its file thread is still at work says so, and leaves what is left to the program: no case
     // but the one of that bound leaves a write that would come after its folder is gone (the fifth re-check of the
-    // outside review of 0.2.1, u5.7).
-    void init()
-    {
-        QTest::failOnWarning(QRegularExpression(u"screen watches. files were still being read or written"_s));
-    }
+    // outside review of 0.2.1, u5.7), nor a picture's reading (z5.4) but those that say so.
+    void init() { QTest::failOnWarning(QRegularExpression(u"screen watches. files were still being read"_s)); }
 
     void minutesAreHeldToADay()
     {
@@ -1410,6 +1675,72 @@ private slots:
         QTest::newRow("not such a file") << "not a history"_ba << false;
         QTest::newRow("of another version") << R"({"version": 2, "machines": )"_ba + ofK9 + "}" << false;
         QTest::newRow("not read whole") << R"({"version": 1, "machines": )"_ba + ofK9 + "}" << true;
+        // (030c-4-F1: and one whose parts are not as this program writes them, which was read short, and the next write
+        // replaced it. Each beside a KVM of the writer's own shape, k9, which is not taken either.)
+        const auto withK9 = [&ofK9](const QByteArray& more) {
+            return R"({"version": 1, "machines": {)"_ba + more + "," + ofK9.mid(1) + "}";
+        };
+        QTest::newRow("its machines no object") << R"({"version": 1, "machines": [)"_ba + ofK9 + "]}" << false;
+        QTest::newRow("its machines not said") << R"({"version": 1})"_ba << false;
+        QTest::newRow("a KVM that is no object") << withK9(R"("k1": "no_signal")") << false;
+        QTest::newRow("a KVM under no id") << withK9(R"("k 1": {"told": [], "said": []})") << false;
+        QTest::newRow("its told no list") << withK9(R"("k1": {"told": "no_signal", "said": []})") << false;
+        QTest::newRow("its said not said") << withK9(R"("k1": {"told": []})") << false;
+        QTest::newRow("a watch it does not know") << withK9(R"("k1": {"told": ["flicker"], "said": []})") << false;
+        QTest::newRow("an entry that is no entry")
+            << withK9(R"("k1": {"told": [], "said": [{"watch": "no_signal", "back": false}]})") << false;
+        QTest::newRow("its unsaid no object") << withK9(R"("k1": {"told": [], "said": [], "unsaid": 1})") << false;
+        QTest::newRow("its unsaid no count")
+            << withK9(R"("k1": {"told": [], "said": [], "unsaid": {"no_signal": "1"}})") << false;
+        // (F6 of the outside code review of 0.4.0, F4 of its security pass: a count this never writes, which was taken
+        // for none; and more entries, or KVMs, than this writes, past which nothing was looked at and the next write
+        // replaced the rest, F2 and F4.)
+        const auto unsaidOf = [&withK9](const QByteArray& count) {
+            return withK9(R"("k1": {"told": [], "said": [], "unsaid": {"no_signal": )"_ba + count + "}}");
+        };
+        QTest::newRow("its unsaid count a fraction") << unsaidOf("1.5") << false;
+        QTest::newRow("its unsaid count none") << unsaidOf("0") << false;
+        QTest::newRow("its unsaid count below none") << unsaidOf("-1") << false;
+        QTest::newRow("its unsaid count past an int") << unsaidOf("3000000000") << false;
+        QJsonArray asMany;
+        for (int number = 0; number < ScreenWatch::mostTold; ++number) {
+            asMany.append(entry(u"no_signal"_s, number % 2 == 1));
+        }
+        const auto saidOf = [&withK9](const QJsonArray& said) {
+            return withK9(R"("k1": )"_ba + QJsonDocument(kvmOf(QJsonArray{}, said)).toJson(QJsonDocument::Compact));
+        };
+        QJsonArray oneMore = asMany;
+        oneMore.append(entry(u"no_signal"_s, false));
+        QTest::newRow("more entries than are kept") << saidOf(oneMore) << false;
+        QJsonArray aBadOneAfter = asMany;
+        aBadOneAfter.append(QJsonObject{{u"watch"_s, u"no_signal"_s}});
+        aBadOneAfter.append(entry(u"no_signal"_s, false));
+        QTest::newRow("a bad entry past those kept") << saidOf(aBadOneAfter) << false;
+        QJsonObject many;
+        for (int number = 0; number <= ScreenWatch::mostMachinesKept; ++number) {
+            many.insert(u"k%1"_s.arg(number), kvmOf(QJsonArray{}, QJsonArray{}));
+        }
+        QTest::newRow("more KVMs than are kept")
+            << QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"machines"_s, many}}).toJson(QJsonDocument::Compact)
+            << false;
+        // (F4 of the second outside code review of 0.4.0: a name that stands twice in one object, which Qt's reader
+        // takes once, the other dropped without a word, and the next write lost it; and a watch told twice. As the
+        // bytes of a file, which nothing of the test reads first.)
+        QTest::newRow("a KVM named twice")
+            << withK9(R"("k1": {"told": ["no_signal"], "said": []}, "k1": {"told": [], "said": []})") << false;
+        QTest::newRow("a KVM named twice, once in escapes")
+            << withK9(R"("k1": {"told": [], "said": []}, "k)"_ba + "\\u0031" + R"(": {"told": [], "said": []})")
+            << false;
+        QTest::newRow("a part of a KVM named twice")
+            << withK9(R"("k1": {"told": [], "told": ["no_signal"], "said": []})") << false;
+        QTest::newRow("a part of an entry named twice")
+            << withK9(R"("k1": {"told": [], "said": [{"watch": "no_signal", "watch": "unchanged", "back": false, )"
+                      R"("minutes": 3, "lasted": 0, "at": "2026-11-06T12:00:00.000Z", "stamp": "", "pictureAt": ""}]})")
+            << false;
+        QTest::newRow("the machines named twice")
+            << R"({"version": 1, "machines": {}, "machines": )"_ba + ofK9 + "}" << false;
+        QTest::newRow("a watch told twice")
+            << withK9(R"("k1": {"told": ["no_signal", "no_signal"], "said": []})") << false;
     }
     void aHistoryThatIsNotWhatThisReadsIsPutAside()
     {
@@ -2054,8 +2385,8 @@ private slots:
         took.start();
         watch->forget(u"k1"_s);
         if (goes) {
-            QTest::ignoreMessage(QtWarningMsg,
-                                 QRegularExpression(u"screen watches. files were still being read or written"_s));
+            // (Its picture's reading alone, or that and the deletion of its pictures where it is not done by then.)
+            QTest::ignoreMessage(QtWarningMsg, QRegularExpression(u"screen watches. files were still being read"_s));
             watch.reset();
             QVERIFY2(took.elapsed() < 2000, QByteArray::number(took.elapsed()).constData());
             return;
@@ -2958,6 +3289,109 @@ private slots:
         QCOMPARE(third.standing(u"k1"_s), QStringList{u"unchanged"_s});
         QVERIFY(third.told(u"k2"_s).isEmpty());
         QVERIFY(!*lost);
+    }
+
+    // z5.4: the program's end while a picture is read from a disk or share that stalls. Nothing is lost with a read:
+    // it is left to the process's end, which ends it, and the program ends (the application object's end waited for
+    // it, and the program stayed, unseen, until the disk answered).
+    void theProgramEndsWhileAPictureIsBeingRead()
+    {
+        QProcess program;
+        program.setProgram(QCoreApplication::applicationFilePath());
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QString::fromLatin1(endWhileAPictureIsRead), u"1"_s);
+        program.setProcessEnvironment(environment);
+        QElapsedTimer took;
+        took.start();
+        program.start();
+        QVERIFY(program.waitForStarted(10'000));
+        const bool ended = program.waitForFinished(30'000);
+        const qint64 tookMs = took.elapsed();
+        if (!ended) {
+            program.kill();
+            program.waitForFinished(5000);
+        }
+        const QByteArray said = program.readAllStandardOutput() + program.readAllStandardError();
+        QVERIFY2(
+            ended,
+            qPrintable(u"the program hung at its end while a picture was being read, for %1 ms: %2"_s.arg(tookMs).arg(
+                QString::fromLocal8Bit(said.right(2000)))));
+        QCOMPARE(program.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(program.exitCode() == 0, said.constData());
+        QVERIFY2(said.contains("ENDED"), said.constData());
+        QVERIFY2(said.contains("nothing written"), said.constData()); // (it said so)
+    }
+
+    // F3 of the outside code review of 0.4.0: the same while a write of the history is under way too, which ends a
+    // moment after the watch has waited as long as it does. The program's end waits for the write, which is made, and
+    // for no read: it ends.
+    void theProgramEndsOnceAWriteEndsWhileAPictureIsBeingRead()
+    {
+        QProcess program;
+        program.setProgram(QCoreApplication::applicationFilePath());
+        QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+        environment.insert(QString::fromLatin1(endWhileAWriteEnds), u"1"_s);
+        program.setProcessEnvironment(environment);
+        QElapsedTimer took;
+        took.start();
+        program.start();
+        QVERIFY(program.waitForStarted(10'000));
+        const bool ended = program.waitForFinished(30'000);
+        const qint64 tookMs = took.elapsed();
+        if (!ended) {
+            program.kill();
+            program.waitForFinished(5000);
+        }
+        const QByteArray said = program.readAllStandardOutput() + program.readAllStandardError();
+        QVERIFY2(
+            ended,
+            qPrintable(
+                u"the program hung at its end, a write done and a picture being read, for %1 ms: %2"_s.arg(tookMs).arg(
+                    QString::fromLocal8Bit(said.right(2000)))));
+        QCOMPARE(program.exitStatus(), QProcess::NormalExit);
+        QVERIFY2(program.exitCode() == 0, said.constData());
+        QVERIFY2(said.contains("ENDED, WRITTEN"), said.constData());
+        QVERIFY2(said.contains("left to end by themselves"), said.constData()); // (it said so)
+    }
+
+    // F3 of the second outside code review of 0.4.0: a read of a KVM's picture that stalls in that KVM's own thread
+    // (its pictures kept there), and changes of that KVM queued behind it, as it is taken off the wall. No read
+    // occupies what a change needs: the changes are made, and the program ends.
+    void theProgramEndsWithAChangeQueuedBehindAStalledRead()
+    {
+        const auto [ended, said] = ranInItsOwnProgram(endWithAChangeBehindARead);
+        QVERIFY2(ended, said.right(2000).constData());
+        QVERIFY2(said.contains("ENDED"), said.constData());
+    }
+
+    // F1 of the second outside security pass of 0.4.0: the history read from a share that stops answering at the
+    // start, and the program ending meanwhile. A read is never waited for at the end: the program ends.
+    void theProgramEndsWhileTheHistoryIsBeingRead()
+    {
+        const auto [ended, said] = ranInItsOwnProgram(endWhileTheHistoryIsRead);
+        QVERIFY2(ended, said.right(2000).constData());
+        QVERIFY2(said.contains("ENDED"), said.constData());
+    }
+
+    // F13 of the outside code review of 0.4.0: a picture asked for that cannot be (no KVM of that name, no stamp, no
+    // folder) is answered as none on a later turn of the loop, and not at all where the watch is gone by then, as
+    // askPicture says of every other.
+    void aPictureThatCannotBeIsNotAnsweredOnceTheWatchIsGone()
+    {
+        Clocks clocks;
+        auto watch = std::make_unique<ScreenWatch>(timesOf(clocks));
+        const auto answered = std::make_shared<int>(0);
+        watch->askPicture(u"not a KVM's name"_s, QString(), [answered](const std::optional<QByteArray>& bytes) {
+            QVERIFY(!bytes);
+            ++*answered;
+        });
+        QCOMPARE(*answered, 0); // (not from within the asking)
+        QTRY_COMPARE(*answered, 1);
+        watch->askPicture(u"not a KVM's name"_s, QString(),
+                          [answered](const std::optional<QByteArray>&) { ++*answered; });
+        watch.reset();
+        QTest::qWait(100);
+        QCOMPARE(*answered, 1);
     }
 
     void itsGoingWaitsForItsFileThreadOnlySoLong()

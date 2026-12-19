@@ -68,9 +68,10 @@ struct Typing : std::enable_shared_from_this<Typing> {
     std::function<void(base::Result<Done>)> done;
     std::size_t at = 0;
     bool over = false;
-    // The last letting go sent over hidrpc, by its number, until the JetKVM says it has it.
+    // The last letting go sent over hidrpc, by its number, until the JetKVM says it has it; and when it went.
     quint64 releases = 0;
     bool releasePending = false;
+    QElapsedTimer releaseWent;
 
     std::size_t count() const { return reports.size(); }
     int pause() const { return text ? pace.keyPauseMs : pace.holdMs; }
@@ -140,12 +141,29 @@ struct Typing : std::enable_shared_from_this<Typing> {
         if (over) {
             return;
         }
+        // The letting go of the key before is said done before the next is pressed: pressed while that one may still be
+        // down, the two could land as one (F5 of the outside code review of 0.4.0). Not said in time from when it
+        // went: the connection is made anew, which lets go of every key, and nothing more goes; what was typed, or a
+        // stop that came meanwhile, is said.
+        if (releasePending && at < count() && on != nullptr && on->live() && !on->taken()) {
+            if (releaseWent.elapsed() < pace.answerWithinMs) {
+                later(everyLookMs, [self = shared_from_this()] { self->next(); });
+                return;
+            }
+            const base::Error why = stopped(at).value_or(endedWhile(
+                at, count(), base::Error{"timeout", "the JetKVM did not say in time that it let go of a key"}));
+            releasePending = false;
+            on->makeAnew(u"a key's letting go was not said done in time"_s);
+            finish(why);
+            return;
+        }
         if (at >= count()) {
-            ending(std::make_shared<QElapsedTimer>());
+            ending(Done{});
             return;
         }
         if (const std::optional<base::Error> why = stopped(at)) {
-            finish(*why);
+            // (A stop in the pause behind a letting go: that one is heard of first, as at the end.)
+            ending(*why);
             return;
         }
         if (keyGoes) {
@@ -157,20 +175,27 @@ struct Typing : std::enable_shared_from_this<Typing> {
             pressOverRpc();
         }
     }
-    // The last letting go heard of, so that "done" is done; whatever became of it, the text was typed.
-    void ending(const std::shared_ptr<QElapsedTimer>& clock)
+    // The last letting go heard of, so that "done" is done; whatever became of it, the text was typed. One the JetKVM
+    // said nothing of in time may not have landed: the connection is made anew, as for a press not said done, and the
+    // JetKVM lets go of its keyboard as it ends (5-F2 of the outside security review of 0.3.0). In time: answerWithinMs
+    // from when it went, not from the end of the pause behind it; and the same where a stop ends the typing in that
+    // pause, which is then what it answers (F4 of the outside code review of 0.4.0).
+    void ending(const base::Result<Done>& what)
     {
-        if (!clock->isValid()) {
-            clock->start();
-        }
         if (over) {
             return;
         }
-        if (!releasePending || on == nullptr || clock->elapsed() >= pace.answerWithinMs) {
-            finish(Done{});
+        if (!releasePending || on == nullptr) {
+            finish(what);
             return;
         }
-        later(everyLookMs, [self = shared_from_this(), clock] { self->ending(clock); });
+        if (releaseWent.elapsed() >= pace.answerWithinMs) {
+            on->makeAnew(u"a key's letting go was not said done in time"_s);
+            finish(what);
+            return;
+        }
+        const auto held = std::make_shared<const base::Result<Done>>(what);
+        later(everyLookMs, [self = shared_from_this(), held] { self->ending(*held); });
     }
 
     // --- over hidrpc ---
@@ -250,10 +275,13 @@ struct Typing : std::enable_shared_from_this<Typing> {
         }
         const quint64 number = ++releases;
         releasePending = true;
+        releaseWent.start();
         const std::shared_ptr<Typing> self = shared_from_this();
+        // (Said done only by the JetKVM's own word that came in time from when it went: one that came late, or a word
+        // that it failed, leaves it not said done. F5 of the outside code review of 0.4.0.)
         const std::optional<base::Error> failed =
-            on->typeWhole({}, [self, number](const std::optional<base::Error>& /*why*/) {
-                if (number == self->releases) {
+            on->typeWhole({}, [self, number](const std::optional<base::Error>& why) {
+                if (number == self->releases && !why && self->releaseWent.elapsed() < self->pace.answerWithinMs) {
                     self->releasePending = false;
                 }
             });

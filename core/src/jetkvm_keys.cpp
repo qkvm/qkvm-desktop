@@ -550,14 +550,21 @@ void JetKvmConnection::keepAlive()
     if (m_held.isEmpty() || m_taken || !live() || !m_hidOpen || !m_peer || !m_peer->send(hidChannel, keepAliveWord())) {
         return;
     }
-    const qint64 step = qint64{m_pace.keepAliveEveryMs} * 1000;
-    const qint64 now = base::steadyNowUs();
-    m_keepAliveDueUs += step;
-    if (m_keepAliveDueUs < now) {
-        // (Late, the loop having been busy: the next a whole step from now, not at once.)
-        m_keepAliveDueUs = now + step;
+    const KeepAliveTurn next = nextKeepAlive(m_keepAliveDueUs, base::steadyNowUs(), m_pace.keepAliveEveryMs);
+    m_keepAliveDueUs = next.dueUs;
+    m_keepAlive.start(next.waitMs);
+}
+
+KeepAliveTurn nextKeepAlive(qint64 dueUs, qint64 nowUs, int everyMs)
+{
+    const qint64 step = qint64{everyMs} * 1000;
+    qint64 due = dueUs + step;
+    if (due <= nowUs) {
+        // (Late, the loop having been busy: the next a whole step from now, not at once; late by exactly a step too,
+        // which would make the next due now: the outside review of 0.4.0, F14.)
+        due = nowUs + step;
     }
-    m_keepAlive.start(static_cast<int>(std::max<qint64>(1, (m_keepAliveDueUs - now) / 1000)));
+    return {due, static_cast<int>(std::max<qint64>(1, (due - nowUs) / 1000))};
 }
 
 std::optional<Report> JetKvmConnection::otherMouse(const Report& report) const

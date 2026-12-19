@@ -3571,9 +3571,11 @@ private slots:
         second.setLookedAt(true);
 
         first->chooseFile();
+        QTRY_VERIFY(!first->isOnTheDisk());
         first->readFile(QString());
         QTRY_VERIFY(first->isLaidOut());
         second.chooseFile();
+        QTRY_VERIFY(!second.isOnTheDisk());
         second.readFile(QString());
         QTRY_VERIFY(second.isLaidOut());
         // The second's reading took nothing from the first. (Each holds one device, at this PC's
@@ -3602,6 +3604,7 @@ private slots:
         QCOMPARE(held.own.wall().kvms().constLast().name, u"One"_s);
         // A window that goes takes its own with it, and the other's stays as it is.
         second.chooseFile();
+        QTRY_VERIFY(!second.isOnTheDisk());
         second.readFile(QString());
         QTRY_VERIFY(second.isLaidOut());
         first.reset();

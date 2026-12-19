@@ -1,9 +1,11 @@
 #pragma once
 #include <QByteArray>
+#include <QHostAddress>
 #include <QList>
 #include <QObject>
 #include <QString>
 #include <QTimer>
+#include <functional>
 #include <memory>
 #include <qkvm/core/h264_rtp.h>
 
@@ -13,22 +15,28 @@ namespace qkvm::core {
 // libdatachannel's release runtime separate from the application's debug/ASAN C++ objects.
 // Network callbacks use a bounded mailbox, and never touch a QObject across threads.
 //
-// The far end's addresses (a Comet's Janus's, in its offer and trickled after it) are held to the one rule
-// a JetKVM's are (rtc_sdp.h, judgeAddress): UDP to a host by its number (no name is ever looked up), one
-// that may be reached (not unspecified, multicast, the broadcast, nor this PC's loopback unless the KVM is
-// spoken to there), handed to the library made anew of what was judged, with the bundle's mid, and
-// `mostCandidates` at the most; each refusal counted by its reason. Before, each went to the library as it
-// came: a Janus could have had this PC look up names it chose, on a thread each, or send to its own
-// services, other hosts' or a multicast group.
+// The far end's addresses (a Comet's Janus's, in its offer and trickled after it) are held to the one rule a JetKVM's
+// are (rtc_sdp.h, judgeAddress): UDP to a host by its number (no name is ever looked up), one that may be reached (not
+// unspecified, multicast, the broadcast, nor this PC's loopback or its own address on a network unless the KVM is
+// spoken to on loopback), handed to the library made anew of what was judged, with the bundle's mid, and
+// `mostCandidates` at the most; each refusal counted by its reason. Before, each went to the library as it came: a
+// Janus could have had this PC look up names it chose, on a thread each, or send to its own services, other hosts' or a
+// multicast group.
 class WebRtcReceiver : public QObject {
     Q_OBJECT
 public:
     struct Setup {
         // Remote addresses taken at most: those inside the offer and those trickled after it alike.
         int mostCandidates = 64;
-        // Whether an address of this PC's own loopback is taken: only where the KVM's own address is
-        // loopback (a test's stand-in).
+        // Remote addresses said at most, taken or refused, before anything of one is read: past it, none is read at all
+        // (SPEC.md, the far end's addresses).
+        int mostReceived = 128;
+        // Whether an address of this PC's own loopback, or its own on a network, is taken: only where the
+        // KVM's own address is loopback (a test's stand-in).
         bool loopbackAllowed = false;
+        // This PC's own addresses as its interfaces say them, read as each address of the far end's is judged; a
+        // test's own in their place (none: QNetworkInterface::allAddresses).
+        std::function<QList<QHostAddress>()> ownAddresses;
     };
     // What it refused of the far end's addresses, each by its reason (as WebRtcOffer::Refused counts them).
     struct Refused {
@@ -36,8 +44,9 @@ public:
         quint64 malformedCandidates = 0;   // no address of the kind ICE says, a byte of another kind, too long
         quint64 candidatesNotUdp = 0;      // TCP, or another transport
         quint64 namedCandidates = 0;       // a host by a name, which is never looked up
-        quint64 unreachableCandidates = 0; // unspecified, multicast, the broadcast, or a loopback not allowed
+        quint64 unreachableCandidates = 0; // unspecified, multicast, the broadcast, or this PC's own not allowed
         quint64 candidatesBeyond = 0;      // beyond the most taken
+        quint64 candidatesPastBudget = 0;  // said past the most said, not read at all
     };
     explicit WebRtcReceiver(Setup setup, QObject* parent = nullptr);
     ~WebRtcReceiver() override;
@@ -118,6 +127,7 @@ private:
     int m_peer = -1;
     int m_track = -1;
     int m_candidates = 0; // taken
+    int m_received = 0;   // said, taken or refused
     quint64 m_letGo = 0;
     bool m_offered = false; // (offer(): once)
 };

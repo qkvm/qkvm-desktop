@@ -153,6 +153,63 @@ private slots:
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 
+    // The menu of a machine of a qKVM server that does not say it is 0.4.0 or later (the outside security review of
+    // 0.3.0, 8-F2): at its top it says why nothing that would act on the machine is offered, and what to do about it;
+    // what is left of it is drawn as in any menu, and its way out keeps its size and its place in the box.
+    void aMenuOfAMachineOnlyLookedAtSaysWhyAndHoldsStill()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        wall.machines()->setTiles(qkvm::ui::pretendWall());
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        qkvm::ui::ActionsView actions;
+        actions.setAllowed(true);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall, &actions);
+        QVERIFY(window != nullptr);
+        window->resize(1280, 1000);
+        QVERIFY(bringUp(window));
+        QObject* menu = window->findChild<QObject*>(u"machineMenu"_s);
+        QVERIFY(menu != nullptr);
+        // Where a part of the box is, from the box's own corner, and how large.
+        const auto inTheBox = [&](const QString& name) {
+            const QQuickItem* item = theOneSeen(window, name);
+            const auto* frame = menu->property("background").value<QQuickItem*>();
+            return item == nullptr || frame == nullptr ? QRectF()
+                                                       : QRectF(item->mapToItem(frame, QPointF(0, 0)), item->size());
+        };
+        actions.showMenu(menuOfAKvm());
+        QTRY_VERIFY(menu->property("opened").toBool());
+        QTRY_VERIFY(theOneSeen(window, u"row:enlarge"_s) != nullptr);
+        const QRectF wayOut = inTheBox(u"closeBox"_s);
+        const QSizeF enlarging = theOneSeen(window, u"row:enlarge"_s)->size();
+        QVERIFY(!wayOut.isEmpty());
+        QVERIFY(theOneSeen(window, u"menuKeptToLooking"_s) == nullptr);
+
+        const QString said = QString::fromUtf8(qkvm::core::olderServerSaid);
+        actions.showMenu(menuOfAKvm(said));
+        QTRY_VERIFY(theOneSeen(window, u"menuKeptToLooking"_s) != nullptr);
+        QVERIFY(saying(window->contentItem(), said) != nullptr);
+        // Nothing that would act on it.
+        for (const QString& gone : {u"row:keys:Enter"_s, u"row:power:atx_power_long"_s, u"row:port:1"_s,
+                                    u"row:saved:a1"_s, u"row:reboot"_s}) {
+            QVERIFY2(theOneSeen(window, gone) == nullptr, qPrintable(gone));
+        }
+        // Its large view as in any menu, under the sentence; the way out as it was; all of it inside the window.
+        const QQuickItem* enlarge = theOneSeen(window, u"row:enlarge"_s);
+        QVERIFY(enlarge != nullptr);
+        QCOMPARE(enlarge->size(), enlarging);
+        QTRY_COMPARE(inTheBox(u"closeBox"_s), wayOut);
+        const QQuickItem* note = theOneSeen(window, u"menuKeptToLooking"_s);
+        QTRY_VERIFY(note->mapToScene(QPointF(0, note->height())).y() <= enlarge->mapToScene(QPointF(0, 0)).y());
+        QVERIFY(enlarge->mapToScene(QPointF(0, enlarge->height())).y() < window->height());
+        keepPictureOf(window, u"machine-menu-looked-at"_s);
+        actions.showMenu({});
+        QTRY_VERIFY(!menu->property("opened").toBool());
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
     void aMenuLongerThanTheWindowScrollsAndFollowsTheKeyboard()
     {
         qkvm::ui::AboutModel about;
@@ -506,7 +563,8 @@ private slots:
     void theMediaBoxHoldsStillAndOnlyItsListScrolls()
     {
         QFETCH(bool, jetKvm);
-        // A QKVM with one machine's media, more images than the box has room for, and a mount that takes its time.
+        // A QKVM 0.4.0 with one machine's media, more images than the box has room for, and a mount that takes its
+        // time. (Its list says the mark of the machine it is of, as every one from 0.3.2 does: a change goes with it.)
         QJsonArray images;
         for (int at = 1; at <= 40; ++at) {
             images.append(QJsonObject{{u"id"_s, u"image-%1.iso"_s.arg(at)},
@@ -524,7 +582,8 @@ private slots:
                                                                 {u"where"_s, u"device"_s},
                                                                 {u"delete"_s, true},
                                                                 {u"drops_input"_s, jetKvm}}},
-                                      {u"mounted"_s, QJsonValue()}})
+                                      {u"mounted"_s, QJsonValue()},
+                                      {u"listed"_s, u"5d41402abc4b2a76b9719d911017c592"_s}})
                 .toJson(QJsonDocument::Compact);
         int mounts = 0;
         qkvm::core::testing::StandIn server([&](const qkvm::core::testing::Asked& asked) {
@@ -536,6 +595,10 @@ private slots:
             }
             return qkvm::core::testing::Answered{200, list};
         });
+        server.saysItIs =
+            QJsonDocument(
+                QJsonObject{{u"status"_s, u"ok"_s}, {u"version"_s, u"0.4.0"_s}, {u"api"_s, QJsonArray{u"v1"_s}}})
+                .toJson(QJsonDocument::Compact);
         qkvm::core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession(QByteArray(43, 's'));
@@ -554,7 +617,8 @@ private slots:
         QVERIFY(bringUp(window));
         QObject* box = window->findChild<QObject*>(u"mediaBox"_s);
         QVERIFY(box != nullptr);
-        actions.media()->open(&client, u"kvm"_s, {}, u"NAS"_s, u"kvm"_s, &underWay, u"kvm"_s, u"srv"_s);
+        actions.media()->open(&client, u"kvm"_s, QString::fromLatin1(qkvm::core::testing::aTarget), u"NAS"_s, u"kvm"_s,
+                              &underWay, u"kvm"_s, u"srv"_s);
         QTRY_VERIFY(box->property("opened").toBool());
         // Where everything stands while nothing is listed yet: so it stands throughout.
         const auto place = [&](const QString& name) {
@@ -1369,6 +1433,9 @@ private slots:
         // A file with no part at all says so.
         clickOn(window, theOne(window, u"importChoose"_s));
         QTRY_COMPARE(seenNamed(window, u"importRead"_s), 1);
+        // (Read off the disk beside the window first, 1-F2: until then its button is there and cannot be pressed. Its
+        // name is said already, the one before's, so nothing else tells when that is done.)
+        QTRY_VERIFY(theOne(window, u"importRead"_s)->isEnabled());
         clickOn(window, theOne(window, u"importRead"_s));
         QTRY_COMPARE(readAsked.count(), 2);
         files.fileWasRead(readAsked.at(1).at(0).toULongLong(), qkvm::core::FileContents{});
@@ -6011,6 +6078,61 @@ private slots:
         shown = signedIn();
         shown.locked = true;
         session.show(shown);
+        QTRY_VERIFY(says(window->contentItem(), u"Nothing to show"_s));
+        QVERIFY(!says(window->contentItem(), sentence));
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // (0.4.0, B4) Somebody whom the qKVM signs in through its identity provider has no password there, and the wall
+    // answers such a name as a wrong password, counting the try. Where somebody signs in, that is said before anybody
+    // tries, with what to ask for, beside the lines that are typed into; nothing is asked of the server for it, and a
+    // sign-in is sent only when asked, once, as before. Not where a server is named, nor on the wall.
+    void whereSomebodySignsInItIsSaidThatAnAccountOfTheIdentityProviderCannot()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        qkvm::ui::SessionView session;
+        qkvm::ui::SessionView::Shown shown;
+        shown.stage = u"address"_s;
+        shown.address = u"192.168.1.10:8787"_s;
+        session.show(shown);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        const QSignalSpy signInAsked(&session, &qkvm::ui::SessionView::signInAsked);
+        const QString sentence = u"An account that signs in through an identity provider cannot sign in here: "
+                                 u"qKVM Desktop does not sign in through one. Ask an admin of this qKVM for an account "
+                                 u"with a password."_s;
+        const auto* note = window->findChild<QQuickItem*>(u"providerAccounts"_s);
+        const auto* password = window->findChild<QQuickItem*>(u"password"_s);
+        QVERIFY(note != nullptr && password != nullptr);
+        QVERIFY(!note->isVisible());
+        QVERIFY(!says(window->contentItem(), sentence));
+
+        shown.stage = u"signIn"_s;
+        shown.encrypted = true;
+        session.show(shown);
+        QTRY_VERIFY(says(window->contentItem(), sentence));
+        QVERIFY(note->isVisible());
+        // (Under the password once the column has put what it shows now in place, at its next polish: at once, the
+        // note was still where it was hidden, in one run.)
+        QTRY_VERIFY(note->mapToScene(QPointF(0, 0)).y() >= password->mapToScene(QPointF(0, password->height())).y());
+        const QColor colour = note->property("color").value<QColor>();
+        QVERIFY2(colour == QColor(0x94, 0xa3, 0xb8) || colour == QColor(0x64, 0x74, 0x8b), qPrintable(colour.name()));
+        keepPictureOf(window, u"connect-sign-in-provider"_s);
+        type(window, u"a password"_s);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(signInAsked.count(), 1);
+        // Refused as a wrong password is: the sentence stays, and nothing is sent again.
+        shown.problem = u"Wrong user name or password"_s;
+        session.show(shown);
+        QTRY_VERIFY(says(window->contentItem(), u"Wrong user name or password"_s));
+        QVERIFY(says(window->contentItem(), sentence));
+        QTest::qWait(100);
+        QCOMPARE(signInAsked.count(), 1);
+
+        session.show(signedIn());
         QTRY_VERIFY(says(window->contentItem(), u"Nothing to show"_s));
         QVERIFY(!says(window->contentItem(), sentence));
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));

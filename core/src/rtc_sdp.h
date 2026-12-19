@@ -1,8 +1,10 @@
 #pragma once
 
 #include <QByteArray>
+#include <QHostAddress>
 #include <QList>
 #include <QUrl>
+#include <functional>
 #include <optional>
 
 namespace qkvm::core {
@@ -53,8 +55,10 @@ WithoutAddresses withoutAddresses(const QByteArray& sdp);
 // relay; its transport UDP; its host a number (an IPv4 address in four parts, or an IPv6 one: a name is
 // never looked up, a local one of mDNS among them); and one that may be reached: not unspecified (nor
 // in 0.0.0.0/8, nor IPv4 written in the old way inside ::/96), multicast or the broadcast, and not this
-// PC's loopback unless that is allowed (the far end's own signalling address is loopback). What follows
-// its type is not handed on.
+// PC's loopback unless that is allowed (the far end's own signalling address is loopback); nor, where it
+// is not, an address of this PC's own on a network (`own`: its interfaces' addresses, read for each address
+// judged by ownAddressesNow; 5-F3 of the outside security review of 0.3.0), whatever interface an IPv6 one is
+// said for. What follows its type is not handed on.
 enum class AddressFault { None, Malformed, NotUdp, Named, Unreachable };
 struct JudgedAddress {
     AddressFault fault = AddressFault::Malformed;
@@ -62,7 +66,25 @@ struct JudgedAddress {
     // the host as the number judged (an IPv4 address written as IPv6 as the IPv4 one it is).
     QByteArray candidate;
 };
-JudgedAddress judgeAddress(const QByteArray& candidate, bool loopbackAllowed);
+JudgedAddress judgeAddress(const QByteArray& candidate, bool loopbackAllowed, const QList<QHostAddress>& own = {});
+// This PC's own addresses as its interfaces say them now (QNetworkInterface::allAddresses, or `read`, a test's own,
+// where it is given): read as each address of the far end's is judged, and not once as a connection is made (F2 of the
+// outside security review of 0.4.0: one given to this PC after that passed as another's). Nothing where they
+// cannot be read (not one said, its loopback's neither): every address is then refused. None where its loopback is
+// allowed (a test's stand-in there).
+std::optional<QList<QHostAddress>> ownAddressesNow(bool loopbackAllowed,
+                                                   const std::function<QList<QHostAddress>()>& read = {});
+// An address of the far end's as a connection takes one (WebRtcOffer's and WebRtcReceiver's alike, after their count of
+// those said): what costs nothing first, its own text (judgeAddress, against no address of this PC's) and whether one
+// more is taken (`more`); this PC's own addresses read (ownAddressesNow, by `read`) only for one that would be taken,
+// and it judged against them then, which on a PC of many interfaces takes a while (F13 of the outside code review of
+// 0.4.0). `beyond`: its text is good, and no more is taken.
+struct FarAddress {
+    JudgedAddress judged;
+    bool beyond = false;
+};
+FarAddress judgeFarAddress(const QByteArray& candidate, bool loopbackAllowed, bool more,
+                           const std::function<QList<QHostAddress>()>& read);
 
 // Whether a device is spoken to at this PC's own loopback ("localhost", or a loopback address by its number):
 // only then are the loopback addresses it says taken (a test's stand-in; a JetKVM's and a Comet's alike).

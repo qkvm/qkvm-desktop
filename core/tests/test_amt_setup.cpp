@@ -351,6 +351,7 @@ private slots:
         QTest::newRow("offered") << 0;
         QTest::newRow("not offered") << 1;
         QTest::newRow("said in a way that cannot be read") << 2;
+        QTest::newRow("said in a text not as written") << 3; // (3-F6)
     }
     void whatTheEngineDoesNotOfferIsRefused()
     {
@@ -359,6 +360,8 @@ private slots:
         engine.biosSetupSupported = how != 1;
         if (how == 2) {
             engine.sayInstead.insert("BIOSSetup", "maybe");
+        } else if (how == 3) {
+            engine.notAsWritten.insert("AMT_BootCapabilities.BIOSSetup");
         }
         Run run;
         Notes notes;
@@ -446,8 +449,13 @@ private slots:
         const auto device = driverOf(engine, run, quick(notes.kept));
         const base::Result<core::Done> came = pressed(*device);
         QCOMPARE(codeOf(came), std::string("action_failed"));
+        // (Of an instance not read whole, every flag may be said again past what was read: none of its options can be
+        // read, 3-F6.)
+        const QString which = how == 3 ? u"PlatformErase, SecureErase, ConfigurationDataReset, ReflashBIOS, UseIDER, "
+                                         u"UserPasswordBypass"_s
+                                       : u"SecureErase"_s;
         QCOMPARE(wordsOf(came), u"Nothing was done: whether a boot option that qKVM does not arm is set on this PC "
-                                u"cannot be read (SecureErase). Look at its boot settings first."_s);
+                                u"cannot be read (%1). Look at its boot settings first."_s.arg(which));
         QVERIFY(engine.bootPuts.isEmpty() && engine.bootSteps.isEmpty() && engine.powerChanges.isEmpty());
         QVERIFY(notes.kept->all().isEmpty());
     }
@@ -465,13 +473,19 @@ private slots:
         QTest::newRow("on, its role no number") << 4;
         QTest::newRow("on, its role unknown (0)") << 5;
         QTest::newRow("on, its role not to be listed") << 6;
+        // 3-F6: a text not as written (cleaned of a sign that cannot be shown), and a flag said where an instance is
+        // not read whole (it is said again past what is read): neither is read as what it seems to say.
+        QTest::newRow("in a text not as written") << 7;
+        QTest::newRow("said, and again after hundreds of others") << 8;
+        QTest::newRow("on, its role in a text not as written") << 9;
     }
     void aBiosSetupBootThatCannotBeReadSendsNothing()
     {
         QFETCH(int, how);
         AmtByHand engine;
         const QByteArray name = "AMT_BootSettingData.BIOSSetup";
-        if (how >= 4) {
+        const bool ofTheRole = (how >= 4 && how <= 6) || how == 9;
+        if (ofTheRole) {
             engine.biosSetupArmed = true;
             engine.roleIsNext = true;
             engine.roleSays = how == 5 ? 0 : 1;
@@ -479,11 +493,17 @@ private slots:
                 engine.sayInstead.insert("CIM_ElementSettingData.IsNext", "maybe");
             } else if (how == 6) {
                 engine.troubles.insert("Enumerate CIM_ElementSettingData", AmtByHand::Trouble{AmtByHand::Odd::Fault});
+            } else if (how == 9) {
+                engine.notAsWritten.insert("CIM_ElementSettingData.IsNext");
             }
         } else if (how == 0) {
             engine.sayInstead.insert(name, "maybe");
         } else if (how == 3) {
             engine.saidLast.insert(name, 300);
+        } else if (how == 7) {
+            engine.notAsWritten.insert(name);
+        } else if (how == 8) {
+            engine.reshaped.insert(name, AmtByHand::Shape::AgainLate);
         } else {
             engine.reshaped.insert(name, how == 1 ? AmtByHand::Shape::Twice : AmtByHand::Shape::AsARecord);
         }
@@ -492,10 +512,16 @@ private slots:
         const auto device = driverOf(engine, run, quick(notes.kept));
         const base::Result<core::Done> came = pressed(*device);
         QCOMPARE(codeOf(came), std::string("action_failed"));
-        QCOMPARE(wordsOf(came), u"Nothing was done: whether this PC's BIOS setup boot is armed already cannot be read. "
-                                u"Look at its boot settings first."_s);
+        // (Of boot settings not read whole, every flag may be said again past what was read: the options that qKVM
+        // does not arm are named first, 3-F6.)
+        QCOMPARE(wordsOf(came), how == 3 || how == 8
+                                    ? u"Nothing was done: whether a boot option that qKVM does not arm is set on this "
+                                      u"PC cannot be read (PlatformErase, SecureErase, ConfigurationDataReset, "
+                                      u"ReflashBIOS, UseIDER, UserPasswordBypass). Look at its boot settings first."_s
+                                    : u"Nothing was done: whether this PC's BIOS setup boot is armed already cannot "
+                                      u"be read. Look at its boot settings first."_s);
         QVERIFY(asked(engine).contains(Request{"Get", "AMT_BootSettingData"}));
-        QCOMPARE(asked(engine).contains(Request{"Enumerate", "CIM_ElementSettingData"}), how >= 4);
+        QCOMPARE(asked(engine).contains(Request{"Enumerate", "CIM_ElementSettingData"}), ofTheRole);
         QVERIFY(engine.bootPuts.isEmpty() && engine.bootSteps.isEmpty() && engine.powerChanges.isEmpty());
         QVERIFY(notes.kept->all().isEmpty());
     }
@@ -787,6 +813,56 @@ private slots:
         QVERIFY(engine.powerChanges.isEmpty());
         QCOMPARE(engine.bootSteps, (QList<QByteArray>{armed, role}));
         QCOMPARE(engine.bootPuts.size(), 1);
+        QVERIFY(notes.kept->all().isEmpty());
+    }
+
+    // 3-F4 of the outside security review of 0.3.0: the BIOS setup boot this press armed, read right before the power
+    // command in a way that cannot be read, or not said there at all: whether the PC would start into its BIOS setup
+    // is not known, so the command does not go. The boot is cleared again, that is said, and the note goes.
+    void aBootUnreadBeforeThePowerCommandStopsIt_data()
+    {
+        QTest::addColumn<int>("how");
+        QTest::newRow("said in a way that cannot be read") << 0;
+        QTest::newRow("in a text not as written") << 1;
+        QTest::newRow("not said") << 2;
+    }
+    void aBootUnreadBeforeThePowerCommandStopsIt()
+    {
+        QFETCH(int, how);
+        AmtByHand engine;
+        const QByteArray name = "AMT_BootSettingData.BIOSSetup";
+        // (Only that read: from the role on until the next read of the boot settings, which is the one before the
+        // power command.)
+        int stage = 0;
+        engine.afterEach = [&engine, &stage, how, name](const QByteArray& answered) {
+            if (stage == 0 && answered == "SetBootConfigRole CIM_BootService") {
+                stage = 1;
+                if (how == 0) {
+                    engine.sayInstead.insert(name, "maybe");
+                } else if (how == 1) {
+                    engine.notAsWritten.insert(name);
+                } else {
+                    engine.unsaid.insert(name);
+                }
+            } else if (stage == 1 && answered == "Get AMT_BootSettingData") {
+                stage = 2;
+                engine.sayInstead.clear();
+                engine.notAsWritten.clear();
+                engine.unsaid.clear();
+            }
+        };
+        Run run;
+        Notes notes;
+        const auto device = driverOf(engine, run, quick(notes.kept));
+        const base::Result<core::Done> came = pressed(*device);
+        QCOMPARE(stage, 2);
+        QCOMPARE(codeOf(came), std::string("action_failed"));
+        QCOMPARE(wordsOf(came), u"Nothing was done: the power change did not go through (it was not sent: whether the "
+                                u"BIOS setup boot is still armed could not be read right before it); the BIOS setup "
+                                u"boot was cleared again."_s);
+        QVERIFY(engine.powerChanges.isEmpty());
+        QCOMPARE(engine.bootSteps, (QList<QByteArray>{armed, role, cleared}));
+        QVERIFY(!engine.biosSetupArmed);
         QVERIFY(notes.kept->all().isEmpty());
     }
 

@@ -179,13 +179,14 @@ public:
         return now.scanned;
     }
 
-    // Lets the loop turn until nothing of that is held any more, `ms` at the most: how many are held still then.
-    static int heldStillAfter(int ms)
+    // Lets the loop turn until no more than `atMost` of that is held (nothing, unless said), `ms` at the most: how many
+    // are held still then.
+    static int heldStillAfter(int ms, int atMost = 0)
     {
         QElapsedTimer waited;
         waited.start();
         int held = heldStill();
-        while (held > 0 && waited.elapsed() < ms) {
+        while (held > atMost && waited.elapsed() < ms) {
             QTest::qWait(20);
             held = heldStill();
         }
@@ -637,6 +638,9 @@ core::RfbScreen::WayIn wayInto(const QUrl& address)
 // A qKVM server by hand, on a thread of its own (OnItsOwnThread): a sign-in's yes with its session, a file of the wall
 // for an export, what a file holds for its reading, and what was taken of it for its taking in.
 struct AQkvm {
+    // (A qKVM 0.4.0, which says so: what acts on a machine goes to no server before it, the outside security review of
+    // 0.3.0, 8-F2.)
+    AQkvm() { server.saysItIs = core::testing::aQkvm040; }
     QUrl address() const { return QUrl(server.address()); }
 
     core::testing::StandIn server{[](const core::testing::Asked& asked) {
@@ -646,6 +650,13 @@ struct AQkvm {
                 R"({"ok": true, "user": {"id": "u1", "name": "anna", "role": "admin", "token": false}})",
                 "application/json",
                 {"Set-Cookie: qkvm_session=abc123; Path=/; HttpOnly"}};
+        }
+        if (asked.path == "/api/v1/display") {
+            return core::testing::Answered{
+                200,
+                R"({"ok": true, "user": {"id": "token:t1", "name": "Lobby screen", "role": "viewer", "token": true}})",
+                "application/json",
+                {"Set-Cookie: qkvm_session=shown1; Path=/; HttpOnly"}};
         }
         if (asked.path == "/api/v1/export") {
             return core::testing::Answered{200, R"({"format": "qkvm-export", "sealed": {}})"};
@@ -661,6 +672,13 @@ struct AQkvm {
         return core::testing::Answered{200, R"({"devices": 0, "actions": 0, "alerts": false, "wall": false})"};
     }};
 };
+
+// An action named for the machine at its tile (`target`), as a wall 0.4.0 names it.
+core::Action named(core::Action action)
+{
+    action.target = QString::fromLatin1(core::testing::aTarget);
+    return action;
+}
 
 core::RfbScreen::Limits consoleQuick()
 {
@@ -1157,11 +1175,21 @@ private slots:
                         })
                      .ok();
              });
+        // (And a display link's key, which lets whoever holds it in as the screen: what 1-C4's fix left.)
+        road(u"a display link's key"_s, "qkvm_Seven9Pc5sDisplayKey",
+             [](core::ServerClient& client, const QString& typed) {
+                 QByteArray key = typed.toLatin1();
+                 const bool came =
+                     answerTo<core::Account>([&](auto done) { client.openDisplay(key, std::move(done)); }).ok();
+                 core::wipeInPlace(key);
+                 return came;
+             });
         // (And a text typed on a machine through the server, which may be a password: the second security review of
         // 0.3.0, as 1-C4 was checked.)
         road(u"a text typed on a machine"_s, "qkvmSix8Nb4r", [](core::ServerClient& client, const QString& text) {
+            // (Named for the machine at its tile, as a wall 0.4.0 names it.)
             return answerTo<core::Done>(
-                       [&](auto done) { client.act(u"m1"_s, core::Action::type(text, true), std::move(done)); })
+                       [&](auto done) { client.act(u"m1"_s, named(core::Action::type(text, true)), std::move(done)); })
                 .ok();
         });
         QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u"; "_s)));
@@ -1236,9 +1264,11 @@ private slots:
             pacing.saidNo(core::SignInPacing::what(u"login", nowhere, u"admin"_s, u"wrong"_s), {});
             QVERIFY(kept.waitForWritten(5000));
         }
+        // (Held still: the store's own copy, and nothing else, once the pool's thread has let go of what it was handed
+        // to write with, a moment after the writing ended: on a busy machine it held it still as it was looked at, on
+        // 2026-12-18. What it let go of is looked at as it goes.)
+        const int held = WhatIsGivenBack::heldStillAfter(10000, 1);
         const int found = WhatIsGivenBack::holdingIt();
-        // (Held still: the store's own copy, and nothing else.)
-        const int held = WhatIsGivenBack::heldStill();
         secrets.watching.reset();
         QCOMPARE(found, 0);
         QCOMPARE(held, 1);

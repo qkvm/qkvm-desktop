@@ -22,12 +22,16 @@ private slots:
     void theBiosSetupIsGivenFourMinutesToBeAnswered()
     {
         StandIn server([](const Asked& asked) {
+            // (A qKVM 0.4.0: a start into setup goes to no server before it, the outside security review of 0.3.0,
+            // 8-F2.)
             if (asked.path == "/healthz") {
-                return Answered{200, R"({"status": "ok", "version": "0.3.0", "api": ["v1"]})"};
+                return Answered{200, core::testing::aQkvm040};
             }
-            // (Its power, read right before the start: the seventh re-check of the outside review of 0.2.1, x3.5.)
+            // (Its power, read right before the start: the seventh re-check of the outside review of 0.2.1, x3.5. Its
+            // row names the machine at its tile.)
             if (asked.path == "/api/v1/status") {
-                return Answered{200, R"({"rack": {"state": "online", "atx": {"enabled": true, "power": true}}})"};
+                return Answered{200, R"({"rack": {"state": "online", "target": "0123456789abcdef0123456789abcdef", )"
+                                     R"("atx": {"enabled": true, "power": true}}})"};
             }
             // A controller that is slow to come to its restart: nothing is said for longer than an action is given.
             Answered late{200, R"({"ok": true, "note": null})"};
@@ -40,6 +44,7 @@ private slots:
         core::Action setup = core::Action::plain(u"bios_setup"_s);
         setup.watching = true;
         setup.askedOn = true;
+        setup.target = QString::fromLatin1(core::testing::aTarget);
         QList<base::Result<core::Done>> answers;
         QElapsedTimer took;
         took.start();

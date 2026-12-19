@@ -249,10 +249,11 @@ void redfishSeeds(Seeds& seeds)
 "@Redfish.ActionInfo":"/redfish/v1/Systems/Self/ResetActionInfo"}},"IndicatorLED":"Blinking"})");
     put('\x00', R"({"@odata.id":"/redfish/v1/Systems/Self/ResetActionInfo","Parameters":[{"Name":"ResetType",
 "AllowableValues":["On","ForceOff","ForceRestart","GracefulRestart"]}]})");
-    put('\x00', R"({"@odata.id":"/redfish/v1/Chassis/1/Thermal","Temperatures":[{"Name":"CPU0_TEMP","ReadingCelsius":45,
+    put('\x00',
+        R"({"@odata.id":"/redfish/v1/Chassis/1/Thermal","Temperatures":[{"Name":"TEMP_CPU_A","ReadingCelsius":45,
 "Status":{"Health":"OK","State":"Enabled"}},{"Name":"PCH","ReadingCelsius":61.5,"Status":{"Health":"Critical"}}],
-"Fans":[{"Name":"CPU_FAN1","Reading":3200,"ReadingUnits":"RPM","Status":{"State":"Enabled","Health":"OK"}},
-{"Name":"SYS_FAN2","Reading":40,"ReadingUnits":"Percent","Status":{"State":"Absent"}}]})");
+"Fans":[{"Name":"FAN_CPU_A","Reading":3200,"ReadingUnits":"RPM","Status":{"State":"Enabled","Health":"OK"}},
+{"Name":"FAN_REAR_2","Reading":40,"ReadingUnits":"Percent","Status":{"State":"Absent"}}]})");
     put('\x00', R"({"@odata.id":"/redfish/v1/Chassis/1/ThermalSubsystem/ThermalMetrics","TemperatureReadingsCelsius":[
 {"DeviceName":"CPU","Reading":50,"DataSourceUri":"/redfish/v1/Chassis/1/Sensors/temperature_CPU"},
 {"Reading":30,"DataSourceUri":"/redfish/v1/Chassis/1/Sensors/temperature_Inlet"}]})");

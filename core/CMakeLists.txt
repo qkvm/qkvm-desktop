@@ -15,6 +15,7 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/incidents.h src/incidents.cpp
     include/qkvm/core/update_release.h src/update_release.cpp
     include/qkvm/core/updates.h src/updates.cpp
+    include/qkvm/core/folder_rights.h src/folder_rights.cpp
     include/qkvm/core/update_cache.h src/update_cache.cpp
     include/qkvm/core/data_folder.h src/data_folder.cpp
     include/qkvm/core/profile.h src/profile.cpp
@@ -141,6 +142,7 @@ qt_add_library(qkvm_core STATIC
     src/proxmox_screen.cpp
     src/board_holds.cpp
     src/kvmd_board.cpp
+    src/kvmd_reset.cpp
     src/kvmd_fingerbot.cpp
     src/kvmd_media.cpp
     src/kvmd_media_answers.cpp
@@ -247,6 +249,7 @@ target_sources(qkvm_core_stand_in INTERFACE
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/media_by_hand.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/memory_secrets.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/redfish_by_hand.h"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/rights_by_hand.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stand_in.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/stillness.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/wall_of_a_test.h"
@@ -261,7 +264,8 @@ qkvm_add_test(test_core_connection SOURCES tests/test_connection.cpp LIBRARIES q
 # capacity (8192 marks, each made by Windows' SHA-256 over a buffer written over: F5), and 192 s whole on the slow
 # cores with a build beside it. 300, about 56% above that.
 qkvm_add_test(test_core_sign_in_pacing SOURCES tests/test_sign_in_pacing.cpp LIBRARIES qkvm_core TIMEOUT 300)
-qkvm_add_test(test_core_pacing_file SOURCES tests/test_pacing_file.cpp tests/memory_secrets.h LIBRARIES qkvm_core)
+qkvm_add_test(test_core_pacing_file SOURCES tests/test_pacing_file.cpp tests/memory_secrets.h tests/deny_this_user.h
+    LIBRARIES qkvm_core)
 # The profile's way back at a start of another version (SPEC.md section 11.2), in a scratch folder.
 qkvm_add_test(test_core_profile SOURCES tests/test_profile.cpp LIBRARIES qkvm_core)
 # A device's password and what is made of it for a sign-in, written over at every boundary where it changes hands (the
@@ -307,7 +311,9 @@ qkvm_add_test(test_core_kvmd_answers SOURCES tests/test_kvmd_answers.cpp LIBRARI
 # line's silence and goodbye times in its cases made longer than a stall of a loaded PC, some 25 s more in all; its time
 # is waited, not worked): 77 to 87 s in the gate before, now 104 s in debug and 110 s under the sanitizer alone on vm16,
 # and in ten runs of each with the rest of the suite beside it, 101 to 107 s in debug and 108 to 113 s under the
-# sanitizer. 240, about twice the worst.
+# sanitizer. With the silence of a KVM that answers nothing made 4 s (0.3.0's release, over TLS in debug), 128 s in
+# debug and 134 s under the sanitizer, each beside the other's build and run on a test machine. 240, nearly twice
+# the worst.
 qkvm_add_test(test_core_kvmd_console_line
     SOURCES tests/test_kvmd_console_line.cpp LIBRARIES qkvm_core qkvm_core_stand_in TIMEOUT 240)
 target_compile_definitions(test_core_kvmd_console_line PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
@@ -421,9 +427,14 @@ target_include_directories(test_core_kvmd_keys PRIVATE "${CMAKE_CURRENT_SOURCE_D
 qkvm_add_test(test_core_several_inputs SOURCES tests/test_several_inputs_seen.cpp
     LIBRARIES qkvm_core qkvm_core_stand_in)
 # A kvmd KVM's power board, apart from the rest of its driver (whose program was at 59% of its limit, 148 s alone in
-# Debug on the slow cores, on 2026-11-05).
+# Debug on the slow cores, on 2026-11-05). Its limit is measured once the reset judged by the screen came in (0.4.0, 23
+# cases and rows of some 53 s together; the program was 80 to 86 s before): 111.8 to 118.9 s of the two minutes in a
+# full run of every program (release, Debug, and under the address sanitizer), 116 s alone in Debug and 130 s under the
+# address sanitizer on a busy test machine. The time is waited, not worked: the watches run on real time, made short
+# already, and shorter still would put the races they look at within a few hundred milliseconds of each other. 240,
+# about 85% above the worst seen, so that a busy machine stays well inside the time margins.
 qkvm_add_test(test_core_kvmd_board SOURCES tests/test_kvmd_board.cpp tests/holds_clock.h
-    LIBRARIES qkvm_core qkvm_core_stand_in)
+    LIBRARIES qkvm_core qkvm_core_stand_in TIMEOUT 240)
 target_compile_definitions(test_core_kvmd_board PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # This PC's own screen watches (c7): pictures compared off the interface thread, alerts and their pictures kept. Its
 # limit is measured, as the gate's time margins ask (F2: 100.4 s of the two minutes, 84%, under the address sanitizer
@@ -650,6 +661,11 @@ qkvm_add_test(test_core_server_client_turns SOURCES tests/test_server_client_tur
 # A machine's virtual media through a server: its list, a mount, an unmount, a deletion.
 qkvm_add_test(test_core_server_client_media SOURCES tests/test_server_client_media.cpp
     LIBRARIES qkvm_core qkvm_core_stand_in)
+# What acts on a machine goes only to a server that says it is 0.4.0 or later: each kind of it, refused for a server
+# before 0.4.0, one that says no version or one that cannot be read, and a pre-release of 0.4.0, with nothing sent; and
+# sent as ever to 0.4.0 and later.
+qkvm_add_test(test_core_server_client_older SOURCES tests/test_server_client_older.cpp
+    LIBRARIES qkvm_core qkvm_core_stand_in)
 # The released API as data (tests/data/api_v1.json, web 0.4.0's, api_v1-from.txt): every request the client can send is
 # one it promises, as it is sent, and every code of a server's the program treats specially is one it lists; the
 # client's own source and the views' that read a server's answers are looked through for that.
@@ -663,7 +679,8 @@ qkvm_add_test(test_core_server_client_upload SOURCES tests/test_server_client_up
 # A file read on a thread of its own for an upload: opened, measured and read there, no more held than it may read
 # ahead, read again from where it is moved to, and let go of without waiting for a read that does not come back.
 qkvm_add_test(test_core_read_ahead SOURCES tests/test_read_ahead.cpp LIBRARIES qkvm_core)
-qkvm_add_test(test_core_settings SOURCES tests/test_settings.cpp tests/exchange_by_hand.h LIBRARIES qkvm_core)
+qkvm_add_test(test_core_settings SOURCES tests/test_settings.cpp tests/exchange_by_hand.h tests/deny_this_user.h
+    LIBRARIES qkvm_core)
 target_compile_definitions(test_core_settings
     PRIVATE QKVM_EXPORT_EXAMPLES="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/export")
 qkvm_add_test(test_core_strict_json SOURCES tests/test_strict_json.cpp LIBRARIES qkvm_core)
@@ -754,8 +771,8 @@ target_compile_definitions(test_engine_native_video_realtime PRIVATE QKVM_TESTDA
 set_tests_properties(test_engine_native_video_realtime PROPERTIES RUN_SERIAL TRUE)
 
 qkvm_add_test(test_core_video_diagnostics SOURCES tests/test_video_diagnostics.cpp LIBRARIES qkvm_core)
-qkvm_add_test(test_core_updates SOURCES tests/test_updates.cpp tests/update_by_hand.h LIBRARIES qkvm_core bcrypt
-    TIMEOUT 180)
+qkvm_add_test(test_core_updates SOURCES tests/test_updates.cpp tests/update_by_hand.h tests/deny_this_user.h
+    LIBRARIES qkvm_core bcrypt TIMEOUT 180)
 # (Its feeds signed by the release tools are read from tests/data: a release build trims the folder off __FILE__.)
 target_compile_definitions(test_core_updates PRIVATE QKVM_TEST_SOURCES="${CMAKE_CURRENT_SOURCE_DIR}/tests")
 # What the updater of a Setup copy runs in the tests, in Setup's place (no test runs a setup): it writes down how it
@@ -766,6 +783,11 @@ set_target_properties(qkvm-test-stand-in-setup PROPERTIES AUTOMOC OFF AUTOUIC OF
 add_dependencies(test_core_updates qkvm-test-stand-in-setup)
 
 qkvm_add_test(test_core_incidents SOURCES tests/test_incidents.cpp LIBRARIES qkvm_core)
+# Who may change a copy's own folder, read from folders and files made with each kind of list of who may do what.
+qkvm_add_test(test_core_folder_rights SOURCES tests/test_folder_rights.cpp LIBRARIES qkvm_core)
+# (The files of the ZIP as it is published, laid out as it unpacks.)
+target_compile_definitions(test_core_folder_rights PRIVATE
+    QKVM_PUBLISHED_FILES="${CMAKE_SOURCE_DIR}/packaging/published-files.json")
 
 # What the fuzz targets ever found (a crash, a hang, a promise broken), each input as bytes in the source, run through
 # the very harness that found it (core/fuzz, rfb/fuzz, bmc/fuzz, base/fuzz), in every preset; and the input with which

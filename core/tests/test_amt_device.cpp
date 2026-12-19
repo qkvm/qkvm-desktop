@@ -376,16 +376,29 @@ private slots:
     {
         QTest::addColumn<QByteArrayList>("banks");
         QTest::addColumn<double>("total"); // (none said: below 0)
-        QTest::newRow("every bank read") << QByteArrayList{"8589934592", "8589934592"} << 16.0;
-        QTest::newRow("an empty slot") << QByteArrayList{"8589934592", ""} << 8.0;
-        QTest::newRow("a bank that cannot be read") << QByteArrayList{"8589934592", "much"} << -1.0;
+        QTest::addColumn<int>("how");      // 1: its Capacity in a text not as written; 2: said again past what is read
+        const QByteArrayList both{"8589934592", "8589934592"};
+        QTest::newRow("every bank read") << both << 16.0 << 0;
+        QTest::newRow("an empty slot") << QByteArrayList{"8589934592", ""} << 8.0 << 0;
+        QTest::newRow("a bank that cannot be read") << QByteArrayList{"8589934592", "much"} << -1.0 << 0;
+        // 3-F6, and 1-F13's instance not read whole (its Capacity may lie past what was read).
+        QTest::newRow("a bank's Capacity in a text not as written") << both << -1.0 << 1;
+        QTest::newRow("a bank not read whole") << both << -1.0 << 2;
+        QTest::newRow("a bank whose Capacity lies past what is read")
+            << QByteArrayList{"8589934592", "late 8589934592"} << -1.0 << 0;
     }
     void itsMemoryIsSaidOnlyWhereEveryBankCanBeRead()
     {
         QFETCH(QByteArrayList, banks);
         QFETCH(double, total);
+        QFETCH(int, how);
         AmtByHand engine;
         engine.memory = banks;
+        if (how == 1) {
+            engine.notAsWritten.insert("CIM_PhysicalMemory.Capacity");
+        } else if (how == 2) {
+            engine.reshaped.insert("CIM_PhysicalMemory.Capacity", AmtByHand::Shape::AgainLate);
+        }
         Run run;
         const auto device = driverOf(engine, run);
         const core::Status said = lookedAt(*device);
@@ -409,11 +422,26 @@ private slots:
         QCOMPARE(said.model, QString(59, u'A') + u" Example Desk"_s);
     }
 
-    // A power it says in a way that is no number is no power: the look says so, and a press sends nothing.
+    // A power it says in a way that is no number is no power: the look says so, and a press sends nothing. So too a
+    // number in a text not as written, or one said again past what is read (3-F6).
+    void aPowerThatCannotBeReadIsNoPower_data()
+    {
+        QTest::addColumn<int>("how");
+        QTest::newRow("a word") << 0;
+        QTest::newRow("in a text not as written") << 1;
+        QTest::newRow("said again past what is read") << 2;
+    }
     void aPowerThatCannotBeReadIsNoPower()
     {
+        QFETCH(int, how);
         AmtByHand engine;
-        engine.sayInstead.insert("PowerState", "on");
+        if (how == 0) {
+            engine.sayInstead.insert("PowerState", "on");
+        } else if (how == 1) {
+            engine.notAsWritten.insert("PowerState");
+        } else {
+            engine.reshaped.insert("PowerState", AmtByHand::Shape::AgainLate);
+        }
         Run run;
         const auto device = driverOf(engine, run);
         const core::Status said = lookedAt(*device);
@@ -435,6 +463,7 @@ private slots:
         QTest::newRow("as a record") << 1;
         QTest::newRow("after hundreds of others") << 2;
         QTest::newRow("a 65th offer") << 3;
+        QTest::newRow("in a text not as written") << 4; // (3-F6)
     }
     void anOfferThatCannotBeReadSendsNothing()
     {
@@ -446,6 +475,8 @@ private slots:
             engine.reshaped.insert("AvailableRequestedPowerStates", AmtByHand::Shape::AsARecord);
         } else if (how == 2) {
             engine.saidLast.insert("AvailableRequestedPowerStates", 300);
+        } else if (how == 4) {
+            engine.notAsWritten.insert("AvailableRequestedPowerStates");
         } else {
             // (2, 8 and 12 among the first 64, then 61 others no engine offers, and a reset, 10, the 65th.)
             engine.offered = {2, 8, 12};
@@ -459,14 +490,19 @@ private slots:
         for (const QString& kind : {u"atx_power_long"_s, u"atx_reset"_s, u"power_off"_s}) {
             const base::Result<core::Done> came = pressed(*device, kind);
             QCOMPARE(codeOf(came), std::string("action_failed"));
-            QCOMPARE(wordsOf(came),
-                     u"Nothing was sent: the machine's list of the power changes it offers could not be read"_s);
+            // (Of an instance not read whole, its power state cannot be read either: it may be said again past what
+            // was read, 3-F6.)
+            const QString said = how == 2 ? u"Nothing was sent: the machine does not say how its power is"_s
+                                          : u"Nothing was sent: the machine's list of the power changes it offers "
+                                            u"could not be read"_s;
+            QCOMPARE(wordsOf(came), said);
         }
         QVERIFY(engine.powerChanges.isEmpty());
         // Said as nothing at all, it is anything (an engine that lists none), as the web's.
         engine.sayInstead.clear();
         engine.reshaped.clear();
         engine.saidLast.clear();
+        engine.notAsWritten.clear();
         engine.offered.clear();
         QCOMPARE(codeOf(pressed(*device, u"atx_reset"_s)), std::string("done"));
         QCOMPARE(changesAsked(engine), QList<int>{10});

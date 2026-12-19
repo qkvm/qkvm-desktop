@@ -256,6 +256,7 @@ void KvmdWebRtc::sayWhatWasRefused() const
                               {"not_udp", static_cast<qint64>(refused.candidatesNotUdp)},
                               {"named", static_cast<qint64>(refused.namedCandidates)},
                               {"unreachable", static_cast<qint64>(refused.unreachableCandidates)},
-                              {"beyond", static_cast<qint64>(refused.candidatesBeyond)}});
+                              {"beyond", static_cast<qint64>(refused.candidatesBeyond)},
+                              {"past_budget", static_cast<qint64>(refused.candidatesPastBudget)}});
 }
 } // namespace qkvm::core

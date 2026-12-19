@@ -25,8 +25,21 @@
 #include <qkvm/core/sign_in_pacing.h>
 #include <qkvm/core/tls.h>
 
+#include <qkvm/base/clock.h>
+
 #include "jetkvm_by_hand.h"
 #include "jetkvm_viewer_by_hand.h"
+
+namespace qkvm::core {
+
+// What a test reads of a connection's keep-alives: their timer, and when the next is due (base::steadyNowUs).
+class JetKvmConnectionTestAccess {
+public:
+    static QTimer& keepAlive(JetKvmConnection& connection) { return connection.m_keepAlive; }
+    static qint64 keepAliveDueUs(const JetKvmConnection& connection) { return connection.m_keepAliveDueUs; }
+};
+
+} // namespace qkvm::core
 
 using namespace Qt::StringLiterals;
 namespace base = qkvm::base;
@@ -338,11 +351,153 @@ private slots:
                                   5000);
     }
 
+    // 28b: the keep-alives of a held key against the JetKVM's letting go of it 100 ms after the last, in a time of the
+    // test's own (nextKeepAlive, what JetKvmConnection::keepAlive schedules by), so that no load of the PC moves it: on
+    // their pace, no gap between two is longer than the JetKVM waits, a turn that came late by up to 69 ms included,
+    // one after another too; and after a turn later than that, the next is a step from it. A count over a time does not
+    // say it: 12 in 0.7 s came with a pause of 180 ms among them (the outside review of 0.4.0's test timings, F4, and
+    // its security review, F3).
+    void aHeldKeyIsKeptAliveWithinTheJetKvmsTenthOfASecond()
+    {
+        constexpr qint64 jetKvmLetsGoAfterUs = 100'000;
+        const int every = JetKvmConnection::Pace{}.keepAliveEveryMs;
+        QCOMPARE(every, 30);
+        // How late each turn of the timer comes, in ms: on time, a little, a run of late ones, the most that leaves a
+        // step within the JetKVM's 100 ms, then a stall no pace outlives, and on time again.
+        const QList<int> lateBy{0,  0, 1,  0,  5,  15, 15, 15, 15,  0, 29, 30, 31, 0,
+                                69, 0, 69, 69, 69, 0,  0,  2,  250, 0, 0,  0,  0};
+        qint64 now = 1'000'000'000;
+        // (The first after the press, as the press schedules it.)
+        qint64 due = now + qint64{every} * 1000;
+        qint64 sent = now;
+        int wait = every;
+        int stalls = 0;
+        for (const int late : lateBy) {
+            now += qint64{wait} * 1000 + qint64{late} * 1000;
+            const qint64 gap = now - sent;
+            if (late < 70) {
+                QVERIFY2(gap <= jetKvmLetsGoAfterUs,
+                         qPrintable(u"%1 ms between two keep-alives, a turn %2 ms late"_s.arg(gap / 1000).arg(late)));
+            } else {
+                ++stalls;
+            }
+            sent = now;
+            const qkvm::core::KeepAliveTurn next = qkvm::core::nextKeepAlive(due, now, every);
+            QVERIFY2(next.dueUs > now && next.dueUs <= now + qint64{every} * 1000,
+                     qPrintable(u"the next due %1 us after this one"_s.arg(next.dueUs - now)));
+            QVERIFY(next.waitMs >= 1 && next.waitMs <= every);
+            due = next.dueUs;
+            wait = next.waitMs;
+        }
+        QCOMPARE(stalls, 1);
+        // On time, the steps are the pace itself, not merely within it.
+        const qkvm::core::KeepAliveTurn onTime = qkvm::core::nextKeepAlive(5'000'000, 5'000'000, every);
+        QCOMPARE(onTime.dueUs, qint64{5'030'000});
+        QCOMPARE(onTime.waitMs, 30);
+        // Late by exactly a step: a step missed, the next a whole step from now, not one at once (the outside review of
+        // 0.4.0, F14).
+        const qkvm::core::KeepAliveTurn aStepLate = qkvm::core::nextKeepAlive(5'000'000, 5'030'000, every);
+        QCOMPARE(aStepLate.dueUs, qint64{5'060'000});
+        QCOMPARE(aStepLate.waitMs, 30);
+        // Early by a little, as a timer may be: still on its grid.
+        const qkvm::core::KeepAliveTurn early = qkvm::core::nextKeepAlive(5'000'000, 4'999'000, every);
+        QCOMPARE(early.dueUs, qint64{5'030'000});
+        QCOMPARE(early.waitMs, 31);
+    }
+
+    // 28b, as the connection's own timer turns them (the outside review of 0.4.0, F7): from the press on, each turn's
+    // time taken as the timer hands it over, once its keep-alive went. The press has the first due within a step of
+    // it, on its timer too; at each turn the key is still held by the JetKVM, which lets go of it 100 ms after the
+    // last, where the turn came less than 70 ms late (one later is a stall no pace outlives: counted, not failed);
+    // and each turn has the next due within a step of itself. None turns once nothing is held.
+    void theKeepAlivesOfAHeldKeyGoByTheConnectionsOwnTimer()
+    {
+        constexpr qint64 jetKvmLetsGoAfterUs = 100'000;
+        constexpr qint64 lateAtMostUs = 70'000;
+        Rig rig;
+        rig.viewer.releaseAfterMs = 400;
+        Connected jet(rig);
+        QVERIFY(jet.ready());
+        QCOMPARE(jet.connection->road(), Road::Hid);
+        JetKvmConnection& connection = *jet.connection;
+        const qint64 step = qint64{JetKvmConnection::Pace{}.keepAliveEveryMs} * 1000;
+        QTimer& timer = qkvm::core::JetKvmConnectionTestAccess::keepAlive(connection);
+        struct Turn {
+            qint64 atUs = 0;
+            int leftMs = 0;
+            qint64 nextDueUs = 0;
+            int waitMs = 0;
+            bool active = false;
+        };
+        QList<Turn> turns;
+        QObject listening;
+        QObject::connect(&timer, &QTimer::timeout, &listening, [&turns, &timer, &connection] {
+            turns.append({qkvm::base::steadyNowUs(), timer.remainingTime(),
+                          qkvm::core::JetKvmConnectionTestAccess::keepAliveDueUs(connection), timer.interval(),
+                          timer.isActive()});
+        });
+        QVERIFY(!timer.isActive());
+        const qint64 pressedFrom = qkvm::base::steadyNowUs();
+        QVERIFY(!connection.say(keyboard(0, {0x04}), 1));
+        const qint64 pressedBy = qkvm::base::steadyNowUs();
+        QVERIFY(timer.isActive());
+        QVERIFY2(timer.interval() >= 1 && qint64{timer.interval()} * 1000 <= step,
+                 qPrintable(QString::number(timer.interval())));
+        const qint64 firstDue = qkvm::core::JetKvmConnectionTestAccess::keepAliveDueUs(connection);
+        QVERIFY2(firstDue > pressedFrom && firstDue <= pressedBy + step,
+                 qPrintable(u"the first due %1 us after the press"_s.arg(firstDue - pressedBy)));
+        QTest::qWait(700);
+        QVERIFY(!connection.say(keyboard(0, {}), 1));
+        const qsizetype held = turns.size();
+        QTest::qWait(150);
+        QVERIFY2(turns.size() - held <= 1, qPrintable(u"%1 turns with no key held"_s.arg(turns.size() - held)));
+        QVERIFY2(held >= 5, qPrintable(u"%1 turns in 0.7 s"_s.arg(held)));
+        qint64 sent = pressedBy;
+        qint64 due = firstDue;
+        int stalls = 0;
+        for (qsizetype at = 0; at < held; ++at) {
+            const Turn& turn = turns.at(at);
+            if (turn.atUs - due < lateAtMostUs) {
+                QVERIFY2(turn.atUs - sent <= jetKvmLetsGoAfterUs,
+                         qPrintable(u"turn %1: %2 us after the last, %3 us late"_s.arg(at)
+                                        .arg(turn.atUs - sent)
+                                        .arg(turn.atUs - due)));
+            } else {
+                ++stalls;
+            }
+            // The next a step after this one was due, or after this one where it came later than that; and its timer
+            // set for no later than that (a timer may turn a little early: a step from when this one was due is then a
+            // little more than a step from now, and its wait with it). Where it is set for is what is left of it as
+            // this slot begins, which runs after the connection's own: the time between the two is in both, the wait
+            // and the due, and a PC that held this thread a while between them (5 ms once, on Arm in release with real
+            // windows) does not make a timer set right look late. (2 ms for that left being in whole ms.)
+            QVERIFY2(turn.nextDueUs > due && turn.nextDueUs <= std::max(due, turn.atUs) + step,
+                     qPrintable(u"turn %1: the next due %2 us after it, %3 us after this one's"_s.arg(at)
+                                    .arg(turn.nextDueUs - turn.atUs)
+                                    .arg(turn.nextDueUs - due)));
+            QVERIFY2(turn.active && turn.waitMs >= 1 && turn.leftMs >= 0 &&
+                         turn.atUs + qint64{turn.leftMs} * 1000 <= turn.nextDueUs + 2000,
+                     qPrintable(u"turn %1: the next in %2 ms, %3 ms of it left, due in %4 us"_s.arg(at)
+                                    .arg(turn.waitMs)
+                                    .arg(turn.leftMs)
+                                    .arg(turn.nextDueUs - turn.atUs)));
+            sent = turn.atUs;
+            due = turn.nextDueUs;
+        }
+        qInfo("%lld turns, %d of them stalls", static_cast<long long>(held), stalls);
+    }
+
     // 28b: keys as keypress messages (`05`), kept alive every 30 ms while one is held (the JetKVM lets go of it 100 ms
     // after the last), modifiers as their own keys, and `02 00` where nothing is down.
     void keysGoAsKeypressesAndAreKeptAlive()
     {
         Rig rig;
+        // (Its own letting go 400 ms after the last: the pace of 30 ms is the count of keep-alives below, at least 12
+        // in 0.7 s, which holds through a stall of some 300 ms of a loaded PC's interface thread, where they are made.
+        // A stall of more than 100 ms let the JetKVM's 100 ms go first once, on Arm in debug with real windows. That no
+        // gap between two is longer than the JetKVM's 100 ms, which a count cannot say, is
+        // aHeldKeyIsKeptAliveWithinTheJetKvmsTenthOfASecond's, in a time of its own.)
+        rig.viewer.releaseAfterMs = 400;
         Window window(rig);
         QVERIFY(window.take());
         window.handle->key(0x04, true);
@@ -799,6 +954,109 @@ private slots:
         QCOMPARE(whole, (QList<QByteArray>{hex("02054c"), hex("0200")}));
         QCOMPARE(rig.viewer.keyboard(), JetKvmViewerByHand::Keyboard{});
         QCOMPARE(rig.viewer.hidCount(0x07), 0);
+    }
+
+    // 5-F2 of the outside security review of 0.3.0: the last letting go of a typing, over hidrpc, of which the JetKVM
+    // says nothing in time: the text is said typed (it was), and the connection is made anew, as for a press not said
+    // done: the JetKVM lets go of its keyboard as a connection ends, and the next begins with nothing down.
+    void aLastLettingGoNotSaidDoneMakesTheConnectionAnew()
+    {
+        Rig rig;
+        Window window(rig);
+        QVERIFY(window.take());
+        const qsizetype offers = rig.jet.offersHeard.size();
+        rig.viewer.saysKeysLetGo = false;
+        const base::Result<qkvm::core::Done> done =
+            typed(rig, qkvm::core::Action::press(u"ControlLeft,AltLeft,Delete"_s));
+        QVERIFY2(done, done ? "" : done.error().message.c_str());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.jet.offersHeard.size() > offers, 10'000);
+        QCOMPARE(rig.viewer.keyboard(), JetKvmViewerByHand::Keyboard{});
+    }
+
+    // F4 of the outside code review of 0.4.0: a letting go over hidrpc that the JetKVM says nothing of is waited
+    // for from when it went, not from the end of the pause behind it; and a typing stopped in that pause, its last
+    // letting go not said done, has the connection made anew all the same (as 5-F2), and says it was stopped.
+    void aLettingGoNotSaidDoneIsWaitedForFromWhenItWent_data()
+    {
+        QTest::addColumn<bool>("stop");
+        QTest::newRow("the last key's") << false;
+        QTest::newRow("stopped in the pause behind it") << true;
+    }
+    void aLettingGoNotSaidDoneIsWaitedForFromWhenItWent()
+    {
+        QFETCH(bool, stop);
+        JetKvmDevice::Pace pace = quick();
+        pace.typing.answerWithinMs = 1000;
+        pace.typing.keyPauseMs = 2500;
+        Rig rig(pace);
+        Window window(rig);
+        QVERIFY(window.take());
+        const qsizetype offers = rig.jet.offersHeard.size();
+        rig.viewer.saysKeysLetGo = false;
+        const auto lettingsGo = [&rig] { return std::ranges::count(bytesOf(rig.viewer.hidHeard()), hex("0200")); };
+        const qsizetype before = lettingsGo();
+        std::optional<base::Result<qkvm::core::Done>> done;
+        rig.device.act(stop ? qkvm::core::Action::type(u"ab"_s, false) : qkvm::core::Action::press(u"Delete"_s),
+                       [&done](const base::Result<qkvm::core::Done>& what) { done = what; });
+        QTRY_VERIFY_WITH_TIMEOUT(lettingsGo() > before, 15'000);
+        QElapsedTimer since;
+        since.start();
+        if (stop) {
+            rig.device.stopTyping();
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(done.has_value(), 20'000);
+        const base::Result<qkvm::core::Done> was = done.value_or(qkvm::core::Done{});
+        if (stop) {
+            QVERIFY(!was.ok());
+            QCOMPARE(was.error().code, std::string("stopped"));
+        } else {
+            QVERIFY2(was, was ? "" : was.error().message.c_str());
+            // (After the pause behind it, and not a second later: it went 2.5 s before, past its second.)
+            QVERIFY2(since.elapsed() < pace.typing.keyPauseMs + 600, QByteArray::number(since.elapsed()).constData());
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(rig.jet.offersHeard.size() > offers, 10'000);
+    }
+
+    // F5 of the outside code review of 0.4.0: a letting go over hidrpc is said done only by the JetKVM's word that
+    // came within answerWithinMs of when it went; and the next key is pressed only once it is said done, or its time is
+    // over (then the connection is made anew, which lets go of every key, and nothing more of the typing goes). The
+    // last key's said a moment too late: the text is said typed (it was), and the connection made anew. One in the
+    // middle never said: the next key is never pressed, and the typing is said stopped after the first.
+    void aLettingGoIsDoneOnlyWhereItIsSaidDoneInTime_data()
+    {
+        QTest::addColumn<bool>("middle");
+        QTest::newRow("the last key's, said late") << false;
+        QTest::newRow("one in the middle, never said") << true;
+    }
+    void aLettingGoIsDoneOnlyWhereItIsSaidDoneInTime()
+    {
+        QFETCH(bool, middle);
+        JetKvmDevice::Pace pace = quick();
+        pace.typing.answerWithinMs = 1000;
+        pace.typing.keyPauseMs = middle ? 200 : 2500;
+        Rig rig(pace);
+        Window window(rig);
+        QVERIFY(window.take());
+        const qsizetype offers = rig.jet.offersHeard.size();
+        if (middle) {
+            rig.viewer.lettingsGoUnsaid = 1;
+        } else {
+            rig.viewer.lettingGoSaidAfterMs = 1200;
+        }
+        const base::Result<qkvm::core::Done> done =
+            typed(rig, middle ? qkvm::core::Action::type(u"ab"_s, false) : qkvm::core::Action::press(u"Delete"_s));
+        QTRY_VERIFY_WITH_TIMEOUT(rig.jet.offersHeard.size() > offers, 10'000);
+        if (!middle) {
+            QVERIFY2(done, done ? "" : done.error().message.c_str());
+            return;
+        }
+        QVERIFY(!done.ok());
+        QVERIFY2(done.error().message.starts_with("Typing was stopped after 1 of 2 keys"),
+                 done.error().message.c_str());
+        // ("b" is the key 0x05: never pressed.)
+        for (const QByteArray& said : bytesOf(rig.viewer.hidHeard())) {
+            QVERIFY2(!(said.at(0) == 0x02 && said.mid(2).contains('\x05')), said.toHex().constData());
+        }
     }
 
     // --- text in the JetKVM's layout (W14d)

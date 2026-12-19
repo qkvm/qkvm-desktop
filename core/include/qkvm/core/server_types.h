@@ -4,6 +4,7 @@
 
 #include <QByteArray>
 #include <QHash>
+#include <QJsonValue>
 #include <QList>
 #include <QString>
 #include <QUrl>
@@ -50,6 +51,35 @@ struct Session {
     std::optional<Account> account;
 };
 
+// Where else a machine is opened, as a qKVM server 0.4.0 lists it to its operators and admins (`open_in`; the web's
+// open_in.py, "Open in" on a tile's menu): its MeshCentral page, its RustDesk ID, its Remote Desktop host. Each is what
+// the server sent, held to the web's own rules of what each is (openInFrom), and empty where it sent none or one that
+// is not one. Nothing in it is a secret, nor run: each is opened as a link of its own scheme, or an .rdp file of the
+// host alone (SECURITY.md, "Open in").
+struct OpenIn {
+    QString meshCentral; // an https:// address, with no user, password or sign-in parameter in it
+    QString rustDesk;    // 6 to 32 letters, digits, hyphens and underscores, opened as rustdesk://connection/new/<ID>
+    QString rdp;         // a host name or an address, with :port where it is not 3389
+    bool isEmpty() const { return meshCentral.isEmpty() && rustDesk.isEmpty() && rdp.isEmpty(); }
+};
+
+// One machine's `open_in` as the server sent it, each link as the web's open_in.checked takes it where it is set, and
+// as it is kept: what is not one is left out. An object of no such links, or no object at all: none.
+OpenIn openInFrom(const QJsonValue& said);
+// The link RustDesk's app opens at an ID openInFrom took; empty for anything else.
+QUrl rustDeskLink(const QString& id);
+// The Remote Desktop file of a host openInFrom took, as the page saves it: one line, the host and nothing else
+// (Windows' Remote Desktop asks for the account and password itself); empty for anything else.
+QByteArray rdpFileOf(const QString& host);
+// The name that file is saved under, made of the machine's name as the page makes it: letters, digits, dots, hyphens
+// and underscores, 60 at the most, "machine" where nothing is left; with ".rdp".
+QString rdpFileName(const QString& machineName);
+// Whether `link` is on the host name of `address`: in small letters, with a dot at the end of a name dropped, an IP
+// address read one way, whatever their ports. A browser hands what signs it in at one to a page at the other, so a
+// MeshCentral page, or a machine's own page (Open console), on the name a server is reached under is not offered, as
+// the page offers none on the name it is looked at under (app.js, sharesOurName and consoleLink).
+bool sharesHostName(const QUrl& link, const QUrl& address);
+
 // One machine of the wall, as the wall lists it.
 struct Machine {
     QString id;
@@ -84,8 +114,9 @@ struct Machine {
     // its kind and what the machine is known by there; nothing in it is secret). What is asked for this machine sends
     // it back (Action::target, a live line's pass, a PC's view): where an admin has pointed the tile at another machine
     // by then, the server sends nothing (409 machine_changed). Empty: the wall gives none (a server before 0.4.0, this
-    // PC's own wall), and none is sent, as before; so it is this program's sign of a wall 0.4.0 or later (aimed). Given
-    // in another shape than a server makes it in: unknownMark.
+    // PC's own wall): what only looks at the machine goes without it, as before, and nothing that acts on it goes to a
+    // server (ServerClient, olderServer); so it is this program's sign of a wall 0.4.0 or later (aimed). Given in
+    // another shape than a server makes it in: unknownMark.
     QString target;
     // A KVM of this PC's own wall: what its wall knows it by (its family, its address, the user it signs in as, the
     // certificate it is known by, a guest's node and number: LocalWall::markOf; nothing secret), which an edit changes
@@ -94,6 +125,9 @@ struct Machine {
     // (notWhereItWas), and its tile's picture of before is not shown for it (MergedWall). Empty for every other
     // machine.
     QString ownMark;
+    // (0.4.0) Where else it is opened, where the server lists that for whoever is signed in (operators and admins):
+    // its menu's "Open in" rows. None for this PC's own machines.
+    OpenIn openIn;
 };
 
 // A tile's `target` as the wall gave it in another shape than a server makes it in (32 hex digits; a later server's
@@ -147,11 +181,17 @@ struct ServerReadings {
     // A PC with Intel AMT: its tile's view as the status says it (`amt.view`): "health", "stills" or
     // "live"; empty where it says none of those.
     QString amtView;
-    // This PC's own PC with Intel AMT (AmtDevice): what its card says of its power where "On" or "Off" is not all of
-    // it, in the web's words ("Shutting down", "Resetting", "Sleeping"; the web's POWER_WORDS); empty: on or off, as
-    // `power` says. And where a shutdown it was asked for is late, what to make of that (the web's amt.shutdown).
+    // A PC with Intel AMT: what its card says of its power where "On" or "Off" is not all of it, in the web's words
+    // ("Shutting down", "Resetting", "Sleeping"; the web's POWER_WORDS); empty: on or off, as `power` says. And where a
+    // shutdown it was asked for is late, what to make of that (the web's amt.shutdown). This PC's own (AmtDevice) as
+    // its driver says them; a QKVM server's (0.4.0) as its status does, `server.power` of one that is not off ("Off"
+    // too, where its power board does not say off: its panel says that word, as the page's does) and
+    // `server.amt.shutdown` of one that is not off, each one plain line.
     QString powerWord;
     QString powerLate;
+    // A PC with Intel AMT of a QKVM server that reaches it over its plain port (`server.amt.plain`, only a plain yes):
+    // its card says so every time, as the page's tile does. (This PC's own say it by the address on their card.)
+    bool overPlainHttp = false;
 };
 
 // A Fingerbot paired with a KVM, which presses the computer's power button with an arm (`fingerbot` in `can`): its
@@ -340,7 +380,8 @@ struct Action {
     // What its question was shown for (aimed), which a qKVM server 0.4.0 holds it to, sending nothing where it is so no
     // longer: the machine the tile was at (Machine::target; 409 machine_changed); and of keys and text the input that
     // was on screen (`input`), or that the KVM had one (`one_input`), never both (409 input_changed). Empty, nothing
-    // and false: none is sent, as before (a server before 0.4.0; this PC's own wall, whose KVMs ask for none).
+    // and false: none is sent to this PC's own wall, whose KVMs ask for none; without a `target` an action goes to no
+    // server (ServerClient: a server before 0.4.0 is sent none at all, the outside security review of 0.3.0, 8-F2).
     QString target;
     std::optional<int> input;
     bool oneInput = false;
@@ -364,15 +405,15 @@ struct Action {
 // Whether this action sends keys to the computer on screen: keys, a text, Ctrl+Alt+Del, and a saved action (which
 // presses keys or types).
 bool sendsKeys(const Action& action);
-// The action as its question names the machine, as this program last read it (`status`; nothing: not read yet), the
-// way the web app's guide for clients asks it of a client of 0.4.0: with the machine the tile is at, and of keys and
-// text with the input on screen, or that the KVM has one where its status says neither several inputs nor any (a
-// JetKVM, a server, a PC: none to choose from). A machine its wall gives no `target` (a server before 0.4.0, which
-// knows neither field) is sent none of them, as before. A KVM of this PC's own wall (Machine::own) whose status says it
-// has several inputs is sent its keys and text with the input on screen, which its driver holds them to (KvmdDevice);
-// one with none to choose from, as before. Nothing: keys or text where which computer would take them cannot be said
-// (several inputs, and which is on screen not known; no word of a server 0.4.0's machine yet), which are not sent at
-// all (inputUnknown).
+// The action as its question names the machine, as this program last read it (`status`; nothing: not read yet), the way
+// the web app's guide for clients asks it of a client of 0.4.0: with the machine the tile is at, and of keys and text
+// with the input on screen, or that the KVM has one where its status says neither several inputs nor any (a JetKVM, a
+// server, a PC: none to choose from). A machine its wall gives no `target` (a server before 0.4.0, which knows neither
+// field) is given none of them, and is sent nothing (ServerClient). A KVM of this PC's own wall (Machine::own) whose
+// status says it has several inputs is sent its keys and text with the input on screen, which its driver holds them to
+// (KvmdDevice); one with none to choose from, as before. Nothing: keys or text where which computer would take them
+// cannot be said (several inputs, and which is on screen not known; no word of a server 0.4.0's machine yet), which are
+// not sent at all (inputUnknown).
 std::optional<Action> aimed(Action action, const Machine& machine, const Status* status);
 // Whether keys aimed as for a KVM of one input name another by now (`now`, `status`: the machine as the wall says it
 // now): its tile is at the machine they were aimed at, and its status says since that it has several inputs, or which
@@ -395,6 +436,16 @@ inline constexpr const char* notWhereItWas = "desktop:not_where_it_was";
 inline constexpr const char* notWhereItWasSaid =
     "It is not as it was when this was asked: its address, what it is known by, or the machine at its tile changed "
     "since. Nothing was sent: look at it again.";
+// What acts on a machine of a qKVM server that does not say it is 0.4.0 or later is refused here, and nothing of it is
+// sent: an action (power, reset, keys and text, a wake, a saved action), a start into BIOS setup, a change of its media
+// or an upload, a way into its console, a PC's view, and keyboard and mouse on its live line (ServerClient). A server
+// before 0.4.0 picks the machine an action is for by the tile it names alone, and does it to whatever machine is at
+// that tile by then (the outside security review of 0.3.0, 8-F2); one that says no version, one whose version cannot be
+// read, and a pre-release of 0.4.0 count as such. Its machines are still shown, and only looked at. The sentence is
+// what the menu of such a machine says.
+inline constexpr const char* olderServer = "desktop:older_server";
+inline constexpr const char* olderServerSaid =
+    "Update this qKVM server to 0.4.0 or later to act on its machines; until then they can only be looked at here.";
 // Whether nothing was sent since the machine, or the computer on screen, is not the one the question was shown for: the
 // server's 409 machine_changed or input_changed, or inputUnknown, or notWhereItWas. The person is asked afresh about
 // the machine as it is now: never sent again by itself, nor offered again in a run.
@@ -625,8 +676,8 @@ struct MediaMount {
     bool writable = false;
     QString boot = QStringLiteral("none"); // or "once", "until_unmounted"
     bool restart = false;
-    // The mark of the list the image was picked from (MediaList::listed), sent with it; empty: none is sent (a server
-    // before 0.3.2, as before).
+    // The mark of the list the image was picked from (MediaList::listed), sent with it. Empty: the list said none (this
+    // PC's own wall's); a server is sent no such mount (ServerClient).
     QString listed;
     // Of a KVM of this PC's own wall that has shown several inputs, whose drive goes to whichever computer is on
     // screen: the input on screen when its question was shown (Status::shownPort), and what its switch called it then
@@ -661,7 +712,7 @@ base::Result<MediaDone> mediaDoneFrom(const QByteArray& answer);
 base::Result<MediaUploaded> uploadedFrom(const QByteArray& answer);
 QByteArray mountBody(const MediaMount& mount);
 // The body of an unmount and of a deletion: the image as the question named it, the machine, and the mark of the list
-// it was picked from where there is one (MediaList::listed).
+// it was picked from (MediaList::listed).
 QByteArray imageBody(const QString& image, const QString& machine, const QString& listed);
 // Whether the server takes this as the name of an image carried to a device (kvm.IMAGE_NAME): letters, digits, blanks
 // and . _ + - ( ) [ ] ~ , (200 at the most), neither beginning nor ending with a blank or a dot, and not ending in

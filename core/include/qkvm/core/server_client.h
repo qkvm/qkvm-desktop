@@ -272,14 +272,21 @@ public:
     // it ("action_unknown"); an answer that was cut off here for its size, whatever its number,
     // since nobody read whether it was a no; and a yes (200) said with what is not understood,
     // which is contact lost as well. Refused here, with nothing sent, where the machine's mark it carries is no mark
-    // (unknownMark: its wall named it in another shape); and where it carries none and this server has said that it
-    // names the machine at each tile (a wall or a row with a `target`, or its version: 0.4.0 takes an action without
-    // one as an older program's, and does it to whatever machine is at the tile by then): notWhereItWas, and the wall
-    // is asked for again (wallToAskAgain), the outside review of 0.2.1, 3.1. So too a PC's view, a way into a console,
-    // the computers a KVM can wake, a live line's pass, a list of images (asked without `target`) and a change to one
-    // (without `listed`), and a picture of a tile that names none (the outside re-check of 0.2.1, n3.7). A refusal of a
-    // change to an image or of an upload has the wall asked for again as well (n3.8).
+    // (unknownMark: its wall named it in another shape). And it goes only to a server whose word of what it is, asked
+    // right before it goes, says 0.4.0 or later: one before 0.4.0 picks the machine by its tile alone, and does it to
+    // whatever machine is at the tile by then; one that says no version, a pre-release of 0.4.0 or one that cannot be
+    // read counts as such (olderServer: the outside security review of 0.3.0, 8-F2). So too a start into BIOS setup, a
+    // PC's view, a way into a console, a change of media and an upload. One that carries no `target` (a change of media
+    // no `listed`) goes to no server: refused as olderServer, or, where the server says 0.4.0 or later (which takes it
+    // as an older program's, and does it to whatever machine is at the tile by then), as notWhereItWas, and the wall is
+    // asked for again (wallToAskAgain), the outside review of 0.2.1, 3.1. The computers a KVM can wake, a live line's
+    // pass and a list of images asked without `target` of a server that names its machines are refused so too, as is a
+    // picture of a tile that names none (the outside re-check of 0.2.1, n3.7). A refusal of a change to an image or of
+    // an upload has the wall asked for again as well (n3.8).
     void act(const QString& machine, const Action& what, std::function<void(base::Result<Done>)> done) override;
+    // What a machine's menu says where nothing may be done to this server's machines: its newest word of what it is
+    // does not say 0.4.0 or later (none heard yet among it). Its machines are only looked at (act).
+    QString keptToLooking() const override;
     // Whether an error of act() leaves open that the machine did it all the same: no answer came
     // from the server, or the server lost sight of it on the way (its own "timeout"), or the
     // machine's answer to it broke off there (its own "dropped"), or the server failed inside after
@@ -293,7 +300,8 @@ public:
     void askSavedActions(std::function<void(base::Result<QList<SavedAction>>)> done) override;
     // Where a browser enters a machine's own console, signed in: a pass the machine's controller
     // makes out, good for one use. For those who may act, and only for a machine that says it hands
-    // such passes out. Making one out is written down on the server.
+    // such passes out. Making one out is written down on the server. Held as an action is (act): only with its
+    // `target`, of a server that says 0.4.0 or later.
     void askConsole(const QString& machine, const QString& target,
                     std::function<void(base::Result<QUrl>)> done) override;
     // The computers a KVM has saved to wake over the network.
@@ -302,8 +310,8 @@ public:
     // A PC with Intel AMT put in another of its three views: PUT .../view {view, target}, an operator's or
     // an admin's, signed in in person (the server refuses a token, 403 "not_allowed"). In effect at
     // once, and written in the server's activity log. What comes back is the view it is in now.
-    // `target` goes where there is one: a server 0.4.0 changes nothing where the tile is at another PC by then
-    // (409 machine_changed), and the wall is asked for again (wallToAskAgain).
+    // With its `target`, which a server 0.4.0 holds it to (409 machine_changed where the tile is at another PC by then:
+    // nothing changed, and the wall is asked for again, wallToAskAgain); and held as an action is (act).
     void setView(const QString& machine, const QString& view, const QString& target,
                  std::function<void(base::Result<QString>)> done) override;
     // The picture that set off an alert of a machine's screen watch (b7), by the stamp its entry in the
@@ -316,9 +324,9 @@ public:
     // A machine's virtual media (0.3.0): an admin's, signed in in person. The server refuses a token, and anybody
     // else, in its own words, as it refuses a machine that has none ("no_virtual_media"). `machine` is the machine's
     // id; `named` what the question named it, which the server holds to (409 "changed" where it is called otherwise
-    // by then: nothing was done); `listed` (and a mount's own) the mark of the list it was picked from, sent where
-    // there is one, which a server 0.3.2 holds to (409 "moved" where the tile's machine is another by then: nothing was
-    // done). A server before 0.3.2 lists none, and is sent none: what goes is then as it was.
+    // by then: nothing was done); `listed` (and a mount's own) the mark of the list it was picked from, which a server
+    // 0.3.2 holds to (409 "moved" where the tile's machine is another by then: nothing was done). A change goes only
+    // with one, and only to a server that says 0.4.0 or later (act): refused here otherwise, nothing sent.
     // The images that can be mounted on it and what is mounted, asked of the machine now.
     void askMedia(const QString& machine, const QString& target,
                   std::function<void(base::Result<MediaList>)> done) override;
@@ -340,7 +348,7 @@ public:
     // however long the whole takes; and it is answered as act() is. Driven by the network's own events on this
     // thread, which goes on meanwhile. What is handed back stops it: called before the answer, nothing more of it
     // goes, its line is closed, and `done` is told uploadStopped (what came of it the server takes off). `listed` goes
-    // in its address beside the name and the machine, where there is one.
+    // in its address beside the name and the machine; without one, nothing goes (as for a change of media, ask).
     std::function<void()> uploadMedia(const QString& machine, const QString& name, const QString& named,
                                       const QString& listed, std::unique_ptr<QIODevice> image,
                                       std::function<void(base::Result<MediaUploaded>)> done) override;
@@ -479,12 +487,11 @@ private:
     using Answer = std::function<void(base::Result<QByteArray>, QNetworkReply*)>;
     // How a call names the machine it is of, beside its place, and so which server reads it (ask's `aimed`): not at all
     // (or by its place alone); by the mark of the list its image was picked from (`listed`, a change of media), which a
-    // server reads from 0.3.2 on (the third re-check of the outside review of 0.2.1, t3.1); by its `target` (an action,
-    // a PC's view, the pass of its live picture, its console, its wake-on-LAN targets, a picture of it, its images),
-    // which a server reads from 0.4.0 on (the outside re-check of 0.2.1, n3.3; the second re-check, r3.1); or, for a
-    // change of media, by no mark of its list (`unlisted`): picked from the list of a server before 0.3.2, and refused
-    // where the server says it reads the mark (the seventh re-check of the outside review of 0.2.1, x3.4).
-    enum class Aim : quint8 { none, byListed, byTarget, unlisted };
+    // server reads from 0.3.2 on (the third re-check of the outside review of 0.2.1, t3.1); or by its `target` (an
+    // action, a PC's view, the pass of its live picture, its console, its wake-on-LAN targets, a picture of it, its
+    // images), which a server reads from 0.4.0 on (the outside re-check of 0.2.1, n3.3; the second re-check, r3.1).
+    // What acts on a machine goes only to a server that says 0.4.0 or later, by either (sendOut).
+    enum class Aim : quint8 { none, byListed, byTarget };
     // Waits for the reply, within `largest` bytes, and hands over the body of a good answer or why not. (The reply was
     // told its bound, a byte over `largest`, the moment it was made: server_client.cpp's boundAtOnce.)
     void finish(QNetworkReply* reply, qsizetype largest, bool signInCall, Answer done);
@@ -495,17 +502,18 @@ private:
     // names none (no `target`, no `listed`): not sent to a server that names the machine at each tile (namesHere), here
     // or when it is let go after contact came back, and told notWhereItWas a turn later (the outside review of 0.2.1,
     // 3.1).
-    // `does`: it does something (an action, a change of media, a PC's view): where it names no machine either, and this
-    // server's last word of what it is (its version, askHealth) is older than one look of the wall (m_versionWordMs),
-    // it waits for that word asked anew, as for one after contact was lost, and is refused where the server names its
-    // machines by then (the review of the 0.2.1 round, of the limit of 3.1: a server put to 0.4.0 in place between two
-    // looks). An upload that names no machine is such a call as well (the outside re-check of 0.2.1, n3.1).
+    // `does`: it acts on a machine (an action, a start into BIOS setup, a change of media or an upload, a PC's view, a
+    // way into its console): it goes only where this server's word of what it is (its version, askHealth), asked after
+    // it, says 0.4.0 or later, and only where it names its machine (`aimed`); refused otherwise, with nothing sent, as
+    // it would leave (sendOut, refusedToAct; the outside security review of 0.3.0, 8-F2). One that names none is never
+    // sent; where the last word is older than one look of the wall (m_versionWordMs) that is asked anew first, so that
+    // its refusal says what answers now.
     // `aimed`: how it names the machine, which the server has to read for it to reach that machine (Aim): where
     // contact was lost and what answers then says it is a server of a version before that, it is refused as well, since
-    // that would do it to, or give what is of, whatever machine is at the tile. Where it names its machine so and does
-    // something (`does`) or asks a pass (`bound`), it waits for that word asked after it, however fresh the last one:
-    // a server put back in place a moment before reads neither name, and nothing the wall heard says so (the seventh
-    // re-check of the outside review of 0.2.1, t3.1, r3.1 and n3.3).
+    // that would give what is of whatever machine is at the tile. Where it names its machine so and does something
+    // (`does`), or asks a pass (`bound`) after a word was heard, it waits for that word asked after it, however fresh
+    // the last one: a server put back in place a moment before reads no name, and nothing the wall heard says so (the
+    // seventh re-check of the outside review of 0.2.1, t3.1, r3.1 and n3.3).
     // `bound`: it goes with the visit and the session it was asked under, as what `does` does: not where that changed
     // while it waited, nor once the program was locked or the wall left (a console's or a live picture's pass, a wall's
     // order, a file of the wall: the seventh re-check, x3.6 to x3.8). `tile`: the machine's place, of what does
@@ -522,6 +530,9 @@ private:
     bool notForWhatAnswers(bool unnamed, Aim aimed) const;
     // Whether this server's last word of what it is is older than one look of the wall (none heard: no).
     bool versionWordIsOld() const;
+    // Why what acts on a machine (ask's `does`) may not go to this server now, where it may not: its last word of what
+    // it is does not say 0.4.0 or later (olderServer), or the call names no machine (`unnamed`, notWhereItWas).
+    std::optional<base::Error> refusedToAct(bool unnamed) const;
     // Something said that it may not be the QKVM that answers (see the class): contact is lost.
     // `of`: the server the call was for, by `m_serverTurn` as it was when the call was made;
     // what a call to a server before this one came to says nothing of this one. What has left
@@ -611,9 +622,13 @@ private:
     quint64 m_wallsAsked = 0;
     quint64 m_namedAsOf = 0;
     // Whether the server's last word of what it is (askHealth) says a version before 0.4.0: what answers now reads no
-    // `target` (ask's `aimed`); and before 0.3.2: it reads no `listed` either.
+    // `target` (ask's `aimed`).
     bool m_saysBeforeNaming = false;
-    bool m_saysBeforeListing = false;
+    // Whether its newest word of what it is, by itself (askHealth), says 0.4.0 or later: what acts on a machine may go
+    // (sendOut); and the number of that word (m_wordsAsked), which what acts waits to be past (ask; the outside
+    // security review of 0.3.0, 8-F2).
+    bool m_saysItActs = false;
+    quint64 m_actsAsOf = 0;
     // And whether it says a version in a shape this program does not read (askHealth): one that may name its machines,
     // to which what names none is not sent (the sixth re-check of the outside review of 0.2.1, w3.1).
     bool m_versionUnread = false;

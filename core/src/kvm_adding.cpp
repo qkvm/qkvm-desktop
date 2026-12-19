@@ -688,6 +688,12 @@ KvmAdding::KvmAdding(LocalWall& wall, Pace pace, QObject* parent)
     : QObject(parent), m_wall(wall), m_pace(std::move(pace)), m_probe(m_pace.probe), m_tlsAgain([this] {
           KvmProbe::Pace withRoom = m_pace.probe;
           withRoom.connectWithinMs = m_pace.tlsRefusedWithinMs;
+          // (Qt's quiet for a question, which a probe sets to its quietMs, runs from the call too: as long as the
+          // let-in, or it ends the line at the probe's quiet first, 8 s against 9 s, and a refusal in between is a port
+          // that did not answer in time; 030e, P5's let-in. The whole asking still has its quiet after the let-in, as a
+          // search's has: Discovery::tlsAgainPace.)
+          withRoom.withinMs = std::max(withRoom.withinMs, withRoom.connectWithinMs + withRoom.quietMs);
+          withRoom.quietMs = std::max(withRoom.quietMs, withRoom.connectWithinMs);
           return withRoom;
       }())
 {
@@ -888,6 +894,9 @@ void KvmAdding::askedOneWay()
         if (const qsizetype again = tlsPortToAskAgain(m_enginePlaces, m_atEngines); again >= 0 && !m_tlsAskedAgain) {
             m_tlsAskedAgain = true;
             m_waysOut = 1;
+            if (m_pace.askingAgain) {
+                m_pace.askingAgain();
+            }
             m_tlsAgain.askForAnEngine(m_enginePlaces.at(again),
                                       [this, turn = m_turn, again](const KvmProbe::Found& found) {
                                           if (turn == m_turn) {

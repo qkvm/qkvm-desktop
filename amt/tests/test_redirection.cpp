@@ -55,7 +55,15 @@ private slots:
         QCOMPARE(handshake.takeOutgoing(), the({0x10, 0x01, 0x00, 0x00, 'K', 'V', 'M', 'R'}));
         QVERIFY(handshake.awaitsEngine());
 
-        handshake.feed(startedWith(0, {9, 8, 7}));
+        // (An answer is read whole once all of it is in, as one: the start answer with what the maker of the PC adds to
+        // it, and below the KVM's beginning, its byte and the seven after it. A part alone is no answer, which would be
+        // given its own time: 030d-1-F5.)
+        const Bytes start = startedWith(0, {9, 8, 7});
+        handshake.feed(Bytes(start.begin(), start.end() - 2));
+        QCOMPARE(handshake.answersRead(), 0);
+        QVERIFY(handshake.takeOutgoing().empty());
+        handshake.feed(Bytes(start.end() - 2, start.end()));
+        QCOMPARE(handshake.answersRead(), 1);
         QCOMPARE(handshake.takeOutgoing(), the({0x13, 0, 0, 0, 0, 0, 0, 0, 0}));
         handshake.feed(offering({1, 3, 4}));
         Bytes asked = {0x13, 0, 0, 0, 4, 32, 0, 0, 0, 5, 'a', 'd', 'm', 'i', 'n', 0, 0, 19};
@@ -86,11 +94,16 @@ private slots:
         QCOMPARE(handshake.takeOutgoing(), the({0x40, 0, 0, 0, 0, 0, 0, 0}));
         QVERIFY(!handshake.over());
 
-        handshake.feed(join({going(4), bytesOf(rfbGreeting)}));
+        const int before = handshake.answersRead();
+        const Bytes begins = going(4);
+        handshake.feed(Bytes(begins.begin(), begins.end() - 7));
+        QCOMPARE(handshake.answersRead(), before + 4);
+        QVERIFY(!handshake.over());
+        handshake.feed(join({Bytes(begins.end() - 7, begins.end()), bytesOf(rfbGreeting)}));
         QVERIFY(handshake.over());
         QVERIFY(handshake.recorded());
         QVERIFY(!handshake.failed());
-        QCOMPARE(handshake.answersRead(), 1 + 1 + 1 + 1 + 1 + 4 + 1 + 1);
+        QCOMPARE(handshake.answersRead(), 1 + 1 + 1 + 1 + 4 + 1);
         QCOMPARE(handshake.takeLeftover(), bytesOf(rfbGreeting));
         QVERIFY(handshake.takeLeftover().empty());
         // What comes after is kept as what is left over.

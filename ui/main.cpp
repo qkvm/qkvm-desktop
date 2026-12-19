@@ -14,6 +14,7 @@
 #include <qkvm/core/auto_start.h>
 #include <qkvm/core/certificate_fetches.h>
 #include <qkvm/core/data_folder.h>
+#include <qkvm/core/folder_rights.h>
 #include <qkvm/core/jetkvm_connection.h>
 #include <qkvm/core/pacing_file.h>
 #include <qkvm/core/profile.h>
@@ -410,13 +411,15 @@ int main(int argc, char* argv[])
     // And the same end where qKVM's Setup asks an installed copy for it, to upgrade it ("Close qKVM and continue", or a
     // silent install): only where nothing that the end would cut is under way (what Install and restart waits for);
     // otherwise the program stays and says what holds it, and Setup shows that (ui/win/quit_requests.h). A portable
-    // copy is never asked, and listens for nothing.
+    // copy is never asked, and listens for nothing; nor does a copy whose Setup marker could not be read (its kind is
+    // not known: core::UpdateChannel::kindUnread).
     std::unique_ptr<qkvm::ui::QuitRequests> quitRequests;
     if (updates.kind() == qkvm::core::UpdateKind::Setup) {
+        // (The events of this Windows account's own: 10-C2.)
         quitRequests = std::make_unique<qkvm::ui::QuitRequests>(
-            qkvm::ui::QuitNames{
+            qkvm::ui::ofThisAccount(qkvm::ui::QuitNames{
                 QString::fromLatin1(qkvm::ui::quitRequestEvent), QString::fromLatin1(qkvm::ui::quitAnswerWindow),
-                QString::fromLatin1(qkvm::ui::quitWantedEvent), QString::fromLatin1(qkvm::ui::setupMutexName)},
+                QString::fromLatin1(qkvm::ui::quitWantedEvent), QString::fromLatin1(qkvm::ui::setupMutexName)}),
             [&windows] { return windows.whatHoldsAnUpdate(); }, handOver);
     }
     // A portable copy's verified update is shown in its folder, for the person to unpack: never opened or run here.
@@ -437,6 +440,18 @@ int main(int argc, char* argv[])
     if (!atStart.said.isEmpty()) {
         windows.actions(0)->tell(atStart.said, false);
     }
+    // And a copy from the ZIP whose folder, a file or folder in it, or a folder above it another account of this PC may
+    // change, or whose rights could not be read: said, with how to set it right, and the program runs on (the outside
+    // security review of 0.3.0, 10-F2, and of 0.4.0, F1). Read on a thread of its own, as it may read many files, and
+    // said once read, in a window still open (the outside review of 0.4.0, F4); quitting does not wait for it. An
+    // installed copy is not asked: Setup refuses such a folder.
+    qkvm::core::programFolderNoticeAtStart(updates.kind() == qkvm::core::UpdateKind::Portable,
+                                           QCoreApplication::applicationDirPath(), &windows,
+                                           [&windows](const QString& said) {
+                                               if (!said.isEmpty() && windows.count() > 0) {
+                                                   windows.actions(0)->tellWhenSeen(said, false);
+                                               }
+                                           });
     // And a note of which servers' BIOS setup boot override may be set that could not be read whole: kept aside byte
     // for byte before anything is written, never written over, and said (outside review of the fuzz work, round 3, M1).
     static_cast<void>(qkvm::core::SetupOverrides::program().putAsideWhatCouldNotBeRead());

@@ -984,6 +984,7 @@ void KvmdDevice::look()
     }
     m_looking = true;
     ++m_look;
+    m_lookOrder = ++m_signalReads;
     m_boardWordsAtLook = m_boardWords;
     Ask streamer;
     streamer.path = u"/api/streamer"_s;
@@ -1654,6 +1655,16 @@ void KvmdDevice::lookOver(Status status, bool outdone, bool videoForgotten)
             m_kept->videoUnknownBy.clear();
         }
     }
+    // What its state (or a picture's word, pictureSays) last said of the signal of the computer on screen stands where
+    // it says nothing (its streamer at rest) and no new picture says it either: a computer without one is not taken
+    // for one with a picture each time nobody watches (m_signalSaid; D5). Only a word of a look whose video is known
+    // to be of that computer is kept.
+    if (answered && m_stateSaysSignal && !m_videoUnknownFrom) {
+        writeSignal(m_lookOrder, status.signal);
+    } else if (answered && !status.signal.has_value() && m_signalSaid == std::optional<bool>(false) &&
+               status.state == "online"_L1) {
+        status.state = u"no_signal"_s;
+    }
     // (By what the look and the last picture say of the picture.)
     noteThePower(status);
     m_status = std::move(status);
@@ -1720,8 +1731,22 @@ bool KvmdDevice::standIn(Status& status) const
     return stoodIn;
 }
 
-void KvmdDevice::pictureSays(std::optional<bool> signal, QSize size)
+void KvmdDevice::writeSignal(quint64 order, std::optional<bool> signal)
 {
+    if (order < m_signalWritten) {
+        return;
+    }
+    m_signalWritten = order;
+    m_signalSaid = signal;
+}
+
+void KvmdDevice::pictureSays(quint64 order, std::optional<bool> signal, QSize size)
+{
+    // (One with kvmd's word on the signal, asked before a reading of the signal that was written first, says nothing of
+    // the video, and nothing starts from it: writeSignal. F6 of the outside code review of 0.4.0.)
+    if (signal && order < m_signalWritten) {
+        return;
+    }
     Sight sight{signal, now(), size, now()};
     if (!size.isValid() && m_sight) {
         // The size the computer sent last stays what is known of it under a picture that says
@@ -1730,6 +1755,10 @@ void KvmdDevice::pictureSays(std::optional<bool> signal, QSize size)
         sight.sizeAt = m_sight->sizeAt;
     }
     m_sight = sight;
+    // (kvmd's word on the signal with a picture of the screen as it is is its last word too, as a look's: D5.)
+    if (signal) {
+        writeSignal(order, signal);
+    }
     if (m_status && standIn(*m_status)) {
         emit statusChanged();
     }
@@ -1742,6 +1771,10 @@ void KvmdDevice::forgetWhatWasSeen()
     // (And what failed of the screen as it was, y2.2.)
     m_frameErrors.clear();
     m_sight.reset();
+    // (And what its state said of the signal, which was of that computer: D5. And whatever a reading of it begun before
+    // this will say: writeSignal.)
+    m_signalSaid.reset();
+    m_signalWritten = ++m_signalReads;
     // (A picture that is on its way was asked of the screen as it was: neither kept nor handed
     // to anybody, and whoever waits for it asks anew: picture.)
     ++m_screen;
@@ -1971,7 +2004,8 @@ void KvmdDevice::fetch(const QString& size, qint64 asked)
     question.largest = kvmd::largestPictureBytes;
     // (One the KVM makes smaller for a card has another size than the computer's own picture.)
     const bool asCaptured = !question.query.hasQueryItem(u"preview"_s);
-    request(question, [this, size, asked, asCaptured, screen = m_screen](const base::Result<Reply>& reply) {
+    const quint64 order = ++m_signalReads;
+    request(question, [this, size, asked, asCaptured, screen = m_screen, order](const base::Result<Reply>& reply) {
         const auto none = [this, &size, screen](const base::Error& why) {
             // (Those are held back for every question alike. And one of the screen as it was before another computer
             // came onto it is no word of the computer on screen now, as its picture would be none: the eighth re-check
@@ -2021,7 +2055,7 @@ void KvmdDevice::fetch(const QString& size, qint64 asked)
             // whether the computer sends a picture, where it came with kvmd's word on that; and
             // its size, where it is the computer's own picture as the KVM captured it, and not
             // one the KVM sends in the place of none.
-            pictureSays(said.online.isEmpty() ? std::nullopt : std::optional<bool>(picture.signal),
+            pictureSays(order, said.online.isEmpty() ? std::nullopt : std::optional<bool>(picture.signal),
                         asCaptured && picture.signal ? *stated : QSize());
         }
         landed(size, picture, screen);
@@ -2176,7 +2210,7 @@ void KvmdDevice::act(const Action& what, std::function<void(base::Result<Done>)>
 }
 
 void KvmdDevice::actAfterARead(const Action& what, std::function<void(const Ask::ReadThen&)> readFirst,
-                               std::function<void(base::Result<Done>)> done)
+                               std::function<void(base::Result<Done>)> done, ChosenByTheBoard chosen)
 {
     // (The owner's rule of 2026-11-19, stricter than the web.) Where its board is no witness of the power (the board
     // says off beside a picture, or on a KVM that has shown several inputs: noWitnessOfThePower), a short press of the
@@ -2222,7 +2256,7 @@ void KvmdDevice::actAfterARead(const Action& what, std::function<void(const Ask:
         return;
     }
     if (pressesTheBoard(what.kind)) {
-        pressBoard(what.kind, std::move(question), std::move(done));
+        pressBoard(what.kind, std::move(question), std::move(done), std::move(chosen));
         return;
     }
     std::function<void(base::Result<Reply>)> over = [this, kind = what.kind, port = what.port, types = question.types,

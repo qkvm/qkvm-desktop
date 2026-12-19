@@ -61,6 +61,32 @@ std::string codeOf(const base::Result<void>& result)
     return result.ok() ? std::string("ok") : result.error().code;
 }
 
+// The running thread's own processor time in milliseconds, as the program's reader gives its work clock (core's
+// RfbReader, threadWorkMs).
+std::int64_t threadWorkMs()
+{
+    FILETIME created{};
+    FILETIME ended{};
+    FILETIME kernel{};
+    FILETIME user{};
+    static_cast<void>(GetThreadTimes(GetCurrentThread(), &created, &ended, &kernel, &user));
+    const auto hundredNs = [](const FILETIME& time) {
+        return (static_cast<std::int64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    };
+    return (hundredNs(kernel) + hundredNs(user)) / 10000;
+}
+
+// A large screen drawn under the drawing share as the program runs it: its work clock is the drawing thread's own
+// processor time, not connected()'s default, which is the wall. On ARM64's debug build beside three other programs a
+// megabyte of ZRLE tiles took over 2 s of wall, a "long step" the share then refused the server for (2026-11-19, and
+// again on 2026-12-17 in the test of what is kept before a piece read whole).
+Options drawnAsTheProgramDraws()
+{
+    Options options = withJpeg();
+    options.workClock = [] { return threadWorkMs(); };
+    return options;
+}
+
 // A client let in by a server of version 3.8 with no password, its screen `width` by `height`.
 Client connected(int width, int height, Options options = withJpeg(), std::int64_t now = 0)
 {
@@ -927,23 +953,7 @@ private slots:
         // round-5 review LOW 3: a ZRLE rectangle's tile stream is read whole before it is drawn, so what the reader
         // keeps grows to it (bounded by its rectangle: four bytes a pixel, as the web); once it is drawn, the room is
         // given back rather than kept for the rest of the session, and what came after it is read on.
-        // (Drawn under the drawing share as the program runs it: its work clock is the drawing thread's own processor
-        // time, as the program's reader gives it (core's RfbReader, threadWorkMs), not connected()'s default, which is
-        // the wall: on ARM64's debug build beside three other programs a megabyte of these tiles took over 2 s of wall,
-        // a "long step" the share then refused the server for, 2026-11-19.)
-        Options options = withJpeg();
-        options.workClock = [] {
-            FILETIME created{};
-            FILETIME ended{};
-            FILETIME kernel{};
-            FILETIME user{};
-            static_cast<void>(GetThreadTimes(GetCurrentThread(), &created, &ended, &kernel, &user));
-            const auto hundredNs = [](const FILETIME& time) {
-                return (static_cast<std::int64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
-            };
-            return (hundredNs(kernel) + hundredNs(user)) / 10000;
-        };
-        Client client = connected(2048, 1536, std::move(options));
+        Client client = connected(2048, 1536, drawnAsTheProgramDraws());
         // (Raw tiles, three bytes a pixel, stored: some 9 MB. Of four colours, as the tiles' maker looks for a palette
         // in every tile, slowly where every pixel is a colour of its own.)
         Deflater stream(Deflater::Way::Stored);
@@ -974,7 +984,7 @@ private slots:
         // review LOW 3: not up to as much again). A whole Raw update of some 1.9 MB, then a ZRLE rectangle of some
         // 9 MB, fed 4.5 MB at a time: the first feed reads the update and begins the rectangle with more than it read
         // (so that letting go of what was read only once it is the larger part would keep it).
-        Client client = connected(2048, 1536);
+        Client client = connected(2048, 1536, drawnAsTheProgramDraws());
         Deflater stream(Deflater::Way::Stored);
         Bytes all = update({rawRect(0, 0, quarters(800, 600))});
         const Bytes big = update({zrleRect(0, 0, quarters(2048, 1536), ZrleTiles::Raw, stream)});

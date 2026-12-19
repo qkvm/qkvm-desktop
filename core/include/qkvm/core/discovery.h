@@ -140,7 +140,8 @@ private:
     QHash<int, QObject*> m_active;
     QHash<int, QObject*> m_enginesActive;
     QHash<int, Pending> m_pending;
-    // What this search listed, by its address: listed once, however many of its scopes found it there (3-F11).
+    // What this search listed, by its kind and its address: listed once, however many of its scopes found it there
+    // (3-F11), and a find of another kind at the same address listed too (030e-N1).
     QSet<QString> m_listed;
     std::unique_ptr<QObject> m_run;
     quint64 m_generation = 0;

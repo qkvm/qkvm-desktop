@@ -665,6 +665,10 @@ private:
     // Asks which input the KVM shows every Pace::inputLookEveryMs while keyboard and mouse are held on a KVM that says
     // it has several, and stops asking once that is not so (useInputLook).
     void watchInput();
+    // The timer of the looks at the KVM's input came (Pace::inputLookEveryMs): keyboard and mouse held on a word older
+    // than allowed are given back now, at the first such turn, and a look is asked otherwise. (A test hears that timer
+    // turn, after this: MachineControlTestAccess.)
+    void timeToLookAtTheInput();
     bool looksAtInput() const;
 
     ControlView& m_view;
@@ -845,6 +849,8 @@ private:
     std::function<bool(const QString&)> m_underWayLook;
     const void* m_underWayOwner = nullptr;
     QTimer m_inputLooks;
+    // (A test hears this timer's turns as they come: the outside review of 0.4.0, F8.)
+    friend class MachineControlTestAccess;
 };
 
 } // namespace qkvm::ui

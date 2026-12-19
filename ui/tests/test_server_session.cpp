@@ -79,6 +79,11 @@ struct Pretended {
     // restarted locked and nobody has signed in since.
     QByteArray apis = R"(["v1"])";
     bool locked = false;
+    // What it says it is, and the machine each tile is at as a server 0.4.0 names it (`target`): one of its own for
+    // each machine its wall or how its machines are says nothing of, put in as they are answered (marked). A server
+    // before 0.4.0 names none, and its machines are only looked at (the outside security review of 0.3.0, 8-F2).
+    QByteArray version = "0.4.0";
+    bool namesTargets = true;
     void giveLive(int form = 2)
     {
         hasLive = true;
@@ -92,6 +97,41 @@ struct Pretended {
                             .toJson()};
     }
 
+    static QString markOf(const QString& id)
+    {
+        return QString::fromLatin1(QCryptographicHash::hash(id.toUtf8(), QCryptographicHash::Md5).toHex());
+    }
+
+    // Its wall (`devices`) or how its machines are, each machine with its mark where it says none.
+    QByteArray marked(const QByteArray& said, bool ofTheWall) const
+    {
+        const QJsonDocument read = QJsonDocument::fromJson(said);
+        if (!namesTargets || !read.isObject()) {
+            return said;
+        }
+        QJsonObject whole = read.object();
+        if (ofTheWall) {
+            QJsonArray devices = whole["devices"_L1].toArray();
+            for (qsizetype at = 0; at < devices.size(); ++at) {
+                QJsonObject device = devices.at(at).toObject();
+                if (devices.at(at).isObject() && !device.contains("target"_L1)) {
+                    device["target"_L1] = markOf(device["id"_L1].toString());
+                    devices.replace(at, device);
+                }
+            }
+            whole["devices"_L1] = devices;
+        } else {
+            for (auto row = whole.begin(); row != whole.end(); ++row) {
+                QJsonObject one = row.value().toObject();
+                if (row.value().isObject() && !one.contains("target"_L1)) {
+                    one["target"_L1] = markOf(row.key());
+                    row.value() = one;
+                }
+            }
+        }
+        return QJsonDocument(whole).toJson(QJsonDocument::Compact);
+    }
+
     // Whether who asks is signed in: the server knows the session, and the question carries it.
     bool knows(const Asked& asked) const
     {
@@ -101,7 +141,7 @@ struct Pretended {
     Answered answer(const Asked& asked)
     {
         if (asked.path == "/healthz") {
-            return {200, R"({"status": "ok", "version": "0.1.0", "api": )" + apis +
+            return {200, R"({"status": "ok", "version": ")" + version + R"(", "api": )" + apis +
                              R"(, "page": "3f2a9c", "locked": )" + QByteArray(locked ? "true" : "false") + "}"};
         }
         if (asked.path == "/api/v1/session") {
@@ -225,8 +265,9 @@ struct Pretended {
             status = QJsonDocument(states).toJson(QJsonDocument::Compact);
             return {200, R"({"devices": 1, "actions": 0, "alerts": false, "wall": false, "left_out": []})"};
         }
-        if (asked.method == "POST" && asked.path.endsWith("/live")) {
-            return hasLive && asked.path != "/api/v1/devices/" + noLiveOf + "/live"
+        // (A pass by its route: a server 0.4.0 is asked it for the machine the tile is at, `?target=`.)
+        if (asked.method == "POST" && asked.path.split('?').value(0).endsWith("/live")) {
+            return hasLive && asked.path.split('?').value(0) != "/api/v1/devices/" + noLiveOf + "/live"
                        ? Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"}
                        : refused(404, "no_live", "This machine has no live picture");
         }
@@ -269,10 +310,10 @@ struct Pretended {
             return {200, QJsonDocument(QJsonObject{{u"ok"_s, true}, {u"ids"_s, ids}}).toJson()};
         }
         if (asked.path == "/api/v1/wall") {
-            return {200, wall};
+            return {200, marked(wall, true)};
         }
         if (asked.path == "/api/v1/status") {
-            return {200, status};
+            return {200, marked(status, false)};
         }
         Answered picture{200, core::testing::aPicture(), "image/jpeg"};
         if (!slowSnapshotOf.isEmpty() && asked.path.startsWith("/api/v1/devices/" + slowSnapshotOf + "/snapshot")) {
@@ -2330,7 +2371,9 @@ private slots:
         // The server is half up: it says the session is gone, and falls over at the link.
         qkvm.fallsOverAtALink = true;
         qkvm.signedIn = false;
-        QTRY_VERIFY(server.count("/api/v1/display") >= 4);
+        // (Each asking again is a link that falls over, which takes the slowest builds' machines more than a second;
+        // three of them took 5.5 s on 2026-12-18, past QTRY's 5 s.)
+        QTRY_VERIFY_WITH_TIMEOUT(server.count("/api/v1/display") >= 4, 15'000);
         // Meanwhile the wall stays, says that contact is lost, and asks nobody for anything.
         QCOMPARE(desk.view.stage(), u"wall"_s);
         QVERIFY(!desk.view.inContact());
@@ -2339,7 +2382,7 @@ private slots:
         QCOMPARE(since, QLocale::system().toString(desk.now, QLocale::ShortFormat));
         desk.now = desk.now.addSecs(10'800);
         const int asked = server.count("/api/v1/display");
-        QTRY_VERIFY(server.count("/api/v1/display") >= asked + 3);
+        QTRY_VERIFY_WITH_TIMEOUT(server.count("/api/v1/display") >= asked + 3, 15'000);
         QCOMPARE(desk.view.awaySince(), since);
         QCOMPARE(desk.wall.machines()->rowCount(), 3);
         QCOMPARE(desk.secrets.all.value(Desk::linkNameFor(server)), qkvm.displayKey);
@@ -3455,6 +3498,7 @@ private slots:
         QTRY_COMPARE(desk.wall.machines()->rowCount(), 3);
 
         files.chooseFile();
+        QTRY_VERIFY(!files.isOnTheDisk());
         QCOMPARE(files.fileName(), u"wall.json"_s);
         files.readFile({});
         QTRY_VERIFY(files.wasRead());
@@ -3633,6 +3677,7 @@ private slots:
         QVERIFY(!server.asked[lastAsked("/healthz")].headers.contains("cookie"));
         QVERIFY(server.asked[lastAsked("/healthz")].body.isEmpty());
         files.chooseFile();
+        QTRY_VERIFY(!files.isOnTheDisk());
         files.readFile(u"of the other file"_s);
         QTRY_VERIFY(files.wasRead());
         QCOMPARE(server.count("/healthz"), 3);
@@ -3652,6 +3697,7 @@ private slots:
         QTRY_VERIFY(!files.isBusy());
         QCOMPARE(files.problem(), notAQkvm);
         files.chooseFile();
+        QTRY_VERIFY(!files.isOnTheDisk());
         files.readFile(u"of the other file"_s);
         QVERIFY(files.isBusy());
         QTRY_VERIFY(!files.isBusy());
@@ -4168,7 +4214,7 @@ private slots:
         for (const Asked& one : std::as_const(server.asked)) {
             asked = one.path.startsWith("/api/v1/devices/b/snapshot?w=3000&") ? one.path : asked;
         }
-        QVERIFY2(asked.endsWith("age=0.13") || asked.endsWith("age=0.12"), asked.constData());
+        QVERIFY2(asked.contains("&age=0.13") || asked.contains("&age=0.12"), asked.constData());
         // And of no other machine meanwhile: not at the wall's pace either, which is one in two
         // seconds here.
         QVERIFY(server.count("/api/v1/devices/a/snapshot") <= 2);
@@ -4975,7 +5021,7 @@ private slots:
         QCOMPARE(desk.view.problem(), QString());
         QCOMPARE(desk.wall.machines()->rowCount(), 3);
         QCOMPARE(desk.secrets.all.value(Desk::linkNameFor(server)), qkvm.displayKey);
-        QTRY_VERIFY(server.count("/api/v1/display") >= 5);
+        QTRY_VERIFY_WITH_TIMEOUT(server.count("/api/v1/display") >= 5, 15'000);
         QCOMPARE(desk.view.stage(), u"wall"_s);
 
         // What was in the way is gone: the screen is back by itself.

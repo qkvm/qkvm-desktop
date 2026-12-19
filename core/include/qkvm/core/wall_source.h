@@ -84,6 +84,10 @@ public:
     // A place whose wall names none (this PC's own) has no use for it.
     virtual void openLive(const QString& machine, const QString& target, Live::Need need,
                           std::function<void(base::Result<std::unique_ptr<Live>>)> done) = 0;
+    // Why nothing may be done to this place's machines from here, where nothing may: a qKVM server that does not say it
+    // is 0.4.0 or later, whose machines are only looked at (olderServerSaid; the outside security review of 0.3.0,
+    // 8-F2). Empty: as far as the place goes, they may be (this PC's own wall's always).
+    virtual QString keptToLooking() const { return {}; }
     // Whoever sits here has seen what the place had to say of a machine in its details
     // (Machine::note): it need not be said again. A place that says nothing there ignores it.
     virtual void sawNote(const QString& machine) { static_cast<void>(machine); }

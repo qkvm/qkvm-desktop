@@ -134,6 +134,20 @@ DeviceLine::Limits roomy()
 }
 
 // Keyboard and mouse to a made-up KVM, and what the line said of itself.
+} // namespace
+
+namespace qkvm::core {
+
+// What restarts a console line's silence timer, as a test hears it: its line's `heard`.
+class KvmdConsoleLineTestAccess {
+public:
+    static DeviceLine& line(KvmdConsoleLine& console) { return console.m_line; }
+};
+
+} // namespace qkvm::core
+
+namespace {
+
 struct Console {
     explicit Console(const KvmdConsoleLine::Where& where, KvmdConsoleLine::Pace pace = quick())
         : line(where, pace), opened(&line, &KvmdConsoleLine::opened), closed(&line, &KvmdConsoleLine::closed)
@@ -2127,11 +2141,26 @@ private slots:
         const std::unique_ptr<KvmByHand> kvm = kvmOver(encrypted);
         KvmdConsoleLine::Pace pace = quick();
         pace.askEveryMs = 50;
-        // (Two seconds, far past a stall of this program or of the line's own thread on a loaded PC: 600 ms was cut
-        // while the answers came every 50 ms, in gate int030m's first run, K1.)
-        pace.silentAfterMs = 2000;
+        // (Four seconds, far past a stall of this program or of the line's own thread on a loaded PC: 600 ms was cut
+        // while the answers came every 50 ms, in a full test run before 0.3.0's release; and two seconds over TLS in
+        // debug, in another.)
+        pace.silentAfterMs = 4000;
         Console console(whereOf(*kvm), pace);
         QTRY_COMPARE(console.opened.count(), 1);
+        // When the line last heard the KVM, and when it ended, each taken as the line has it: once its silence timer
+        // was started again by what it heard, and as that timer ends it (the outside review of 0.4.0, F9).
+        QElapsedTimer clock;
+        clock.start();
+        qint64 lastHeardNs = -1;
+        qint64 endedNs = -1;
+        QObject listening;
+        connect(&qkvm::core::KvmdConsoleLineTestAccess::line(console.line), &qkvm::core::DeviceLine::heard, &listening,
+                [&lastHeardNs, &clock] { lastHeardNs = clock.nsecsElapsed(); });
+        connect(&console.line, &KvmdConsoleLine::closed, &listening, [&endedNs, &clock] {
+            if (endedNs < 0) {
+                endedNs = clock.nsecsElapsed();
+            }
+        });
         console.line.key(leftShift, true);
         // While it answers, the line stays: for far longer than it may be silent.
         QTimer answering;
@@ -2147,10 +2176,17 @@ private slots:
         // It falls silent, and goes on taking what it is asked.
         answering.stop();
         QTRY_COMPARE_WITH_TIMEOUT(console.closed.count(), 1, pace.silentAfterMs + 3000);
-        // (Not sooner than it may be silent for, from its last answer: it was heard no sooner than it was sent. A
-        // tenth less for the timer's own slack.)
-        QVERIFY2(answered.elapsed() >= pace.silentAfterMs - pace.silentAfterMs / 10,
-                 QByteArray::number(answered.elapsed()).constData());
+        // (Not sooner than it may be silent for, from its last answer: it was heard no sooner than it was sent. Its
+        // timer is to the millisecond; 0.2 s less for the clocks, as when the time was 2 s: a tenth of 4 s let a line
+        // cut 0.3 s early pass, the outside review of 0.4.0's test timings, F6.)
+        QVERIFY2(answered.elapsed() >= pace.silentAfterMs - 200, QByteArray::number(answered.elapsed()).constData());
+        // And, as the line has them, the silence it ended on is the whole of it: from the last that restarted its
+        // timer to its end, nothing of the way there or of the test's own waiting in it. (Its timer is to the
+        // millisecond: 2 ms for the clocks.)
+        QVERIFY(lastHeardNs >= 0 && endedNs > lastHeardNs);
+        const qint64 silentMs = (endedNs - lastHeardNs) / 1'000'000;
+        QVERIFY2(silentMs >= pace.silentAfterMs - 2, QByteArray::number(silentMs).constData());
+        qInfo("silent for %lld ms before the line ended", static_cast<long long>(silentMs));
         QCOMPARE(console.code(), u"timeout"_s);
         QCOMPARE(console.sentence(), u"Device did not respond in time"_s);
         // Shift is down on the machine, and cannot be let go from here: said so.

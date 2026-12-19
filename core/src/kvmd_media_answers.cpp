@@ -167,8 +167,11 @@ void MediaNotes::carried(const QString& kvm, const QString& image, const QString
 QString MediaNotes::hashOf(const QString& kvm, const QString& image, std::optional<qint64> size,
                            std::optional<double> stamp) const
 {
+    // (By its time among the rest, and only where it was said both then and now: one of the same name and size put
+    // there since, with no time said either, is another's. F11 of the outside code review of 0.4.0.)
     const auto found = m_kept.constFind(kvm + QChar(0) + image);
-    if (found == m_kept.constEnd() || std::optional<qint64>(found->size) != size || found->stamp != stamp) {
+    if (found == m_kept.constEnd() || std::optional<qint64>(found->size) != size || !stamp || !found->stamp ||
+        *found->stamp != *stamp) {
         return {};
     }
     return found->sha256;
@@ -247,8 +250,12 @@ std::optional<base::Error> standsAgainst(const QJsonObject& state)
         return switchedOff();
     }
     if (!plainly(state.value("online"_L1))) {
+        // (As the web's _msd_stands_against, 0.4.0: a Comet on GL.iNet's newer firmware said so while the machine
+        // behind it was starting after its power was cut. What it means and what to do, not a bare "offline"; C8.)
         return base::Error{"action_failed",
-                           "The KVM says its drive is not there just now (offline): look at it on its own page"};
+                           "The KVM's drive is not ready (it says offline, as a Comet did while the machine behind it "
+                           "was starting): try again once the machine has started, or look at the drive on the KVM's "
+                           "own page"};
     }
     if (plainly(state.value("busy"_L1))) {
         return base::Error{"busy", "The KVM's drive is busy with something else (an upload, or its own page): try "
@@ -349,9 +356,17 @@ std::optional<MountedMedia> mountedOf(const QJsonObject& state, const MediaNotes
     // (Read-only where it is a CD-ROM drive or plainly not writable: one that does not say is taken to be writable.
     // Outside review 4.7; the web takes it for read-only.)
     mounted.readOnly = cd || flag(drive.toObject().value("rw"_L1)) == std::optional<bool>(false);
-    if (named) {
-        mounted.sha256 =
-            notes.hashOf(kvm, name, bytes(at(image, {"size"_L1}), mostImageBytes), stampOf(at(image, {"mod_ts"_L1})));
+    // (Only of one its list of images says is whole, as a list says the SHA-256 of none other: F11 of the outside code
+    // review of 0.4.0. And only where that entry says the very size and time the drive says, both said: the drive's
+    // word alone, beside a list that says another or none, is no word of the image that was carried, F8 of the outside
+    // code review of 0.4.0.)
+    const QJsonObject listedAs = at(state, {"storage"_L1, "images"_L1}).toObject().value(name).toObject();
+    const std::optional<qint64> size = bytes(at(image, {"size"_L1}), mostImageBytes);
+    const std::optional<double> stamp = stampOf(at(image, {"mod_ts"_L1}));
+    const bool listedTheSame = size && stamp && bytes(listedAs.value("size"_L1), mostImageBytes) == size &&
+                               stampOf(listedAs.value("mod_ts"_L1)) == stamp;
+    if (named && flag(listedAs.value("complete"_L1)) == std::optional<bool>(true) && listedTheSame) {
+        mounted.sha256 = notes.hashOf(kvm, name, size, stamp);
     }
     return mounted;
 }

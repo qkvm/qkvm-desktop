@@ -3,9 +3,11 @@
 #include <QHostAddress>
 #include <QList>
 #include <QMap>
+#include <QNetworkInterface>
 #include <QRegularExpression>
 #include <algorithm>
 #include <qkvm/core/h264_rtp.h>
+#include <utility>
 
 using namespace Qt::StringLiterals;
 namespace qkvm::core {
@@ -34,6 +36,25 @@ bool readAlike(const QByteArray& sdp)
         }
     }
     return true;
+}
+
+// Whether two addresses are one number, whatever interface either is said for (an IPv4 address written as IPv6 as the
+// IPv4 one it is).
+bool sameNumber(const QHostAddress& one, const QHostAddress& other)
+{
+    bool oneIsFour = false;
+    bool otherIsFour = false;
+    const quint32 oneFour = one.toIPv4Address(&oneIsFour);
+    const quint32 otherFour = other.toIPv4Address(&otherIsFour);
+    if (oneIsFour || otherIsFour) {
+        return oneIsFour && otherIsFour && oneFour == otherFour;
+    }
+    if (one.protocol() != QAbstractSocket::IPv6Protocol || other.protocol() != QAbstractSocket::IPv6Protocol) {
+        return false;
+    }
+    const Q_IPV6ADDR a = one.toIPv6Address();
+    const Q_IPV6ADDR b = other.toIPv6Address();
+    return std::equal(a.c, a.c + 16, b.c);
 }
 } // namespace
 
@@ -86,7 +107,20 @@ WithoutAddresses withoutAddresses(const QByteArray& sdp)
     return out;
 }
 
-JudgedAddress judgeAddress(const QByteArray& candidate, bool loopbackAllowed)
+std::optional<QList<QHostAddress>> ownAddressesNow(bool loopbackAllowed,
+                                                   const std::function<QList<QHostAddress>()>& read)
+{
+    if (loopbackAllowed) {
+        return QList<QHostAddress>();
+    }
+    QList<QHostAddress> own = read ? read() : QNetworkInterface::allAddresses();
+    if (own.isEmpty()) {
+        return std::nullopt;
+    }
+    return own;
+}
+
+JudgedAddress judgeAddress(const QByteArray& candidate, bool loopbackAllowed, const QList<QHostAddress>& own)
 {
     if (!candidate.startsWith("candidate:")) {
         return {}; // (malformed)
@@ -161,8 +195,11 @@ JudgedAddress judgeAddress(const QByteArray& candidate, bool loopbackAllowed)
         const Q_IPV6ADDR bytes = judged.toIPv6Address();
         oldIpv4 = std::all_of(bytes.c, bytes.c + 12, [](quint8 byte) { return byte == 0; }) && !judged.isLoopback();
     }
+    // (This PC's own, by its number alone: the far end says no interface, and this PC says one for an IPv6 one.)
+    const bool ours = !loopbackAllowed &&
+                      std::ranges::any_of(own, [&judged](const QHostAddress& one) { return sameNumber(one, judged); });
     if (inThisNetwork || oldIpv4 || judged.isMulticast() || judged.isBroadcast() ||
-        (judged.isLoopback() && !loopbackAllowed)) {
+        (judged.isLoopback() && !loopbackAllowed) || ours) {
         return {AddressFault::Unreachable, {}};
     }
     // Made anew of what was judged: the far end's own text never reaches the library.
@@ -170,6 +207,23 @@ JudgedAddress judgeAddress(const QByteArray& candidate, bool loopbackAllowed)
                       QByteArray::number(priority) + ' ' + judged.toString().toLatin1() + ' ' +
                       QByteArray::number(port) + " typ " + words[7];
     return {AddressFault::None, std::move(made)};
+}
+
+FarAddress judgeFarAddress(const QByteArray& candidate, bool loopbackAllowed, bool more,
+                           const std::function<QList<QHostAddress>()>& read)
+{
+    JudgedAddress byItsText = judgeAddress(candidate, loopbackAllowed);
+    if (byItsText.fault != AddressFault::None) {
+        return {std::move(byItsText), false};
+    }
+    if (!more) {
+        return {JudgedAddress{AddressFault::None, {}}, true};
+    }
+    const std::optional<QList<QHostAddress>> own = ownAddressesNow(loopbackAllowed, read);
+    if (!own) {
+        return {JudgedAddress{AddressFault::Unreachable, {}}, false};
+    }
+    return {judgeAddress(candidate, loopbackAllowed, *own), false};
 }
 
 bool spokenToOnThisPc(const QUrl& address)

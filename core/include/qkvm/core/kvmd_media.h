@@ -52,10 +52,12 @@ std::optional<QJsonObject> msdHeard(const QByteArray& message);
 bool isDeviceImage(const QString& name);
 
 // The SHA-256 of each image this program carried to a KVM, with the size and the time the KVM gave it: said of an image
-// only while both are still those (another image of that name, put there on the KVM itself, is not said to be it). Kept
+// only while both are still those (another image of that name, put there on the KVM itself, is not said to be it), and
+// never where the KVM said no time of it, then or now (F11 of the outside code review of 0.4.0). Kept
 // while the program runs, beside the drivers, which are made anew at every change of a KVM; by the KVM's address, which
-// no two KVMs of the wall share. The newest MOST of them. (The web's MEDIA_NOTES, but for who mounted an image: there
-// are no accounts on this PC's own wall.)
+// no two KVMs of the wall share, and by its certificate where it is known by one (another KVM that takes the address
+// later is told nothing of them: 4-F6 of the outside security review of 0.3.0). The newest MOST of them. (The web's
+// MEDIA_NOTES, but for who mounted an image: there are no accounts on this PC's own wall.)
 class MediaNotes {
 public:
     static constexpr int most = 2048;

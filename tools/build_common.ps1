@@ -1481,12 +1481,13 @@ function Get-Arm64StartupRefusals {
 function Get-ReleaseFileNames {
     <#
     The files a release publishes (tools/release_files.ps1), and nothing else: the portable ZIP of each kind of Windows
-    (x64, and ARM64 for Windows on Arm), the one setup for both, the source, the third-party sources and SHA256SUMS; and
-    the owner's signature of SHA256SUMS.
+    (x64, and ARM64 for Windows on Arm), the one setup for both, the source, the third-party sources, the SBOM (from
+    0.4.0: tools/release_sbom.ps1) and SHA256SUMS; and the owner's signature of SHA256SUMS.
     #>
     param([Parameter(Mandatory)] [string] $Version, [switch] $Signed)
     $names = @((Get-ZipName $Version 'x64'), (Get-ZipName $Version 'arm64'), (Get-SetupName $Version),
-        "qKVM-Desktop-$Version-source.zip", "qKVM-Desktop-$Version-third-party-sources.zip", 'SHA256SUMS')
+        "qKVM-Desktop-$Version-source.zip", "qKVM-Desktop-$Version-third-party-sources.zip",
+        "qKVM-Desktop-$Version-sbom.cdx.json", 'SHA256SUMS')
     if ($Signed) { $names += 'SHA256SUMS.sig' }
     return $names
 }

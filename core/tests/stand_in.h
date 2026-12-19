@@ -92,6 +92,10 @@ struct Answered {
     int closesAfterMs = 0;
 };
 
+// A mark of the machine at a tile, in the shape a qKVM server 0.4.0 makes one (Machine::target): what an action of a
+// case is sent with, where it goes to such a server.
+inline constexpr const char* aTarget = "0123456789abcdef0123456789abcdef";
+
 // A picture of a machine's screen, as far as a stand-in's has to be one: it begins as a JPEG
 // does, which is what the program takes for a picture (with the kind "image/jpeg" said of it).
 inline QByteArray aPicture()
@@ -347,6 +351,12 @@ public:
 
     // Everything that was asked, in the order it came.
     QList<Asked> asked;
+    // Where it is set, what this server says of itself (`/healthz`), answered here and noted in healthAsked, not among
+    // `asked`: for a case of something else that has to go to a qKVM server that says what it is. The program asks it
+    // right before it sends anything that acts on a machine, which goes only to a server 0.4.0 or later (ServerClient,
+    // olderServer): aQkvm040 says a qKVM 0.4.0. Empty: it is answered by the case's own answers, as anything else.
+    QByteArray saysItIs;
+    QList<Asked> healthAsked;
     // Called after a complete request is recorded, before its answer is queued. Certificate
     // replacement tests can switch listeners at the last probe without racing a wall clock.
     std::function<void()> beforeAnswer;
@@ -592,12 +602,13 @@ private:
         one.line = m_lineNumbers.value(line);
         one.at = line->localAddress();
         m_reading.remove(line);
-        asked.append(one);
+        const bool itself = !saysItIs.isEmpty() && one.path == "/healthz";
+        (itself ? healthAsked : asked).append(one);
 
         if (beforeAnswer) {
             beforeAnswer();
         }
-        const Answered answer = m_answer(one);
+        const Answered answer = itself ? Answered{200, saysItIs} : m_answer(one);
         // The hook this answer is told by, as it stands as the answer is made: a case that installs another for the
         // question after it, or takes this one away, while this answer is held or drains is not heard by it (the third
         // re-check of the outside review of 0.2.1, t1.8: the member was read where the answer was written, and a

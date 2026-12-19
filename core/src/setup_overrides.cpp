@@ -2,8 +2,6 @@
 
 #include <algorithm>
 #include <chrono>
-#include <filesystem>
-#include <system_error>
 #include <utility>
 
 #include <QDir>
@@ -16,6 +14,7 @@
 #include <QThread>
 
 #include <qkvm/core/amt_answers.h>
+#include <qkvm/core/data_folder.h>
 #include <qkvm/core/redfish_answers.h>
 
 using namespace Qt::StringLiterals;
@@ -66,10 +65,14 @@ std::optional<SetupOverrides::Left> leftFrom(const QJsonValue& value)
     left.machine = said.value("machine"_L1).toString();
     left.since = QDateTime::fromString(said.value("since"_L1).toString(), Qt::ISODateWithMs);
     left.doubtUntil = QDateTime::fromString(said.value("doubtUntil"_L1).toString(), Qt::ISODateWithMs);
-    left.queued = said.value("queued"_L1).toBool();
+    // (The mark that the controller queued a change: true or false where it is there, and none where it is not, as a
+    // version before 0.1.2 wrote it. One of another kind is a record that is none, put aside with the file, and never
+    // read as unmarked, which a look lets go: F7 of the outside code review of 0.4.0.)
+    const QJsonValue queued = said.value("queued"_L1);
+    left.queued = queued.toBool();
     const QUrl address(left.address, QUrl::StrictMode);
     if (!address.isValid() || address.host().isEmpty() || left.address.size() > 2048 || left.machine.size() > 256 ||
-        !left.since.isValid() || !left.doubtUntil.isValid()) {
+        !left.since.isValid() || !left.doubtUntil.isValid() || !(queued.isBool() || queued.isUndefined())) {
         return std::nullopt;
     }
     return left;
@@ -268,10 +271,28 @@ qsizetype SetupOverrides::indexOf(const QUrl& address, const QString& machine) c
 
 SetupOverrides::Noted SetupOverrides::mayBeSet(const QUrl& address, const QString& machine, const QDateTime& doubtUntil)
 {
+    // What a note that was in the way holds is taken in first, where it can be read now: its record of this server,
+    // and the room for one more, are judged with it (F15 of the outside code review of 0.4.0: one more than the reader
+    // takes was written, and the next start put the program's own note aside). Where it still cannot be, nothing is
+    // written, which write() says, and the press sends nothing.
+    takeInWhatWasInTheWay();
     std::optional<Earlier> before;
-    if (const qsizetype at = indexOf(address, machine); at >= 0) {
+    const qsizetype at = indexOf(address, machine);
+    if (at >= 0) {
         before = Earlier{m_left.at(at).left.doubtUntil, m_left.at(at).steadyUntil};
-        Kept& kept = m_left[at];
+    }
+    // Where it is still in the way, nothing is noted, not even in memory: what is noted there goes into the file with
+    // the next writing that works, beside what the note holds, and one noted for a press that never went was then
+    // written, one more than the reader takes (F6 of the second outside code review of 0.4.0).
+    if (!m_file.isEmpty() && m_inTheWay) {
+        m_written = false;
+        qWarning("qKVM: which servers' BIOS setup boot override may be set could not be written down: its file could "
+                 "not be read, and could not be put aside");
+        return {false, before};
+    }
+    QList<Kept> next = m_left;
+    if (at >= 0) {
+        Kept& kept = next[at];
         kept.left.doubtUntil = std::max(kept.left.doubtUntil, doubtUntil);
         // (Its doubt in this run: the longest of this one, one noted before in it, and one of a run before that still
         // runs, on the steady clock.)
@@ -282,14 +303,23 @@ SetupOverrides::Noted SetupOverrides::mayBeSet(const QUrl& address, const QStrin
             kept.left.machine = numberIn(machine);
         }
     } else {
+        // (The room for one more is judged with what a note that was in the way holds, taken in first above.)
         if (!roomForOneMore()) {
             // Every one kept must stay: nothing is noted, written or let go of, and the press does not go (the owner's
             // rule: a record marked queued is never let go of to make room; the merged review of 0.2.0, A-L1).
             return {false, before, true};
         }
-        m_left.append(
-            Kept{Left{addressOf(address), numberIn(machine), wallNow(), doubtUntil}, steadyEndOf(doubtUntil)});
+        next.append(Kept{Left{addressOf(address), numberIn(machine), wallNow(), doubtUntil}, steadyEndOf(doubtUntil)});
     }
+    // Nor where the file would then hold more than the reader takes (long addresses): nothing is noted, and the press
+    // does not go (F6: the count and the size are looked at before anything is changed).
+    if (!m_file.isEmpty() && !fileOf(next)) {
+        m_written = false;
+        qWarning("qKVM: which servers' BIOS setup boot override may be set could not be written down: the note would "
+                 "be larger than qKVM reads");
+        return {false, before};
+    }
+    m_left = std::move(next);
     write();
     // (In memory alone, with no file: what there is to write down is written.)
     return {m_file.isEmpty() || m_written.value_or(false), before};
@@ -428,8 +458,12 @@ SetupOverrides::Reading SetupOverrides::readFile(int tries) const
 {
     Reading reading;
     // (What is there and is no file, a folder of that name, is not one that could not be read: nothing is lost with
-    // it, and it is in the way of the writing, which says so.)
-    if (m_file.isEmpty() || !QFileInfo(m_file).isFile()) {
+    // it, and it is in the way of the writing, which says so. One Windows could not tell of is one that could not be
+    // read: F1 of the outside code review of 0.4.0.)
+    if (m_file.isEmpty()) {
+        return reading;
+    }
+    if (const StandsAt there = whatStandsAt(m_file); there == StandsAt::Nothing || there == StandsAt::Folder) {
         return reading;
     }
     reading.whole = false;
@@ -485,24 +519,19 @@ base::Result<void> SetupOverrides::putAsideWhatCouldNotBeRead()
         return {};
     }
     const QFileInfo was(m_file);
-    // (Gone meanwhile, moved by whoever looks after the PC: nothing is in the way any more.)
-    if (!was.exists()) {
+    // (Gone meanwhile, moved by whoever looks after the PC: nothing is in the way any more. Only where Windows says
+    // so: F1.)
+    if (whatStandsAt(m_file) == StandsAt::Nothing) {
         m_inTheWay = false;
         return {};
     }
+    // (Under the first name that is free, never over one put aside before: movedAside.)
+    QStringList names;
     for (int number = 1; number <= mostPutAside; ++number) {
-        const QString aside = was.dir().filePath(number == 1 ? was.fileName() + u".unreadable"_s
-                                                             : was.fileName() + u".unreadable-%1"_s.arg(number));
-        if (QFile::exists(aside)) {
-            continue;
-        }
-        // A plain move, which Windows refuses for a file that something holds (Qt's own would copy it then).
-        std::error_code refused;
-        std::filesystem::rename(std::filesystem::path(m_file.toStdU16String()),
-                                std::filesystem::path(aside.toStdU16String()), refused);
-        if (refused) {
-            break;
-        }
+        names.append(was.dir().filePath(number == 1 ? was.fileName() + u".unreadable"_s
+                                                    : was.fileName() + u".unreadable-%1"_s.arg(number)));
+    }
+    if (const QString aside = movedAside(m_file, names); !aside.isEmpty()) {
         m_putAside = aside;
         m_inTheWay = false;
         qWarning("qKVM: which servers' BIOS setup boot override may be set could not be read whole: put aside as %s",
@@ -530,37 +559,66 @@ QString SetupOverrides::toldOfItsFile() const
     return {};
 }
 
+void SetupOverrides::takeInWhatWasInTheWay()
+{
+    if (m_file.isEmpty() || !m_inTheWay) {
+        return;
+    }
+    // A file that could not be read whole is never written over: read again first (one that another program held may
+    // be free now, and what it holds is taken in beside what was noted meanwhile), else put aside (outside review of
+    // the fuzz work, round 3, M1).
+    const Reading now = readFile(1);
+    takeIn(now.kept);
+    if (now.whole) {
+        m_inTheWay = false;
+    } else {
+        static_cast<void>(putAsideWhatCouldNotBeRead());
+    }
+}
+
 void SetupOverrides::write()
 {
     if (m_file.isEmpty()) {
         return;
     }
+    takeInWhatWasInTheWay();
     if (m_inTheWay) {
-        // A file that could not be read whole is never written over: read again first (one that another program held
-        // may be free now, and what it holds is taken in beside what was noted meanwhile), else put aside, else
-        // nothing is written (outside review of the fuzz work, round 3, M1).
-        const Reading now = readFile(1);
-        takeIn(now.kept);
-        if (now.whole) {
-            m_inTheWay = false;
-        } else if (const base::Result<void> aside = putAsideWhatCouldNotBeRead(); !aside) {
-            m_written = false;
-            qWarning("qKVM: which servers' BIOS setup boot override may be set could not be written down: its file "
-                     "could not be read, and could not be put aside");
-            return;
-        }
+        m_written = false;
+        qWarning("qKVM: which servers' BIOS setup boot override may be set could not be written down: its file could "
+                 "not be read, and could not be put aside");
+        return;
     }
-    QJsonArray servers;
-    for (const Kept& kept : std::as_const(m_left)) {
-        servers.append(recordOf(kept.left));
+    // Never one the reader would not read whole, which the next start would put aside (F6 of the second outside code
+    // review of 0.4.0: looked at before it is put in place).
+    const std::optional<QByteArray> bytes = fileOf(m_left);
+    if (!bytes) {
+        m_written = false;
+        qWarning("qKVM: which servers' BIOS setup boot override may be set could not be written down: the note would "
+                 "be larger than qKVM reads");
+        return;
     }
-    const QByteArray bytes =
-        QJsonDocument(QJsonObject{{u"version"_s, fileVersion}, {u"servers"_s, servers}}).toJson(QJsonDocument::Compact);
     QSaveFile file(m_file);
-    m_written = file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
+    m_written = file.open(QIODevice::WriteOnly) && file.write(*bytes) == bytes->size() && file.commit();
     if (!*m_written) {
         qWarning("qKVM: which servers' BIOS setup boot override may be set could not be written down");
     }
+}
+
+std::optional<QByteArray> SetupOverrides::fileOf(const QList<Kept>& left)
+{
+    if (left.size() > mostKept) {
+        return std::nullopt;
+    }
+    QJsonArray servers;
+    for (const Kept& kept : left) {
+        servers.append(recordOf(kept.left));
+    }
+    QByteArray bytes =
+        QJsonDocument(QJsonObject{{u"version"_s, fileVersion}, {u"servers"_s, servers}}).toJson(QJsonDocument::Compact);
+    if (bytes.size() > mostFileBytes) {
+        return std::nullopt;
+    }
+    return bytes;
 }
 
 } // namespace qkvm::core

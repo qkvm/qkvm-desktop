@@ -43,7 +43,9 @@ namespace qkvm::core {
 // * A hold read back is never longer than `longestHoldMs` (a clock set back since), and one that has run out is kept
 //   for its counts: the next no after it still waits longer.
 // * What is written is held below what is read back (`mostWrittenBytes`): the entries that fit, those that stand (a
-//   hold that has not run out, a sign-in that is out) first, then the newest.
+//   hold that has not run out, a sign-in that is out) first, then the newest. Beside them, until when every one that
+//   is not kept waits ("overflowUntil": SignInPacing::overflowLeftMs, and the longest hold that stands and did not
+//   fit), taken back as the rest is (F7 of the second outside code review of 0.4.0).
 // * A KVM taken off the wall has its entries cleared (SignInPacing::forgetPlace, LocalWall::remove), and so are they in
 //   the file at its next writing.
 //
@@ -94,6 +96,8 @@ private:
     struct Writing;
 
     qint64 wallNow() const;
+    // Until when, on the PC's clock, every one the pacing does not keep waits (SignInPacing::overflowLeftMs); 0: none.
+    qint64 overflowUntil() const;
     void changed();
     void write();
     void wrote(QThread* on);

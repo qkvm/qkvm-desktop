@@ -575,9 +575,17 @@ OwnFilesView::OwnFilesView(QObject* parent) : QObject(parent)
 OwnFilesView::~OwnFilesView()
 {
     // The window goes: what the core laid out for it is forgotten, and of a file that is still
-    // being read nothing is laid out.
+    // being read nothing is laid out. (A file that is being written is told to nobody.)
+    leaveTheDisk();
     if (m_exchange != nullptr) {
         m_exchange->forget();
+    }
+}
+
+void OwnFilesView::leaveTheDisk()
+{
+    if (const std::shared_ptr<FileWork> work = std::exchange(m_reading, nullptr); work != nullptr) {
+        work->giveUp();
     }
 }
 
@@ -766,8 +774,10 @@ void OwnFilesView::reset()
     // What came of a taking that was on show is not lost with its box, whichever way the box was
     // closed: its window's corner says it, as something to be looked at.
     const QString tookShown = m_took ? m_tookSummary : QString();
-    // (Nothing is waited for: whatever is answered from now on is nobody's.)
+    // (Nothing is waited for: whatever is answered from now on is nobody's. A file that is being
+    // written goes on being written, and what came of it is told where the window is seen.)
     m_waits = Waits::ForNothing;
+    leaveTheDisk();
     sayNothing();
     forgetWhatWasMade();
     forgetTheFile();
@@ -945,29 +955,72 @@ void OwnFilesView::saveFile()
     // takes a name: "wall.qkvm." is "wall.qkvm", and is written over. What that rests on, and
     // what no test shows: asWindowsTakesIt, file_door.h.)
     const QString keptAs = namedAsWhatItIs(place.value(), m_madeEncrypted);
-    const QFileInfo there(keptAs);
-    if (keptAs != asWindowsTakesIt(place.value()) && there.exists()) {
-        // (A folder is called a folder: nobody writes a file over one, asked or not.)
-        fail((there.isDir() ? words("This file is kept under a name that says what it is: %1. A folder of that name is "
-                                    "there already. Choose another name.")
-                            : words("This file is kept under a name that says what it is: %1. A file of that name is "
-                                    "there already, and nobody was asked whether to write over it. Choose another "
-                                    "name."))
-                 .arg(there.fileName()));
-        return;
-    }
-    // The file's text, for the word that what is not in it was looked at: those lines are on
-    // show at this moment, and this is the one place the text is asked for.
-    const base::Result<void> kept = writeWholeFile(keptAs, m_written->file(core::exchange::NotInIt::wasLookedAt));
-    if (!kept) {
-        fail(QString::fromStdString(kept.error().message));
-        return;
-    }
+    const bool renamed = keptAs != asWindowsTakesIt(place.value());
+    // Everything the writing needs is taken first, and it is under way before anything is told:
+    // whoever is told may close the box, and what was made goes with it (F9 of the second outside
+    // code review of 0.4.0). The file's text, for the word that what is not in it was looked at:
+    // those lines are on show at this moment, and this is the one place the text is asked for.
+    // Written beside the window, which goes on meanwhile (1-F2). Where its name is one nobody was
+    // asked about, it is put in place only where nothing stands under that name at that moment,
+    // by Windows' own move that refuses a name that is taken (F2 of that review: a look first, and
+    // a write over whatever came meanwhile). A folder is called a folder: nobody writes a file over
+    // one, asked or not. It is never given up: a place that has not answered within the door's
+    // time may still put it in place (F1), and the box says so then, and what came of it when it
+    // has ended.
+    const QString name = QFileInfo(keptAs).fileName();
     const bool encrypted = m_madeEncrypted;
+    const quint64 writing = waitFor(Waits::ForTheDisk);
+    FileWriting work;
+    work.bytes = [text = m_written->file(core::exchange::NotInIt::wasLookedAt)] {
+        return base::Result<QByteArray>(text);
+    };
+    work.placing = renamed ? Placing::WhereNothingIs : Placing::MayReplace;
+    work.overdue = [this, writing] {
+        if (writing == m_turn && m_waits == Waits::ForTheDisk) {
+            fail(saidOfAPlaceThatHasNotAnswered());
+        }
+    };
+    work.ended = [this, writing, name, encrypted](const base::Result<void>& kept) {
+        wasKept(writing, kept, name, encrypted);
+    };
+    if (const base::Result<void> started = writeBeside(m_door, this, keptAs, std::move(work)); !started) {
+        m_waits = Waits::ForNothing;
+        fail(QString::fromStdString(started.error().message));
+        return;
+    }
+    ++m_writes;
+    emit changed();
+}
+
+void OwnFilesView::wasKept(quint64 turn, const base::Result<void>& kept, const QString& name, bool encrypted)
+{
+    --m_writes;
+    QString said = saidOfAFileThatWasKept(encrypted, name);
+    if (!kept) {
+        said = kept.error().code == "folder_there"
+                   ? words("This file is kept under a name that says what it is: %1. A folder of that name is there "
+                           "already. Choose another name.")
+                         .arg(name)
+               : kept.error().code == "file_there"
+                   ? words("This file is kept under a name that says what it is: %1. A file of that name is there "
+                           "already, and nobody was asked whether to write over it. Choose another name.")
+                         .arg(name)
+                   : QString::fromStdString(kept.error().message);
+    }
+    if (!isAnswer(turn, Waits::ForTheDisk)) {
+        // (Its box was closed meanwhile: told where the window is seen.)
+        emit changed();
+        emit endedUnwatched(said, kept.ok());
+        return;
+    }
+    if (!kept) {
+        fail(said);
+        return;
+    }
     forgetWhatWasMade();
     emit changed();
     // (By the name it was written under, which may be another than Windows' box was given.)
-    emit exported(saidOfAFileThatWasKept(encrypted, there.fileName()));
+    emit exported(said);
 }
 
 void OwnFilesView::chooseFile()
@@ -1003,7 +1056,28 @@ void OwnFilesView::chooseFile()
     // Another file: nothing of the one before, and what was laid out of it is forgotten.
     forgetTheFile();
     sayNothing();
-    const base::Result<QByteArray> text = readChosenFile(chosen.value(), largestFileBytes);
+    // Read beside the window, which goes on meanwhile, for as long as the door gives it (1-F2).
+    const quint64 reading = waitFor(Waits::ForTheDisk);
+    base::Result<std::shared_ptr<FileWork>> work =
+        readBeside(m_door, this, chosen.value(), largestFileBytes,
+                   [this, reading, name = QFileInfo(chosen.value()).fileName()](const base::Result<QByteArray>& text) {
+                       wasReadOff(reading, name, text);
+                   });
+    if (!work) {
+        m_waits = Waits::ForNothing;
+        fail(QString::fromStdString(work.error().message));
+        return;
+    }
+    m_reading = std::move(work).value();
+    emit changed();
+}
+
+void OwnFilesView::wasReadOff(quint64 turn, const QString& name, const base::Result<QByteArray>& text)
+{
+    if (!isAnswer(turn, Waits::ForTheDisk)) {
+        return;
+    }
+    m_reading.reset();
     if (!text) {
         fail(QString::fromStdString(text.error().message));
         return;
@@ -1016,7 +1090,7 @@ void OwnFilesView::chooseFile()
         return;
     }
     m_file = text.value();
-    m_fileName = QFileInfo(chosen.value()).fileName();
+    m_fileName = name;
     m_sealed = sealed.value();
     // Held, with whatever is typed for it, for no longer than what is read of it would be kept.
     m_chosenFor.start(m_exchange != nullptr ? m_exchange->keptForMs() : core::WallExchange::keptForMsAsItIs);

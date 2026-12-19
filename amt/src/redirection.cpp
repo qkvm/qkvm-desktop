@@ -242,19 +242,17 @@ bool Redirection::step()
         }
         m_makerBytes = m_in[startedBytes - 1];
         m_in.erase(m_in.begin(), m_in.begin() + startedBytes);
-        ++m_answers;
         m_step = Step::Maker;
         return true;
     }
     case Step::Maker:
-        // (What the maker of the PC adds to the answer: nothing this program reads.)
+        // (What the maker of the PC adds to the answer: nothing this program reads. The answer is read whole with it,
+        // one answer: 030d-1-F5.)
         if (m_in.size() < m_makerBytes) {
             return false;
         }
-        if (m_makerBytes > 0) {
-            m_in.erase(m_in.begin(), m_in.begin() + static_cast<std::ptrdiff_t>(m_makerBytes));
-            ++m_answers;
-        }
+        m_in.erase(m_in.begin(), m_in.begin() + static_cast<std::ptrdiff_t>(m_makerBytes));
+        ++m_answers;
         say(signInMessage(query, {}));
         m_step = Step::Offered;
         return true;
@@ -362,10 +360,10 @@ bool Redirection::step()
             return false;
         }
         m_in.erase(m_in.begin());
-        ++m_answers;
         m_step = Step::Begun;
         return true;
     case Step::Begun:
+        // (Its byte and these seven are one answer, read whole here: 030d-1-F5.)
         if (m_in.size() < beganBytes) {
             return false;
         }

@@ -240,6 +240,22 @@ base::Error textStayed(const QString& done, const QString& entry)
                                .toStdString()};
 }
 
+// What could not be saved, and where a text written for it stayed as that was taken back, where it stands: "nothing
+// was changed" was said, and a part of the new text stayed in Windows Credential Manager unsaid (what the second
+// security review of 0.3.0, 1-C3, left: the take-backs' deletes were not looked at). Of a text kept for it, and not
+// of the one written now: the part that stays may be an earlier writing's, behind the new one in its place, which
+// Windows did not let go of then either (F14 of the outside code review of 0.4.0).
+base::Error withTextLeft(base::Error error, const std::optional<QString>& stayed)
+{
+    if (stayed) {
+        error.message += words(" But Windows did not let go of a part of a text kept for it: it stays in Windows "
+                               "Credential Manager (Windows Credentials) as \"%1\" until it is removed there.")
+                             .arg(windowsTargetOf(*stayed))
+                             .toStdString();
+    }
+    return error;
+}
+
 // The server's code for a text that is not to be had ("no_text"), and a sentence of this
 // program's own: the server's speaks of a text that "does not open", which is its vault's way.
 base::Error noText(const OwnAction& action)
@@ -433,7 +449,8 @@ std::optional<QString> OwnActions::forgetPlace(const QString& id, QChar place)
     return stayed;
 }
 
-base::Result<QString> OwnActions::keepText(const QString& id, QChar place, const SecretBytes& text)
+base::Result<QString> OwnActions::keepText(const QString& id, QChar place, const SecretBytes& text,
+                                           std::optional<QString>& stayed)
 {
     const QByteArray mark =
         QByteArray::number(QRandomGenerator::system()->generate64(), 16).rightJustified(markSigns, '0');
@@ -452,14 +469,18 @@ base::Result<QString> OwnActions::keepText(const QString& id, QChar place, const
         const base::Result<void> kept = m_secrets.keep(secretOf(id, place, part), entry);
         writeOver(entry);
         if (!kept) {
-            // Whole or not at all: where one entry cannot be written, none of this writing stays.
-            forgetPlace(id, place);
+            // Whole or not at all: where one entry cannot be written, none of this writing stays (and where Windows
+            // does not let go of one, that is said).
+            stayed = forgetPlace(id, place);
             return kept.error();
         }
     }
-    // What an earlier writing left in this place behind these parts is nobody's.
+    // What an earlier writing left in this place behind these parts is nobody's (Windows' word on each, as
+    // forgetPlace asks it).
     for (int part = parts + 1; part <= mostParts; ++part) {
-        m_secrets.forget(secretOf(id, place, part));
+        if (!m_secrets.forgetAndSay(secretOf(id, place, part)) && !stayed) {
+            stayed = secretOf(id, place, part);
+        }
     }
     return place + u":"_s + QString::fromLatin1(mark);
 }
@@ -573,10 +594,11 @@ base::Result<SavedAction> OwnActions::add(const Typed& typed)
     fill(fresh, read.value().name, typed);
     // The text first, as a KVM's password is kept before the KVM is on its list: an action that
     // types and has no text types nothing. (One that types has a text here: refusedByItsKind.)
+    std::optional<QString> stayed;
     if (const std::optional<SecretBytes>& text = read.value().text; fresh.types && text) {
-        const base::Result<QString> writing = keepText(fresh.id, placeA, *text);
+        const base::Result<QString> writing = keepText(fresh.id, placeA, *text, stayed);
         if (!writing) {
-            return notSaved("The new action", writing.error());
+            return withTextLeft(notSaved("The new action", writing.error()), stayed);
         }
         fresh.writing = writing.value();
     }
@@ -584,11 +606,14 @@ base::Result<SavedAction> OwnActions::add(const Typed& typed)
     with.append(fresh);
     if (const base::Result<void> written = remember(with, "The new action"); !written) {
         if (fresh.types) {
-            forgetPlace(fresh.id, placeA);
+            stayed = forgetPlace(fresh.id, placeA);
         }
-        return written.error();
+        return withTextLeft(written.error(), stayed);
     }
     emit changed();
+    if (stayed) {
+        return textStayed(words("%1 is added").arg(calledInASentence(fresh)), *stayed);
+    }
     return action::asHandedOut(fresh);
 }
 
@@ -629,13 +654,14 @@ base::Result<SavedAction> OwnActions::change(QString id, int lookedAt, const Typ
     // so that the one before is as it was until the list names the new one.
     const std::optional<Writing> had = writingOf(before.writing);
     std::optional<QChar> wroteInto;
+    std::optional<QString> stayed;
     if (!after.types) {
         after.writing.clear();
     } else if (const std::optional<SecretBytes>& text = read.value().text) {
         const QChar place = had && had->place == placeA ? placeB : placeA;
-        const base::Result<QString> writing = keepText(id, place, *text);
+        const base::Result<QString> writing = keepText(id, place, *text, stayed);
         if (!writing) {
-            return notSaved("The change to this action", writing.error());
+            return withTextLeft(notSaved("The change to this action", writing.error()), stayed);
         }
         after.writing = writing.value();
         wroteInto = place;
@@ -643,9 +669,10 @@ base::Result<SavedAction> OwnActions::change(QString id, int lookedAt, const Typ
     QList<OwnAction> with = all();
     with[at] = after;
     if (const base::Result<void> written = remember(with, "The change to this action"); !written) {
-        // Taken back whole: the new text is taken out again, and the action is what it was.
+        // Taken back whole: the new text is taken out again, and the action is what it was (and where Windows does
+        // not let go of the new text, that is said).
         if (wroteInto) {
-            forgetPlace(id, *wroteInto);
+            stayed = forgetPlace(id, *wroteInto);
         }
         // And it stands under a number nobody was shown, as the server does it: not the one it
         // had, and not the next, which is what the change that was taken back would have been
@@ -655,13 +682,14 @@ base::Result<SavedAction> OwnActions::change(QString id, int lookedAt, const Typ
         asItWas.actions[at].changed = before.changed + 2;
         m_settings.note(asItWas);
         emit changed();
-        return written.error();
+        return withTextLeft(written.error(), stayed);
     }
     // What it no longer has is forgotten, now that the list names what it has. Where Windows does not let go of it, the
-    // change stands all the same, and that is said (1-C3).
-    std::optional<QString> stayed;
+    // change stands all the same, and that is said (1-C3); as where an older writing's part stayed behind the new one.
     if (had && after.writing != before.writing) {
-        stayed = forgetPlace(id, had->place);
+        if (std::optional<QString> old = forgetPlace(id, had->place); old && !stayed) {
+            stayed = std::move(old);
+        }
     }
     emit changed();
     if (stayed) {

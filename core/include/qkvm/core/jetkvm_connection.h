@@ -84,6 +84,16 @@ class JetKvmDevice;
 //   letting go comes after its press; what is cut off then is "may have been done".
 //
 // On the interface thread. Not deleted from inside its own signals (deleteLater is).
+// When the next keep-alive of a held key goes (JetKvmConnection::keepAlive): one sent at `nowUs` that was due at
+// `dueUs` has the next a step after that due, on the pace's grid; one sent late, after the step it was due in, has the
+// next a whole step from now. `waitMs` is the timer's wait to it, never 0. Its own function, for the tests to step it
+// in a time of their own against the JetKVM's 100 ms (the outside review of 0.4.0's test timings, F4).
+struct KeepAliveTurn {
+    qint64 dueUs = 0;
+    int waitMs = 1;
+};
+KeepAliveTurn nextKeepAlive(qint64 dueUs, qint64 nowUs, int everyMs);
+
 class JetKvmConnection : public QObject {
     Q_OBJECT
 
@@ -161,6 +171,9 @@ public:
 
     bool isOpen() const { return m_open && !m_over; }
     bool taken() const { return m_taken; }
+    // The JetKVM refused its offer in so many words ({"error": ...} in the answer's place): that took its one viewer
+    // from nobody (JetKvmViewer, D15).
+    bool offerRefused() const { return m_offerRefused; }
     quint64 serial() const { return m_serial; }
     const Video& video() const { return m_video; }
     // How many `videoInputState` events it said: an answer to getVideoState asked before one that came since is older
@@ -346,6 +359,7 @@ private:
     bool m_open = false;
     bool m_pictured = false; // its first picture came
     bool m_taken = false;
+    bool m_offerRefused = false;
     bool m_over = false;
     bool m_closing = false; // this program ends it (letGo): nothing more of the live line's goes
     QString m_anew;         // why this program ends it to make a new one
@@ -364,6 +378,8 @@ private:
     QTimer m_lateRoad;       // asked again, and the quiet moment looked for
     QTimer m_keepAlive;
     qint64 m_keepAliveDueUs = 0;
+    // (A test reads these two as the timer turns: the outside review of 0.4.0, F7.)
+    friend class JetKvmConnectionTestAccess;
     std::optional<Keyboard> m_keyboardSaid;
     // What this program last said of the keyboard and the mice over it, either way: what the JetKVM ends up with.
     Keyboard m_kbSent;

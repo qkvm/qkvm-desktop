@@ -578,19 +578,19 @@ void Discovery::over(quint64 generation, int index)
     }
     const Pending done = m_pending.take(index);
     const auto& [address, answer] = *done.families;
-    ++m_completed;
     QPointer<Discovery> alive(this);
     // (Listed once in a search: a scope at an address and a range over it are two targets, which may find one there
-    // both, 3-F11.)
-    const auto firstListing = [this](const QUrl& at) {
-        const QString key = at.toString(QUrl::FullyEncoded);
+    // both, 3-F11. Once by its kind and its address: a KVM of a known family at an engine's TLS port, and the engine a
+    // range infers there, are two finds, and the second was not listed by the address alone, 030e-N1.)
+    const auto firstListing = [this](const QUrl& at, KvmProbe::Kind kind) {
+        const QString key = QString::number(static_cast<int>(kind)) + u' ' + at.toString(QUrl::FullyEncoded);
         if (m_listed.contains(key)) {
             return false;
         }
         m_listed.insert(key);
         return true;
     };
-    if (recognized(answer.kind) && firstListing(address)) {
+    if (recognized(answer.kind) && firstListing(address, answer.kind)) {
         // A shared certificate is not an identity: two IPs may be different cloned devices.
         // We never join them or change a saved device merely because their fingerprints match.
         emit found(Device{address, answer.kind, answer.shown, answer.trustedByWindows});
@@ -605,13 +605,17 @@ void Discovery::over(quint64 generation, int index)
         if (listed.port() < 0) {
             listed.setPort(listed.scheme() == "https"_L1 ? 443 : 80);
         }
-        if (firstListing(listed)) {
+        if (firstListing(listed, KvmProbe::Kind::Amt)) {
             emit found(Device{listed, KvmProbe::Kind::Amt, engine->second.shown, engine->second.trustedByWindows});
             if (!alive || !m_running || generation != m_generation) {
                 return;
             }
         }
     }
+    // Done once each of its finds is said: a handler may turn the event loop while one is (a box that opens), and
+    // another target that ends meanwhile, counted with this one, ended the search before this one's engine was said
+    // (F5 of the outside code review of 0.4.0).
+    ++m_completed;
     emit progress(m_completed, static_cast<int>(m_targets.size()));
     if (!alive || !m_running || generation != m_generation) {
         return;

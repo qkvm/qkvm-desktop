@@ -52,6 +52,8 @@ public:
     void follow(SessionView& session, WallView& wall);
 
     bool eventFilter(QObject* watched, QEvent* event) override;
+    // Whether the icon is in the notification area now, and with it its menu, whose last row is always "Quit".
+    bool iconIsThere() const { return m_tray.isThere(); }
 
 signals:
     // "Quit" was chosen: the program is to end, whether its window is in sight or not.

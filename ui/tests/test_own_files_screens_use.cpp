@@ -343,6 +343,7 @@ private slots:
                     notKeptHere(ticked(9, u"A small one"_s)), ticked(11, u"Twice"_s)});
         desk.opens = desk.write(u"wall.qkvm"_s, sealed);
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         QCOMPARE(desk.opened, 1);
         QTRY_VERIFY(says(desk.window, u"wall.qkvm"_s));
         const QQuickItem* passphrase = theOne(desk.window, u"ownImportPassphrase"_s);
@@ -1013,6 +1014,7 @@ private slots:
         QVERIFY(openFromTheSettings(desk, u"settingsImport"_s, u"ownImportBox"_s));
         desk.opens = desk.write(u"wall.json"_s, fileOf({ticked(1, u"One"_s), ticked(2, u"Two"_s)}, false));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         // A plain file asks for no passphrase.
         QVERIFY(theOne(desk.window, u"ownImportPassphrase"_s) == nullptr);
         const QQuickItem* read = theOne(desk.window, u"ownImportRead"_s);
@@ -1137,6 +1139,7 @@ private slots:
         QVERIFY(openFromTheSettings(desk, u"settingsImport"_s, u"ownImportBox"_s));
         desk.opens = desk.write(u"many.json"_s, fileOfSoMany(many));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         QVERIFY(!desk.ownFiles.fileName().isEmpty());
         const QQuickItem* read = theOne(desk.window, u"ownImportRead"_s);
         aFrame(desk.window);
@@ -1389,6 +1392,7 @@ private slots:
         const auto choose = [&desk](const QString& name, const QByteArray& file) {
             desk.opens = desk.write(name, file);
             clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+            QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         };
         // The line, once it is there: looked at from then on whether or not it is in sight.
         choose(u"first.qkvm"_s, sealed);
@@ -1442,6 +1446,7 @@ private slots:
         QVERIFY(typeIntoIt(u"typed for the second"_s));
         desk.opens.clear();
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         QCOMPARE(typed(), u"typed for the second"_s);
         // So after a passphrase that was not the one: the file stays chosen, to be tried again.
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
@@ -1623,6 +1628,7 @@ private slots:
         // A sealed file is chosen, and a passphrase typed for it; and the box is left so.
         desk.opens = desk.write(u"left.qkvm"_s, fileOf({ticked(1, u"One"_s)}));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         const QQuickItem* line = theOne(desk.window, u"ownImportPassphrase"_s);
         QVERIFY(line != nullptr);
         clickOn(desk.window, line);

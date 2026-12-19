@@ -183,6 +183,8 @@ private:
     bool m_inTexts;
     QByteArray m_pass;
     DeviceLine m_line;
+    // (A test hears what restarts the silence timer, the line's `heard`: the outside review of 0.4.0, F9.)
+    friend class KvmdConsoleLineTestAccess;
     QTimer m_asking;
     QTimer m_silence;
     bool m_open = false;

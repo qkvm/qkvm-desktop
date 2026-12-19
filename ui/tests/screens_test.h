@@ -512,10 +512,12 @@ protected:
     }
 
     // The menu of a made-up KVM with two computers behind it and a power board, as the program's own
-    // rules make it and as the screens are handed it.
-    static QVariantMap menuOfAKvm()
+    // rules make it and as the screens are handed it; only looked at, and saying why, where `keptToLooking` is
+    // given (a machine of a qKVM server before 0.4.0).
+    static QVariantMap menuOfAKvm(const QString& keptToLooking = {})
     {
         qkvm::ui::MenuOf of;
+        of.keptToLooking = keptToLooking;
         of.machine.id = u"k1"_s;
         of.machine.name = u"NAS"_s;
         of.machine.host = u"192.168.1.22"_s;

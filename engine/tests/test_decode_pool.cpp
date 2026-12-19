@@ -6,6 +6,7 @@
 #include <thread>
 #include <vector>
 
+#include <QElapsedTimer>
 #include <QTest>
 
 #include <qkvm/base/clock.h>
@@ -385,6 +386,68 @@ private slots:
         QCOMPARE(works[4].ran(), 0);
         QCOMPARE(works[1].ran(), 1);
         QCOMPARE(works[2].ran(), 1);
+    }
+
+    // (The outside security review of 0.3.0, 9-F5.) Work to be woken later is woken at its time while the pool is kept
+    // busy too: it went into its line only while nothing else could be taken, so that a stream that always had another
+    // packet (honest live streams among them) held a due retry back for as long as it did.
+    void workWokenLaterIsWokenAtItsTimeWhileThePoolIsBusy()
+    {
+        DecodePool pool(1);
+        // Work that has more each time it runs, as a live stream has another packet: it wakes itself again.
+        class Busy final : public DecodePool::Work {
+        public:
+            explicit Busy(DecodePool& pool) : m_pool(pool) {}
+            // (Also where the test ended early: no thread of the pool runs it once it is gone.)
+            ~Busy()
+            {
+                stop = true;
+                m_pool.forget(this);
+            }
+            Busy(const Busy&) = delete;
+            Busy& operator=(const Busy&) = delete;
+            Busy(Busy&&) = delete;
+            Busy& operator=(Busy&&) = delete;
+            void run() override
+            {
+                runs.fetch_add(1);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                if (!stop.load()) {
+                    m_pool.wake(this);
+                }
+            }
+            std::atomic<bool> stop{false};
+            std::atomic<int> runs{0};
+
+        private:
+            DecodePool& m_pool;
+        };
+        Busy busy(pool);
+        Works works(pool, 1);
+        works.releaseAll();
+        pool.wake(&busy);
+        QTRY_VERIFY(busy.runs.load() > 3);
+        const std::int64_t at = qkvm::base::steadyNowUs() + 100'000;
+        pool.wakeAt(&works[0], at);
+        // (A loop of its own, which ends at its time: QTRY's would try on for up to twice as long.)
+        QElapsedTimer waited;
+        waited.start();
+        while (works[0].ran() == 0 && waited.elapsed() < 3000) {
+            QTest::qWait(20);
+        }
+        // What it came to, taken while the pool is still busy: once the busy work stops, the pool is idle and a retry
+        // held back runs then, and was taken for one woken at its time (F10 of the outside code review of 0.4.0).
+        // (Where this ends early, the busy work is stopped and forgotten as it goes.)
+        const int ranWhileBusy = works[0].ran();
+        const std::int64_t firstRanUs = works[0].firstRanUs();
+        const int busyRuns = busy.runs.load();
+        const std::int64_t busyUntilUs = qkvm::base::steadyNowUs();
+        busy.stop = true;
+        QVERIFY2(ranWhileBusy == 1,
+                 qPrintable(QString::fromLatin1("not woken in 3 s while the pool was busy (%1 runs of the busy work)")
+                                .arg(busyRuns)));
+        QVERIFY(firstRanUs >= at);
+        QVERIFY(firstRanUs <= busyUntilUs);
     }
 
     // A preview that becomes urgent while it waits is moved to the front.

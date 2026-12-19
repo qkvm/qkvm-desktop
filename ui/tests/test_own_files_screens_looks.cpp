@@ -249,12 +249,14 @@ private slots:
         keep(u"own-import-0-empty"_s);
         desk.opens = desk.write(u"sealed.qkvm"_s, fileOf({ticked(1, u"One"_s)}));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         QTRY_VERIFY(theOne(desk.window, u"ownImportPassphrase"_s) != nullptr);
         clickOn(desk.window, theOne(desk.window, u"ownImportPassphrase"_s));
         type(desk.window, u"a passphrase"_s);
         keep(u"own-import-1-chosen-sealed"_s);
         desk.opens = desk.write(u"every-kind.json"_s, fileOfEveryKind());
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
         QTRY_VERIFY_WITH_TIMEOUT(desk.ownFiles.isLaidOut(), 20000);
         QTRY_VERIFY(theOne(desk.window, u"ownImportTake"_s) != nullptr);
@@ -298,6 +300,7 @@ private slots:
         }
         desk.opens = desk.write(u"two-thousand.json"_s, fileOfSoMany(2000));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
         QTRY_VERIFY_WITH_TIMEOUT(desk.ownFiles.isLaidOut(), 60000);
         QTRY_VERIFY(rowOf(desk.window, 1) != nullptr);
@@ -305,6 +308,7 @@ private slots:
         desk.opens = desk.write(u"three.json"_s,
                                 fileOf({ticked(21, u"One"_s), ticked(22, u"Two"_s), ticked(23, u"Three"_s)}, false));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
         QTRY_VERIFY_WITH_TIMEOUT(desk.ownFiles.isLaidOut(), 20000);
         QTRY_VERIFY_WITH_TIMEOUT(theOne(desk.window, u"ownImportTake"_s) != nullptr &&
@@ -325,6 +329,7 @@ private slots:
         QTRY_COMPARE(work.begun(), 2);
         desk.opens = desk.write(u"waits.json"_s, fileOf({ticked(31, u"One"_s)}, false));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         clickOn(desk.window, theOne(desk.window, u"ownImportRead"_s));
         QTRY_VERIFY(theOne(desk.window, u"ownImportNote"_s) != nullptr);
         keep(u"own-import-6-another-file-is-worked-on"_s);

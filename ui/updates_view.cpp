@@ -22,7 +22,8 @@ QString UpdatesView::status() const
     using State = core::Updates::State;
     switch (m_updates.state()) {
     case State::Unavailable:
-        return tr("Updates are not available for this development build.");
+        return m_updates.kindUnread() ? tr("Updates are off for now.")
+                                      : tr("Updates are not available for this development build.");
     case State::Idle:
         return tr("No update check has completed in this session.");
     case State::Checking:

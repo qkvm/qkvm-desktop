@@ -610,9 +610,16 @@ void AmtAsker::commandAnswered(const std::shared_ptr<Question>& question, const 
     if (said.status == 401) {
         // A no to a command bound to a nonce: it was not done. However it is worded (a nonce that ran out, another
         // engine's no, a sign-in that ran out), whoever sent it asks which PC answers again; nothing signs in for it.
-        if (!challenged(said)) {
+        // (It went signed: where what said no does not say it is an engine, what is said of that from now on says so.)
+        const bool fresh = challenged(said).has_value();
+        m_signedToNoEngine = m_signedToNoEngine || !m_challengeOfAnEngine;
+        if (!fresh) {
+            // (And that it went signed, as every word of an answer that refused a signed one says: F15 of the outside
+            // code review of 0.4.0.)
             finish(question, base::Error{"action_failed", "It was not done: the machine refused the command without "
-                                                          "saying how it is to be signed in to"});
+                                                          "saying how it is to be signed in to. The command went with "
+                                                          "a Digest answer made with the password, not the password "
+                                                          "itself"});
             return;
         }
         finish(question, refusedBound());
@@ -662,6 +669,7 @@ void AmtAsker::answered(const std::shared_ptr<Question>& question, const base::R
         return;
     }
     const std::optional<amt::Challenge> fresh = challenged(said);
+    m_signedToNoEngine = m_signedToNoEngine || (!question->signedUnder.isEmpty() && !m_challengeOfAnEngine);
     if (fresh && !m_challengeOfAnEngine) {
         // What refused it does not say it is an engine (M1, T2): nothing made of the password answers it, nor is a
         // sign-in tried on its word. (The question it refused went signed: said so, 1-N3.)
@@ -703,6 +711,7 @@ std::optional<amt::Challenge> AmtAsker::challenged(const DeviceAsker::Reply& rep
     m_challengeOfAnEngine = challenge.has_value() && amt::looksLikeAnEngine(server, challenge);
     m_challenge = m_challengeOfAnEngine ? challenge : std::nullopt;
     m_challengeJustGiven = m_challengeOfAnEngine;
+    m_signedToNoEngine = m_signedToNoEngine && !m_challengeOfAnEngine;
     if (!challenge) {
         return std::nullopt;
     }
@@ -740,7 +749,7 @@ QByteArray AmtAsker::signedWith(const amt::Challenge& challenge)
 
 base::Error AmtAsker::unsignedWhy() const
 {
-    return m_challengeOfAnEngine ? DeviceAsker::notFitToBeSent() : notAnEngine();
+    return m_challengeOfAnEngine ? DeviceAsker::notFitToBeSent() : notAnEngine(m_signedToNoEngine);
 }
 
 void AmtAsker::signIn(bool afterANo, SignedIn done)
@@ -836,8 +845,9 @@ void AmtAsker::askTheChallenge(bool afterANo, SignedIn done)
             if (!m_challengeOfAnEngine) {
                 // It asks for one, and does not say it is an engine (its Server header, its realm): over plain HTTP
                 // nothing else says what answers at the address, and no answer to it is made of the password. (The
-                // outside review of AMT steps 1 to 4, M1.)
-                done(notAnEngine());
+                // outside review of AMT steps 1 to 4, M1. Where a question signed with it met what is no engine since
+                // an engine's last word, that is said: 030e-1-N3.)
+                done(notAnEngine(m_signedToNoEngine));
                 return;
             }
             if (!signedIn.isEmpty() && m_challenge->realm == signedIn) {

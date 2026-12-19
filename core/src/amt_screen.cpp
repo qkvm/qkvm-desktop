@@ -107,11 +107,28 @@ std::optional<QString> textOf(const Fields& fields, const QString& name)
     return said.first().trimmed();
 }
 
+// A property that is one text, read as it was written: none, as well, where its text is not
+// as written (cut short, or cleaned of signs that cannot be shown), or its instance too long to be read whole, where it
+// may be said again among what was not read (3-F6 of the outside security review of 0.3.0).
+std::optional<QString> exactTextOf(const Fields& fields, const QString& name)
+{
+    if (fields.altered.contains(name) || !fields.whole) {
+        return std::nullopt;
+    }
+    return textOf(fields, name);
+}
+
+// Whether a property is said at all: as a text, once or more, or as a record.
+bool saidIn(const Fields& fields, const QString& name)
+{
+    return fields.texts.contains(name) || fields.records.contains(name);
+}
+
 // A property that is one whole number within `low` and `high`; none for anything else.
 std::optional<qint64> wholeOf(const Fields& fields, const QString& name, qint64 low, qint64 high)
 {
     static const QRegularExpression whole(u"\\A-?[0-9]{1,18}\\z"_s);
-    const std::optional<QString> text = textOf(fields, name);
+    const std::optional<QString> text = exactTextOf(fields, name);
     if (!text || !whole.match(*text).hasMatch()) {
         return std::nullopt;
     }
@@ -122,7 +139,7 @@ std::optional<qint64> wholeOf(const Fields& fields, const QString& name, qint64 
 // A property that is "true" or "false"; none for anything else.
 std::optional<bool> truthOf(const Fields& fields, const QString& name)
 {
-    const std::optional<QString> text = textOf(fields, name);
+    const std::optional<QString> text = exactTextOf(fields, name);
     if (text == u"true"_s) {
         return true;
     }
@@ -1669,12 +1686,26 @@ void AmtDevice::listenerOn(const std::shared_ptr<std::function<void(base::Result
             return;
         }
         // Given back as it was read, with the listener on: a Put sets what it is given, and only these are the
-        // service's own.
+        // service's own. Only where each was read as written, as one text, of an instance read whole: one cut short,
+        // or cleaned of signs that cannot be shown, would be set so (the outside security review of 0.4.0, its
+        // question on texts not as written; the web reads them whole); and one said twice, or as a record, would be
+        // left out, and the service set without it (F9 of the outside code review of 0.4.0). Only one not said at
+        // all is left out.
         QList<std::pair<QString, QString>> held;
         for (const QString& key : redirectionProperties()) {
             if (key == u"ListenerEnabled"_s) {
                 held.append({key, u"true"_s});
-            } else if (const std::optional<QString> value = textOf(service.value(), key)) {
+                continue;
+            }
+            const std::optional<QString> value = exactTextOf(service.value(), key);
+            if (!value && (saidIn(service.value(), key) || !service.value().whole)) {
+                halfDone(base::Error{"action_failed",
+                                     "Its redirection service's settings could not be read as written, and a Put "
+                                     "sets them as it gives them: nothing was given back. Switch its listener on "
+                                     "with the engine's own tools"});
+                return;
+            }
+            if (value) {
                 held.append({key, *value});
             }
         }
@@ -1696,10 +1727,19 @@ void AmtDevice::listenerOn(const std::shared_ptr<std::function<void(base::Result
                              halfDone(AmtAsker::unreadableAnswer());
                              return;
                          }
+                         // What the answer says of its listener: off, refused; said and not read (as no "true"
+                         // or "false" as written, or in an answer not read whole, where it may be said among what
+                         // was not read), not known, never done (F10 of the outside code review of 0.4.0).
+                         // Not said at all: done, as the Put was answered.
                          const QList<amt::Node>& said = came.value().body.children;
-                         if (!said.isEmpty() &&
-                             truthOf(fieldsOf(said.first()), u"ListenerEnabled"_s) == std::optional<bool>(false)) {
+                         const Fields answered = said.isEmpty() ? Fields{} : fieldsOf(said.first());
+                         const std::optional<bool> on = truthOf(answered, u"ListenerEnabled"_s);
+                         if (on == std::optional<bool>(false)) {
                              halfDone(base::Error{"action_failed", "the engine kept it switched off"});
+                             return;
+                         }
+                         if (!said.isEmpty() && !on && (saidIn(answered, u"ListenerEnabled"_s) || !answered.whole)) {
+                             halfDone(AmtAsker::unreadableAnswer());
                              return;
                          }
                          giveTurn();

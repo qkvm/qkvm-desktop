@@ -162,7 +162,7 @@ struct WebRtcReceiver::Mailbox {
     }
 };
 
-WebRtcReceiver::WebRtcReceiver(Setup setup, QObject* parent) : QObject(parent), m_setup(setup)
+WebRtcReceiver::WebRtcReceiver(Setup setup, QObject* parent) : QObject(parent), m_setup(std::move(setup))
 {
     m_wishWaits.setSingleShot(true);
     connect(&m_wishWaits, &QTimer::timeout, this, &WebRtcReceiver::askAWishThatWaits);
@@ -269,24 +269,38 @@ bool WebRtcReceiver::candidate(const QByteArray& candidate)
     if (m_peer < 0) {
         return false;
     }
-    const JudgedAddress judged = candidate.size() > largestCandidate || candidate.contains('\0')
-                                     ? JudgedAddress{}
-                                     : judgeAddress(candidate, m_setup.loopbackAllowed);
-    // (Only those taken count toward the most: before, every one that came did, a refused one among them.)
-    const bool beyond = judged.fault == AddressFault::None && m_candidates >= m_setup.mostCandidates;
-    if (judged.fault != AddressFault::None || beyond) {
+    // Every address said counts toward the most said, taken or refused, before anything of it is read: past it, none
+    // is read at all, and that is said once (F1 of the outside security review of 0.4.0).
+    if (m_received >= m_setup.mostReceived) {
         ++m_refused.candidates;
-        m_refused.malformedCandidates += judged.fault == AddressFault::Malformed ? 1 : 0;
-        m_refused.candidatesNotUdp += judged.fault == AddressFault::NotUdp ? 1 : 0;
-        m_refused.namedCandidates += judged.fault == AddressFault::Named ? 1 : 0;
-        m_refused.unreachableCandidates += judged.fault == AddressFault::Unreachable ? 1 : 0;
-        m_refused.candidatesBeyond += beyond ? 1 : 0;
+        if (m_refused.candidatesPastBudget++ == 0) {
+            VideoDiagnostics::record("rtc_addresses_past_budget", {{"most", m_setup.mostReceived}});
+        }
+        return false;
+    }
+    ++m_received;
+    // Judged by its own text first, and this PC's own addresses read only for one that would be taken, as they are now
+    // each time (rtc_sdp.h, judgeFarAddress: F2 of the outside security review of 0.4.0, F13 of the outside code
+    // review of 0.4.0). (Only those taken count toward the most taken: before, every one that came did, a refused
+    // one among them.)
+    const bool fit = candidate.size() <= largestCandidate && !candidate.contains('\0');
+    const FarAddress far = fit ? judgeFarAddress(candidate, m_setup.loopbackAllowed,
+                                                 m_candidates < m_setup.mostCandidates, m_setup.ownAddresses)
+                               : FarAddress{};
+    const AddressFault fault = far.judged.fault;
+    if (fault != AddressFault::None || far.beyond) {
+        ++m_refused.candidates;
+        m_refused.malformedCandidates += fault == AddressFault::Malformed ? 1 : 0;
+        m_refused.candidatesNotUdp += fault == AddressFault::NotUdp ? 1 : 0;
+        m_refused.namedCandidates += fault == AddressFault::Named ? 1 : 0;
+        m_refused.unreachableCandidates += fault == AddressFault::Unreachable ? 1 : 0;
+        m_refused.candidatesBeyond += far.beyond ? 1 : 0;
         return false;
     }
     ++m_candidates;
     // As it was judged, made anew, and with no mid: the library takes the bundle's (Janus's is not trusted).
     intoLibrary();
-    return rtcAddRemoteCandidate(m_peer, judged.candidate.constData(), nullptr) >= 0;
+    return rtcAddRemoteCandidate(m_peer, far.judged.candidate.constData(), nullptr) >= 0;
 }
 
 void WebRtcReceiver::requestKey()

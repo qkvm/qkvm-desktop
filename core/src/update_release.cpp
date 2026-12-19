@@ -7,10 +7,16 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QRegularExpression>
+#include <QSaveFile>
 #include <QSet>
 
+#include <windows.h>
+
 #include <qkvm/core/auto_start.h>
+#include <qkvm/core/data_folder.h>
 #include <qkvm/core/settings.h>
 #include <qkvm/core/strict_json.h>
 
@@ -120,14 +126,31 @@ QString endingOf(UpdateKind kind)
 
 } // namespace
 
-UpdateKind updateKindOf(const QString& programFolder, bool packaged)
+std::optional<UpdateKind> updateKindOf(const QString& programFolder, bool packaged)
 {
     // Setup's marker, read whole: one byte more or less, or another byte, and this is no copy of Setup's.
-    // (A folder of that name does not open as a file.)
     QFile marker(QDir(programFolder).filePath(QString::fromLatin1(setupMarkerName)));
     const QByteArray expected(setupMarkerContent);
-    if (marker.open(QIODevice::ReadOnly) && marker.read(expected.size() + 1) == expected) {
-        return UpdateKind::Setup;
+    if (marker.open(QIODevice::ReadOnly)) {
+        const QByteArray said = marker.read(expected.size() + 1);
+        if (marker.error() != QFileDevice::NoError) {
+            return std::nullopt;
+        }
+        if (said == expected) {
+            return UpdateKind::Setup;
+        }
+    } else {
+        // Not opened: none only where Windows says nothing is there, or a folder of that name is (it does not open as
+        // a file). Anything else, held by another program or refused to this account, is there and cannot be read.
+        const std::wstring path = QDir::toNativeSeparators(marker.fileName()).toStdWString();
+        const DWORD attributes = GetFileAttributesW(path.c_str());
+        const DWORD why = attributes == INVALID_FILE_ATTRIBUTES ? GetLastError() : ERROR_SUCCESS;
+        const bool none = attributes == INVALID_FILE_ATTRIBUTES
+                              ? why == ERROR_FILE_NOT_FOUND || why == ERROR_PATH_NOT_FOUND
+                              : (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        if (!none) {
+            return std::nullopt;
+        }
     }
     // A copy that Windows installed from a package has the package's identity; a portable copy has none.
     return packaged ? UpdateKind::Msix : UpdateKind::Portable;
@@ -149,8 +172,19 @@ UpdateChannel updateChannelFor(const QUrl& builtInFeed, const QByteArray& public
                                const QString& programFolder, bool packaged, const QString& dataFolder,
                                base::Architecture machine)
 {
-    const UpdateKind kind = updateKindOf(programFolder, packaged);
-    return {feedFor(builtInFeed, kind, machine), publicKey, currentVersion, kind, programFolder, dataFolder, machine,
+    const std::optional<UpdateKind> kind = updateKindOf(programFolder, packaged);
+    if (!kind) {
+        // (A marker there and not read: no feed, and nothing of Setup's; Settings > Updates says why. 10-F5.)
+        UpdateChannel unread;
+        unread.publicKey = publicKey;
+        unread.currentVersion = currentVersion;
+        unread.programFolder = programFolder;
+        unread.dataFolder = dataFolder;
+        unread.machine = machine;
+        unread.kindUnread = true;
+        return unread;
+    }
+    return {feedFor(builtInFeed, *kind, machine), publicKey, currentVersion, *kind, programFolder, dataFolder, machine,
             base::programArchitecture()};
 }
 
@@ -197,6 +231,120 @@ QVersionNumber updateVersion(const QString& text)
         }
     }
     return version;
+}
+
+QString updateChannelName(UpdateKind kind, base::Architecture machine)
+{
+    return platformOf(kind, machine);
+}
+
+QString highestOfferedFile(const QString& settingsFile)
+{
+    return settingsFile + u".updates-seen"_s;
+}
+
+namespace {
+
+// The file's channels, as this program writes them: a version of the feed's shape by a channel's name, no more than a
+// few dozen, in a few kilobytes, each named once. A file with anything else in it is not one this version reads.
+constexpr qint64 mostSeenBytes = qint64{64} * 1024;
+constexpr qsizetype mostChannels = 64;
+
+bool isAChannel(const QString& name)
+{
+    static const QRegularExpression shape(u"\\Awindows-[a-z0-9]{1,16}-[a-z]{1,16}\\z"_s);
+    return shape.match(name).hasMatch();
+}
+
+// What stands in the file, by channel; nothing where there is no file. An error where there is one and it cannot be
+// read ("unreadable": Windows cannot tell of it, it does not open, its bytes do not come whole), or it is not as this
+// version writes it ("unread": too large, not of this shape, of another version, something in it that is not a
+// channel and a version, a channel named twice). Never taken for none (F5 of the second outside code review of 0.4.0,
+// F2 of its security pass: it was, and the next keeping wrote a file of its own over it, and a later version's higher
+// mark was lost).
+base::Result<QJsonObject> seenIn(const QString& file)
+{
+    switch (whatStandsAt(file)) {
+    case StandsAt::Nothing:
+    case StandsAt::Folder:
+        return QJsonObject{};
+    case StandsAt::Untold:
+        return base::Error{"unreadable", "Windows could not tell of the file."};
+    case StandsAt::File:
+        break;
+    }
+    QFile kept(file);
+    if (!kept.open(QIODevice::ReadOnly)) {
+        return base::Error{"unreadable", "The file could not be opened."};
+    }
+    const qint64 holds = kept.size();
+    if (holds > mostSeenBytes) {
+        return base::Error{"unread", "The file is larger than this version writes it."};
+    }
+    const QByteArray bytes = kept.read(mostSeenBytes + 1);
+    if (kept.error() != QFileDevice::NoError || bytes.size() != holds) {
+        return base::Error{"unreadable", "The file could not be read whole."};
+    }
+    const base::Result<json::Value> read = json::parse(bytes);
+    const base::Error unread{"unread", "The file is not as this version writes it."};
+    if (!read || !uniqueObject(read.value()) || read.value().members.size() != 2) {
+        return unread;
+    }
+    const json::Value* const version = read.value().find(u"version");
+    const json::Value* const said = read.value().find(u"seen");
+    if (version == nullptr || !version->isNumber() || !version->whole || version->number != 1 || said == nullptr ||
+        !uniqueObject(*said) || std::ssize(said->members) > mostChannels) {
+        return unread;
+    }
+    QJsonObject seen;
+    for (const json::Member& one : said->members) {
+        if (!isAChannel(one.name) || !one.value.isText() || updateVersion(one.value.text).isNull()) {
+            return unread;
+        }
+        seen.insert(one.name, one.value.text);
+    }
+    return seen;
+}
+
+} // namespace
+
+base::Result<QString> highestOffered(const QString& file, const QString& channel)
+{
+    const base::Result<QJsonObject> seen = seenIn(file);
+    if (!seen) {
+        return seen.error();
+    }
+    return seen.value().value(channel).toString();
+}
+
+base::Result<void> keepHighestOffered(const QString& file, const QString& channel, const QString& version)
+{
+    base::Result<QJsonObject> seen = seenIn(file);
+    if (!seen) {
+        return seen.error();
+    }
+    if (!isAChannel(channel) || updateVersion(version).isNull() ||
+        (!seen.value().contains(channel) && seen.value().size() >= mostChannels)) {
+        return base::Error{"invalid", "Not a channel and a version this keeps."};
+    }
+    // Looked at again as it is kept: a higher one kept since it was read (by another copy on the same profile) stays,
+    // and this one is not kept (F5 of the second outside code review of 0.4.0). The same one again is kept as it is.
+    const QString standing = seen.value().value(channel).toString();
+    if (updateVersion(version) < updateVersion(standing)) {
+        return base::Error{"older", "A higher version is kept for the channel."};
+    }
+    if (standing == version) {
+        return {};
+    }
+    QJsonObject kept = seen.value();
+    kept.insert(channel, version);
+    const QByteArray bytes =
+        QJsonDocument(QJsonObject{{u"version"_s, 1}, {u"seen"_s, kept}}).toJson(QJsonDocument::Compact);
+    QSaveFile written(file);
+    if (!written.open(QIODevice::WriteOnly) || written.write(bytes) != bytes.size() || !written.commit()) {
+        return base::Error{"storage", "The file could not be written."};
+    }
+    return {};
 }
 
 base::Result<UpdateRelease> verifiedUpdate(QByteArrayView envelope, const QByteArray& publicKey, const QDateTime& now,

@@ -19,7 +19,8 @@ namespace qkvm::core {
 // types and the words are the same. `machine` is the machine's id there; `named` what the question named it, which
 // both hold to (409 "changed" where it is called otherwise by then: nothing was done); `listed` the mark of the list
 // the change was picked from (MediaList::listed), which a server 0.3.2 holds to (409 "moved" where the tile's machine
-// is another by then: nothing was done), and which is empty where the list said none (sent none, as before).
+// is another by then: nothing was done), and which is empty where the list said none (this PC's own wall's: a server
+// is sent no change without one, ServerClient).
 //
 // On the interface thread. A call comes back at once; what it asked for is handed to `done` later, on the same thread,
 // once.
@@ -37,6 +38,10 @@ public:
     // A server's word (0.3.2, 409) for a change picked from a list of a machine its tile is no longer at (`listed`):
     // nothing was done, and the box that listed it closes.
     static constexpr const char* moved = "moved";
+    // A list asked of the machine a box was opened for that names no machine it was made of (none, where a server
+    // 0.4.0 names one on each: a server before 0.3.2 at its address by now): not understood, as nothing picked from it
+    // could be held to its machine; a box that listed it by a mark closes, as on another mark.
+    static constexpr const char* listedByNone = "desktop:listed_by_none";
 
     // The images that can be mounted on it and what is mounted, asked of the machine now. `target`: the machine the box
     // was opened for (Machine::target), which a server 0.4.0 lists for alone, asking nothing of the machine where the

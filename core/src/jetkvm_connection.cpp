@@ -217,6 +217,7 @@ void JetKvmConnection::read(const QByteArray& text)
     case Signalling::Kind::Nothing:
         return;
     case Signalling::Kind::Refused:
+        m_offerRefused = true;
         finish(u"bad_response"_s, u"The JetKVM refused the request for video: "_s +
                                       (said.refusal.isEmpty() ? u"no reason given"_s : said.refusal));
         return;

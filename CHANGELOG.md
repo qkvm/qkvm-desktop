@@ -1,5 +1,54 @@
 # Changes
 
+## 0.4.0 (beta)
+
+- A qKVM server before 0.4.0 is only looked at: nothing that acts on a machine (power, keys, text, mouse, media, BIOS
+  setup, a console's pass, a PC's view) is sent to it, and its machines' menus say to update it to 0.4.0 or later. Take
+  control on an open view asks the server's version again, so a server updated or put back meanwhile is treated as it
+  is now.
+- As in the web app 0.4: a server's PC with Intel AMT says on its tile when it is shutting down, sleeping or resetting,
+  and when it is reached over plain HTTP; where its screen fills the tile, the power word stays and the late shutdown
+  note is in Details until the power is Off. Where a qKVM server lists Open in for a machine, its menu opens it in
+  MeshCentral, RustDesk or Remote Desktop: a link's scheme and host are checked, and Remote Desktop's file names the
+  host alone and is written in a protected folder of qKVM's own, judged with every folder above it. As on the web,
+  Open console is not offered for a machine whose page is on the host name the server is reached under. Connect says
+  that an account of an identity provider cannot sign in here, and to ask for an account with a password.
+- PiKVM and GL.iNet KVM: a KVM whose streamer rests keeps its last word on the signal; the large view says when the
+  mouse moves by steps only; a drive that says offline is called not ready, to try once the machine has started; and a
+  reset is judged by the screen: done once the picture changes, otherwise "pressed and not seen to change". A JetKVM
+  card whose video offer was refused tries again by itself, less often each time (every 2 minutes at the longest).
+  Typing into a JetKVM stops, and its line is made anew, where the JetKVM does not confirm a key's release in time,
+  rather than typing on.
+- Export, Import and Save screenshot work beside the window, so a share that stops answering no longer freezes it. A
+  read that gets no answer within a minute is given up, and a file that cannot be read whole is said, never taken as
+  empty. A file being written is never said to be not kept while Windows may still put it in place: after a minute
+  qKVM says the place has not answered and that the file may still be kept, then what came of it. The window stays
+  open while it writes, and says how to quit now; no update installs meanwhile. Two windows no longer write one file
+  at once where its folder is reached by another name (a junction, a subst drive, a mapped drive and its share). A
+  renamed wall file never replaces a file that appeared under that name, and a large screenshot no longer holds the
+  window still.
+- A copy run from the ZIP checks, as it starts, who may change its folder and every folder above it up to the drive's
+  root; where another account may, or a link is in its folder, a notice says to unpack the ZIP again into a new folder
+  that only your account can change. qKVM Setup asks only this Windows account's own copy of 0.4.0 or later to close;
+  an older copy is asked as before.
+- Updates: the newest version a signed feed offered is kept for each channel, so an older feed sent again no longer
+  offers an older release. Updates say why they are off when Setup's note beside the program cannot be read.
+- Each release lists what it ships in an SBOM (CycloneDX 1.5), covered by its signature. SECURITY.md says how a
+  security fix is announced. The licence notes of Qt's parts now hold the text of every licence that asks for its
+  text to go with a copy of the program.
+- Security and fixes, from outside reviews of 0.4.0: an Intel AMT reading that was cut short is never taken as an
+  answer, and Start into BIOS setup powers on only where BIOS setup reads armed. A KVM's restart after a mount goes by
+  the board's reading just before it. A video connection naming this PC's own addresses is refused, and a server
+  controller's buttons go only to its own Redfish actions. A profile, the BIOS setup note and the sign-in pacing file
+  are no longer taken for missing when Windows cannot look at them; a screen history qKVM could not have written is put
+  aside whole; a mounted image in a shape that cannot be read is no longer shown as none; quitting no longer waits on a
+  stalled picture read. Past 32,768 sign-in records, a new sign-in waits for the soonest hold to run out.
+- Known limits: over plain HTTP, nothing holds a qKVM server's password and session to the connection that answered
+  as the server (use HTTPS). A certificate taken on Windows' word is still not looked up for revocation. Closing a
+  window while a device's still is decoded waits for that decode, which the still's size bounds. On a PiKVM or GL.iNet
+  KVM, a restart asked with a mount is refused, with nothing pressed, where the KVM's board cannot be read within half
+  a second of its switch, as over a slow far line.
+
 ## 0.3.0 (beta)
 
 - New: PCs with Intel AMT on this PC's own wall, with no qKVM server needed: power, a start into BIOS setup, and the

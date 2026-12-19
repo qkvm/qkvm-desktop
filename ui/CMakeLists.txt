@@ -266,16 +266,19 @@ qt_add_executable(qkvm-web-compat-tests tests/test_web_compat.cpp)
 target_link_libraries(qkvm-web-compat-tests PRIVATE qkvm_ui qkvm_test_quiet Qt6::Test)
 # (Its words case holds the server's served words.json to the copy beside the program, as test_ui_words holds Words.qml.)
 target_compile_definitions(qkvm-web-compat-tests PRIVATE QKVM_WORDS_JSON="${CMAKE_CURRENT_SOURCE_DIR}/words.json")
-qkvm_add_test(test_ui_console_tools SOURCES tests/test_console_tools.cpp LIBRARIES qkvm_ui)
+qkvm_add_test(test_ui_console_tools SOURCES tests/test_console_tools.cpp tests/place_that_does_not_answer.h
+    LIBRARIES qkvm_ui)
 qkvm_add_test(test_ui_keyboard_hook SOURCES tests/test_keyboard_hook.cpp LIBRARIES qkvm_ui)
 # (It reads the program's own sources, to see that nothing in them types into Windows.)
 target_compile_definitions(test_ui_keyboard_hook PRIVATE QKVM_SOURCES="${CMAKE_SOURCE_DIR}")
-qkvm_add_test(test_ui_files_view SOURCES tests/test_files_view.cpp LIBRARIES qkvm_ui)
+qkvm_add_test(test_ui_files_view SOURCES tests/test_files_view.cpp tests/place_that_does_not_answer.h
+    LIBRARIES qkvm_ui)
 # The two boxes for this PC's own wall as a file. What they ask and are shown, over the program's own
 # reader and writer and a wall that fails its test rather than have anything asked at an address that
 # is not this PC's own (core/tests/wall_of_a_test.h); and the screens themselves, by the buttons a
 # person presses. (A good many of these wait out the moment a list is looked at before it is taken from.)
 qkvm_add_test(test_ui_own_files_view SOURCES tests/test_own_files_view.cpp tests/wall_files_by_hand.h
+    tests/place_that_does_not_answer.h
     LIBRARIES qkvm_ui qkvm_core_stand_in TIMEOUT 300)
 target_compile_definitions(test_ui_own_files_view PRIVATE
     QKVM_EXPORT_EXAMPLES="${CMAKE_SOURCE_DIR}/core/tests/data/export"
@@ -353,7 +356,7 @@ qkvm_add_test(test_ui_wall_cards SOURCES tests/test_wall_cards.cpp LIBRARIES qkv
 qkvm_add_test(test_ui_words SOURCES tests/test_words.cpp LIBRARIES qkvm_ui qkvm_uiplugin)
 target_compile_definitions(test_ui_words PRIVATE QKVM_WORDS_JSON="${CMAKE_CURRENT_SOURCE_DIR}/words.json")
 qkvm_add_test(test_ui_wall_key SOURCES tests/test_wall_key.cpp LIBRARIES qkvm_ui)
-qkvm_add_test(test_ui_wall_windows SOURCES tests/test_wall_windows.cpp
+qkvm_add_test(test_ui_wall_windows SOURCES tests/test_wall_windows.cpp tests/place_that_does_not_answer.h
     LIBRARIES qkvm_ui qkvm_ui_pretend qkvm_core_stand_in)
 target_compile_definitions(test_ui_wall_windows PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 qkvm_add_test(test_ui_window_keeper SOURCES tests/test_window_keeper.cpp LIBRARIES qkvm_ui)
@@ -478,7 +481,7 @@ qkvm_add_test(test_ui_profile_loading SOURCES tests/test_profile_loading.cpp tes
 target_compile_definitions(test_ui_profile_loading PRIVATE
     QKVM_PROFILE_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures/profiles")
 add_dependencies(test_ui_profile_loading qkvm-test-check-profile qkvm-test-write-profile)
-qkvm_add_test(test_ui_shared_live SOURCES tests/test_shared_live.cpp LIBRARIES qkvm_ui)
+qkvm_add_test(test_ui_shared_live SOURCES tests/test_shared_live.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
 qkvm_add_test(test_ui_fixture_phase SOURCES tests/test_fixture_phase.cpp tests/fixture_phase.h LIBRARIES Qt6::Core)
 qkvm_add_test(test_ui_details_view SOURCES tests/test_details_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
 # The picture that set off a screen alert: scaled once beside the interface, to the size it is shown at, and painted

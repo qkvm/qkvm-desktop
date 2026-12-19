@@ -60,8 +60,15 @@ namespace qkvm::core {
 //   has run out first (the outside security review of 0.3.0, 1-F3: kept for ever, a count of noes for each password
 //   refused had no bound, nor had the file they are written to). Such a password is paced still: it is offered no
 //   sooner than its hold ran out, and its next no waits again, a minute as at its first. A hold that has not run out
-//   and a sign-in that is out are never let go of, so only by those are more kept than four times the most: they
-//   stand for what went out within the longest hold.
+//   and a sign-in that is out are never let go of; and none new to this is kept past four times the most, where none
+//   of those can go: it waits (waitLeftMs) until the soonest of those holds has run out, and is then kept in its
+//   place (N2 of the outside security review of 0.3.0, 1-F3, the owner's choice: past that, every hold that stands was
+//   kept and more came, and what was kept had no bound).
+// * What is taken back at a start past four times the most is not kept, as one new to this is not; but a hold of it
+//   that had not run out is not forgotten: until the longest of those has run out, none that is not kept is offered
+//   (`overflowLeftMs`: whichever it was, it waits as long as the longest of them, and that is written down with the
+//   rest). F7 of the second outside code review of 0.4.0: such a password was offered at once after a restart, before
+//   its hold had run out.
 //
 // On the interface thread.
 class SignInPacing {
@@ -131,9 +138,12 @@ public:
     // page's), and room beside that for passwords changed meanwhile.
     static constexpr qsizetype mostKept = 8192;
     // Past how many times the most room is made of the counts of noes too (above): 32,768 with the program's own most,
-    // room for the noes of many more passwords than a wall's KVMs are ever offered. No bound for all that is kept: a
-    // hold that has not run out and a sign-in that is out are never let go of, and only by those are more kept.
+    // room for the noes of many more passwords than a wall's KVMs are ever offered. And the most kept at all: a hold
+    // that has not run out and a sign-in that is out are never let go of, and one new to this waits for room past it.
     static constexpr qsizetype mostAtAllTimes = 4;
+    // How long one new to this looks again for room where all that is kept is sign-ins that are out (each is let go of
+    // only once what it came to is heard, or all is cleared).
+    static constexpr qint64 roomLookedForAgainMs = 1000;
     // `most`: as many as are kept, room being made of the oldest of what protects nothing any more (above).
     // `clockMs`: milliseconds on a steady clock (a test's own); none: this program's.
     explicit SignInPacing(qsizetype most = mostKept, std::function<qint64()> clockMs = {});
@@ -154,8 +164,13 @@ public:
 
     // How many times in a row it was told no.
     int times(const Mark& what) const;
-    // Milliseconds until it may be offered again; 0 where it may be now.
+    // Milliseconds until it may be offered again; 0 where it may be now. One new to this, where four times the most
+    // are kept and none can go: until the soonest hold that stands has run out (N2 of 1-F3); and never before the
+    // holds that were not kept at a start have run out (overflowLeftMs).
     qint64 waitLeftMs(const Mark& what) const;
+    // How long every one that is not kept waits still, for holds that were taken back at a start and not kept, past
+    // four times the most (the longest of them; 0: none): written down with what is kept (PacingFile), and taken back.
+    qint64 overflowLeftMs() const;
     // One more no in a row: how long it is not offered again.
     qint64 saidNo(const Mark& what, const Steps& steps);
     // It goes out now: until its answer is noted, it stands as one that nothing answered, and holds
@@ -201,8 +216,10 @@ public:
     // holds: one that came to nothing, for as long as it holds.
     QList<Saved> saved() const;
     // What was written down in the run before, taken back at the start: each as it stood, with no sign-in out, and
-    // never shortening what stands already. One without a digest is passed over.
-    void restore(const QList<Saved>& kept);
+    // never shortening what stands already. One without a digest is passed over. `overflowLeftMs`: what was written
+    // down of overflowLeftMs, which holds for as long again (never shortened either); and what is not kept of `kept`
+    // for want of room holds so for as long as its own hold, the longest of them.
+    void restore(const QList<Saved>& kept, qint64 overflowLeftMs = 0);
     // Everything kept of sign-ins to the KVM at this address (taken off the wall), whoever signed in and with
     // whatever password; but a sign-in that is out still, which its line's end settles.
     void forgetPlace(const QUrl& address);
@@ -222,6 +239,9 @@ private:
     // more are kept than the most, or nothing else is left that protects nothing; and past `mostAtAllTimes` the most,
     // of the counts of noes whose hold has run out, the oldest first.
     void makeRoom();
+    // How long one new to this waits to be kept: 0 below four times the most, or where one kept protects nothing any
+    // more (makeRoom lets it go); else until the soonest hold that stands has run out (N2 of 1-F3).
+    qint64 waitForRoomMs() const;
     // Whether the sign-in `answering` is the one that is out still.
     bool stillOut(const Mark& what, const Sent& answering) const;
     // Whoever waits for what stands for it is told, where that is a sign-in that is out no longer.
@@ -240,6 +260,7 @@ private:
     QHash<Mark, Held> m_known;
     QHash<Mark, QList<std::shared_ptr<Waiter>>> m_waiting;
     std::function<void()> m_changed;
+    qint64 m_overflowUntilMs = 0; // (by this pacing's clock: overflowLeftMs)
 };
 
 } // namespace qkvm::core

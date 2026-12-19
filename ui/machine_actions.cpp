@@ -1,12 +1,19 @@
 #include "machine_actions.h"
 
 #include <algorithm>
+#include <optional>
 
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDir>
 #include <QPointer>
 #include <QRandomGenerator>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QStandardPaths>
+#include <QTimeZone>
 
+#include <qkvm/core/folder_rights.h>
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/server_client.h>
 
@@ -22,6 +29,39 @@ namespace {
 QString words(const char* text)
 {
     return QCoreApplication::translate("Actions", text);
+}
+
+void leaveOldRdpFiles(const QString& root)
+{
+    // The folders of openings a day old or more go, each with its one file, as Remote Desktop has read it by then: of
+    // what is in the folder for them, only a folder of an opening's name (not a link), holding .rdp files alone (none a
+    // link), the newest of them a day old. Nothing else there is touched. (Only once the folder and the data folder
+    // above it are its user's alone: nobody else may have put a thing in it.)
+    static const QRegularExpression opening(QRegularExpression::anchoredPattern(u"open-[A-Za-z0-9]{6}"_s));
+    const QDateTime dayAgo = QDateTime::currentDateTimeUtc().addDays(-1);
+    const QFileInfoList folders =
+        QDir(root).entryInfoList(QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+    for (const QFileInfo& folder : folders) {
+        if (!opening.match(folder.fileName()).hasMatch() || folder.isSymLink() || folder.isJunction() ||
+            folder.isShortcut()) {
+            continue;
+        }
+        const QFileInfoList files =
+            QDir(folder.absoluteFilePath())
+                .entryInfoList(QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot);
+        const bool old = std::ranges::all_of(files, [&](const QFileInfo& one) {
+            return one.isFile() && !one.isSymLink() && !one.isJunction() && !one.isShortcut() &&
+                   one.suffix().compare(u"rdp"_s, Qt::CaseInsensitive) == 0 &&
+                   one.lastModified(QTimeZone::UTC) <= dayAgo;
+        });
+        if (!old) {
+            continue;
+        }
+        for (const QFileInfo& one : files) {
+            QFile::remove(one.absoluteFilePath());
+        }
+        QDir(root).rmdir(folder.fileName());
+    }
 }
 
 } // namespace
@@ -474,6 +514,10 @@ void MachineActions::fill()
     of.wake = m_wake;
     of.enlarged = m_wall.enlarged() == m_open;
     of.media = mediaOf(m_openOf) != nullptr;
+    // (Of a qKVM server that does not say it is 0.4.0 or later: only looked at, 8-F2.)
+    if (const Reached at = m_machines.reach(m_open)) {
+        of.keptToLooking = at.place->keptToLooking();
+    }
     m_menu = menuFor(of);
     m_view.showMenu(shown(m_menu));
 }
@@ -514,6 +558,10 @@ void MachineActions::choose(const QString& row)
         } else if (chosen->id == "media"_L1) {
             // (The menu goes: the box opens in its place, as the page's does.)
             openMedia(m_open);
+        } else if (chosen->id.startsWith("openIn:"_L1)) {
+            // (The menu stays, as for a console: what it opens opens beside the program.)
+            const core::Machine whom = *machine;
+            openIn(whom, chosen->id.sliced(7));
         } else if (chosen->id == "sendKeys"_L1 || chosen->id == "typeText"_L1) {
             const core::Machine whom = *machine;
             openForm(whom, chosen->id == "sendKeys"_L1 ? u"keys"_s : u"text"_s);
@@ -632,6 +680,87 @@ void MachineActions::browseTo(const core::Machine& machine, const QUrl& address)
     }
 }
 
+void MachineActions::openIn(const core::Machine& machine, const QString& kind)
+{
+    Notices& notices = *m_view.notices();
+    if (kind == "meshcentral"_L1) {
+        const QUrl page = core::webAddress(machine.openIn.meshCentral);
+        if (page.scheme() != "https"_L1 || !m_opener || !m_opener(page)) {
+            notices.tell(Notices::Kind::Failed,
+                         words("%1: no browser could be opened for its MeshCentral page.").arg(machine.name));
+        }
+        return;
+    }
+    if (kind == "rustdesk"_L1) {
+        const QUrl link = core::rustDeskLink(machine.openIn.rustDesk);
+        if (link.isEmpty() || !m_opener || !m_opener(link)) {
+            notices.tell(Notices::Kind::Failed,
+                         words("%1: RustDesk could not be opened. Is it installed on this PC?").arg(machine.name));
+        }
+        return;
+    }
+    if (kind != "rdp"_L1) {
+        return;
+    }
+    // The host and nothing else, under a name made of the machine's, in a folder of this program's: Windows' Remote
+    // Desktop asks for the account and the password itself, as the page's file leaves it to. Each opening its own
+    // folder in it, left there for a day: two machines of one name, opened one after the other, each Remote Desktop
+    // reads its own file, whenever it comes to read it (one file of that name was the second machine's for both; the
+    // outside review of 0.4.0's Open in, F1).
+    const QByteArray file = core::rdpFileOf(machine.openIn.rdp);
+    if (file.isEmpty()) {
+        notices.tell(Notices::Kind::Failed, words("%1: Remote Desktop could not be opened.").arg(machine.name));
+        return;
+    }
+    // In this program's own data folder, never the account's temporary folder, which another account may be let write
+    // in; each opening's folder made only its user's, and the file handed to Windows only where no other account can
+    // change it or its folder, or put another folder in the place of one, up to the drive's root (the outside security
+    // review of 0.4.0, F2; and A4, which found it stopped at the data folder). Its folders above it first, before
+    // anything is made or taken away in them; and those made here, once made.
+    const QString root = QDir::cleanPath(
+        m_rdpFolder.isEmpty()
+            ? QDir(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)).filePath(u"remote-desktop"_s)
+            : m_rdpFolder);
+    const auto refused = [&](core::ChangedBy by, const QString& where) {
+        if (by == core::ChangedBy::OnlyYou) {
+            return false;
+        }
+        notices.tell(Notices::Kind::Failed,
+                     (by == core::ChangedBy::Others
+                          ? words("%1: Remote Desktop was not opened: other accounts of this PC can change where its "
+                                  "file would be (%2).")
+                          : words("%1: Remote Desktop was not opened: whether other accounts of this PC can change "
+                                  "where its file would be could not be read (%2)."))
+                         .arg(machine.name, QDir::toNativeSeparators(where)));
+        return true;
+    };
+    const QString data = QFileInfo(root).absolutePath();
+    if (const core::ProgramFolder up = core::foldersUpChangedBy(data); refused(up.by, up.path)) {
+        return;
+    }
+    if (!QDir().mkpath(root)) {
+        notices.tell(Notices::Kind::Failed, words("%1: Remote Desktop could not be opened.").arg(machine.name));
+        return;
+    }
+    if (refused(core::aboveChangedBy(root), root) || refused(core::aboveChangedBy(data), data)) {
+        return;
+    }
+    leaveOldRdpFiles(root);
+    const QString own = core::newPrivateFolder(root, u"open-"_s);
+    const QString path = own.isEmpty() ? QString() : QDir(own).filePath(core::rdpFileName(machine.name));
+    QSaveFile saved(path);
+    if (path.isEmpty() || !saved.open(QIODevice::WriteOnly) || saved.write(file) != file.size() || !saved.commit()) {
+        notices.tell(Notices::Kind::Failed, words("%1: Remote Desktop could not be opened.").arg(machine.name));
+        return;
+    }
+    if (refused(core::changedBy(path), path) || refused(core::changedBy(own), own)) {
+        return;
+    }
+    if (!m_opener || !m_opener(QUrl::fromLocalFile(path))) {
+        notices.tell(Notices::Kind::Failed, words("%1: Remote Desktop could not be opened.").arg(machine.name));
+    }
+}
+
 void MachineActions::openConsole(const QString& machine)
 {
     const core::Machine* known = machineOf(machine);
@@ -642,9 +771,10 @@ void MachineActions::openConsole(const QString& machine)
     }
     const auto status = m_machines.status().constFind(machine);
     // Straight in, signed in, only for whoever may act, and only where the machine hands out a pass
-    // for it. Everybody else is sent to the console's door.
-    if (!mayActAt(at.source) || status == m_machines.status().constEnd() || !status->opensSignedIn ||
-        !supportsOn(machine, u"console"_s)) {
+    // for it, of a place that lets anything be done to its machines (not a qKVM server that does not say it is 0.4.0
+    // or later, 8-F2). Everybody else is sent to the console's door.
+    if (!mayActAt(at.source) || !at.place->keptToLooking().isEmpty() || status == m_machines.status().constEnd() ||
+        !status->opensSignedIn || !supportsOn(machine, u"console"_s)) {
         browseTo(*known, known->page);
         return;
     }
@@ -1150,6 +1280,9 @@ void MachineActions::fillForSeveral()
         // Of more than one source: no saved action is any of theirs, and the menu has no place
         // for them. (How that is said is the screens' round's to word.)
         one.savedLeftOut = !m_menuSavedOf.has_value();
+        if (const Reached at = m_machines.reach(machine.id)) {
+            one.keptToLooking = at.place->keptToLooking();
+        }
         of.append(one);
     }
     m_menu = menuForSeveral(of);

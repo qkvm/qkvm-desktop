@@ -40,7 +40,8 @@ class FilesView : public QObject {
     QML_ELEMENT
     QML_UNCREATABLE("The screens are handed this by the program.")
     // Something was asked, of the server or of whoever sits there (where a file is to be kept,
-    // which is to be opened), and has not been answered: nothing else is asked meanwhile.
+    // which is to be opened), or the file is being written or read, beside the window (1-F2: up
+    // to the door's `within`), and has not been answered: nothing else is asked meanwhile.
     Q_PROPERTY(bool busy READ isBusy NOTIFY changed)
     // The server is taking a file in. That cannot be given up: its box stays until it is over.
     Q_PROPERTY(bool taking READ isTaking NOTIFY changed)
@@ -69,6 +70,7 @@ class FilesView : public QObject {
 public:
     static QString shownTypedText(const QString& text);
     explicit FilesView(QObject* parent = nullptr);
+    ~FilesView() override;
     // How a file is chosen on this PC (file_door.h): Windows' own boxes in the program, a test's
     // own in a test.
     void setDoor(FileDoor door) { m_door = std::move(door); }
@@ -78,6 +80,12 @@ public:
     // boxes stands over it, whatever has become of the question that was put in it meanwhile.
     bool holdsItsWindow() const { return isBusy() || m_atTheDoor; }
     bool isTaking() const { return m_waits == Waits::ForTheTaking; }
+    // The file is being written or read, beside the window (1-F2).
+    bool isOnTheDisk() const { return m_waits == Waits::ForTheDisk; }
+    // A file of this box is still being written beside the window, whether its box is open or not: a place that has
+    // not answered may still put it in place (F1 of the second outside code review of 0.4.0). Its window stays until
+    // it has ended, and what came of it is told there.
+    bool isWriting() const { return m_writes > 0; }
     QString problem() const { return m_problem; }
     QString fileName() const { return m_fileName; }
     bool isSealed() const { return m_sealed; }
@@ -125,23 +133,33 @@ signals:
     // A taking under way was given up here, its box gone with its wall or its right to it: the
     // server may take the file in all the same, and this says so, to be told where it is seen.
     void cutOff(const QString& said);
+    // A file whose box was closed while it was written has been kept, or not (`good`): said so, to
+    // be told where its window is seen (F1 of the second outside code review of 0.4.0).
+    void endedUnwatched(const QString& said, bool good);
     // For whoever speaks to the server.
     void exportAsked(quint64 turn, const QStringList& parts, const QString& passphrase, const QString& password);
     void readAsked(quint64 turn, const QByteArray& file, const QString& passphrase);
     void takeAsked(quint64 turn, const QByteArray& file, const QString& passphrase, const QStringList& parts);
 
 private:
-    enum class Waits { ForNothing, ForAPlace, ForTheFile, ForAChoice, ForTheReading, ForTheTaking };
+    enum class Waits { ForNothing, ForAPlace, ForTheFile, ForTheDisk, ForAChoice, ForTheReading, ForTheTaking };
 
     // Waits for this from now on, under a number of its own.
     quint64 waitFor(Waits what);
     // Whether this is the answer that is waited for; and if so, nothing is waited for any more.
     bool isAnswer(quint64 turn, Waits to);
     void fail(const QString& problem);
+    // The file read beside the window is waited for no more, and given up (FileWork). (One that is being written is
+    // not: it is told when it has ended, isWriting.)
+    void leaveTheDisk();
+    void wasWritten(quint64 turn, const base::Result<void>& kept, int notOpened, bool sealed);
+    void wasReadOff(quint64 turn, const QString& name, const base::Result<QByteArray>& text);
     void forgetTheFile();
     void forgetWhatWasRead();
 
     FileDoor m_door;
+    std::shared_ptr<FileWork> m_reading;
+    int m_writes = 0;
     Waits m_waits = Waits::ForNothing;
     quint64 m_turn = 0;
     bool m_atTheDoor = false;

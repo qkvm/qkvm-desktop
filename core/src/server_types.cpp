@@ -7,12 +7,14 @@
 #include <string>
 #include <utility>
 
+#include <QHostAddress>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QJsonValue>
 #include <QRegularExpression>
 #include <QSet>
+#include <QUrlQuery>
 
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/wiped.h>
@@ -85,6 +87,18 @@ std::optional<Account> accountFrom(const QJsonValue& value)
     return account.id.isEmpty() ? std::nullopt : std::optional<Account>(account);
 }
 
+// A text of the device's, of what it says of an image, as one plain line: what does not print is a blank.
+QString line(const QJsonValue& value, qsizetype longest = 200)
+{
+    return value.isString() ? kvmd::plain(value, longest) : QString();
+}
+
+// A plain yes, and only that.
+bool yes(const QJsonValue& value)
+{
+    return value.isBool() && value.toBool();
+}
+
 ServerReadings readingsFrom(const QJsonObject& said)
 {
     ServerReadings readings;
@@ -102,8 +116,21 @@ ServerReadings readingsFrom(const QJsonObject& said)
     readings.memoryGib = number(said["memory_gib"_L1]);
     readings.noScreen = text(said["no_screen"_L1]);
     // A PC with Intel AMT: its tile's view, only where it is one of the three.
-    if (const QString view = text(said["amt"_L1].toObject()["view"_L1]); isAmtView(view)) {
+    const QJsonObject amt = said["amt"_L1].toObject();
+    if (const QString view = text(amt["view"_L1]); isAmtView(view)) {
         readings.amtView = view;
+    }
+    // (0.4.0) And its power in its own word, where "On" or "Off" is not all of it, as the page's tile says it (app.js,
+    // powerWord: of a PC with Intel AMT alone, which alone has `amt`); what to make of a shutdown that is late; and
+    // that it is reached over plain HTTP. statusOf takes the word and the late shutdown back where the machine is off.
+    if (said["amt"_L1].isObject()) {
+        // ("Off" kept: its panel says it where its power board says nothing, as the page's does; the outside review of
+        // 0.4.0's AMT tile, F3.)
+        if (const QString word = line(said["power"_L1], 64); word != "On"_L1) {
+            readings.powerWord = word;
+        }
+        readings.powerLate = line(amt["shutdown"_L1], 400);
+        readings.overPlainHttp = yes(amt["plain"_L1]);
     }
     return readings;
 }
@@ -127,18 +154,6 @@ std::optional<QStringList> capabilitiesFrom(const QJsonObject& said)
         }
     }
     return result;
-}
-
-// A text of the device's, of what it says of an image, as one plain line: what does not print is a blank.
-QString line(const QJsonValue& value, qsizetype longest = 200)
-{
-    return value.isString() ? kvmd::plain(value, longest) : QString();
-}
-
-// A plain yes, and only that.
-bool yes(const QJsonValue& value)
-{
-    return value.isBool() && value.toBool();
 }
 
 // A count of bytes, where it is one.
@@ -183,18 +198,21 @@ QString imageIdOf(const QJsonValue& value)
     return id.size() <= 300 ? id : QString();
 }
 
-// What is in a machine's virtual drive: an object that names an image, and nothing otherwise.
-std::optional<MountedMedia> mountedFrom(const QJsonValue& value)
+// What is in a machine's virtual drive: nothing where it is null or not said; what an object says, whatever its name
+// says (the web's page takes any object as mounted: app.js, mountedText); and anything else is there and cannot be
+// read, which is never taken for nothing (the outside security review of 0.3.0, 8-F4: a word or a number there, or an
+// object of no name, was nothing mounted).
+base::Result<std::optional<MountedMedia>> mountedFrom(const QJsonValue& value)
 {
+    if (value.isUndefined() || value.isNull()) {
+        return std::optional<MountedMedia>();
+    }
     if (!value.isObject()) {
-        return std::nullopt;
+        return notUnderstood();
     }
     const QJsonObject said = value.toObject();
     MountedMedia media;
     media.name = line(said["name"_L1]);
-    if (media.name.isEmpty()) {
-        return std::nullopt;
-    }
     media.drive = line(said["drive"_L1], 16);
     // (Its id goes back to the server as it came: an unmount names it. One longer than the server takes is none
     // of its, and is never cut short: that could name another image.)
@@ -207,13 +225,18 @@ std::optional<MountedMedia> mountedFrom(const QJsonValue& value)
         media.at = static_cast<qint64>(*at);
     }
     media.sha256 = line(said["sha256"_L1], 64);
-    return media;
+    return std::optional(media);
 }
 
-std::optional<MediaUploading> uploadingOf(const QJsonValue& value)
+// The upload under way to a machine, by the same rule: none where null or not said, an object whatever its name says,
+// and anything else cannot be read (8-F4).
+base::Result<std::optional<MediaUploading>> uploadingOf(const QJsonValue& value)
 {
+    if (value.isUndefined() || value.isNull()) {
+        return std::optional<MediaUploading>();
+    }
     if (!value.isObject()) {
-        return std::nullopt;
+        return notUnderstood();
     }
     const QJsonObject said = value.toObject();
     MediaUploading up;
@@ -221,10 +244,11 @@ std::optional<MediaUploading> uploadingOf(const QJsonValue& value)
     up.size = bytes(said["size"_L1]).value_or(0);
     up.sent = std::clamp<qint64>(bytes(said["sent"_L1]).value_or(0), 0, up.size);
     up.by = line(said["by"_L1], 80);
-    return up.name.isEmpty() ? std::nullopt : std::optional<MediaUploading>(up);
+    return std::optional(up);
 }
 
-Status statusOf(const QJsonObject& said)
+// One machine's status; none where a part of it is there and cannot be read (what is in its drive: 8-F4).
+std::optional<Status> statusOf(const QJsonObject& said)
 {
     Status status;
     status.capabilities = capabilitiesFrom(said);
@@ -296,6 +320,16 @@ Status statusOf(const QJsonObject& said)
 
     if (const QJsonValue server = said["server"_L1]; server.isObject()) {
         status.server = readingsFrom(server.toObject());
+        // (Off is "Off", whatever the word: a PC hibernating is off, app.js powerWord. And a shutdown is late no more:
+        // a sentence that says it is still on, left in a status that says it is off, is not said beside it; the
+        // outside review of 0.4.0's AMT tile, F3. So too where the board says nothing of its power and the server's
+        // own word for it is Off: the outside review of 0.4.0, F2.)
+        if (status.power == std::optional<bool>(false)) {
+            status.server->powerWord.clear();
+            status.server->powerLate.clear();
+        } else if (!status.power && status.server->powerWord == "Off"_L1) {
+            status.server->powerLate.clear();
+        }
     }
     // A Fingerbot paired with the KVM: its battery as a percentage, and low only where that is known (the server's
     // `low` is null without one).
@@ -308,7 +342,11 @@ Status statusOf(const QJsonObject& said)
         fingerbot.low = fingerbot.battery.has_value() && bot["low"_L1].isBool() && bot["low"_L1].toBool();
         status.fingerbot = fingerbot;
     }
-    status.media = mountedFrom(said["media"_L1]);
+    const base::Result<std::optional<MountedMedia>> media = mountedFrom(said["media"_L1]);
+    if (!media) {
+        return std::nullopt;
+    }
+    status.media = media.value();
     return status;
 }
 
@@ -418,6 +456,8 @@ base::Result<Wall> wallFrom(const QByteArray& answer)
         machine.group = text(device["group"_L1]);
         machine.hasPicture = device["picture"_L1].toBool(true);
         machine.page = webAddress(device["open_url"_L1].toString());
+        // (0.4.0) Where else it is opened, held to what each link may be (openInFrom); none where it lists none.
+        machine.openIn = openInFrom(device["open_in"_L1]);
         // A PC with Intel AMT: its view, where the server says one, and a word of a view this program does not have
         // is its first. Said with none (an older server: 0.2.2 has no views), it has none.
         if (const QJsonValue view = device["amt_view"_L1]; machine.kind == "amt"_L1 && view.isString()) {
@@ -459,7 +499,11 @@ base::Result<QHash<QString, Status>> statusFrom(const QByteArray& answer)
         if (entry.key().size() > longestText) {
             continue;
         }
-        all.insert(entry.key(), statusOf(entry.value().toObject()));
+        const std::optional<Status> status = statusOf(entry.value().toObject());
+        if (!status) {
+            return notUnderstood();
+        }
+        all.insert(entry.key(), *status);
     }
     return all;
 }
@@ -618,6 +662,214 @@ QUrl webAddress(const QString& written)
     const bool isOne = address.isValid() && (scheme == "http"_L1 || scheme == "https"_L1) &&
                        !address.host().isEmpty() && address.userInfo().isEmpty();
     return isOne ? address : QUrl();
+}
+
+namespace {
+
+// A host as the web's open_in._host takes it: a host name of labels of letters, digits, hyphens and the underscore a
+// home network's names have (not all digits at its end: 127.1 is no address as written), an IPv4 address as four
+// numbers without leading zeros, or an IPv6 address in brackets, with no zone. In small letters; empty: none of those.
+// (Nor a name whose last label is a number in hexadecimal, 0x and its digits: a browser reads every host that ends in
+// a number as an IPv4 address, in decimal, octal or hexadecimal parts, so that 0xc0a8010a is 192.168.1.10 there, and
+// would be another host here than there; the outside security review of 0.4.0's Open in, F1.)
+QString openInHost(const QString& said)
+{
+    if (said.contains(u'%')) {
+        return {};
+    }
+    QString name = said.toLower();
+    while (name.endsWith(u'.')) {
+        name.chop(1);
+    }
+    if (name.startsWith(u'[') && name.endsWith(u']')) {
+        QHostAddress address;
+        return address.setAddress(name.mid(1, name.size() - 2)) && address.protocol() == QAbstractSocket::IPv6Protocol
+                   ? u"[%1]"_s.arg(address.toString())
+                   : QString();
+    }
+    static const QRegularExpression ipv4(u"\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z"_s);
+    if (ipv4.match(name).hasMatch()) {
+        const QStringList parts = name.split(u'.');
+        return std::ranges::all_of(parts, [](const QString& part) { return part.toInt() <= 255; }) ? name : QString();
+    }
+    static const QRegularExpression label(u"\\A[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\\z"_s);
+    const QStringList labels = name.split(u'.');
+    const bool named = !name.isEmpty() && name.size() <= 253 &&
+                       std::ranges::all_of(labels, [](const QString& one) { return label.match(one).hasMatch(); });
+    const QString& last = labels.last();
+    static const QRegularExpression hexadecimal(u"\\A0x[0-9a-f]*\\z"_s);
+    const bool aNumber =
+        std::ranges::all_of(last, [](QChar sign) { return sign.isDigit(); }) || hexadecimal.match(last).hasMatch();
+    return named && !aNumber ? name : QString();
+}
+
+// What an https:// address names its host by, as it is written in it: between its "//" and the first "/", "?" or "#",
+// which begins its path, query or fragment.
+QString writtenAuthority(const QString& said)
+{
+    constexpr qsizetype afterScheme = 8; // "https://"
+    static const QRegularExpression pathOrQuery(u"[/?#]"_s);
+    QString authority = said.mid(afterScheme);
+    if (const qsizetype at = authority.indexOf(pathOrQuery); at >= 0) {
+        authority.truncate(at);
+    }
+    return authority;
+}
+
+// The host of an https:// address as it is written in it, without its port; empty where it has none to be read so.
+QString writtenHost(const QString& said)
+{
+    const QString authority = writtenAuthority(said);
+    if (authority.startsWith(u'[')) {
+        const qsizetype closed = authority.indexOf(u']');
+        return closed < 0 ? QString() : authority.left(closed + 1);
+    }
+    return authority.count(u':') > 1 ? QString() : authority.section(u':', 0, 0);
+}
+
+// One line of printable ASCII and no blank, of `most` characters at the most, as the web's _PRINTABLE.
+bool printableLine(const QString& said, qsizetype most)
+{
+    return !said.isEmpty() && said.size() <= most &&
+           std::ranges::all_of(said, [](QChar sign) { return sign.unicode() >= u'!' && sign.unicode() <= u'~'; });
+}
+
+// A MeshCentral page as the web's _meshcentral keeps it: https, a host, no user or password, a port that is one, and
+// no parameter of those a sign-in or its secret goes in.
+QString meshCentralFrom(const QString& said)
+{
+    if (!printableLine(said, 512)) {
+        return {};
+    }
+    const QUrl address(said, QUrl::StrictMode);
+    // (A user is looked for where one is written, before the host, and nowhere else: an "@" in a query or a fragment
+    // with no "/" before it is none; the outside review of 0.4.0, F13.)
+    if (!address.isValid() || address.scheme() != "https"_L1 || !address.userInfo().isEmpty() ||
+        writtenAuthority(said).contains(u'@') || address.port() == 0) {
+        return {};
+    }
+    // (Its host read once, the one way: as written, and as Qt reads it, which must be the same host. Where they are
+    // not, a browser may read a third: refused; the outside security review of 0.4.0's Open in, F1.)
+    const QString qtHost = address.host(QUrl::FullyEncoded);
+    const QString host = openInHost(writtenHost(said));
+    if (host.isEmpty() || host != openInHost(qtHost.contains(u':') ? u"[%1]"_s.arg(qtHost) : qtHost)) {
+        return {};
+    }
+    static const QSet<QString> signingIn{u"login"_s,  u"token"_s, u"key"_s,  u"auth"_s,     u"pass"_s,   u"password"_s,
+                                         u"passwd"_s, u"pwd"_s,   u"user"_s, u"username"_s, u"secret"_s, u"session"_s};
+    const QList<std::pair<QString, QString>> items = QUrlQuery(address).queryItems(QUrl::FullyDecoded);
+    if (std::ranges::any_of(items, [](const auto& item) { return signingIn.contains(item.first.toLower()); })) {
+        return {};
+    }
+    return said;
+}
+
+// A Remote Desktop host as the web's _rdp keeps it: a host, or [an IPv6 address], with a port from 1 to 65535.
+QString rdpFrom(const QString& said)
+{
+    if (!printableLine(said, 260)) {
+        return {};
+    }
+    QString host = said;
+    QString port;
+    if (said.startsWith(u'[')) {
+        const qsizetype end = said.indexOf(u']');
+        if (end < 0) {
+            return {};
+        }
+        host = said.left(end + 1);
+        const QString rest = said.mid(end + 1);
+        if (!rest.isEmpty() && !rest.startsWith(u':')) {
+            return {};
+        }
+        port = rest.mid(1);
+        if (!rest.isEmpty() && port.isEmpty()) {
+            return {};
+        }
+    } else if (said.count(u':') == 1) {
+        host = said.section(u':', 0, 0);
+        port = said.section(u':', 1);
+        // (A colon is followed by a port: pc-7: is not pc-7, as [fd00::7]: is not [fd00::7]; the outside review of
+        // 0.4.0's Open in, F12.)
+        if (port.isEmpty()) {
+            return {};
+        }
+    } else if (said.contains(u':')) {
+        return {};
+    }
+    static const QRegularExpression digits(u"\\A[0-9]{1,5}\\z"_s);
+    if (!port.isEmpty() && (!digits.match(port).hasMatch() || port.toInt() < 1 || port.toInt() > 65535)) {
+        return {};
+    }
+    const QString found = openInHost(host);
+    if (found.isEmpty()) {
+        return {};
+    }
+    return port.isEmpty() || port.toInt() == 3389 ? found : u"%1:%2"_s.arg(found).arg(port.toInt());
+}
+
+} // namespace
+
+OpenIn openInFrom(const QJsonValue& said)
+{
+    OpenIn links;
+    if (!said.isObject()) {
+        return links;
+    }
+    const QJsonObject is = said.toObject();
+    const auto textOf = [&](QLatin1StringView kind) {
+        const QJsonValue value = is[kind];
+        return value.isString() ? value.toString().trimmed() : QString();
+    };
+    links.meshCentral = meshCentralFrom(textOf("meshcentral"_L1));
+    static const QRegularExpression rustDesk(u"\\A[A-Za-z0-9][A-Za-z0-9_-]{5,31}\\z"_s);
+    // (An ID as the RustDesk app shows it, 123 456 789: its blanks are no part of it.)
+    QString id = textOf("rustdesk"_L1);
+    id.remove(QRegularExpression(u"\\s"_s));
+    links.rustDesk = rustDesk.match(id).hasMatch() ? id : QString();
+    links.rdp = rdpFrom(textOf("rdp"_L1));
+    return links;
+}
+
+QUrl rustDeskLink(const QString& id)
+{
+    static const QRegularExpression rustDesk(u"\\A[A-Za-z0-9][A-Za-z0-9_-]{5,31}\\z"_s);
+    return rustDesk.match(id).hasMatch() ? QUrl(u"rustdesk://connection/new/"_s + id, QUrl::StrictMode) : QUrl();
+}
+
+QByteArray rdpFileOf(const QString& host)
+{
+    return !host.isEmpty() && rdpFrom(host) == host ? "full address:s:" + host.toLatin1() + "\r\n" : QByteArray();
+}
+
+bool sharesHostName(const QUrl& link, const QUrl& address)
+{
+    const auto bare = [](const QUrl& url) {
+        QString host = url.host(QUrl::FullyDecoded).toLower();
+        while (host.endsWith(u'.')) {
+            host.chop(1);
+        }
+        const QHostAddress number(host);
+        return number.isNull() ? host : number.toString();
+    };
+    const QString host = bare(link);
+    return !host.isEmpty() && host == bare(address);
+}
+
+QString rdpFileName(const QString& machineName)
+{
+    QString name = machineName;
+    name.replace(QRegularExpression(u"[^A-Za-z0-9._-]+"_s), u"-"_s);
+    name.remove(QRegularExpression(u"\\A[-.]+|[-.]+\\z"_s));
+    name = name.left(60);
+    name.remove(QRegularExpression(u"[-.]+\\z"_s));
+    // (Not a name Windows keeps for a device, whatever follows it: CON.rdp is no file.)
+    static const QRegularExpression device(u"\\A(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\.|\\z)"_s,
+                                           QRegularExpression::CaseInsensitiveOption);
+    if (name.isEmpty() || device.match(name).hasMatch()) {
+        name = u"machine"_s;
+    }
+    return name + u".rdp"_s;
 }
 
 bool sameSite(const QUrl& one, const QUrl& other)
@@ -938,8 +1190,9 @@ QByteArray bodyOf(const Action& action)
     if (action.watching) {
         body[u"watching"_s] = true;
     }
-    // (0.4.0) What the question was shown for, where it was a server 0.4.0's machine (aimed): a server before 0.4.0 is
-    // sent what it was sent before. Of keys and text the input, or that the KVM has one, never both.
+    // (0.4.0) What the question was shown for, the machine at its tile (aimed); a body without one is written, and
+    // goes to no server: ServerClient refuses what names no machine. Of keys and text the input, or that the KVM has
+    // one, never both.
     if (!action.target.isEmpty()) {
         body[u"target"_s] = action.target;
     }
@@ -1090,7 +1343,14 @@ base::Result<MediaList> mediaListFrom(const QByteArray& answer)
     const QJsonObject space = is["space"_L1].toObject();
     list.free = bytes(space["free"_L1]);
     list.size = bytes(space["size"_L1]);
-    list.mounted = mountedFrom(is["mounted"_L1]);
+    // (What is in its drive, and what is being carried to it, there and not to be read: the list is not understood, and
+    // never taken for nothing mounted and nothing on its way, 8-F4.)
+    const base::Result<std::optional<MountedMedia>> mounted = mountedFrom(is["mounted"_L1]);
+    const base::Result<std::optional<MediaUploading>> uploading = uploadingOf(is["uploading"_L1]);
+    if (!mounted || !uploading) {
+        return notUnderstood();
+    }
+    list.mounted = mounted.value();
     const QJsonObject offers = is["offers"_L1].toObject();
     list.offers.drives = wordsOf(offers["drives"_L1], {"cd"_L1, "flash"_L1, "disk"_L1});
     list.offers.boot = wordsOf(offers["boot"_L1], {"once"_L1, "until_unmounted"_L1});
@@ -1104,7 +1364,7 @@ base::Result<MediaList> mediaListFrom(const QByteArray& answer)
     }
     list.offers.canDelete = yes(offers["delete"_L1]);
     list.offers.dropsInput = yes(offers["drops_input"_L1]);
-    list.uploading = uploadingOf(is["uploading"_L1]);
+    list.uploading = uploading.value();
     list.servedFrom = line(is["served_from"_L1], 300);
     // (0.3.2) The mark of the machine the list was made of, which goes back with a change picked from it: in the one
     // shape the server makes it, or the list is not understood (nothing picked from it can be held to its machine). A
@@ -1139,7 +1399,11 @@ base::Result<MediaDone> mediaDoneFrom(const QByteArray& answer)
     if (!yes(said.value()["ok"_L1])) {
         return notUnderstood();
     }
-    return MediaDone{line(said.value()["note"_L1], 600), mountedFrom(said.value()["mounted"_L1])};
+    const base::Result<std::optional<MountedMedia>> mounted = mountedFrom(said.value()["mounted"_L1]);
+    if (!mounted) {
+        return mounted.error();
+    }
+    return MediaDone{line(said.value()["note"_L1], 600), mounted.value()};
 }
 
 base::Result<MediaUploaded> uploadedFrom(const QByteArray& answer)
@@ -1156,21 +1420,16 @@ base::Result<MediaUploaded> uploadedFrom(const QByteArray& answer)
 
 QByteArray mountBody(const MediaMount& mount)
 {
-    QJsonObject body{{u"image"_s, mount.image},       {u"machine"_s, mount.machine}, {u"drive"_s, mount.drive},
-                     {u"writable"_s, mount.writable}, {u"boot"_s, mount.boot},       {u"restart"_s, mount.restart}};
-    // (Only where the list said one: a server before 0.3.2 is sent what it was sent before.)
-    if (!mount.listed.isEmpty()) {
-        body[u"listed"_s] = mount.listed;
-    }
+    // (With the mark of the list it was picked from, always: a change without one goes to no server, ServerClient.)
+    const QJsonObject body{{u"image"_s, mount.image},    {u"machine"_s, mount.machine},   {u"listed"_s, mount.listed},
+                           {u"drive"_s, mount.drive},    {u"writable"_s, mount.writable}, {u"boot"_s, mount.boot},
+                           {u"restart"_s, mount.restart}};
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 
 QByteArray imageBody(const QString& image, const QString& machine, const QString& listed)
 {
-    QJsonObject body{{u"image"_s, image}, {u"machine"_s, machine}};
-    if (!listed.isEmpty()) {
-        body[u"listed"_s] = listed;
-    }
+    const QJsonObject body{{u"image"_s, image}, {u"machine"_s, machine}, {u"listed"_s, listed}};
     return QJsonDocument(body).toJson(QJsonDocument::Compact);
 }
 

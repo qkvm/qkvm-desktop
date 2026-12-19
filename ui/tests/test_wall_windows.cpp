@@ -7,6 +7,7 @@
 #include <QCryptographicHash>
 #include <QFile>
 #include <QGuiApplication>
+#include <QJsonDocument>
 #include <QJsonObject>
 #include <QPointer>
 #include <QQuickWindow>
@@ -31,6 +32,7 @@
 #include "memory_secrets.h"
 #include "own_files_view.h"
 #include "own_wall.h"
+#include "place_that_does_not_answer.h"
 
 #include "pretend_tray.h"
 #include "program_end.h"
@@ -246,14 +248,18 @@ struct Desk {
         };
         // Where a file would be chosen from a window: over which window it was asked is noted.
         how.door = [this](QWindow* over) {
-            return ui::FileDoor{[this, over](const QString&) {
-                                    askedOver.append(over);
-                                    if (whileAsked) {
-                                        whileAsked(over);
-                                    }
-                                    return base::Result<QString>(savesTo);
-                                },
-                                [this] { return base::Result<QString>(opens); }};
+            ui::FileDoor door{[this, over](const QString&) {
+                                  askedOver.append(over);
+                                  if (whileAsked) {
+                                      whileAsked(over);
+                                  }
+                                  return base::Result<QString>(savesTo);
+                              },
+                              [this] { return base::Result<QString>(opens); }};
+            if (doorAlso) {
+                doorAlso(door);
+            }
+            return door;
         };
         how.screens = twoScreens;
         how.restMs = 60;
@@ -309,6 +315,8 @@ struct Desk {
     QString opens;
     // What happens behind the box while somebody is asked, as it can behind one of Windows'.
     std::function<void(QWindow*)> whileAsked;
+    // The door as a test would have it besides (a place that does not answer); none: as it is.
+    std::function<void(ui::FileDoor&)> doorAlso;
     // This PC's own wall as the program holds it, where a test makes one before it opens its
     // windows: the boxes of each window are then served by it, as the program's are.
     std::unique_ptr<ui::OwnWall> own;
@@ -320,11 +328,37 @@ struct Desk {
     ui::WallWindows windows;
 };
 
-// A QKVM where somebody is signed in already, with two machines.
+// A QKVM 0.4.0 where somebody is signed in already, with two machines.
+// The machine at each tile of the walls below, as a server 0.4.0 names it (its wall's `target`), and a status of them
+// with each row's: what a case gives of its own is said with the mark of the machine at the tile.
+QString markOf(const QString& machine)
+{
+    return machine == "a"_L1   ? u"0123456789abcdef0123456789abcd0a"_s
+           : machine == "b"_L1 ? u"0123456789abcdef0123456789abcd0b"_s
+                               : QString();
+}
+
+QByteArray marked(const QByteArray& status)
+{
+    const QJsonDocument read = QJsonDocument::fromJson(status);
+    if (!read.isObject()) {
+        return status;
+    }
+    QJsonObject rows = read.object();
+    for (auto row = rows.begin(); row != rows.end(); ++row) {
+        QJsonObject one = row.value().toObject();
+        if (row.value().isObject() && !one.contains(u"target"_s) && !markOf(row.key()).isEmpty()) {
+            one.insert(u"target"_s, markOf(row.key()));
+            *row = one;
+        }
+    }
+    return QJsonDocument(rows).toJson(QJsonDocument::Compact);
+}
+
 Answered signedIn(const Asked& asked, const QByteArray& status)
 {
     if (asked.path == "/healthz") {
-        return {200, R"({"status": "ok", "version": "0.1.0", "api": ["v1"], "page": "3f2a9c", "locked": false})"};
+        return {200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"], "page": "3f2a9c", "locked": false})"};
     }
     if (asked.path == "/api/v1/session") {
         return {200, R"({"initialized": true, "authenticated": true, "ask_name": false,
@@ -332,25 +366,29 @@ Answered signedIn(const Asked& asked, const QByteArray& status)
     }
     if (asked.path == "/api/v1/wall") {
         return {200, R"({"interval": 0.25, "devices": [
-            {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true},
-            {"id": "b", "name": "NAS", "host": "192.168.1.22", "kind": "kvmd", "picture": true}]})"};
+            {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true,
+             "target": "0123456789abcdef0123456789abcd0a"},
+            {"id": "b", "name": "NAS", "host": "192.168.1.22", "kind": "kvmd", "picture": true,
+             "target": "0123456789abcdef0123456789abcd0b"}]})"};
     }
     if (asked.path == "/api/v1/status") {
-        return {200, status};
+        return {200, marked(status)};
     }
     return {200, core::testing::aPicture(), "image/jpeg"};
 }
 
-// A QKVM where somebody is signed in already, with one rack server that can start into its BIOS setup; an action
-// sent to it is answered 2.5 s later, and counted.
+// A QKVM where somebody is signed in already, with one rack server, at a tile it marks, that can start into its BIOS
+// setup; an action sent to it is answered 2.5 s later, and counted.
 Answered withARackServer(const Asked& asked, int& acted)
 {
     if (asked.path == "/api/v1/wall") {
         return {200, R"({"interval": 60, "devices": [{"id": "srv", "name": "Rack server", "host": "192.168.1.60",
-                         "kind": "redfish", "open_url": "https://192.168.1.60/", "picture": false}]})"};
+                         "kind": "redfish", "target": "0123456789abcdef0123456789abcdef",
+                         "open_url": "https://192.168.1.60/", "picture": false}]})"};
     }
     if (asked.path == "/api/v1/status") {
         return {200, R"({"srv": {"state": "online", "picture": false, "console": true,
+                         "target": "0123456789abcdef0123456789abcdef",
                          "atx": {"enabled": true, "power": true}, "server": {"health": "OK", "locator": false},
                          "can": ["power", "reset", "power_state", "locator", "bios_setup"]}})"};
     }
@@ -366,11 +404,12 @@ Answered withARackServer(const Asked& asked, int& acted)
     return signedIn(asked, "{}");
 }
 
-// A QKVM's virtual media of one KVM (app/qkvm/server.py, media_*): one image, and a mount answered 2 s later.
+// A QKVM 0.4.0's virtual media of one KVM (app/qkvm/server.py, media_*): one image, listed for the machine at its
+// tile, and a mount answered 2 s later.
 Answered mediaOfAKvm(const Asked& asked)
 {
     if (asked.path == "/healthz") {
-        return {200, R"({"status": "ok", "version": "0.3.0", "api": ["v1"]})"};
+        return {200, R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})"};
     }
     if (asked.method == "GET" && asked.path == "/api/v1/devices/kvm/media/upload") {
         return {200, R"({"uploading": null})"};
@@ -381,7 +420,7 @@ Answered mediaOfAKvm(const Asked& asked)
                          "space": {"free": 9000000000, "size": 32000000000}, "mounted": null,
                          "offers": {"drives": ["cd", "flash"], "boot": [], "restart": true, "upload": true,
                          "where": "device", "writable": ["flash"], "delete": true, "drops_input": false},
-                         "uploading": null})"};
+                         "uploading": null, "listed": "5d41402abc4b2a76b9719d911017c592"})"};
     }
     if (asked.method == "POST" && asked.path.startsWith("/api/v1/devices/kvm/media")) {
         Answered later{200, R"({"ok": true, "note": null, "mounted": null})"};
@@ -1380,6 +1419,79 @@ private slots:
         QVERIFY(desk.windows.window(0)->close());
     }
 
+    // F1 of the second outside code review of 0.4.0: a window whose file is still being written, at a place that has
+    // not answered, is not closed, and says why; its box may be (the file may still be put in place: it is not given
+    // up), and nothing is updated meanwhile. What came of it is said in that window's corner, where it is seen; then
+    // it closes as any other.
+    // B1 of the release review of 0.4.0: what the window says as it stays is what happens, and names the way out that
+    // is there: Quit in the icon's menu where the icon is, signing out of Windows where it is not.
+    void aWindowWhoseFileIsStillBeingWrittenIsNotClosedAndIsToldWhatCameOfIt_data()
+    {
+        QTest::addColumn<bool>("iconThere");
+        QTest::addColumn<QString>("said");
+        const QString stays = u"This window stays open until the file it is writing is kept or refused, as the place "
+                              u"it goes to has not answered yet. What came of it is said here. "_s;
+        QTest::newRow("its icon there")
+            << true << stays + u"Quit in qKVM's menu by its icon ends it now, and the file may then not be kept."_s;
+        QTest::newRow("no icon") << false
+                                 << stays + u"Signing out of Windows ends it now, and the file may then not be kept."_s;
+    }
+    void aWindowWhoseFileIsStillBeingWrittenIsNotClosedAndIsToldWhatCameOfIt()
+    {
+        QFETCH(const bool, iconThere);
+        QFETCH(const QString, said);
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        const QByteArray status = R"({"a": {"state": "online"}, "b": {"state": "online"}})";
+        StandIn server([&status](const Asked& asked) {
+            return asked.path == "/api/v1/export" ? Answered{200, R"({"format": "qkvm-export", "devices": []})"}
+                                                  : signedIn(asked, status);
+        });
+        const QTemporaryDir folder;
+        Desk desk(fileWith(folder, {core::WallWindow{}, core::WallWindow{}}));
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        desk.doorAlso = [&place](ui::FileDoor& door) { place.into(door, std::chrono::milliseconds(60'000)); };
+        QVERIFY(desk.windows.openAll());
+        desk.view.connectTo(server.address());
+        QTRY_COMPARE(desk.all.machines()->rowCount(), 2);
+        desk.savesTo = folder.filePath(u"wall.json"_s);
+        ui::FilesView* files = desk.windows.files(1);
+        QStringList told;
+        ui::Notices* const notices = desk.windows.actions(1)->notices();
+        QObject::connect(notices, &QAbstractItemModel::rowsInserted, notices,
+                         [&told, notices](const QModelIndex&, int first, int) {
+                             told.append(notices->index(first, 0).data(ui::Notices::TextRole).toString());
+                         });
+        files->exportWall({u"devices"_s}, {}, u"my own"_s);
+        QTRY_VERIFY(place.began());
+        QVERIFY(files->isWriting());
+        if (iconThere) {
+            QVERIFY(desk.tray.isThere());
+            QVERIFY(desk.tray.rows().contains(u"Quit"_s));
+        } else {
+            // (As on a PC whose taskbar is not running.)
+            desk.tray.hasRoom = false;
+            desk.tray.hide();
+        }
+        // Its box closed: the window still writes, and is not closed.
+        files->reset();
+        QVERIFY(!files->isBusy());
+        QVERIFY(!desk.windows.readyForUpdate());
+        QVERIFY(!desk.windows.window(1)->close());
+        QTest::qWait(100);
+        QCOMPARE(desk.windows.count(), 2);
+        QVERIFY(desk.windows.window(1)->isVisible());
+        QCOMPARE(told, QStringList{said});
+        // The place answers: said in its corner, and over.
+        place.letGo();
+        QTRY_VERIFY(!files->isWriting());
+        QTRY_COMPARE(told.size(), 2);
+        QCOMPARE(told.at(1), u"Exported, without passwords"_s);
+        QVERIFY(QFile::exists(desk.savesTo));
+        QVERIFY(desk.windows.readyForUpdate());
+        QVERIFY(desk.windows.window(1)->close());
+        QTRY_COMPARE(desk.windows.count(), 1);
+    }
+
     void thisPcsWallAsAFileIsEachWindowsOwnAndAWindowWithOneUnderWayIsNotClosed()
     {
         // Each window has boxes of its own for this PC's wall as a file, served by the wall the
@@ -1430,7 +1542,8 @@ private slots:
         QVERIFY(heldItsWindow);
         QVERIFY(!wasClosed);
         QCOMPARE(desk.windows.count(), 2);
-        QCOMPARE(exported.count(), 1);
+        // (Written beside the window, which goes on meanwhile: 1-F2.)
+        QTRY_COMPARE(exported.count(), 1);
         QVERIFY(QFile::exists(desk.savesTo));
         // Over: it closes like any other. And a window that comes later has boxes of its own.
         QVERIFY(!second->holdsItsWindow());
@@ -1477,6 +1590,7 @@ private slots:
             file.write(written.value().file(core::exchange::NotInIt::wasLookedAt));
         }
         boxes->chooseFile();
+        QTRY_VERIFY(!boxes->isOnTheDisk());
         boxes->readFile(QString());
         QTRY_VERIFY(boxes->isLaidOut());
         // (A tick is taken once the list has stood for its moment.)
@@ -1868,10 +1982,12 @@ private slots:
         StandIn server([&status](const Asked& asked) {
             if (asked.path == "/api/v1/wall") {
                 return Answered{200, R"({"live": 2, "interval": 0.25, "devices": [
-                    {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true},
-                    {"id": "b", "name": "NAS", "host": "192.168.1.22", "kind": "kvmd", "picture": true}]})"};
+                    {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true,
+                     "target": "0123456789abcdef0123456789abcd0a"},
+                    {"id": "b", "name": "NAS", "host": "192.168.1.22", "kind": "kvmd", "picture": true,
+                     "target": "0123456789abcdef0123456789abcd0b"}]})"};
             }
-            if (asked.method == "POST" && asked.path.endsWith("/live")) {
+            if (asked.method == "POST" && asked.path.split('?').value(0).endsWith("/live")) {
                 return Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"};
             }
             return signedIn(asked, status);
@@ -1995,10 +2111,12 @@ private slots:
         StandIn server([&status](const Asked& asked) {
             if (asked.path == "/api/v1/wall") {
                 return Answered{200, R"({"live": 2, "interval": 0.25, "devices": [
-                    {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true},
-                    {"id": "b", "name": "NAS", "host": "192.168.1.22", "kind": "kvmd", "picture": true}]})"};
+                    {"id": "a", "name": "Build server", "host": "192.168.1.21", "kind": "kvmd", "picture": true,
+                     "target": "0123456789abcdef0123456789abcd0a"},
+                    {"id": "b", "name": "NAS", "host": "192.168.1.22", "kind": "kvmd", "picture": true,
+                     "target": "0123456789abcdef0123456789abcd0b"}]})"};
             }
-            if (asked.method == "POST" && asked.path.endsWith("/live")) {
+            if (asked.method == "POST" && asked.path.split('?').value(0).endsWith("/live")) {
                 return Answered{200, R"({"v": 2, "ticket": "p4ss-for-one-line_0123456789"})"};
             }
             return signedIn(asked, status);

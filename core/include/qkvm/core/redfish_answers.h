@@ -146,7 +146,12 @@ bool amiRoot(const QJsonObject& root);
 // Where an action of a resource ("#ComputerSystem.Reset", "#Manager.Reset") is sent, and the kinds of
 // it the controller offers there; and where it describes them instead, where it does not there.
 struct Offered {
-    QString target;                   // empty: it says none that is a place of its own
+    QString target; // empty: it says none that is a place of its own
+    // It says one, and that is no place of its own (one that leads back up out of where it is, one outside
+    // /redfish/v1, one that is no text), or says the action in a shape that is not read: nothing may go, there or
+    // anywhere. Only where no place is said at all is Redfish's own taken (F3 of the outside code review of
+    // 0.4.0).
+    bool targetUnreadable = false;
     std::optional<QStringList> kinds; // said there as a list (its texts); none: not said there
     QString described;                // its "@Redfish.ActionInfo", where that is a place of its own
 };
@@ -237,7 +242,7 @@ struct Looked {
 };
 struct Seen {
     Status status;
-    // It calls itself Critical now: where, as said (" (CPU0_TEMP, CPU1_FAN)", or nothing), for the
+    // It calls itself Critical now: where, as said (" (TEMP_CPU_A, FAN_CPU_B)", or nothing), for the
     // driver to hold.
     std::optional<QString> fault;
 };

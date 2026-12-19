@@ -430,7 +430,9 @@ public:
     // Whether settings that could not be read at a start stand put aside beside these (`settings.unreadable.json`,
     // `settings.unreadable-N.json`: put aside at this start or at one before). Their list of KVMs may be put back, as
     // the start's notice invites, and their cards with it: a list read whole beside them is no proof that a server is
-    // on no card (SetupOverrides::prune, outside review of the fuzz work, round 3, M2). Looked at anew at each asking.
+    // on no card (SetupOverrides::prune, outside review of the fuzz work, round 3, M2). Looked at anew at each asking;
+    // one that Windows cannot tell of just now counts as one that is there (F11 of the second outside code review of
+    // 0.4.0).
     bool keepsAsideWhatCouldNotBeRead() const;
     // Puts the file that could not be read aside, where it still is where it was: beside it,
     // under the first name of its kind that is free. Moved, and never copied: a file that cannot

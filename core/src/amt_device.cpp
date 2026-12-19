@@ -185,12 +185,15 @@ bool isWhole(const QString& text, qint64 low, qint64 high, qint64* number)
     return true;
 }
 
-// A property that is one whole number within `low` and `high`; none for anything else.
+// A property that is one whole number within `low` and `high`; none for anything else, for one not as written (cut
+// short, or cleaned of signs that cannot be shown), and for any of an instance too long to be read whole, where it may
+// be said again among what was not read (3-F6 of the outside security review of 0.3.0).
 std::optional<qint64> wholeOf(const Fields& fields, const QString& name, qint64 low, qint64 high)
 {
     const QStringList said = fields.texts.value(name);
     qint64 value = 0;
-    if (said.size() != 1 || fields.records.contains(name) || !isWhole(said.first(), low, high, &value)) {
+    if (said.size() != 1 || fields.records.contains(name) || fields.altered.contains(name) || !fields.whole ||
+        !isWhole(said.first(), low, high, &value)) {
         return std::nullopt;
     }
     return value;
@@ -655,10 +658,11 @@ base::Result<AmtDevice::Power> AmtDevice::powerOf(const QList<Fields>& listed)
     power.state = static_cast<int>(*state);
     const QString offered = u"AvailableRequestedPowerStates"_s;
     const QStringList offers = said.texts.value(offered);
-    // (Said as a record, or perhaps among what was not read of an instance too long: what it offers is not known,
-    // which is not "nothing said" either. L10. Nor where it offers more than are read: one past them may be the one
-    // asked for, or one that is not a number, T7.)
-    power.offersUnreadable = said.records.contains(offered) || !said.whole || offers.size() > amt::mostItems;
+    // (Said as a record, not as written, or perhaps among what was not read of an instance too long: what it offers is
+    // not known, which is not "nothing said" either. L10, 3-F6. Nor where it offers more than are read: one past them
+    // may be the one asked for, or one that is not a number, T7.)
+    power.offersUnreadable = said.records.contains(offered) || said.altered.contains(offered) || !said.whole ||
+                             offers.size() > amt::mostItems;
     for (qsizetype at = 0; at < std::min<qsizetype>(offers.size(), amt::mostItems); ++at) {
         qint64 one = 0;
         if (isWhole(offers.at(at), 1, 65535, &one)) {
@@ -1015,12 +1019,13 @@ void AmtDevice::readAbout(std::function<void(std::optional<base::Error>)> then)
                 }
                 about.processors = static_cast<int>(found.value(2).size());
                 // (A bank that says no Capacity, an empty slot's, counts nothing, as the web's; one said in a way that
-                // cannot be read leaves no total said, as the sum of the others would be said for the PC's: 1-F13.)
+                // cannot be read leaves no total said, as the sum of the others would be said for the PC's: 1-F13. So
+                // does one not read whole, whose Capacity may stand past what was read: 3-F6.)
                 qint64 bytes = 0;
                 bool unread = false;
                 for (const Fields& one : found.value(3)) {
                     const std::optional<qint64> capacity = wholeOf(one, u"Capacity"_s, 0, qint64{1} << 50);
-                    unread = unread ||
+                    unread = unread || !one.whole ||
                              (!capacity && (one.texts.contains(u"Capacity"_s) || one.records.contains(u"Capacity"_s)));
                     bytes += capacity.value_or(0);
                 }

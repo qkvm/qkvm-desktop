@@ -284,7 +284,8 @@ class OwnFilesView : public QObject {
     Q_OBJECT
     QML_ELEMENT
     QML_UNCREATABLE("The screens are handed this by the program.")
-    // Something is under way and has not ended: a file is being made or read, or somebody is
+    // Something is under way and has not ended: a file is being made or read, written to its
+    // place or read from it (beside the window, up to the door's `within`: 1-F2), or somebody is
     // being asked where a file is kept or which is opened. Nothing else is asked meanwhile.
     Q_PROPERTY(bool busy READ isBusy NOTIFY changed)
     // What went wrong with what was asked last, as a sentence to show; empty: nothing.
@@ -425,6 +426,12 @@ public:
     QString fileName() const { return m_fileName; }
     bool isSealed() const { return m_sealed; }
     bool isReading() const { return m_waits == Waits::ForTheReading; }
+    // The file is being written or read, beside the window (1-F2).
+    bool isOnTheDisk() const { return m_waits == Waits::ForTheDisk; }
+    // A file of this box is still being written beside the window, whether its box is open or not: a place that has
+    // not answered may still put it in place (F1 of the second outside code review of 0.4.0). Its window stays until
+    // it has ended, and what came of it is told there.
+    bool isWriting() const { return m_writes > 0; }
     bool isLaidOut() const { return m_laidOut != 0; }
     LaidOutList* offered() { return &m_offered; }
     int tickedCount() const { return m_offered.tickedCount(); }
@@ -523,6 +530,9 @@ signals:
     void closeAsked();
     // The file was kept: its box closes, and this is told in its window's corner.
     void exported(const QString& said);
+    // A file whose box was closed while it was written has been kept, or not (`good`): said so, to
+    // be told where its window is seen (F1 of the second outside code review of 0.4.0).
+    void endedUnwatched(const QString& said, bool good);
     // A taking is over, and its box says nothing of it: every device that was ticked is on the
     // wall and the box closes (`all`); or the box was closed in the middle of the taking, or
     // closed over what came of it, and not every one is. Told in the window's corner either way:
@@ -530,7 +540,16 @@ signals:
     void taken(const QString& said, bool all);
 
 private:
-    enum class Waits { ForNothing, ForTheFile, ForAPlace, ForAChoice, ForTheReading, ForTheTaking, ForPassword };
+    enum class Waits {
+        ForNothing,
+        ForTheFile,
+        ForAPlace,
+        ForTheDisk,
+        ForAChoice,
+        ForTheReading,
+        ForTheTaking,
+        ForPassword
+    };
     void makeAuthorized(const QString& passphrase);
     bool mayChange() const;
     AppLock* m_lock = nullptr;
@@ -549,6 +568,11 @@ private:
     // them is shown or kept from here on, and the core forgets what it laid out.
     void forgetTheFile();
     void wasWritten(quint64 turn, const base::Result<core::exchange::Written>& written);
+    // The file on the disk, written or read beside the window (1-F2); and that a file that is read
+    // is waited for no more, and given up (FileWork). (One that is written is not: isWriting.)
+    void wasKept(quint64 turn, const base::Result<void>& kept, const QString& name, bool encrypted);
+    void wasReadOff(quint64 turn, const QString& name, const base::Result<QByteArray>& text);
+    void leaveTheDisk();
     void wasLaidOut(quint64 turn, const base::Result<core::WallExchange::LaidOut>& laidOut);
     // The core keeps what it laid out no longer.
     void theListsTimeIsOver();
@@ -564,6 +588,8 @@ private:
 
     QPointer<core::WallExchange> m_exchange;
     FileDoor m_door;
+    std::shared_ptr<FileWork> m_reading;
+    int m_writes = 0;
     Waits m_waits = Waits::ForNothing;
     quint64 m_turn = 0;
     bool m_atTheDoor = false;

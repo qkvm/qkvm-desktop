@@ -16,6 +16,7 @@
 #include <QSslKey>
 #include <QString>
 #include <QStringList>
+#include <QTcpServer>
 #include <QTcpSocket>
 #include <QTimer>
 #include <QWebSocket>
@@ -27,6 +28,10 @@
 // (DESIGN.md section 8). On the loopback address, at a port Windows chooses; in the clear, or
 // over TLS with a certificate a test names.
 namespace qkvm::core::testing {
+
+// What a qKVM server 0.4.0 says of itself (`/healthz`): one that anything acting on a machine goes to, keyboard and
+// mouse on its live lines among it (ServerClient, olderServer).
+inline constexpr const char* aQkvm040 = R"({"status": "ok", "version": "0.4.0", "api": ["v1"]})";
 
 class LiveStandIn : public QObject {
 public:
@@ -73,13 +78,17 @@ public:
     }
 
     // The server goes first, and its callers with it, while what they are noted in is still there.
-    ~LiveStandIn() override { m_server.reset(); }
+    ~LiveStandIn() override
+    {
+        m_server.reset();
+        m_front.reset();
+    }
     LiveStandIn(const LiveStandIn&) = delete;
     LiveStandIn& operator=(const LiveStandIn&) = delete;
     LiveStandIn(LiveStandIn&&) = delete;
     LiveStandIn& operator=(LiveStandIn&&) = delete;
 
-    quint16 serverPort() const { return m_server->serverPort(); }
+    quint16 serverPort() const { return m_front != nullptr ? m_front->serverPort() : m_server->serverPort(); }
     // As a QKVM is named: the live line is at the same place as its other calls.
     QString address() const
     {
@@ -213,10 +222,43 @@ private:
                     {{QStringLiteral("hex"), QString::fromLatin1(message.toHex())}});
     }
 
+    // In the clear, it also says what it is, as a qKVM 0.4.0 does (`GET /healthz`, aQkvm040), to whoever asks at its
+    // address: a line the program opens is one to such a server's once it heard that (ServerClient::openLive). Every
+    // other caller is the live line's.
     void listen()
     {
-        m_server->listen(QHostAddress::LocalHost);
+        if (m_encrypted) {
+            m_server->listen(QHostAddress::LocalHost);
+            watch();
+            return;
+        }
+        m_front = std::make_unique<QTcpServer>();
+        m_front->listen(QHostAddress::LocalHost);
+        connect(m_front.get(), &QTcpServer::pendingConnectionAvailable, this, [this] {
+            while (QTcpSocket* caller = m_front->nextPendingConnection()) {
+                connect(caller, &QTcpSocket::readyRead, this, [this, caller] { hear(caller); });
+            }
+        });
         watch();
+    }
+    void hear(QTcpSocket* caller)
+    {
+        const QByteArray head = caller->peek(4096);
+        if (!head.contains("\r\n\r\n") && head.size() < 4096) {
+            return; // the rest of what it asks is on its way
+        }
+        disconnect(caller, &QTcpSocket::readyRead, this, nullptr);
+        if (head.startsWith("GET /healthz ")) {
+            const QByteArray itself(aQkvm040);
+            caller->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: " +
+                          QByteArray::number(itself.size()) + "\r\n\r\n" + itself);
+            caller->disconnectFromHost();
+            return;
+        }
+        m_server->handleConnection(caller);
+        // (What it asked is on the line already, and was said to be there before the line was handed over: said once
+        // more, for the one who listens now.)
+        emit caller->readyRead();
     }
 
     void watch()
@@ -265,6 +307,7 @@ private:
     }
 
     bool m_encrypted = false;
+    std::unique_ptr<QTcpServer> m_front; // in the clear: where callers come, before they are the live line's
     std::unique_ptr<QWebSocketServer> m_server;
     QWebSocket* m_line = nullptr;
     QPointer<QTcpSocket> m_taken; // the line that was handed over last, as it came

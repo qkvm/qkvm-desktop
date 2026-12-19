@@ -1,5 +1,7 @@
 #include "screen_capture.h"
 
+#include <utility>
+
 #include <QBuffer>
 #include <QClipboard>
 #include <QDateTime>
@@ -25,6 +27,8 @@ ScreenCapture::ScreenCapture(QQuickItem* parent) : QQuickItem(parent)
         }
     });
 }
+
+ScreenCapture::~ScreenCapture() = default;
 
 void ScreenCapture::setView(WallView* view)
 {
@@ -115,6 +119,7 @@ void ScreenCapture::check()
 void ScreenCapture::cancel()
 {
     ++m_turn;
+    // (A picture that is being written goes on being written: what came of it is told in the window's corner.)
     m_timeout.stop();
     m_busy = false;
     m_machine.clear();
@@ -228,17 +233,54 @@ void ScreenCapture::received(quint64 turn, bool clipboard, const QImage& image)
         finish(tr("Choose a filename ending in .png."));
         return;
     }
-    QByteArray png;
-    QBuffer buffer(&png);
-    if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
-        finish(tr("The screenshot could not be prepared."));
+    // Made a PNG and written beside the window, which goes on meanwhile (1-F2): a picture of a large screen takes
+    // longer to make than the window may stand still (F13 of the second outside code review of 0.4.0), and is made
+    // from the picture this was handed, its own. Still busy until the door's time; then (F1, F15) said to be waited
+    // for still, as it may still be saved, and free for another. What came of it is said when it has really ended:
+    // here where its turn is still on, otherwise in the window's corner, where it is seen. Through the window's own
+    // actions, which outlast this (it goes with the machine shown large), and keep the window until then.
+    FileWriting work;
+    work.bytes = [image]() -> base::Result<QByteArray> {
+        QByteArray png;
+        QBuffer buffer(&png);
+        if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "PNG")) {
+            return base::Error{"unprepared", tr("The screenshot could not be prepared.").toStdString()};
+        }
+        return png;
+    };
+    const QPointer<ScreenCapture> here(this);
+    const QPointer<ActionsView> actions(m_actions);
+    work.overdue = [here, actions, turn] {
+        const QString said = tr("The place the screenshot is to be kept did not answer within a minute. It may still "
+                                "be saved there: qKVM goes on waiting for it while the rest of the window works, and "
+                                "says here what came of it.");
+        if (here != nullptr && here->current(turn)) {
+            here->finish(said, false);
+        } else if (actions != nullptr) {
+            actions->tellWhenSeen(said, false);
+        }
+    };
+    work.ended = [here, actions, turn](const base::Result<void>& written) {
+        if (actions != nullptr) {
+            actions->endedWritingAFile();
+        }
+        // (Where its writing stopped on an error that was thrown, the door's words say that it may be kept or not.)
+        const QString said = written ? tr("Screenshot saved.")
+                             : written.error().code == "unprepared" || written.error().code == "untold"
+                                 ? QString::fromStdString(written.error().message)
+                                 : tr("The screenshot could not be saved.");
+        if (here != nullptr && here->current(turn)) {
+            here->finish(said, written.ok());
+        } else if (actions != nullptr) {
+            actions->tellWhenSeen(said, written.ok());
+        }
+    };
+    if (const base::Result<void> started = writeBeside(door, m_actions.data(), path, std::move(work)); !started) {
+        finish(QString::fromStdString(started.error().message));
         return;
     }
-    if (!current(turn)) {
-        return;
-    }
-    const auto written = writeWholeFile(path, png);
-    finish(written ? tr("Screenshot saved.") : tr("The screenshot could not be saved."), written.ok());
+    m_actions->beganWritingAFile();
+    emit changed();
 }
 
 void ScreenCapture::finish(const QString& message, bool good)

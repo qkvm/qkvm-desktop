@@ -312,6 +312,9 @@ public:
         // answered as an engine, and its TLS port's line was neither let in nor refused within the probe's let-in
         // (P5; kvm::tlsRefusedWithinMs says why, and a search gives it as long: L1).
         int tlsRefusedWithinMs = kvm::tlsRefusedWithinMs;
+        // Told as that asking once more begins, where there is one: a test times the asking from there (F11 of the
+        // outside code review of 0.4.0).
+        std::function<void()> askingAgain{};
         // The drivers' of every family, as a wall and a sign-in are handed them.
         DriverPaces drivers() const;
     };

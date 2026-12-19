@@ -405,21 +405,127 @@ private slots:
         // Paced still: its hold had run out, and its next no waits a minute, as at the first.
         QCOMPARE(pacing.saidNo(refused.at(0), steps), 60'000);
         QCOMPARE(pacing.times(refused.at(1)), 0);
-        // As many noes again, each of them standing: the rest that have run out go, those that stand are kept, more
-        // than four times the most; and a sign-in that is out too.
+        // As many noes again, each of them standing: the rest that have run out go, and those that stand are kept, to
+        // four times the most (past it, one new waits for room: the case after this one).
         for (qsizetype one = 0; one < atAll; ++one) {
             pacing.saidNo(QByteArray("standing-") + QByteArray::number(one), steps);
         }
-        const SignInPacing::Mark out("out");
-        pacing.sent(out, steps);
-        QCOMPARE(pacing.kept(), atAll + 3);
+        QCOMPARE(pacing.kept(), atAll);
         for (qsizetype one = 1; one < atAll; ++one) {
             QCOMPARE(pacing.times(refused.at(one)), 0);
         }
         QCOMPARE(pacing.times(refused.at(0)), 1);
         QVERIFY(pacing.waitLeftMs(refused.at(0)) > 0);
         QCOMPARE(pacing.times(next), 1);
-        QVERIFY(pacing.onlyOut(out));
+    }
+
+    // N2 of the outside security review of 0.3.0, 1-F3 (the owner's choice): past four times the most, with every hold
+    // kept standing, one new to this is not kept, and is not to be offered: it waits until the soonest of those holds
+    // has run out, and is kept in its place then. What is kept is bounded so, whatever comes: past it, every hold that
+    // stood was kept and more came.
+    void pastFourTimesTheMostOneNewWaitsForTheSoonestHold()
+    {
+        qint64 nowMs = 0;
+        SignInPacing pacing(2, [&nowMs] { return nowMs; });
+        const qsizetype atAll = 2 * SignInPacing::mostAtAllTimes;
+        QList<SignInPacing::Mark> standing;
+        for (qsizetype one = 0; one < atAll; ++one) {
+            standing.append(SignInPacing::Mark(QByteArray("standing-") + QByteArray::number(one)));
+            pacing.saidNo(standing.constLast(), steps);
+            nowMs += 1000;
+        }
+        QCOMPARE(pacing.kept(), atAll);
+        // (The first one's hold runs out first: a minute after it went.)
+        const qint64 soonest = pacing.waitLeftMs(standing.constFirst());
+        QCOMPARE(soonest, steps.refusedMs - (atAll * 1000));
+        const SignInPacing::Mark refusedNew("new, refused");
+        const SignInPacing::Mark outNew("new, out");
+        QCOMPARE(pacing.waitLeftMs(refusedNew), soonest);
+        QCOMPARE(pacing.waitLeftMs(outNew), soonest);
+        QCOMPARE(pacing.times(refusedNew), 0);
+        // Whatever comes of one new meanwhile (a driver that did not look first), nothing more is kept.
+        pacing.saidNo(refusedNew, steps);
+        static_cast<void>(pacing.sent(outNew, steps));
+        pacing.unanswered(SignInPacing::Mark("new, unanswered"), steps);
+        static_cast<void>(pacing.later(SignInPacing::Mark("new, later"), 5000));
+        QCOMPARE(pacing.kept(), atAll);
+        QCOMPARE(pacing.times(refusedNew), 0);
+        QVERIFY(!pacing.onlyOut(outNew));
+        // What is kept goes on as ever: a no that stands is counted on.
+        QCOMPARE(pacing.saidNo(standing.at(1), steps), 5 * steps.refusedMs);
+        QCOMPARE(pacing.kept(), atAll);
+        // Once the soonest has run out, one new to this is kept in its place, and only that one goes.
+        nowMs += soonest;
+        QCOMPARE(pacing.waitLeftMs(outNew), 0);
+        static_cast<void>(pacing.sent(outNew, steps));
+        QVERIFY(pacing.onlyOut(outNew));
+        QCOMPARE(pacing.kept(), atAll);
+        QCOMPARE(pacing.times(standing.constFirst()), 0);
+        for (qsizetype one = 1; one < atAll; ++one) {
+            QVERIFY(pacing.times(standing.at(one)) > 0);
+        }
+        // Where all that is kept is sign-ins that are out, which go only once what each came to is heard, one new looks
+        // again for room a moment later; and is kept once one of them was heard.
+        SignInPacing out(1, [&nowMs] { return nowMs; });
+        for (qsizetype one = 0; one < SignInPacing::mostAtAllTimes; ++one) {
+            static_cast<void>(out.sent(QByteArray("out-") + QByteArray::number(one), steps));
+        }
+        QCOMPARE(out.waitLeftMs(outNew), SignInPacing::roomLookedForAgainMs);
+        nowMs += 3'600'000; // (their holds by the clock long run out: they are out still)
+        QCOMPARE(out.waitLeftMs(outNew), SignInPacing::roomLookedForAgainMs);
+        out.accepted(QByteArray("out-0"));
+        QCOMPARE(out.waitLeftMs(outNew), 0);
+        static_cast<void>(out.sent(outNew, steps));
+        QVERIFY(out.onlyOut(outNew));
+        QCOMPARE(out.kept(), SignInPacing::mostAtAllTimes);
+    }
+
+    // ...and what is taken back from the run before (PacingFile) is held to it too: past four times the most, what
+    // stands is kept and the rest is not, as one new to this is not; where one kept has run out, it makes room.
+    void whatIsTakenBackPastFourTimesTheMostIsNotKept()
+    {
+        qint64 nowMs = 0;
+        SignInPacing pacing(1, [&nowMs] { return nowMs; });
+        QList<SignInPacing::Saved> written;
+        for (int one = 0; one < 6; ++one) {
+            written.append(SignInPacing::Saved{SignInPacing::Mark(QByteArray("back-") + QByteArray::number(one)), 1, 0,
+                                               60'000, false});
+        }
+        pacing.restore(written);
+        QCOMPARE(pacing.kept(), SignInPacing::mostAtAllTimes);
+        QCOMPARE(pacing.times(QByteArray("back-0")), 1);
+        QCOMPARE(pacing.times(QByteArray("back-5")), 0);
+        // Run out, one taken back makes room of the oldest.
+        nowMs += 60'000;
+        pacing.restore({SignInPacing::Saved{SignInPacing::Mark("back-5"), 1, 0, 60'000, false}});
+        QCOMPARE(pacing.kept(), SignInPacing::mostAtAllTimes);
+        QCOMPARE(pacing.times(QByteArray("back-5")), 1);
+        QCOMPARE(pacing.times(QByteArray("back-0")), 0);
+    }
+
+    // F7 of the second outside code review of 0.4.0: what is taken back past four times the most and not kept still
+    // holds. The longest of its holds holds every sign-in new to this (any one of them may be the one not kept) until
+    // it has run out: here four kept with a second left, and one not kept with a minute.
+    void whatIsNotKeptPastFourTimesTheMostStillHolds()
+    {
+        qint64 nowMs = 0;
+        SignInPacing pacing(1, [&nowMs] { return nowMs; });
+        QList<SignInPacing::Saved> written;
+        for (int one = 0; one < SignInPacing::mostAtAllTimes; ++one) {
+            written.append(SignInPacing::Saved{SignInPacing::Mark(QByteArray("short-") + QByteArray::number(one)), 1, 0,
+                                               1'000, false});
+        }
+        written.append(SignInPacing::Saved{SignInPacing::Mark("long"), 1, 0, 60'000, false});
+        pacing.restore(written);
+        QCOMPARE(pacing.kept(), SignInPacing::mostAtAllTimes);
+        QCOMPARE(pacing.times(QByteArray("long")), 0);
+        nowMs += 1'000;
+        QCOMPARE(pacing.waitLeftMs(SignInPacing::Mark("long")), 59'000);
+        QCOMPARE(pacing.waitLeftMs(SignInPacing::Mark("another")), 59'000);
+        // (One that was kept, and has run out, does not wait.)
+        QCOMPARE(pacing.waitLeftMs(SignInPacing::Mark("short-0")), 0);
+        nowMs += 59'000;
+        QCOMPARE(pacing.waitLeftMs(SignInPacing::Mark("another")), 0);
     }
 
     void theStepsAreTheDriversOwnAndTheLadderTheSame()

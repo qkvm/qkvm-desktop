@@ -988,7 +988,16 @@ std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, co
     }
     // (No password for a KVM that is said to be known by what is no certificate, whoever hands
     // one over: that is the wall's to keep, whatever a driver does with one.)
-    auto made = std::make_unique<KvmdDevice>(kvmdWhereOf(kvm), savedFor(kvm) ? password : QString(), m_paces.kvmd);
+    // (Its reset judged by the screen, whose pictures are shrunk as the screen watch's own are, as it is told how at
+    // the time: C9l.)
+    KvmdDevice::Pace pace = m_paces.kvmd;
+    if (!pace.shrinkBy) {
+        pace.shrinkBy = [screens = QPointer<const ScreenWatch>(&m_screens)] {
+            return screens != nullptr ? screens->shrinker()
+                                      : std::function<std::optional<QByteArray>(const QByteArray& jpeg)>();
+        };
+    }
+    auto made = std::make_unique<KvmdDevice>(kvmdWhereOf(kvm), savedFor(kvm) ? password : QString(), pace);
     // What outlives each of its drivers goes to the next one of the same KVM: that it showed several inputs (KvmdKept).
     // And across a start (SeveralInputsSeen): the first driver of a run is told what a run before kept of it, where it
     // is still at that address and known by that, with how long its switch was watched saying it has none, and whoever

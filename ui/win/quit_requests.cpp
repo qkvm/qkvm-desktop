@@ -18,9 +18,8 @@ namespace qkvm::ui {
 
 namespace {
 
-// The rules of the event: one entry, of nothing inherited, that lets this process's Windows user, and nobody else, do
-// anything with it. Empty where that user could not be told.
-std::wstring onlyThisUser()
+// This process's Windows user, as Windows names it (a SID: "S-1-5-21-..."); empty where it does not say.
+std::wstring thisAccount()
 {
     HANDLE token = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
@@ -29,15 +28,23 @@ std::wstring onlyThisUser()
     DWORD size = 0;
     GetTokenInformation(token, TokenUser, nullptr, 0, &size);
     std::vector<BYTE> user(size);
-    std::wstring rules;
+    std::wstring sid;
     LPWSTR named = nullptr;
     if (size != 0 && GetTokenInformation(token, TokenUser, user.data(), size, &size) != FALSE &&
         ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &named) != FALSE) {
-        rules = L"D:P(A;;GA;;;" + std::wstring(named) + L")";
+        sid = named;
         LocalFree(named);
     }
     CloseHandle(token);
-    return rules;
+    return sid;
+}
+
+// The rules of the event: one entry, of nothing inherited, that lets this process's Windows user, and nobody else, do
+// anything with it. Empty where that user could not be told.
+std::wstring onlyThisUser()
+{
+    const std::wstring user = thisAccount();
+    return user.empty() ? std::wstring() : L"D:P(A;;GA;;;" + user + L")";
 }
 
 // The event, made here and now with those rules; none where one of the name was there already, or none could be made.
@@ -100,6 +107,19 @@ LRESULT CALLBACK answering(HWND window, UINT message, WPARAM more, LPARAM what)
 
 } // namespace
 
+QuitNames ofThisAccount(QuitNames shared)
+{
+    const QString account = QString::fromStdWString(thisAccount());
+    if (account.isEmpty()) {
+        shared.event.clear();
+        shared.wanted.clear();
+        return shared;
+    }
+    shared.event += u'-' + account;
+    shared.wanted += u'-' + account;
+    return shared;
+}
+
 QuitRequests::QuitRequests(QuitNames names, std::function<QString()> holds, std::function<void()> end, QuitPace pace,
                            QObject* parent)
     : QObject(parent), m_names(std::move(names)), m_pace(pace), m_kind(m_names.window.toStdWString()),
@@ -107,7 +127,8 @@ QuitRequests::QuitRequests(QuitNames names, std::function<QString()> holds, std:
 {
     // (And the waiting thread's stop, first: without it nothing would be heard.)
     m_stop = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    HANDLE made = m_stop != nullptr ? makeEvent(m_names.event.toStdWString()) : nullptr;
+    // (None of no name: one of this account's that Windows did not say the account of, ofThisAccount.)
+    HANDLE made = m_stop != nullptr && !m_names.event.isEmpty() ? makeEvent(m_names.event.toStdWString()) : nullptr;
     if (made == nullptr) {
         qWarning("qKVM: qKVM Setup cannot ask this copy of qKVM to close: the name it asks by was taken by another, or "
                  "could not be made. Quit qKVM before an upgrade.");

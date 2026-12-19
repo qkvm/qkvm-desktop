@@ -30,6 +30,10 @@ struct MenuOf {
     // this PC's own wall. Its row is there where the server says the machine has some (`media` in `can`), or, on this
     // PC's own wall, where the KVM's driver says so (Status::offersMedia).
     bool media = false;
+    // Why nothing may be done to it from here, where nothing may (core::WallSource::keptToLooking: a qKVM server that
+    // does not say it is 0.4.0 or later). Then it is only looked at: its menu has the way to its console's page, where
+    // else it is opened and its large view, and says this.
+    QString keptToLooking;
 };
 
 // What is sent and what is said when a row is chosen.
@@ -75,6 +79,8 @@ struct Menu {
     QString warning;  // how it is, where it is not simply there
     QString kindNote; // what is to be known of this kind of device
     QString battery;  // that the battery of its Fingerbot is low, where it is
+    // Why nothing is offered that would act on it (MenuOf::keptToLooking), where nothing is.
+    QString keptToLooking;
     QList<MenuSection> sections;
 
     // The row of this id, or nothing.

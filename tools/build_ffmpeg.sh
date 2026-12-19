@@ -53,7 +53,8 @@ x64)
     # (The package's plain name for the compiler, which windres asks for as its preprocessor, is made by dpkg when it
     # installs; unpacked, it is made here.)
     ln -sf "$cc" "$tools/bin/$host-gcc"
-    "$cc" --version | head -n 1
+    said=$("$cc" --version)
+    echo "${said%%$'\n'*}"
     nasm -v
     ;;
 arm64)
@@ -70,7 +71,10 @@ arm64)
     ;;
 *) echo "no architecture $arch" >&2; exit 1 ;;
 esac
-make --version | head -n 1
+# (What a tool says of itself is read whole and its first line given, never piped into head: make writes it a line at a
+# time, and where head had ended before make's last line, the pipe ended the build, exit 141, on 2026-12-18.)
+said=$(make --version)
+echo "${said%%$'\n'*}"
 
 mkdir zlib ffmpeg
 tar -xzf "$zlib_archive" -C zlib --strip-components=1

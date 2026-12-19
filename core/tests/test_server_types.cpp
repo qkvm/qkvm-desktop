@@ -668,8 +668,7 @@ private slots:
                 "nothing": {"state": "online", "media": null},
                 "unsaid": {"state": "online"},
                 "nameless": {"state": "online", "media": {"drive": "cd", "image": "x", "name": ""}},
-                "words": {"state": "online", "media": "debian-13.iso"},
-                "number": {"state": "online", "media": {"drive": "cd", "image": "x", "name": 12}}})");
+                "number": {"state": "online", "media": {"drive": "cd", "image": "y", "name": 12}}})");
         QVERIFY(all.ok());
         const auto media = [&](const char* id) { return all.value().value(QString::fromLatin1(id)).media; };
         QVERIFY(media("cd").has_value());
@@ -691,10 +690,51 @@ private slots:
         QCOMPARE(flash.first, std::optional<bool>(true));
         QCOMPARE(flash.by, QString());
         QCOMPARE(flash.at, std::optional<qint64>());
-        // Nothing in it, or nothing that names an image: nothing is said.
-        for (const char* none : {"nothing", "unsaid", "nameless", "words", "number"}) {
+        // Nothing in it: nothing is said.
+        for (const char* none : {"nothing", "unsaid"}) {
             QVERIFY2(!media(none).has_value(), none);
         }
+        // Something in it whose name cannot be told is something in it all the same, as the web's page takes it
+        // (app.js, mountedText): never nothing mounted (the outside security review of 0.3.0, 8-F4).
+        QCOMPARE(media("nameless").value_or(core::MountedMedia{}).image, u"x"_s);
+        QCOMPARE(media("nameless").value_or(core::MountedMedia{}).name, QString());
+        QCOMPARE(media("number").value_or(core::MountedMedia{}).image, u"y"_s);
+    }
+
+    void whatIsInAMachinesDriveAndCannotBeReadIsNeverNothing_data()
+    {
+        QTest::addColumn<QByteArray>("said");
+        QTest::newRow("a word") << QByteArray(R"("debian-13.iso")");
+        QTest::newRow("a number") << QByteArray("12");
+        QTest::newRow("a list") << QByteArray(R"([{"name": "debian-13.iso"}])");
+        QTest::newRow("a yes") << QByteArray("true");
+        QTest::newRow("a no") << QByteArray("false");
+        QTest::newRow("a blank") << QByteArray(R"("")");
+    }
+
+    void whatIsInAMachinesDriveAndCannotBeReadIsNeverNothing()
+    {
+        // There, not null, and no object: the answer is not understood, and so neither nothing mounted nor nothing on
+        // its way, in a machine's status, its list of images, a change's answer or an upload's (the outside security
+        // review of 0.3.0, 8-F4: each was taken for nothing).
+        QFETCH(QByteArray, said);
+        QVERIFY(
+            !core::statusFrom(R"({"a": {"state": "online"}, "b": {"state": "online", "media": )" + said + "}}").ok());
+        QVERIFY(!core::mediaListFrom(R"({"images": [], "offers": {}, "mounted": )" + said + "}").ok());
+        QVERIFY(
+            !core::mediaListFrom(R"({"images": [], "offers": {}, "mounted": null, "uploading": )" + said + "}").ok());
+        QVERIFY(!core::mediaDoneFrom(R"({"ok": true, "note": null, "mounted": )" + said + "}").ok());
+        QVERIFY(!core::uploadingFrom(R"({"uploading": )" + said + "}").ok());
+        // And as they are when nothing is in it or on its way.
+        QVERIFY(core::statusFrom(R"({"a": {"state": "online"}, "b": {"state": "online", "media": null}})").ok());
+        QVERIFY(core::mediaDoneFrom(R"({"ok": true, "note": null, "mounted": null})").ok());
+        const base::Result<std::optional<core::MediaUploading>> none = core::uploadingFrom(R"({"uploading": null})");
+        QVERIFY(none.ok() && !none.value());
+        // An upload whose name cannot be told is one under way all the same.
+        const base::Result<std::optional<core::MediaUploading>> nameless =
+            core::uploadingFrom(R"({"uploading": {"name": "", "size": 10, "sent": 4}})");
+        const std::optional<core::MediaUploading> under = nameless.ok() ? nameless.value() : std::nullopt;
+        QVERIFY(under.has_value() && under->sent == 4);
     }
 
     void aServersStatusIsRead()
@@ -793,6 +833,192 @@ private slots:
         screen.hasPicture = false;
         screen.hasScreen = true;
         QVERIFY(core::hasAScreenToShow(said, &screen));
+    }
+
+    // (0.4.0, C2r and C4r) A PC with Intel AMT of a server says its power in its own word where "On" or "Off" is not
+    // all of it (`server.power`; app.js, powerWord), what to make of a shutdown that is late (`server.amt.shutdown`)
+    // and that it is reached over plain HTTP (`server.amt.plain`), each as a plain line or a plain yes. Of a machine
+    // that is off, no word; of a server that is no such PC (no `amt`), none of them.
+    void aServersPcWithIntelAmtSaysItsPowerInItsOwnWord()
+    {
+        const auto all = core::statusFrom(R"({
+            "s": {"state": "online", "picture": false, "atx": {"enabled": true, "power": true},
+                  "server": {"power": "Shutting down", "amt": {"view": "health", "plain": true,
+                             "shutdown": "It was asked to shut down more than 3 minutes ago\nand is still on."}}},
+            "z": {"state": "online", "picture": false, "atx": {"enabled": true, "power": true},
+                  "server": {"power": "Sleeping", "amt": {"plain": "yes", "shutdown": 3}}},
+            "o": {"state": "online", "picture": false, "atx": {"enabled": true, "power": true},
+                  "server": {"power": "On", "amt": {"plain": false, "shutdown": null}}},
+            "h": {"state": "no_signal", "picture": false, "atx": {"enabled": true, "power": false},
+                  "server": {"power": "Hibernating", "amt": {"plain": true}}},
+            "n": {"state": "online", "picture": false, "atx": {"enabled": true, "power": null},
+                  "server": {"power": "Resetting", "amt": {}}},
+            "f": {"state": "online", "picture": false, "atx": {"enabled": true, "power": null},
+                  "server": {"power": "Off", "amt": {}}},
+            "d": {"state": "no_signal", "picture": false, "atx": {"enabled": true, "power": false},
+                  "server": {"power": "Off", "amt": {"shutdown": "It was asked to shut down 3 minutes ago and is still on."}}},
+            "r": {"state": "online", "picture": false, "atx": {"enabled": true, "power": true},
+                  "server": {"power": "PoweringOn", "health": "OK"}}})");
+        QVERIFY(all.ok());
+        const auto of = [&](const char* id) { return all.value().value(QString::fromLatin1(id)).server.value(); };
+        QCOMPARE(of("s").powerWord, u"Shutting down"_s);
+        QCOMPARE(of("s").powerLate, u"It was asked to shut down more than 3 minutes ago and is still on."_s);
+        QVERIFY(of("s").overPlainHttp);
+        // (Only a text is a word or a note, and only true is a yes.)
+        QCOMPARE(of("z").powerWord, u"Sleeping"_s);
+        QCOMPARE(of("z").powerLate, QString());
+        QVERIFY(!of("z").overPlainHttp);
+        QCOMPARE(of("o").powerWord, QString());
+        QVERIFY(!of("o").overPlainHttp);
+        // Off is off, whatever the word; reached over plain HTTP whether on or off.
+        QCOMPARE(of("h").powerWord, QString());
+        QVERIFY(of("h").overPlainHttp);
+        // A power the board does not say is no off: its panel says the word the server says, "Off" too (app.js,
+        // powerWord), not "on" (the outside review of 0.4.0's AMT tile, F3).
+        QCOMPARE(of("n").powerWord, u"Resetting"_s);
+        QCOMPARE(of("f").powerWord, u"Off"_s);
+        // Seen off, a shutdown is late no more: a sentence left from before, that it is still on, is not said beside
+        // "Off" (F3 there).
+        QCOMPARE(of("d").powerWord, QString());
+        QCOMPARE(of("d").powerLate, QString());
+        QCOMPARE(of("r").powerWord, QString());
+        QCOMPARE(of("r").powerLate, QString());
+        QVERIFY(!of("r").overPlainHttp);
+    }
+
+    // (0.4.0, B10r) Where else a machine is opened (`open_in`), each link as the web's open_in.py keeps it, and nothing
+    // that is not one: a MeshCentral page over https alone, with no user, password or sign-in parameter; a RustDesk ID
+    // of 6 to 32 letters, digits, hyphens and underscores; a Remote Desktop host, or [an IPv6 address], with a port
+    // other than 3389. Each one line of printable ASCII: nothing else becomes a link, or a line of an .rdp file.
+    void whereElseAMachineIsOpenedIsTakenOnlyAsTheWebKeepsIt_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QJsonValue>("said");
+        QTest::addColumn<QString>("taken");
+        const auto row = [](const char* name, const char* kind, const QJsonValue& said, const QString& taken) {
+            QTest::newRow(name) << QString::fromLatin1(kind) << said << taken;
+        };
+        row("mesh", "meshcentral", u"https://mesh.example.org/?gotonode=abc"_s,
+            u"https://mesh.example.org/?gotonode=abc"_s);
+        row("mesh port", "meshcentral", u"https://10.0.0.5:4430/"_s, u"https://10.0.0.5:4430/"_s);
+        row("mesh v6", "meshcentral", u"https://[fd00::5]/"_s, u"https://[fd00::5]/"_s);
+        row("mesh http", "meshcentral", u"http://mesh.example.org/"_s, QString());
+        row("mesh user", "meshcentral", u"https://anna:pw@mesh.example.org/"_s, QString());
+        row("mesh at", "meshcentral", u"https://anna@mesh.example.org/"_s, QString());
+        // (A sign-in is looked for in the host's part alone, which ends at the first "/", "?" or "#": an "@" in a query
+        // or a fragment with no "/" before it is no user; the outside review of 0.4.0, F13.)
+        row("mesh at in a fragment", "meshcentral", u"https://mesh.example.org?gotonode=abc#ops@east"_s,
+            u"https://mesh.example.org?gotonode=abc#ops@east"_s);
+        row("mesh at in a query", "meshcentral", u"https://mesh.example.org?gotonode=ops@east"_s,
+            u"https://mesh.example.org?gotonode=ops@east"_s);
+        row("mesh at in a fragment, port", "meshcentral", u"https://mesh.example.org:4430#ops@east"_s,
+            u"https://mesh.example.org:4430#ops@east"_s);
+        row("mesh user before a query", "meshcentral", u"https://anna@mesh.example.org?gotonode=abc"_s, QString());
+        row("mesh user before a fragment", "meshcentral", u"https://anna@mesh.example.org#east"_s, QString());
+        row("mesh login", "meshcentral", u"https://mesh.example.org/?login=x"_s, QString());
+        row("mesh login escaped", "meshcentral", u"https://mesh.example.org/?%6Cogin=x"_s, QString());
+        row("mesh token", "meshcentral", u"https://mesh.example.org/?a=1&Token=x"_s, QString());
+        row("mesh script", "meshcentral", u"javascript:alert(1)"_s, QString());
+        row("mesh file", "meshcentral", u"file:///C:/Windows/notepad.exe"_s, QString());
+        row("mesh blank", "meshcentral", u"https://mesh.example.org/a b"_s, QString());
+        row("mesh port 0", "meshcentral", u"https://mesh.example.org:0/"_s, QString());
+        row("mesh zone", "meshcentral", u"https://[fe80::1%25eth0]/"_s, QString());
+        row("mesh long", "meshcentral", u"https://mesh.example.org/"_s + QString(500, u'a'), QString());
+        row("mesh number", "meshcentral", 7, QString());
+        // (A host a browser reads as an IPv4 address, and Qt as a name, or as another spelling: none is taken, for no
+        // spelling of the server's own address is to pass as another host; the outside security review of 0.4.0's
+        // Open in, F1.)
+        row("mesh hexadecimal", "meshcentral", u"https://0xc0a8010a:4430/"_s, QString());
+        row("mesh hexadecimal end", "meshcentral", u"https://192.168.1.0xa/"_s, QString());
+        row("mesh hexadecimal bare", "meshcentral", u"https://mesh.0x/"_s, QString());
+        row("mesh hexadecimal part", "meshcentral", u"https://192.0xa8.1.10/"_s, QString());
+        row("mesh octal", "meshcentral", u"https://0300.0250.01.012/"_s, QString());
+        row("mesh one number", "meshcentral", u"https://3232235786/"_s, QString());
+        row("mesh short", "meshcentral", u"https://192.168.266/"_s, QString());
+        row("mesh escaped host", "meshcentral", u"https://%31%30.0.0.5/"_s, QString());
+        row("mesh capitals", "meshcentral", u"https://Mesh.Example.org/"_s, u"https://Mesh.Example.org/"_s);
+        row("rustdesk", "rustdesk", u"123456789"_s, u"123456789"_s);
+        row("rustdesk as shown", "rustdesk", u" 123 456 789 "_s, u"123456789"_s);
+        row("rustdesk named", "rustdesk", u"desk_7-a"_s, u"desk_7-a"_s);
+        row("rustdesk short", "rustdesk", u"12345"_s, QString());
+        row("rustdesk long", "rustdesk", QString(33, u'1'), QString());
+        row("rustdesk path", "rustdesk", u"123456/../x"_s, QString());
+        row("rustdesk password", "rustdesk", u"123456789?password=x"_s, QString());
+        row("rdp", "rdp", u"pc-7.example.org"_s, u"pc-7.example.org"_s);
+        row("rdp port", "rdp", u"pc-7.example.org:3390"_s, u"pc-7.example.org:3390"_s);
+        row("rdp own port", "rdp", u"pc-7:3389"_s, u"pc-7"_s);
+        row("rdp address", "rdp", u"192.168.1.70"_s, u"192.168.1.70"_s);
+        row("rdp v6", "rdp", u"[fd00::7]:3390"_s, u"[fd00::7]:3390"_s);
+        row("rdp setting", "rdp", u"pc-7\r\nusername:s:admin"_s, QString());
+        row("rdp semicolon", "rdp", u"pc-7;calc"_s, QString());
+        row("rdp path", "rdp", u"\\\\server\\share"_s, QString());
+        row("rdp short address", "rdp", u"127.1"_s, QString());
+        row("rdp zeros", "rdp", u"010.0.0.1"_s, QString());
+        row("rdp big", "rdp", u"300.0.0.1"_s, QString());
+        row("rdp port 0", "rdp", u"pc-7:0"_s, QString());
+        row("rdp port left out", "rdp", u"pc-7:"_s, QString());
+        row("rdp v6 port left out", "rdp", u"[fd00::7]:"_s, QString());
+        row("rdp port big", "rdp", u"pc-7:65536"_s, QString());
+        row("rdp bare v6", "rdp", u"fd00::7"_s, QString());
+        row("rdp zone", "rdp", u"[fe80::1%eth0]"_s, QString());
+        row("rdp hexadecimal", "rdp", u"0xc0a8010a"_s, QString());
+    }
+
+    void whereElseAMachineIsOpenedIsTakenOnlyAsTheWebKeepsIt()
+    {
+        QFETCH(QString, kind);
+        QFETCH(QJsonValue, said);
+        QFETCH(QString, taken);
+        QJsonObject device{{u"id"_s, u"pc"_s}, {u"name"_s, u"PC 7"_s}, {u"kind"_s, u"amt"_s}};
+        device[u"open_in"_s] = QJsonObject{{kind, said}};
+        const auto wall = core::wallFrom(QJsonDocument(QJsonObject{{u"devices"_s, QJsonArray{device}}}).toJson());
+        QVERIFY(wall.ok());
+        const core::OpenIn& links = wall.value().machines.first().openIn;
+        QCOMPARE(kind == "meshcentral"_L1 ? links.meshCentral
+                 : kind == "rustdesk"_L1  ? links.rustDesk
+                                          : links.rdp,
+                 taken);
+        // And nothing of another kind comes of it.
+        QCOMPARE(links.meshCentral.isEmpty() + links.rustDesk.isEmpty() + links.rdp.isEmpty(), taken.isEmpty() ? 3 : 2);
+    }
+
+    // (0.4.0, B10r) What is opened of a link openInFrom took, and of nothing else: RustDesk's app at the ID, and an
+    // .rdp file of the host alone, under a name made of the machine's that is a file's name on Windows.
+    void whatIsOpenedOfALinkIsThatLinkAlone()
+    {
+        QCOMPARE(core::openInFrom(QJsonValue(u"https://mesh.example.org/"_s)).isEmpty(), true);
+        QCOMPARE(core::rustDeskLink(u"123456789"_s), QUrl(u"rustdesk://connection/new/123456789"_s));
+        QCOMPARE(core::rustDeskLink(u"12345/x"_s), QUrl());
+        QCOMPARE(core::rdpFileOf(u"pc-7.example.org:3390"_s), "full address:s:pc-7.example.org:3390\r\n"_ba);
+        QCOMPARE(core::rdpFileOf(u"[fd00::7]"_s), "full address:s:[fd00::7]\r\n"_ba);
+        QCOMPARE(core::rdpFileOf(u"pc-7\r\nusername:s:admin"_s), QByteArray());
+        QCOMPARE(core::rdpFileOf(QString()), QByteArray());
+        QCOMPARE(core::rdpFileName(u"Rack 1 / PC 7"_s), u"Rack-1-PC-7.rdp"_s);
+        QCOMPARE(core::rdpFileName(u"..\\..\\Windows\\x"_s), u"Windows-x.rdp"_s);
+        QCOMPARE(core::rdpFileName(u"CON"_s), u"machine.rdp"_s);
+        QCOMPARE(core::rdpFileName(u"nul.txt"_s), u"machine.rdp"_s);
+        QCOMPARE(core::rdpFileName(u"Console"_s), u"Console.rdp"_s);
+        const char16_t cyrillic[] = {0x041F, 0x0443, 0x043B, 0x044C, 0x0442}; // a name of Cyrillic letters alone
+        QCOMPARE(core::rdpFileName(QString::fromUtf16(cyrillic, 5)), u"machine.rdp"_s);
+        QCOMPARE(core::rdpFileName(QString(80, u'a')), QString(60, u'a') + u".rdp"_s);
+    }
+
+    // (0.4.0, B10r) A link on the host name a server is reached under, whatever its port: as the page tells it
+    // (app.js, sharesOurName), in small letters, a dot at the end of a name dropped, an address read one way.
+    void aLinkSharesTheServersHostNameWhateverItsPort()
+    {
+        const QUrl server(u"https://wall.example.org:8787"_s);
+        QVERIFY(core::sharesHostName(QUrl(u"https://wall.example.org:4430/x"_s), server));
+        QVERIFY(core::sharesHostName(QUrl(u"https://WALL.example.org./"_s), server));
+        QVERIFY(!core::sharesHostName(QUrl(u"https://mesh.example.org/"_s), server));
+        QVERIFY(!core::sharesHostName(QUrl(u"https://example.org/"_s), server));
+        QVERIFY(core::sharesHostName(QUrl(u"https://[fd00:0::7]:4430/"_s), QUrl(u"https://[fd00::7]:8787"_s)));
+        QVERIFY(core::sharesHostName(QUrl(u"https://10.0.0.5/"_s), QUrl(u"http://10.0.0.5:8787"_s)));
+        // (No other spelling of an address is offered at all: openInFrom, "mesh hexadecimal".)
+        QCOMPARE(core::openInFrom(QJsonObject{{u"meshcentral"_s, u"https://0x0a000005:4430/"_s}}).meshCentral,
+                 QString());
+        QVERIFY(!core::sharesHostName(QUrl(), server));
+        QVERIFY(!core::sharesHostName(QUrl(), QUrl()));
     }
 
     // b5: a picture is asked of a machine that has one, or of a server whose screen is read; never
@@ -1551,16 +1777,8 @@ private slots:
         core::MediaMount mount;
         mount.image = u"debian-13.iso"_s;
         mount.machine = u"Build server"_s;
-        QCOMPARE(QJsonDocument::fromJson(core::mountBody(mount)).object(),
-                 QJsonObject({{u"image"_s, u"debian-13.iso"_s},
-                              {u"machine"_s, u"Build server"_s},
-                              {u"drive"_s, u"cd"_s},
-                              {u"writable"_s, false},
-                              {u"boot"_s, u"none"_s},
-                              {u"restart"_s, false}}));
-        QCOMPARE(QJsonDocument::fromJson(core::imageBody(u"a.iso"_s, u"Build server"_s, QString())).object(),
-                 QJsonObject({{u"image"_s, u"a.iso"_s}, {u"machine"_s, u"Build server"_s}}));
-        // (0.3.2) With the mark of the list it was picked from, where the list said one.
+        // With the mark of the list it was picked from, always: a change with none goes to no server (ServerClient,
+        // the outside security review of 0.3.0, 8-F2).
         const QString mark = u"5d41402abc4b2a76b9719d911017c592"_s;
         mount.listed = mark;
         QCOMPARE(QJsonDocument::fromJson(core::mountBody(mount)).object(),

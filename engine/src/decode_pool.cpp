@@ -165,18 +165,18 @@ void DecodePool::serve(unsigned index)
 {
     std::unique_lock guard(m_lock);
     for (;;) {
-        // Until something may be taken; and where something is to be woken later, no longer than until the soonest
-        // of that is due, which then goes into its line.
+        // What is to be woken later and is due goes into its line at every turn, also while there is always something
+        // else to take (the outside security review of 0.3.0, 9-F5: only an idle pool put it there, so that a busy one
+        // held a due retry back for as long as it was busy). Then until something may be taken, and where something
+        // is to be woken later, no longer than until the soonest of that is due.
+        std::int64_t notYetUs = wakeWhatIsDue();
         while (!m_stopping && !somethingToTake()) {
-            const std::int64_t notYetUs = wakeWhatIsDue();
-            if (somethingToTake()) {
-                break;
-            }
             if (notYetUs == 0) {
                 m_something.wait(guard);
             } else {
                 m_something.wait_for(guard, std::chrono::microseconds(notYetUs));
             }
+            notYetUs = wakeWhatIsDue();
         }
         if (m_stopping) {
             return;

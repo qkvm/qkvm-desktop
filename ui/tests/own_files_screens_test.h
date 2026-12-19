@@ -480,7 +480,9 @@ protected:
     {
         desk.opens = desk.write(u"wall-%1.qkvm"_s.arg(desk.opened), file);
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
-        if (desk.ownFiles.fileName().isEmpty()) {
+        // (Read beside the window, which goes on meanwhile: 1-F2.)
+        if (!QTest::qWaitFor([&] { return !desk.ownFiles.isOnTheDisk(); }, 10'000) ||
+            desk.ownFiles.fileName().isEmpty()) {
             return false;
         }
         if (!passphrase.isEmpty()) {

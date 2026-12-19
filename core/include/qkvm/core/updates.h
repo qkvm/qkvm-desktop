@@ -71,6 +71,8 @@ public:
     void download();
     void cancel();
     UpdateKind kind() const { return m_channel.kind; }
+    // Setup's marker lay beside the program and could not be read: no feed, and the problem says why (UpdateChannel).
+    bool kindUnread() const { return m_channel.kindUnread; }
     // An x64 copy on Windows on Arm, which Windows runs under its emulation: what it offers is the ARM64 release, of
     // its own version too (the owner, 2026-11-19: a person ends up with the program of the PC's own kind).
     bool offersThePcsOwnKind() const { return m_channel.machine != m_channel.program; }

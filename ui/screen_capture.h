@@ -24,12 +24,15 @@ class ScreenCapture : public QQuickItem {
     Q_PROPERTY(qkvm::ui::ActionsView* actions READ actions WRITE setActions NOTIFY changed)
     Q_PROPERTY(qkvm::ui::ControlView* control READ control WRITE setControl NOTIFY changed)
     Q_PROPERTY(bool possible READ possible NOTIFY changed)
+    // A picture is asked for, or (1-F2) is being written beside the window, up to the door's `within` (and after that
+    // it is the window's to wait for, ActionsView::isWritingFiles).
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(bool holdsWindow READ holdsWindow NOTIFY changed)
 
 public:
     using Done = std::function<void(QImage)>;
     explicit ScreenCapture(QQuickItem* parent = nullptr);
+    ~ScreenCapture() override;
     WallView* view() const { return m_view; }
     ActionsView* actions() const { return m_actions; }
     ControlView* control() const { return m_control; }

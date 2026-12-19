@@ -1,16 +1,30 @@
+#include <atomic>
+#include <chrono>
 #include <functional>
+#include <memory>
+#include <new>
 #include <optional>
+#include <string>
+#include <utility>
 
+#include <QDir>
+#include <QElapsedTimer>
 #include <QFile>
+#include <QProcess>
 #include <QRegularExpression>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
 
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/server_types.h>
 
 #include "files_view.h"
+#include "place_that_does_not_answer.h"
+
+#include <windows.h>
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
@@ -64,6 +78,23 @@ struct Desk {
         return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("(no such file)");
     }
 
+    // What the view reads or writes beside the window (1-F2) is waited for, as its window waits
+    // for it; and the two that hand it something to read or write, with that wait.
+    void onTheDisk() const
+    {
+        QVERIFY(QTest::qWaitFor([this] { return !view.isOnTheDisk(); }, 10'000));
+    }
+    void choose()
+    {
+        view.chooseFile();
+        onTheDisk();
+    }
+    void exported(quint64 turn, const base::Result<core::WallFile>& file)
+    {
+        view.exported(turn, file);
+        onTheDisk();
+    }
+
     // The number the last question of its kind went out under.
     quint64 exportTurn() const { return exportAsked.last().at(0).toULongLong(); }
     quint64 readTurn() const { return readAsked.last().at(0).toULongLong(); }
@@ -74,7 +105,7 @@ struct Desk {
                  const QString& passphrase = {})
     {
         opens = write(name, text);
-        view.chooseFile();
+        choose();
         view.readFile(passphrase);
         view.fileWasRead(readTurn(), contents);
     }
@@ -96,6 +127,16 @@ struct Desk {
 
 const QByteArray sealedFile = "{\"format\": \"qkvm-export\", \"sealed\": {\"v\": 1}}";
 const QByteArray plainFile = "{\"format\": \"qkvm-export\", \"devices\": []}";
+
+// What the box says of a file at a place that has not answered for a minute (F1 of the second outside code review of
+// 0.4.0), of one that did not come within it, and where earlier file work has not ended (F10).
+const QString overdue = u"The place the file is to be kept has not answered for a minute. The file may still be kept "
+                        u"there: qKVM goes on waiting for it while the rest of the window works, and says in this "
+                        u"window's corner what came of it. This box can be closed meanwhile."_s;
+const QString notCome = u"The file did not come: the place it is kept did not answer within a minute. Choose it again, "
+                        u"or copy it to this PC first."_s;
+const QString filesBusy = u"Earlier file work has not ended: qKVM is still waiting for places that did not answer, and "
+                          u"starts no more file work until one of them has. Try again later."_s;
 
 core::WallFile made(int notOpened = 0, bool sealed = true)
 {
@@ -252,7 +293,7 @@ private slots:
         QCOMPARE(desk.exportAsked.count(), 1);
         QCOMPARE(desk.suggestions.size(), 1);
 
-        desk.view.exported(desk.exportTurn(), made());
+        desk.exported(desk.exportTurn(), made());
         QVERIFY(!desk.view.isBusy());
         QCOMPARE(Desk::read(desk.savesTo), sealedFile);
         QCOMPARE(desk.done.count(), 1);
@@ -262,7 +303,7 @@ private slots:
         // An answer nobody waits for is nobody's: nothing is written a second time, and nothing
         // is said to be wrong.
         QFile::remove(desk.savesTo);
-        desk.view.exported(desk.exportTurn(), made());
+        desk.exported(desk.exportTurn(), made());
         QVERIFY(!QFile::exists(desk.savesTo));
         QCOMPARE(desk.done.count(), 1);
         QCOMPARE(desk.view.problem(), QString());
@@ -294,7 +335,7 @@ private slots:
         Desk desk;
         desk.savesTo = desk.folder.filePath(u"wall.out"_s);
         desk.view.exportWall({u"devices"_s}, withPassphrase ? u"a passphrase of mine"_s : QString(), u"my own"_s);
-        desk.view.exported(desk.exportTurn(), made(notOpened, withPassphrase));
+        desk.exported(desk.exportTurn(), made(notOpened, withPassphrase));
         QCOMPARE(desk.done.count(), 1);
         QCOMPARE(desk.done.at(0).at(0).toString(), said);
         QCOMPARE(desk.done.at(0).at(1).toBool(), good);
@@ -305,7 +346,7 @@ private slots:
         Desk desk;
         desk.savesTo = desk.folder.filePath(u"wall.json"_s);
         desk.view.exportWall({u"devices"_s}, {}, u"not it"_s);
-        desk.view.exported(desk.exportTurn(), base::Error{"bad_password", "Wrong password"});
+        desk.exported(desk.exportTurn(), base::Error{"bad_password", "Wrong password"});
         QCOMPARE(desk.view.problem(), u"Wrong password"_s);
         QVERIFY(!desk.view.isBusy());
         QCOMPARE(desk.done.count(), 0);
@@ -314,11 +355,11 @@ private slots:
         desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
         QCOMPARE(desk.view.problem(), QString());
         // A place that cannot be written to: a folder that is not there.
-        desk.view.exported(desk.exportTurn(),
-                           base::Error{"busy", "Another file is being worked on just now. Try again in a moment."});
+        desk.exported(desk.exportTurn(),
+                      base::Error{"busy", "Another file is being worked on just now. Try again in a moment."});
         desk.savesTo = desk.folder.filePath(u"no such folder/wall.json"_s);
         desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
-        desk.view.exported(desk.exportTurn(), made(0, false));
+        desk.exported(desk.exportTurn(), made(0, false));
         QVERIFY2(desk.view.problem().startsWith(u"The file could not be written: "_s), qPrintable(desk.view.problem()));
         QCOMPARE(desk.done.count(), 0);
         // And Windows' own box that does not come up is said, and is not taken for a no.
@@ -339,7 +380,7 @@ private slots:
         int askedMeanwhile = 0;
         desk.meanwhile = [&] {
             desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
-            desk.view.chooseFile();
+            desk.choose();
             desk.view.readFile({});
             askedMeanwhile = static_cast<int>(desk.suggestions.size()) + desk.opened;
         };
@@ -347,7 +388,7 @@ private slots:
         QVERIFY(desk.wasBusyWhileAsked);
         QCOMPARE(askedMeanwhile, 1);
         QCOMPARE(desk.exportAsked.count(), 1);
-        desk.view.exported(desk.exportTurn(), made());
+        desk.exported(desk.exportTurn(), made());
         QCOMPARE(desk.done.count(), 1);
 
         // (For as long as the box is there, the window under it is not to go: also when nothing
@@ -361,7 +402,7 @@ private slots:
             // (Nothing is waited for: and still no second box is opened behind the first.)
             desk.meanwhile = nullptr;
             desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
-            desk.view.chooseFile();
+            desk.choose();
         };
         const qsizetype askedBefore = desk.suggestions.size() + desk.opened;
         desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
@@ -378,14 +419,14 @@ private slots:
             desk.view.reset();
             heldTheWindow = desk.view.holdsItsWindow();
         };
-        desk.view.chooseFile();
+        desk.choose();
         QVERIFY(desk.wasBusyWhileAsked);
         QCOMPARE(desk.view.fileName(), QString());
         QVERIFY(!desk.view.isBusy());
         QVERIFY(heldTheWindow);
         QVERIFY(!desk.view.holdsItsWindow());
         desk.meanwhile = nullptr;
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.view.fileName(), u"plain.json"_s);
     }
 
@@ -402,7 +443,7 @@ private slots:
         desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
         QVERIFY(desk.exportTurn() != first);
         // The first one's answer is nobody's: it is not written where the second is to be kept.
-        desk.view.exported(first, made());
+        desk.exported(first, made());
         QVERIFY(!QFile::exists(desk.savesTo));
         QVERIFY(desk.view.isBusy());
         QCOMPARE(desk.done.count(), 0);
@@ -412,12 +453,12 @@ private slots:
         QVERIFY(!desk.view.wasRead());
         QVERIFY(desk.view.isBusy());
         QCOMPARE(desk.done.count(), 0);
-        desk.view.exported(desk.exportTurn(), made(0, false));
+        desk.exported(desk.exportTurn(), made(0, false));
         QCOMPARE(desk.done.count(), 1);
         QCOMPARE(desk.done.at(0).at(0).toString(), u"Exported, without passwords"_s);
 
         // A reading that was given up fills no box that was opened anew.
-        desk.view.chooseFile();
+        desk.choose();
         desk.view.readFile({});
         const quint64 reading = desk.readTurn();
         desk.view.reset();
@@ -425,9 +466,9 @@ private slots:
         QVERIFY(!desk.view.wasRead());
         QVERIFY(desk.view.parts().isEmpty());
         // And a file that was read is not said to be written or taken by an answer that is neither.
-        desk.view.chooseFile();
+        desk.choose();
         desk.view.readFile({});
-        desk.view.exported(desk.readTurn(), made());
+        desk.exported(desk.readTurn(), made());
         desk.view.fileWasTaken(desk.readTurn(), core::Taken{});
         QVERIFY(desk.view.isBusy());
         QCOMPARE(desk.done.count(), 1);
@@ -439,13 +480,13 @@ private slots:
         QFile::remove(desk.savesTo);
         desk.view.exportWall({u"devices"_s}, {}, u"not it"_s);
         const quint64 refused = desk.exportTurn();
-        desk.view.exported(refused, base::Error{"bad_password", "Wrong password"});
+        desk.exported(refused, base::Error{"bad_password", "Wrong password"});
         desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
         QVERIFY(desk.exportTurn() != refused);
-        desk.view.exported(refused, made());
+        desk.exported(refused, made());
         QVERIFY(!QFile::exists(desk.savesTo));
         QVERIFY(desk.view.isBusy());
-        desk.view.exported(desk.exportTurn(), made(0, false));
+        desk.exported(desk.exportTurn(), made(0, false));
         QVERIFY(QFile::exists(desk.savesTo));
         QCOMPARE(desk.done.count(), 2);
     }
@@ -454,7 +495,7 @@ private slots:
     {
         Desk desk;
         // Nobody chooses one: nothing changes.
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.opened, 1);
         QCOMPARE(desk.view.fileName(), QString());
         QVERIFY(!desk.view.isBusy());
@@ -463,7 +504,7 @@ private slots:
         QCOMPARE(desk.readAsked.count(), 0);
 
         desk.opens = desk.write(u"plain.json"_s, plainFile);
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.view.fileName(), u"plain.json"_s);
         QVERIFY(!desk.view.isSealed());
         QCOMPARE(desk.view.problem(), QString());
@@ -475,7 +516,7 @@ private slots:
         QVERIFY(desk.view.isBusy());
         // While the server reads, nothing else is asked: not the server again, and not Windows.
         desk.view.readFile({});
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.readAsked.count(), 1);
         QCOMPARE(desk.opened, 2);
         desk.view.fileWasRead(desk.readTurn(), base::Error{"not_a_file", "This is not a file that qKVM made"});
@@ -486,12 +527,12 @@ private slots:
 
         // Asked for another and none chosen: the one that was chosen is still the file.
         desk.opens.clear();
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.view.fileName(), u"plain.json"_s);
         QCOMPARE(desk.view.problem(), u"This is not a file that qKVM made"_s);
 
         desk.opens = desk.write(u"kept.qkvm"_s, sealedFile);
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.view.fileName(), u"kept.qkvm"_s);
         QVERIFY(desk.view.isSealed());
         QCOMPARE(desk.view.problem(), QString());
@@ -505,7 +546,7 @@ private slots:
     {
         Desk desk;
         desk.opens = desk.write(u"film.json"_s, QByteArray(core::largestFileBytes + 1, ' '));
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.view.problem(), u"The file is larger than anything qKVM writes."_s);
         QCOMPARE(desk.view.fileName(), QString());
         desk.view.readFile({});
@@ -513,16 +554,16 @@ private slots:
         // One that is as large as a file may be is one.
         desk.opens =
             desk.write(u"large.json"_s, plainFile + QByteArray(core::largestFileBytes - plainFile.size(), ' '));
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.view.fileName(), u"large.json"_s);
         // One that is not there any more: said, and the one before is not the file any more.
         desk.opens = desk.folder.filePath(u"gone.json"_s);
-        desk.view.chooseFile();
+        desk.choose();
         QVERIFY2(desk.view.problem().startsWith(u"The file could not be read: "_s), qPrintable(desk.view.problem()));
         QCOMPARE(desk.view.fileName(), QString());
         // And Windows' own box that does not come up.
         desk.doorIsStuck = true;
-        desk.view.chooseFile();
+        desk.choose();
         QCOMPARE(desk.view.problem(), u"Windows did not open its box for choosing a file."_s);
         QVERIFY(!desk.view.isBusy());
     }
@@ -532,7 +573,7 @@ private slots:
         // (It did not say so in the open: the server did.)
         Desk desk;
         desk.opens = desk.write(u"odd.json"_s, plainFile);
-        desk.view.chooseFile();
+        desk.choose();
         desk.view.readFile({});
         desk.view.fileWasRead(
             desk.readTurn(),
@@ -995,7 +1036,7 @@ private slots:
         Desk desk;
         desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
         desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
-        desk.view.exported(desk.exportTurn(), made(0, false));
+        desk.exported(desk.exportTurn(), made(0, false));
         QCOMPARE(desk.view.problem(),
                  u"qKVM answered with another kind of file than was asked for. It was not kept."_s);
         QVERIFY(!QFile::exists(desk.savesTo));
@@ -1003,7 +1044,7 @@ private slots:
         QVERIFY(!desk.view.isBusy());
         // And the other way round.
         desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
-        desk.view.exported(desk.exportTurn(), made(0, true));
+        desk.exported(desk.exportTurn(), made(0, true));
         QCOMPARE(desk.view.problem(),
                  u"qKVM answered with another kind of file than was asked for. It was not kept."_s);
         QVERIFY(!QFile::exists(desk.savesTo));
@@ -1178,7 +1219,7 @@ private slots:
     {
         Desk desk;
         desk.opens = desk.write(u"kept.qkvm"_s, sealedFile);
-        desk.view.chooseFile();
+        desk.choose();
         // Nothing is taken of a file that was not read.
         desk.view.takeIn({u"devices"_s}, u"of the file"_s);
         QCOMPARE(desk.takeAsked.count(), 0);
@@ -1352,7 +1393,7 @@ private slots:
         Desk desk;
         desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
         desk.opens = desk.write(u"plain.json"_s, plainFile);
-        desk.view.chooseFile();
+        desk.choose();
         desk.view.readFile({});
         QVERIFY(desk.view.isBusy());
         const quint64 reading = desk.readTurn();
@@ -1366,7 +1407,7 @@ private slots:
         desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
         const quint64 making = desk.exportTurn();
         desk.view.reset();
-        desk.view.exported(making, made());
+        desk.exported(making, made());
         QVERIFY(!QFile::exists(desk.savesTo));
         // And for one that was being taken in: nothing is told of it here.
         desk.hasRead(u"plain.json"_s, plainFile, aFile());
@@ -1377,6 +1418,449 @@ private slots:
         desk.view.fileWasTaken(taking, core::Taken{});
         QCOMPARE(desk.done.count(), 0);
         QCOMPARE(desk.view.problem(), QString());
+    }
+
+    // 1-F2: the file kept, or read, at a place that does not answer (a share whose server went away). The window goes
+    // on meanwhile, busy, and nothing else is asked; past the door's time it says so. A file that is read is given up
+    // then, and what the place answers later is nobody's. One that is written is not (F1 of the second outside code
+    // review of 0.4.0: the place may still put it in place): its box says that it is waited for still, and may be
+    // closed; its window stays until the place has answered, and what came of it is said there.
+    void aPlaceThatDoesNotAnswerHoldsNothingAndIsSaidInTime()
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        Desk desk;
+        QSignalSpy unwatched(&desk.view, &FilesView::endedUnwatched);
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        desk.opens = desk.folder.filePath(u"plain.json"_s);
+        const ui::testing::PlaceThatDoesNotAnswer writing;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; },
+                          [&]() -> base::Result<QString> { return desk.opens; }};
+        writing.into(door, std::chrono::milliseconds(400));
+        desk.view.setDoor(door);
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        // (Back at once, before the place answered: the window goes on, and holds its box.)
+        QVERIFY(!writing.ended());
+        QVERIFY(desk.view.isBusy());
+        QVERIFY(desk.view.isWriting());
+        QVERIFY(desk.view.holdsItsWindow());
+        desk.view.exportWall({u"devices"_s}, {}, u"my own"_s);
+        QCOMPARE(desk.exportAsked.count(), 1);
+        QTRY_VERIFY(writing.began());
+        QTRY_COMPARE_WITH_TIMEOUT(desk.view.problem(), overdue, 2'000);
+        QVERIFY(desk.view.isBusy());
+        QVERIFY(!writing.ended());
+        QCOMPARE(desk.done.count(), 0);
+        // Closed meanwhile: the window still writes.
+        desk.view.reset();
+        QVERIFY(!desk.view.isBusy());
+        QVERIFY(desk.view.isWriting());
+        QCOMPARE(unwatched.count(), 0);
+        writing.letGo();
+        QTRY_VERIFY(writing.ended());
+        QVERIFY(writing.wrote());
+        QTRY_VERIFY(!desk.view.isWriting());
+        QCOMPARE(Desk::read(desk.savesTo), sealedFile);
+        QCOMPARE(unwatched.count(), 1);
+        QCOMPARE(unwatched.at(0).at(0).toString(),
+                 u"Exported. The file opens with its passphrase only: keep the two apart."_s);
+        QCOMPARE(unwatched.at(0).at(1).toBool(), true);
+        QCOMPARE(desk.done.count(), 0);
+
+        // A file that is read is given up at that time.
+        const ui::testing::PlaceThatDoesNotAnswer reading;
+        reading.holds(plainFile);
+        reading.into(door, std::chrono::milliseconds(400));
+        desk.view.setDoor(door);
+        desk.view.reset();
+        desk.view.chooseFile();
+        QVERIFY(!reading.ended());
+        QVERIFY(desk.view.isBusy());
+        QVERIFY(desk.view.holdsItsWindow());
+        QTRY_VERIFY_WITH_TIMEOUT(!desk.view.isBusy(), 2'000);
+        QCOMPARE(desk.view.problem(), notCome);
+        reading.letGo();
+        QTRY_VERIFY(reading.ended());
+        QTest::qWait(100);
+        QCOMPARE(desk.view.fileName(), QString());
+        QVERIFY(!desk.view.isBusy());
+        desk.view.readFile({});
+        QCOMPARE(desk.readAsked.count(), 0);
+    }
+
+    // And a box closed, or a wall left, while the file is written, before the door's time (1-F2): it is put in place
+    // all the same, as it was asked for, and that is said where the window is seen, not in the box (F1 of the second
+    // outside code review of 0.4.0). And one that could not be written: said so there.
+    void aFileThatIsWrittenWhenItsBoxIsClosedIsToldWhereItsWindowIsSeen()
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        Desk desk;
+        QSignalSpy unwatched(&desk.view, &FilesView::endedUnwatched);
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; }, {}};
+        place.into(door, std::chrono::milliseconds(60'000));
+        desk.view.setDoor(door);
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        QTRY_VERIFY(place.began());
+        desk.view.reset();
+        QVERIFY(!desk.view.isBusy());
+        QVERIFY(!desk.view.holdsItsWindow());
+        QVERIFY(desk.view.isWriting());
+        place.letGo();
+        QTRY_VERIFY(place.ended());
+        QTRY_COMPARE(unwatched.count(), 1);
+        QVERIFY(!desk.view.isWriting());
+        QCOMPARE(Desk::read(desk.savesTo), sealedFile);
+        QCOMPARE(unwatched.at(0).at(1).toBool(), true);
+        QCOMPARE(desk.done.count(), 0);
+        QCOMPARE(desk.view.problem(), QString());
+        // One that is not written (a folder stands under its name), its box closed: said as it is.
+        QVERIFY(QFile::remove(desk.savesTo));
+        QVERIFY(QDir(desk.folder.path()).mkdir(u"wall.qkvm"_s));
+        desk.view.setDoor({[&](const QString&) -> base::Result<QString> { return desk.savesTo; }, {}});
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        desk.view.reset();
+        QTRY_COMPARE(unwatched.count(), 2);
+        QVERIFY2(unwatched.at(1).at(0).toString().startsWith(u"The file could not be written: "_s),
+                 qPrintable(unwatched.at(1).at(0).toString()));
+        QCOMPARE(unwatched.at(1).at(1).toBool(), false);
+    }
+
+    // F9 of the second outside code review of 0.4.0: whoever is told that the file is going to the disk finds it under
+    // way, and may close the box then (a handler on a direct connection): what was asked for is written all the same,
+    // and nothing that went with the box is looked at after that.
+    void aBoxClosedAsItsFileGoesToTheDiskFindsItUnderWay()
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        Desk desk;
+        QSignalSpy unwatched(&desk.view, &FilesView::endedUnwatched);
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        bool closed = false;
+        bool notUnderWay = false;
+        QObject::connect(
+            &desk.view, &FilesView::changed, &desk.view,
+            [&desk, &closed, &notUnderWay] {
+                if (desk.view.isOnTheDisk() && !std::exchange(closed, true)) {
+                    notUnderWay = !desk.view.isWriting();
+                    desk.view.reset();
+                }
+            },
+            Qt::DirectConnection);
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        QVERIFY(closed);
+        QVERIFY2(!notUnderWay, "whoever was told that the file goes to the disk found nothing under way");
+        QVERIFY(!desk.view.isBusy());
+        QTRY_COMPARE(unwatched.count(), 1);
+        QCOMPARE(Desk::read(desk.savesTo), sealedFile);
+        QCOMPARE(desk.done.count(), 0);
+    }
+
+    // B2 of the release review of 0.4.0: the same place by another name of its folder, which Windows resolves to the
+    // same one: a junction to it, and a drive that subst gives for it, each made without an administrator's rights.
+    // Refused as the place's own name is, once its work asks the place what it is; nothing is written there by it, and
+    // the first is written as it was. (The long form after \\?\ is no other name: Qt takes it as the folder's own.)
+    void aFileIsNotWrittenWhereOneIsWrittenUnderAnotherNameOfItsFolder_data()
+    {
+        QTest::addColumn<bool>("byAJunction");
+        QTest::newRow("a junction") << true;
+        QTest::newRow("a subst drive") << false;
+    }
+    void aFileIsNotWrittenWhereOneIsWrittenUnderAnotherNameOfItsFolder()
+    {
+        QFETCH(const bool, byAJunction);
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        Desk desk;
+        Desk other;
+        const QString folder = desk.folder.filePath(u"walls"_s);
+        QVERIFY(QDir().mkpath(folder));
+        QString another;
+        if (byAJunction) {
+            another = QDir::toNativeSeparators(desk.folder.filePath(u"junction"_s));
+            QProcess mklink;
+            mklink.start(u"cmd.exe"_s, {u"/c"_s, u"mklink"_s, u"/J"_s, another, QDir::toNativeSeparators(folder)});
+            QVERIFY(mklink.waitForFinished(10'000));
+            QCOMPARE(mklink.exitCode(), 0);
+        } else {
+            // (A letter no drive has, from the end of the alphabet.)
+            const DWORD drives = GetLogicalDrives();
+            char16_t letter = u'Z';
+            while (letter > u'D' && (drives & (1U << static_cast<unsigned>(letter - u'A'))) != 0) {
+                --letter;
+            }
+            QVERIFY(letter > u'D');
+            another = QString(QChar(letter)) + u':';
+            QProcess subst;
+            subst.start(u"subst.exe"_s, {another, QDir::toNativeSeparators(folder)});
+            QVERIFY(subst.waitForFinished(10'000));
+            QCOMPARE(subst.exitCode(), 0);
+        }
+        // (A junction is taken away as itself, not through what it leads to; the drive is given back.)
+        const auto taken = qScopeGuard([&] {
+            if (byAJunction) {
+                QDir().rmdir(another);
+            } else {
+                QProcess::execute(u"subst.exe"_s, {another, u"/D"_s});
+            }
+        });
+        desk.savesTo = folder + u"/wall.json"_s;
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; }, {}};
+        place.into(door, std::chrono::milliseconds(60'000));
+        desk.view.setDoor(door);
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        QTRY_VERIFY(place.began());
+        other.savesTo = another + QChar(0x5C) + u"wall.json"_s;
+        other.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        other.exported(other.exportTurn(), made());
+        QTRY_VERIFY_WITH_TIMEOUT(!other.view.isWriting(), 10'000);
+        QCOMPARE(other.view.problem(),
+                 u"Earlier file work at this place has not ended: a file is still being written there. Try again once "
+                 u"it has, or choose another name."_s);
+        QCOMPARE(other.done.count(), 0);
+        QVERIFY(!QFile::exists(desk.savesTo));
+        place.letGo();
+        QTRY_VERIFY(!desk.view.isWriting());
+        QTRY_COMPARE(ui::fileWorksUnderWay(), 0);
+        QCOMPARE(Desk::read(desk.savesTo), sealedFile);
+    }
+
+    // F10 of the second outside code review of 0.4.0, a file written where one is still being written, under the same
+    // name as Windows takes it, by this window or another: refused there and then, with words that say so. Another name
+    // is written; and that one once the first has ended.
+    void aFileIsNotWrittenWhereOneIsStillBeingWritten()
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        Desk desk;
+        Desk other;
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; }, {}};
+        place.into(door, std::chrono::milliseconds(60'000));
+        desk.view.setDoor(door);
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        QTRY_VERIFY(place.began());
+        desk.view.reset();
+        // (Another window, the same name as Windows takes it: in other letters, with a dot after it.)
+        other.savesTo = desk.folder.filePath(u"WALL.qkvm."_s);
+        other.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        other.view.exported(other.exportTurn(), made());
+        QVERIFY(!other.view.isBusy());
+        QCOMPARE(other.view.problem(),
+                 u"Earlier file work at this place has not ended: a file is still being written there. Try again once "
+                 u"it has, or choose another name."_s);
+        QVERIFY(!other.view.isWriting());
+        other.savesTo = desk.folder.filePath(u"another.qkvm"_s);
+        other.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        other.exported(other.exportTurn(), made());
+        QCOMPARE(other.done.count(), 1);
+        QCOMPARE(Desk::read(other.savesTo), sealedFile);
+        place.letGo();
+        QTRY_VERIFY(!desk.view.isWriting());
+        QTRY_COMPARE(ui::fileWorksUnderWay(), 0);
+        other.savesTo = desk.folder.filePath(u"WALL.qkvm."_s);
+        other.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        other.exported(other.exportTurn(), made());
+        QCOMPARE(other.done.count(), 2);
+    }
+
+    // Written whole, or not at all; and put in place as it is asked to: in the place of what stands under its name, or
+    // only where nothing stands there (F2 of the second outside code review of 0.4.0), and then a file or a folder that
+    // stands there stays as it is, and nothing of what was written is left beside it.
+    void aFileIsPutInPlaceWholeAndOnlyWhereItMayBe()
+    {
+        const QTemporaryDir folder;
+        const QString path = folder.filePath(u"wall.json"_s);
+        {
+            QFile before(path);
+            QVERIFY(before.open(QIODevice::WriteOnly));
+            before.write("what stood there");
+        }
+        const base::Result<void> refused = ui::writeWholeFile(path, "what was written", ui::Placing::WhereNothingIs);
+        QVERIFY(!refused.ok());
+        QCOMPARE(refused.error().code, std::string("file_there"));
+        QCOMPARE(Desk::read(path), QByteArray("what stood there"));
+        QCOMPARE(QDir(folder.path()).entryList(QDir::Files | QDir::Hidden | QDir::System), QStringList{u"wall.json"_s});
+        QVERIFY(QDir(folder.path()).mkdir(u"a folder.json"_s));
+        const base::Result<void> aFolder =
+            ui::writeWholeFile(folder.filePath(u"a folder.json"_s), "what was written", ui::Placing::WhereNothingIs);
+        QVERIFY(!aFolder.ok());
+        QCOMPARE(aFolder.error().code, std::string("folder_there"));
+        QCOMPARE(QDir(folder.path()).entryList(QDir::Files | QDir::Hidden | QDir::System), QStringList{u"wall.json"_s});
+        QVERIFY(
+            ui::writeWholeFile(folder.filePath(u"new.json"_s), "what was written", ui::Placing::WhereNothingIs).ok());
+        QCOMPARE(Desk::read(folder.filePath(u"new.json"_s)), QByteArray("what was written"));
+        QVERIFY(ui::writeWholeFile(path, "what was written").ok());
+        QCOMPARE(Desk::read(path), QByteArray("what was written"));
+        QCOMPARE(QDir(folder.path()).entryList(QDir::Files | QDir::Hidden | QDir::System),
+                 (QStringList{u"new.json"_s, u"wall.json"_s}));
+    }
+
+    // F1 of the second outside code review of 0.4.0: a file whose place stops answering as it is put in place, past
+    // the door's time. It is never said not to be kept while it may still be: the box says that the place has not
+    // answered for a minute, that the file may still be kept, and that qKVM goes on waiting; and once the place
+    // answers, the file is there as it was asked for, and that is said.
+    void aFileWhosePlaceStallsPastItsTimeIsNotSaidToBeNotKept()
+    {
+        Desk desk;
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; }, {}};
+        place.into(door, std::chrono::milliseconds(400));
+        desk.view.setDoor(door);
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        QTRY_VERIFY(place.began());
+        QTRY_COMPARE_WITH_TIMEOUT(desk.view.problem(), overdue, 5'000);
+        QVERIFY(desk.view.isBusy());
+        QCOMPARE(desk.done.count(), 0);
+        place.letGo();
+        QTRY_VERIFY(place.ended());
+        QTRY_COMPARE(desk.done.count(), 1);
+        QCOMPARE(desk.done.at(0).at(1).toBool(), true);
+        QCOMPARE(Desk::read(desk.savesTo), sealedFile);
+        QVERIFY(!desk.view.isBusy());
+    }
+
+    // F8 of the second outside code review of 0.4.0: a file read whole, but after the door's time, is not taken, also
+    // where the window was held across that time and what came is taken in before any timer: past the time, it did not
+    // come. Read past its time (dropped as it ends), or read in time and taken past it (dropped as it is taken).
+    void aFileThatComesAfterItsTimeIsNotTaken_data()
+    {
+        QTest::addColumn<int>("readMs");
+        QTest::newRow("read past its time") << 500;
+        QTest::newRow("read in time, taken past it") << 50;
+    }
+    void aFileThatComesAfterItsTimeIsNotTaken()
+    {
+        QFETCH(const int, readMs);
+        constexpr int withinMs = 300;
+        Desk desk;
+        desk.opens = desk.write(u"plain.json"_s, plainFile);
+        ui::FileDoor door{{}, [&]() -> base::Result<QString> { return desk.opens; }};
+        door.within = std::chrono::milliseconds(withinMs);
+        const auto readEnded = std::make_shared<std::atomic_bool>(false);
+        door.read = [readEnded, readMs](const QString& path, qsizetype atMostBytes) {
+            QThread::msleep(static_cast<unsigned long>(readMs));
+            base::Result<QByteArray> read = ui::readChosenFile(path, atMostBytes);
+            *readEnded = true;
+            return read;
+        };
+        desk.view.setDoor(door);
+        QElapsedTimer held;
+        held.start();
+        desk.view.chooseFile();
+        // (The window holds still across the door's time, as under a long layout, until the file has come and the
+        // time is past; and then what came is taken in, before any timer.)
+        while ((!readEnded->load() || held.elapsed() < qint64{2} * withinMs) && held.elapsed() < 10'000) {
+            QThread::msleep(10);
+        }
+        QVERIFY(readEnded->load());
+        QThread::msleep(100);
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::MetaCall);
+        QCOMPARE(desk.view.fileName(), QString());
+        QTRY_COMPARE(desk.view.problem(), notCome);
+        QCOMPARE(desk.view.fileName(), QString());
+    }
+
+    // A read or a write that stops on an error that was thrown (memory gone) still says what came of it, the write as
+    // one that may or may not be kept, and gives its room back: the window never waits for it for ever, nor says the
+    // place did not answer.
+    void aFileWorkThatStopsOnAnErrorStillSaysSo()
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        Desk desk;
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        desk.opens = desk.write(u"plain.json"_s, plainFile);
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; },
+                          [&]() -> base::Result<QString> { return desk.opens; }};
+        door.within = std::chrono::milliseconds(60'000);
+        door.read = [](const QString&, qsizetype) -> base::Result<QByteArray> { throw std::bad_alloc(); };
+        door.write = [](const QString&, const QByteArray&, ui::Placing) -> base::Result<void> {
+            throw std::bad_alloc();
+        };
+        desk.view.setDoor(door);
+        desk.view.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"my own"_s);
+        desk.view.exported(desk.exportTurn(), made());
+        QTRY_VERIFY_WITH_TIMEOUT(!desk.view.isWriting(), 5'000);
+        QCOMPARE(desk.view.problem(),
+                 u"The file may or may not be kept: its writing stopped on an error before it could say. Look at the "
+                 u"place before you count on the file."_s);
+        QTRY_COMPARE(ui::fileWorksUnderWay(), 0);
+        desk.view.reset();
+        desk.view.chooseFile();
+        QTRY_VERIFY_WITH_TIMEOUT(!desk.view.problem().isEmpty(), 5'000);
+        QCOMPARE(desk.view.problem(),
+                 u"The file could not be read: its reading stopped on an error. Choose it again, or copy it to this "
+                 u"PC first."_s);
+        QCOMPARE(desk.view.fileName(), QString());
+        QTRY_COMPARE(ui::fileWorksUnderWay(), 0);
+    }
+
+    // F10 of the second outside code review of 0.4.0: places that do not answer, tried again and again. No more than a
+    // few files are worked on at a time in the program: past that, nothing more is started, and that is said, until
+    // earlier work has really ended.
+    void noMoreFileWorkIsStartedThanTheMost()
+    {
+        constexpr int most = ui::mostFileWorks;
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        Desk desk;
+        desk.opens = desk.write(u"plain.json"_s, plainFile);
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        place.holds(plainFile);
+        ui::FileDoor door{{}, [&]() -> base::Result<QString> { return desk.opens; }};
+        place.into(door, std::chrono::milliseconds(100));
+        desk.view.setDoor(door);
+        for (int tried = 0; tried < most; ++tried) {
+            desk.view.chooseFile();
+            QTRY_VERIFY(!desk.view.isBusy());
+            QCOMPARE(desk.view.problem(), notCome);
+        }
+        desk.view.chooseFile();
+        QVERIFY(!desk.view.isBusy());
+        QCOMPARE(desk.view.problem(), filesBusy);
+        place.letGo();
+        QTRY_VERIFY(place.ended());
+        QTRY_COMPARE(ui::fileWorksUnderWay(), 0);
+        desk.choose();
+        QCOMPARE(desk.view.problem(), QString());
+        QCOMPARE(desk.view.fileName(), u"plain.json"_s);
+    }
+
+    // F12 of the second outside code review of 0.4.0: a file that opens and then fails to be read (a part of it locked
+    // by another program; a share that went away while it was read) is no file that was chosen: said, and not taken.
+    void aFileThatCannotBeReadWholeIsNotChosen()
+    {
+        Desk desk;
+        desk.opens = desk.write(u"plain.json"_s, plainFile);
+        const QString native = QDir::toNativeSeparators(desk.opens);
+        const HANDLE holder =
+            CreateFileW(reinterpret_cast<const wchar_t*>(native.utf16()), GENERIC_READ | GENERIC_WRITE,
+                        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+                        FILE_ATTRIBUTE_NORMAL, nullptr);
+        QVERIFY(holder != INVALID_HANDLE_VALUE);
+        OVERLAPPED where{};
+        QVERIFY(LockFileEx(holder, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1000, 0, &where) != FALSE);
+        const auto release = qScopeGuard([holder, &where] {
+            UnlockFileEx(holder, 0, 1000, 0, &where);
+            CloseHandle(holder);
+        });
+        const base::Result<QByteArray> read = ui::readChosenFile(desk.opens, core::largestFileBytes);
+        QVERIFY2(!read.ok(), "a file that could not be read was read as one of no bytes");
+        QCOMPARE(read.error().code, std::string("unreadable"));
+        // (In Windows' own words: why it could not be read.)
+        QVERIFY2(!QString::fromStdString(read.error().message).contains(u"less of it came"_s),
+                 read.error().message.c_str());
+        desk.choose();
+        QCOMPARE(desk.view.fileName(), QString());
+        QVERIFY2(desk.view.problem().startsWith(u"The file could not be read: "_s), qPrintable(desk.view.problem()));
+        desk.view.readFile({});
+        QCOMPARE(desk.readAsked.count(), 0);
     }
 };
 

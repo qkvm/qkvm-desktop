@@ -1347,7 +1347,7 @@ private slots:
         QCOMPARE(status.power, std::optional<bool>(true));
         QCOMPARE(status.temperature, std::optional<double>(42.5));
         QCOMPARE(status.model, u"RM10"_s);
-        QCOMPARE(status.version, u"V1.10.1 release2"_s);
+        QCOMPARE(status.version, u"V0.98.3 release7"_s);
         QVERIFY(status.ports.isEmpty());
         QVERIFY(status.lastSeenSecondsAgo.has_value());
         QVERIFY(*status.lastSeenSecondsAgo <= 5);
@@ -1727,6 +1727,69 @@ private slots:
         QCOMPARE(status.signal, std::optional<bool>(true));
     }
 
+    // D5 (the web's _signal_said, 0.4.0): stock kvmd says nothing of the signal while its streamer rests (nobody
+    // watches). What it said last, in its state or with a picture of the screen, stands then, however long ago: a
+    // computer without a signal was said to have a picture each time nobody watched and to have none each time
+    // somebody did, an alert and its end in pairs. Of another computer put on its screen nothing said before stands.
+    void aSignalTheKvmDoesNotSayKeepsItsLastWord()
+    {
+        MadeUpKvm kvm;
+        kvm.signal = false;
+        kvm.picture = jpeg(640, 480);
+        KvmdDevice::Pace pace = quick();
+        pace.restAfterMs = 300; // (what a picture said stands in no longer than this)
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        core::Status status = lookedAt(device);
+        QCOMPARE(status.state, u"no_signal"_s);
+        QCOMPARE(status.signal, std::optional<bool>(false));
+        // Its streamer rests, and says nothing, look after look.
+        const QJsonObject rests{{u"streamer"_s, QJsonValue::Null}};
+        kvm.instead.insert("/api/streamer"_ba, good(rests));
+        for (int look = 0; look < 3; ++look) {
+            QTest::qWait(pace.restAfterMs + 100);
+            status = lookedAt(device);
+            QCOMPARE(status.state, u"no_signal"_s);
+            QVERIFY(!status.signal.has_value());
+        }
+        // It says a signal: that is the word that stands from then on.
+        kvm.instead.remove("/api/streamer"_ba);
+        kvm.signal = true;
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        kvm.instead.insert("/api/streamer"_ba, good(rests));
+        QTest::qWait(pace.restAfterMs + 100);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        // A picture's word of the screen as it is, as a look's.
+        kvm.signal = false;
+        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(device.status().state, u"no_signal"_s);
+        QTest::qWait(pace.restAfterMs + 100);
+        QCOMPARE(lookedAt(device).state, u"no_signal"_s);
+
+        // Another computer on its screen, put there at the KVM itself or by this driver: what was said of the one
+        // before does not stand for it.
+        MadeUpKvm several;
+        several.signal = false;
+        several.ports = {true, true};
+        KvmdDevice withSeveral(several.where(), u"secret"_s, pace);
+        // (Its video is known from the look after the one that first saw the input on screen.)
+        status = lookedAt(withSeveral);
+        status = lookedAt(withSeveral);
+        QCOMPARE(status.shownPort, 0);
+        QCOMPARE(status.state, u"no_signal"_s);
+        several.instead.insert("/api/streamer"_ba, good(rests));
+        several.shown = 1;
+        status = lookedAt(withSeveral);
+        QCOMPARE(status.shownPort, 1);
+        QCOMPARE(status.state, u"online"_s);
+        several.instead.remove("/api/streamer"_ba);
+        QCOMPARE(lookedAt(withSeveral).state, u"no_signal"_s);
+        several.instead.insert("/api/streamer"_ba, good(rests));
+        QVERIFY(doneBy(withSeveral, core::Action::show(0)).ok());
+        status = lookedAt(withSeveral);
+        QCOMPARE(status.shownPort, 0);
+        QCOMPARE(status.state, u"online"_s);
+    }
+
     void aWidePictureIsAskedAsCaptured()
     {
         MadeUpKvm kvm;
@@ -1945,9 +2008,16 @@ private slots:
     {
         // Asked to sign on in some ways, Qt would answer by itself with the account of whoever
         // is signed in to Windows, and send the question again, what it carries included.
+        // (Its answers given time, as the tests of what is asked beside each other are: what is looked at here is
+        // what is asked and what is said back, not how soon. On ARM64's debug build beside three other programs one of
+        // these three askings, signing in anew between them, read "timeout" at quick()'s second and a half, 2026-12-17.
+        // A question of Qt's own would still be counted below, and its sign-on header found, whatever the wait.)
         MadeUpKvm kvm;
         kvm.atx = true;
-        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        KvmdDevice::Pace pace = patient();
+        pace.quietMs = 8000;
+        pace.transferMs = 8000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         for (const QByteArray& way : {"NTLM"_ba, "Negotiate"_ba, "Basic realm=kvm"_ba}) {
             Answered asks = refusal(401, u"UnauthorizedError"_s);
@@ -1960,7 +2030,7 @@ private slots:
             // Asked and refused, signed in anew, asked once more and refused: the driver's own
             // two, and nothing of Qt's after them.
             QCOMPARE(kvm.asked("/api/atx/click"), before + 2);
-            QTest::qWait(quick().signInRetryMs + 100);
+            QTest::qWait(pace.signInRetryMs + 100);
         }
         // The sign-in itself answered so is a refused password, and is not answered either.
         kvm.instead.clear();
@@ -3501,7 +3571,7 @@ private slots:
         const auto who = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); });
         QVERIFY(who.ok());
         QCOMPARE(who.value().model, u"RM10"_s);
-        QCOMPARE(who.value().version, u"V1.10.1 release2"_s);
+        QCOMPARE(who.value().version, u"V0.98.3 release7"_s);
         QCOMPARE(who.value().hostname, u"glkvm"_s);
 
         // The other maker's has neither of the two answers, and is still a KVM.

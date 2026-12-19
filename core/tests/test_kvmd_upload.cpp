@@ -252,6 +252,48 @@ private slots:
         QVERIFY(!device.uploading());
     }
 
+    // 4-F6 of the outside security review of 0.3.0: what this program carried to a KVM known by its certificate is
+    // said of that KVM's images alone. Another KVM at the address, known by another certificate (one put in its
+    // place), or a card there known by none, is told nothing of it; the same KVM, by the same certificate, is. (Over
+    // plain HTTP here: the certificate is the card's word, which is what the notes go by.)
+    void whatWasCarriedIsSaidOfTheKvmItWasCarriedToAlone()
+    {
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        KvmdDevice::Where first = kvm.where();
+        first.knownByCertificate = true;
+        first.certificate = QByteArray(32, 'a');
+        QString sha;
+        {
+            KvmdDevice device(first, kvm.password, quick());
+            looked(device);
+            const base::Result<MediaUploaded> done = upload(device, opened(fileOf(u"b.iso"_s, 1000)));
+            QVERIFY2(done, saidOf(done).c_str());
+            sha = done.value().sha256;
+        }
+        QVERIFY(!sha.isEmpty());
+        const auto listedOf = [&kvm](const KvmdDevice::Where& where) {
+            KvmdDevice device(where, kvm.password, quick());
+            looked(device);
+            std::optional<base::Result<core::MediaList>> list;
+            device.askMedia([&list](base::Result<core::MediaList> came) { list = std::move(came); });
+            static_cast<void>(QTest::qWaitFor([&list] { return list.has_value(); }, 10000));
+            const base::Result<core::MediaList> listed = heard(list);
+            if (!listed) {
+                return u"(not listed)"_s;
+            }
+            const auto image = std::ranges::find_if(listed.value().images, [](const core::MediaImage& one) {
+                return one.name == "debian 13+netinst.iso"_L1;
+            });
+            return image != listed.value().images.end() ? image->sha256 : u"(no image)"_s;
+        };
+        QCOMPARE(listedOf(first), sha);
+        KvmdDevice::Where another = first;
+        another.certificate = QByteArray(32, 'b');
+        QCOMPARE(listedOf(another), QString());
+        QCOMPARE(listedOf(kvm.where()), QString());
+    }
+
     void itIsReadAsItGoesAndNeverWholeFirst()
     {
         // Forty-eight megabytes, of which no more than the file's own read-ahead and a few pieces were read when the
@@ -330,7 +372,7 @@ private slots:
         QTest::newRow("no room") << u"a.iso"_s << qint64{2'000} << u"full"_s << u"no_space"_s
                                  << u"has 1,000 bytes free, and the image is 2,000: delete an image there first"_s;
         QTest::newRow("busy") << u"a.iso"_s << qint64{10} << u"busy"_s << u"busy"_s << u"busy with something else"_s;
-        QTest::newRow("offline") << u"a.iso"_s << qint64{10} << u"offline"_s << u"action_failed"_s << u"(offline)"_s;
+        QTest::newRow("offline") << u"a.iso"_s << qint64{10} << u"offline"_s << u"action_failed"_s << u"says offline"_s;
         QTest::newRow("File Sharing") << u"a.iso"_s << qint64{10} << u"sharing"_s << u"action_failed"_s
                                       << u"File Sharing is on"_s;
         QTest::newRow("switched off") << u"a.iso"_s << qint64{10} << u"off"_s << u"no_virtual_media"_s

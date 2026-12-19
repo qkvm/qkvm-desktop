@@ -8,6 +8,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
 #include <mutex>
@@ -45,14 +46,22 @@ std::atomic<int> cameBack{0};
 // named where the program's symbols are found, and by its place in the program where they are not (0.2.1's Arm leg:
 // the programs are taken to that machine without them). That place is the one this call returns to in it, which is
 // where the walk of its thread finds it: said first, by the library it is in and how far into that, as the report says
-// a place it has no name for.
+// a place it has no name for. Said here by this program's own name and where Windows put it, and not by placeInModule,
+// which the report says it by: the two are compared, and one helper read twice would pass a wrong place (030c-4-F13).
 __declspec(noinline) void waitHere(const char* function, std::atomic<bool>& in)
 {
     auto place = reinterpret_cast<DWORD64>(_ReturnAddress());
 #if defined(_M_ARM64)
     place &= 0x0000'FFFF'FFFF'FFFFULL; // (as placesOf has it)
 #endif
-    say("QKVM test child: " + std::string(function) + " stands at " + placeInModule(place) + "\n");
+    char path[MAX_PATH] = {};
+    const DWORD length = GetModuleFileNameA(nullptr, path, MAX_PATH);
+    const std::string_view program(path, length);
+    const auto base = reinterpret_cast<DWORD64>(GetModuleHandleA(nullptr));
+    char at[32] = {};
+    std::snprintf(at, sizeof(at), "+0x%llx", static_cast<unsigned long long>(place - base));
+    say("QKVM test child: " + std::string(function) + " stands at " +
+        std::string(program.substr(program.find_last_of('\\') + 1)) + at + "\n");
     std::mutex lock;
     std::condition_variable never;
     std::unique_lock guard(lock);

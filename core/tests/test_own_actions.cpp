@@ -848,6 +848,132 @@ private slots:
         QVERIFY(actions.all().isEmpty());
     }
 
+    // What the second security review of 0.3.0, 1-C3, left: where a writing is taken back (a part Windows did not take,
+    // or a list that could not be written down) and Windows does not let go of the text written for it, "nothing was
+    // changed" was said, and the text stayed in Windows Credential Manager unsaid. It is said, with where it stands.
+    void aTextWrittenForWhatWasTakenBackAndStayedIsSaid()
+    {
+        Kept kept;
+        OwnActions actions(kept.settings, kept.secrets);
+        const QString stays = u" But Windows did not let go of a part of a text kept for it: it stays in Windows "
+                              "Credential Manager (Windows Credentials) as \"QKVM Desktop: %1\" until it is removed "
+                              "there."_s;
+        // A part not taken: the parts written before it stay.
+        kept.secrets.inMemory.forgetsNothing = true;
+        kept.secrets.inMemory.refusesTheKeep = kept.secrets.inMemory.keeps + 2;
+        QString refused = refusalOf(actions.add(typing(u"Long"_s, QString(2000, QChar(0x20AC)))));
+        QCOMPARE(kept.entries.size(), 1);
+        QString first = kept.entries.keys().constFirst();
+        QCOMPARE(refused, u"not_saved: The new action could not be saved (Windows did not keep it.), so nothing was "
+                          "changed."_s +
+                              stays.arg(first));
+        QVERIFY(actions.all().isEmpty());
+        kept.secrets.inMemory.forgetsNothing = false;
+        kept.entries.clear();
+        // A list that could not be written down (something holds the settings' file, which an action that presses
+        // wrote first): the new text stays.
+        QVERIFY(actions.add(pressing(u"Lock"_s, u"MetaLeft,KeyL"_s)).ok());
+        {
+            QFile held(kept.file);
+            QVERIFY(held.open(QIODevice::ReadOnly));
+            kept.secrets.inMemory.forgetsNothing = true;
+            refused = refusalOf(actions.add(typing(u"Sign in"_s, u"the text it has"_s)));
+            kept.secrets.inMemory.forgetsNothing = false;
+            QCOMPARE(kept.entries.size(), 1);
+            first = kept.entries.keys().constFirst();
+            QVERIFY2(refused.startsWith(u"not_saved: The new action could not be saved ("_s), qPrintable(refused));
+            QVERIFY2(refused.endsWith(u"), so nothing was changed."_s + stays.arg(first)), qPrintable(refused));
+            QCOMPARE(actions.all().size(), 1);
+        }
+        kept.entries.clear();
+        // And a change taken back so.
+        const SavedAction added = actions.add(typing(u"Sign in"_s, u"the text it has"_s)).value();
+        const QStringList before = kept.entries.keys();
+        {
+            QFile held(kept.file);
+            QVERIFY(held.open(QIODevice::ReadOnly));
+            kept.secrets.inMemory.forgetsNothing = true;
+            refused = refusalOf(
+                actions.change(added.id, added.changed, typing(u"Sign in elsewhere"_s, u"another text"_s, true, true)));
+            kept.secrets.inMemory.forgetsNothing = false;
+        }
+        QCOMPARE(kept.entries.size(), 2);
+        QStringList now = kept.entries.keys();
+        now.removeAll(before.constFirst());
+        QVERIFY2(refused.startsWith(u"not_saved: The change to this action could not be saved ("_s),
+                 qPrintable(refused));
+        QVERIFY2(refused.endsWith(u"), so nothing was changed."_s + stays.arg(now.constFirst())), qPrintable(refused));
+        // Where Windows lets go of it, nothing more is said.
+        {
+            QFile held(kept.file);
+            QVERIFY(held.open(QIODevice::ReadOnly));
+            refused = refusalOf(actions.change(added.id, actions.all().constLast().changed,
+                                               typing(u"Sign in once more"_s, u"a text"_s, true, true)));
+        }
+        QVERIFY2(refused.endsWith(u"), so nothing was changed."_s), qPrintable(refused));
+    }
+
+    // And a part of an earlier writing that Windows did not let go of, behind a shorter one written in its place later:
+    // that change is saved, and says so, as a change that leaves its text behind does (1-C3).
+    void aPartOfAnEarlierTextLeftBehindAShorterOneIsSaid()
+    {
+        Kept kept;
+        OwnActions actions(kept.settings, kept.secrets);
+        const SavedAction added = actions.add(typing(u"Long"_s, QString(2000, QChar(0x20AC)))).value();
+        const QString second = OwnActions::secretOf(added.id, u'a', 2);
+        QVERIFY(kept.entries.contains(second));
+        // Changed to a short text (in the other place): the long one's second part stays, and that is said.
+        kept.secrets.inMemory.doesNotLetGoOf = {second};
+        QVERIFY(!actions.change(added.id, added.changed, typing(u"Long"_s, u"short"_s)).ok());
+        // Changed again, into the first place: its second part, behind the one part written now, is still there.
+        const QString refused =
+            refusalOf(actions.change(added.id, actions.all().constFirst().changed, typing(u"Long"_s, u"shorter"_s)));
+        QCOMPARE(refused,
+                 u"text_stayed: The change to \"Long\" is saved, but Windows did not let go of its saved text: "
+                 "it stays in Windows Credential Manager (Windows Credentials) as \"QKVM Desktop: %1\" until "
+                 "it is removed there."_s.arg(second));
+        const OwnActions::WithTheirTexts texts = actions.textsHandedOutForASealedFile();
+        QCOMPARE(texts.actions.size(), 1);
+        QVERIFY(texts.withoutText.isEmpty());
+        QCOMPARE(texts.actions.constFirst().text, u"shorter"_s);
+        // Let go of, nothing is said.
+        kept.secrets.inMemory.doesNotLetGoOf.clear();
+        QVERIFY(actions.change(added.id, actions.all().constFirst().changed, typing(u"Long"_s, u"long again"_s)).ok());
+    }
+
+    // F14 of the outside code review of 0.4.0: that part of an earlier writing, still there as a change written in its
+    // place is taken back (its list could not be written down), is not said to be of the text written for the change,
+    // all of which went: the words say a part of a text kept for the action stays, and where.
+    void aPartOfAnEarlierTextIsNotSaidToBeOfTheChangeTakenBack()
+    {
+        Kept kept;
+        OwnActions actions(kept.settings, kept.secrets);
+        const SavedAction added = actions.add(typing(u"Long"_s, QString(2000, QChar(0x20AC)))).value();
+        const QString second = OwnActions::secretOf(added.id, u'a', 2);
+        kept.secrets.inMemory.doesNotLetGoOf = {second};
+        QVERIFY(!actions.change(added.id, added.changed, typing(u"Long"_s, u"short"_s)).ok());
+        const QString shortOne = OwnActions::secretOf(added.id, u'b', 1);
+        QVERIFY(kept.entries.contains(shortOne));
+        QString refused;
+        {
+            QFile held(kept.file);
+            QVERIFY(held.open(QIODevice::ReadOnly));
+            refused = refusalOf(
+                actions.change(added.id, actions.all().constFirst().changed, typing(u"Long"_s, u"shorter"_s)));
+        }
+        // (The one part written for the change went; the earlier writing's second part, and the text it had, stay.)
+        QVERIFY(!kept.entries.contains(OwnActions::secretOf(added.id, u'a', 1)));
+        QVERIFY(kept.entries.contains(second));
+        QVERIFY(kept.entries.contains(shortOne));
+        QVERIFY2(refused.startsWith(u"not_saved: The change to this action could not be saved ("_s),
+                 qPrintable(refused));
+        QVERIFY2(!refused.contains(u"written for it"_s), qPrintable(refused));
+        QVERIFY2(refused.endsWith(u"), so nothing was changed. But Windows did not let go of a part of a text kept for "
+                                  "it: it stays in Windows Credential Manager (Windows Credentials) as \"QKVM Desktop: "
+                                  "%1\" until it is removed there."_s.arg(second)),
+                 qPrintable(refused));
+    }
+
     void whatCannotBeWrittenDownIsNotAdded()
     {
         // The settings are to go where no file can be: under a file.

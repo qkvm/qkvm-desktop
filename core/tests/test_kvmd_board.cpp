@@ -17,6 +17,7 @@
 #include <qkvm/core/board_holds.h>
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/kvmd_device.h>
+#include <qkvm/core/screen_watch.h>
 #include <qkvm/core/sign_in_pacing.h>
 
 #include "holds_clock.h"
@@ -30,6 +31,7 @@ using core::KvmdDevice;
 using core::testing::Answered;
 using core::testing::good;
 using core::testing::HoldsClock;
+using core::testing::jpeg;
 using core::testing::MadeUpKvm;
 using core::testing::NobodyThere;
 using core::testing::refusal;
@@ -68,6 +70,17 @@ private:
         pace.seenEveryMs = 100;
         pace.pacing = std::make_shared<core::SignInPacing>();
         pace.boards = std::make_shared<BoardHolds>();
+        return pace;
+    }
+
+    // A driver of a KVM that judges a reset by its screen (as aResetIsJudgedByTheScreen's: squaresOf).
+    static KvmdDevice::Pace resetPace()
+    {
+        KvmdDevice::Pace pace = quick();
+        pace.shrinkBy = [] { return std::function<std::optional<QByteArray>(const QByteArray&)>(&squaresOf); };
+        pace.resetLookEveryMs = 100;
+        pace.resetBeforeWithinMs = 1000;
+        pace.patienceMs = 3000;
         return pace;
     }
 
@@ -751,6 +764,95 @@ private slots:
         QCOMPARE(holds.heldMs(BoardHolds::Of{QUrl(u"http://10.0.0.9"_s), {}}), 9000);
     }
 
+    // F10 of the outside code review of 0.4.0: a KVM found under both its keys, two records, is held by whichever
+    // holds it from now: a press that reserved its board under one of them holds it where the other's own hold ran
+    // out, and that press is the one out there, its holder's (stillOut, pressing, heldBy). Where the two become one,
+    // the press out stays the one out, its holder's.
+    void aKvmFoundUnderBothItsKeysIsHeldByWhicheverHoldsItNow_data()
+    {
+        QTest::addColumn<bool>("byItsCertificate");
+        QTest::newRow("reserved under its certificate") << true;
+        QTest::newRow("reserved under its address") << false;
+    }
+    void aKvmFoundUnderBothItsKeysIsHeldByWhicheverHoldsItNow()
+    {
+        QFETCH(bool, byItsCertificate);
+        qint64 nowMs = 0;
+        BoardHolds holds(16, [&nowMs] { return nowMs; });
+        const QByteArray mark = QCryptographicHash::hash("first", QCryptographicHash::Sha256);
+        const BoardHolds::Of old{QUrl(u"https://10.0.0.2"_s), {}};
+        const BoardHolds::Of elsewhere{QUrl(u"https://kvm.lan"_s), mark};
+        const BoardHolds::Of known{QUrl(u"https://10.0.0.2"_s), mark};
+        // One of its keys held a while, and ran out; a Fingerbot's press reserves its board under the other.
+        holds.pressed(byItsCertificate ? old : elsewhere, 0, 1000);
+        nowMs = 2000;
+        QCOMPARE(holds.heldMs(byItsCertificate ? old : elsewhere), 0);
+        const BoardHolds::Of reserved = byItsCertificate ? elsewhere : old;
+        const quint64 press = holds.reserve(reserved, BoardHolds::By::fingerbot);
+        QVERIFY(holds.heldMs(reserved) > 0);
+        // By both its keys: held, by that press.
+        QVERIFY(holds.heldMs(known) > 0);
+        QVERIFY(holds.pressing(known));
+        QVERIFY(holds.stillOut(known, press));
+        QCOMPARE(holds.heldBy(known), BoardHolds::By::fingerbot);
+        // Joined into one (a word of its Fingerbot's kept by both its keys): the press out stays out, its holder's.
+        holds.keepFingerbot(known, BoardHolds::Fingerbot{});
+        for (const BoardHolds::Of& at : {old, elsewhere, known}) {
+            QVERIFY(holds.heldMs(at) > 0);
+            QVERIFY(holds.stillOut(at, press));
+            QCOMPARE(holds.heldBy(at), BoardHolds::By::fingerbot);
+        }
+    }
+
+    // F2 of the outside code review of 0.4.0: where two records of one KVM become one while a press is out under
+    // one of them, what held each before it is kept apart from that press, its button and whether it was clear among
+    // it: a press of the other record's that came to no clear answer holds the KVM to its end, whether the press out is
+    // then said yes to (a short one) or no. Under either key, and by its own clock.
+    void twoRecordsJoinedKeepWhatHeldEachApartFromThePressOut_data()
+    {
+        QTest::addColumn<bool>("outUnderItsCertificate"); // the press out under the certificate's record; else the
+                                                          // address's
+        QTest::addColumn<bool>("saidYes");
+        QTest::newRow("out under its certificate, said no") << true << false;
+        QTest::newRow("out under its certificate, said yes") << true << true;
+        QTest::newRow("out under its address, said no") << false << false;
+        QTest::newRow("out under its address, said yes") << false << true;
+    }
+    void twoRecordsJoinedKeepWhatHeldEachApartFromThePressOut()
+    {
+        QFETCH(bool, outUnderItsCertificate);
+        QFETCH(bool, saidYes);
+        qint64 nowMs = 0;
+        BoardHolds holds(16, [&nowMs] { return nowMs; });
+        const QByteArray mark = QCryptographicHash::hash("first", QCryptographicHash::Sha256);
+        const BoardHolds::Of address{QUrl(u"https://10.0.0.2"_s), {}};
+        const BoardHolds::Of elsewhere{QUrl(u"https://kvm.lan"_s), mark};
+        const BoardHolds::Of known{QUrl(u"https://10.0.0.2"_s), mark};
+        const BoardHolds::Of holding = outUnderItsCertificate ? address : elsewhere;
+        const BoardHolds::Of reserving = outUnderItsCertificate ? elsewhere : address;
+        // A Fingerbot's press that came to no clear answer holds one record 6.5 s; a press of the board's is on its way
+        // under the other.
+        holds.mayBePressing(holding, 6500, BoardHolds::By::fingerbot);
+        nowMs = 500;
+        const quint64 press = holds.reserve(reserving);
+        QCOMPARE(holds.heldMs(holding), 6000);
+        // Joined into one (a word of its Fingerbot's kept by both its keys): the press out stays out.
+        holds.keepFingerbot(known, BoardHolds::Fingerbot{});
+        QVERIFY(holds.stillOut(known, press));
+        nowMs = 1000;
+        if (saidYes) {
+            holds.pressed(known, press, 250);
+        } else {
+            holds.notPressed(known, press);
+        }
+        for (const BoardHolds::Of& at : {address, elsewhere, known}) {
+            QCOMPARE(holds.heldMs(at), 5500);
+            QVERIFY(holds.unclear(at));
+            QVERIFY(!holds.pressing(at));
+            QCOMPARE(holds.heldBy(at), BoardHolds::By::fingerbot);
+        }
+    }
+
     void roomIsMadeOnlyOfWhatHoldsNothing()
     {
         qint64 nowMs = 0;
@@ -773,6 +875,37 @@ private slots:
         }
         QCOMPARE(holds.heldMs(at(0)), 60'000);
         QVERIFY(holds.unclear(at(0)));
+    }
+
+    // F14 of the outside code review of 0.4.0: a KVM's word that no Fingerbot is paired with it holds nothing once
+    // it is ten minutes old: room is made of its record then, as of any that holds nothing. A word that one is paired
+    // is kept. By its own clock.
+    void aWordThatNoFingerbotIsPairedIsLetGoOfTenMinutesAfterIt()
+    {
+        qint64 nowMs = 0;
+        BoardHolds holds(4, [&nowMs] { return nowMs; });
+        const auto at = [](int number) { return BoardHolds::Of{QUrl(u"http://10.0.2.%1"_s.arg(number)), {}}; };
+        BoardHolds::Fingerbot none;
+        none.paired = false;
+        none.saidAt = 0;
+        BoardHolds::Fingerbot one;
+        one.paired = true;
+        one.saidAt = 0;
+        holds.keepFingerbot(at(0), none);
+        holds.keepFingerbot(at(1), one);
+        // (Records of other KVMs that hold nothing, made one by one: room is made as more than four are kept.)
+        const auto more = [&holds, &at](int from) {
+            for (int number = from; number < from + 8; ++number) {
+                holds.notPressed(at(number), holds.out(at(number), 1));
+            }
+        };
+        nowMs = 599'999;
+        more(10);
+        QCOMPARE(holds.fingerbot(at(0)).paired, std::optional<bool>(false));
+        nowMs = 600'000;
+        more(30);
+        QCOMPARE(holds.fingerbot(at(0)).paired, std::optional<bool>());
+        QCOMPARE(holds.fingerbot(at(1)).paired, std::optional<bool>(true));
     }
 
     // --- the driver ---
@@ -898,6 +1031,618 @@ private slots:
         done = doneBy(device, u"atx_power_long"_s);
         QCOMPARE(note(done), QString());
         QVERIFY(took.elapsed() < pace.longPressHeldMs + pace.seenWithinMs / 2);
+    }
+
+    // A screen as a test's shrink makes it (ScreenWatch's squares): every square grey; of a picture that ends in 'z'
+    // (another screen), light; of one that ends in 'm' (a pointer that moved), grey and 200 squares of 2,304 white,
+    // under a tenth. One that ends in 'x' cannot be read.
+    static std::optional<QByteArray> squaresOf(const QByteArray& jpeg)
+    {
+        if (jpeg.isEmpty() || jpeg.endsWith('x')) {
+            return std::nullopt;
+        }
+        QByteArray squares(qsizetype{core::ScreenWatch::across} * core::ScreenWatch::down,
+                           static_cast<char>(jpeg.endsWith('z') ? 200 : 100));
+        if (jpeg.endsWith('m')) {
+            for (int at = 0; at < 200; ++at) {
+                squares[at] = static_cast<char>(255);
+            }
+        }
+        return squares;
+    }
+
+    // C9l (the web's RESET_SHARE, 0.4.0): a reset leaves the power on, so the board says nothing of it, and a real
+    // Comet's computer kept its signal up through its restart. It is judged by the screen, read just before the press:
+    // done once the screen is seen to change from that after the button is let go (a tenth of its squares, its signal
+    // going or coming, its size), else done all the same and said pressed and not seen to change, never "not carried
+    // out". A pointer that moves is no change. Where the screen cannot be read before in a way a change can be told by
+    // (no picture that can be read, or none in time), it is done when the button is let go, as before.
+    void aResetIsJudgedByTheScreen_data()
+    {
+        QTest::addColumn<QByteArray>("after");   // the picture's last byte after the press ("" for the same)
+        QTest::addColumn<bool>("signalAfter");   // whether the computer sends a picture after the press
+        QTest::addColumn<bool>("darkBefore");    // ...and before it
+        QTest::addColumn<int>("pictureAfterMs"); // how late the KVM answers a picture
+        QTest::addColumn<QString>("said");       // the press's note ("-": done when let go, nothing looked for)
+        QTest::addColumn<bool>("reads");         // a picture can be read here (Pace::shrinkBy)
+        const QString notSeen = u"pressed; its screen was not seen to change within 1.5 seconds, and some machines "
+                                u"keep their picture a while through a restart: look at it before pressing again"_s;
+        const QString dark = u"pressed; its screen stayed dark, so a restart was not seen: look at it before pressing "
+                             u"again"_s;
+        QTest::newRow("its picture changes") << QByteArray("z") << true << false << 0 << QString() << true;
+        QTest::newRow("its signal goes") << QByteArray() << false << false << 0 << QString() << true;
+        QTest::newRow("it stays as it was") << QByteArray() << true << false << 0 << notSeen << true;
+        QTest::newRow("a pointer moves on it") << QByteArray("m") << true << false << 0 << notSeen << true;
+        QTest::newRow("dark, and a signal comes") << QByteArray("a") << true << true << 0 << QString() << true;
+        QTest::newRow("dark, and stays so") << QByteArray() << false << true << 0 << dark << true;
+        QTest::newRow("a picture that cannot be read") << QByteArray("x") << true << false << 0 << u"-"_s << true;
+        QTest::newRow("a picture that comes too late") << QByteArray("z") << true << false << 1500 << u"-"_s << true;
+        QTest::newRow("no picture can be read here") << QByteArray("z") << true << false << 0 << u"-"_s << false;
+    }
+    void aResetIsJudgedByTheScreen()
+    {
+        QFETCH(QByteArray, after);
+        QFETCH(bool, signalAfter);
+        QFETCH(bool, darkBefore);
+        QFETCH(int, pictureAfterMs);
+        QFETCH(QString, said);
+        QFETCH(bool, reads);
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.signal = !darkBefore;
+        const QByteArray before = jpeg(640, 480) + (after == "x" ? "x" : "a");
+        kvm.picture = before;
+        KvmdDevice::Pace pace = quick();
+        if (reads) {
+            pace.shrinkBy = [] { return std::function<std::optional<QByteArray>(const QByteArray&)>(&squaresOf); };
+        }
+        pace.resetLookEveryMs = 100;
+        pace.resetBeforeWithinMs = 1000;
+        pace.patienceMs = 3000; // (a picture that comes late is waited for: what holds it back is the reset's own time)
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QVERIFY(lookedAt(device).state.size() > 0);
+        kvm.pictureAfterMs = pictureAfterMs;
+        // The change comes 600 ms after the button's hold.
+        const int late = pace.pressHeldMs + 600;
+        // (Dropped with the driver, so that it does not come in the next test case.)
+        kvm.whenPressed = [&kvm, &device, late, after, signalAfter](const QByteArray&) {
+            QTimer::singleShot(late, &device, [&kvm, after, signalAfter] {
+                kvm.pictureAfterMs = 0;
+                kvm.signal = signalAfter;
+                if (!after.isEmpty()) {
+                    kvm.picture = jpeg(640, 480) + after;
+                }
+            });
+        };
+        const int looks = kvm.asked("/api/streamer");
+        QElapsedTimer took;
+        took.start();
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        QCOMPARE(code(done), std::string("(ok)"));
+        QCOMPARE(kvm.did, QList<QByteArray>{"atx reset"_ba});
+        if (!reads) {
+            QCOMPARE(kvm.asked("/api/streamer"), looks); // (nothing read)
+        }
+        if (said == u"-"_s) {
+            QCOMPARE(note(done), QString());
+            QVERIFY2(took.elapsed() < pace.resetBeforeWithinMs + pace.pressHeldMs + 500,
+                     qPrintable(QString::number(took.elapsed())));
+        } else if (said.isEmpty()) {
+            QCOMPARE(note(done), QString());
+            QVERIFY2(took.elapsed() >= late, qPrintable(QString::number(took.elapsed())));
+            QVERIFY2(took.elapsed() < late + pace.seenWithinMs, qPrintable(QString::number(took.elapsed())));
+        } else {
+            QCOMPARE(note(done), said);
+            QVERIFY2(took.elapsed() >= pace.pressHeldMs + pace.seenWithinMs,
+                     qPrintable(QString::number(took.elapsed())));
+        }
+    }
+
+    // F7 of the outside code review of 0.4.0: a signal that came or went (or a size), said by its streamer after
+    // the press, is the change, without waiting for a picture of it; and where nothing of its screen could be read
+    // after the press, that is what is said, not that it stayed dark or as it was.
+    void aResetIsJudgedByWhatWasReadOfItsScreen_data()
+    {
+        QTest::addColumn<bool>("darkBefore");
+        QTest::addColumn<bool>("readsAfter"); // false: every reading of its screen after the press fails
+        QTest::addColumn<QString>("said");
+        const QString unread = u"pressed; its screen could not be read after the press, so a restart was not seen: "
+                               u"look at it before pressing again"_s;
+        QTest::newRow("dark, and a signal comes before its picture") << true << true << QString();
+        QTest::newRow("dark, and nothing read after") << true << false << unread;
+        QTest::newRow("a picture, and nothing read after") << false << false << unread;
+    }
+    void aResetIsJudgedByWhatWasReadOfItsScreen()
+    {
+        QFETCH(bool, darkBefore);
+        QFETCH(bool, readsAfter);
+        QFETCH(QString, said);
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.signal = !darkBefore;
+        kvm.picture = jpeg(640, 480) + "a";
+        const KvmdDevice::Pace pace = resetPace();
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QVERIFY(lookedAt(device).state.size() > 0);
+        kvm.whenPressed = [&kvm, readsAfter](const QByteArray&) {
+            if (readsAfter) {
+                // (Its picture comes long after the time a restart is looked for.)
+                kvm.signal = true;
+                kvm.picture = jpeg(640, 480) + "z";
+                kvm.pictureAfterMs = 2500;
+            } else {
+                kvm.instead.insert("/api/streamer"_ba, Answered{500, "<html>busy</html>"_ba, "text/html"_ba});
+            }
+        };
+        QElapsedTimer took;
+        took.start();
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        QCOMPARE(code(done), std::string("(ok)"));
+        QCOMPARE(kvm.did, QList<QByteArray>{"atx reset"_ba});
+        QCOMPARE(note(done), said);
+        if (said.isEmpty()) {
+            QVERIFY2(took.elapsed() < pace.pressHeldMs + pace.seenWithinMs,
+                     qPrintable(QString::number(took.elapsed())));
+        }
+        kvm.pictureAfterMs = 0;
+    }
+
+    // F6 of the outside code review of 0.4.0: a reset is judged by the screen of the computer it was pressed for.
+    // Where another computer comes onto the KVM's screen while it is looked for, what that one shows is no word of the
+    // restart: it is said that it could no longer be seen.
+    void aResetIsNotJudgedByAnotherComputersScreen()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.ports = {true, true};
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice device(kvm.where(), u"secret"_s, resetPace());
+        // (Its video is known from the look after the one that first saw the input on screen.)
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        // Someone puts the other computer on its screen at the KVM 300 ms after the press; once this driver has seen
+        // it there, that one's picture is another.
+        const int late = quick().pressHeldMs + 300;
+        const QMetaObject::Connection seen = connect(&device, &KvmdDevice::looked, this, [&kvm, &device] {
+            if (kvm.shown == 1 && device.status().shownPort == 1) {
+                kvm.picture = jpeg(640, 480) + "z";
+            } else if (kvm.shown == 1) {
+                QTimer::singleShot(0, &device, [&device] { device.look(); });
+            }
+        });
+        kvm.whenPressed = [&kvm, &device, late](const QByteArray&) {
+            QTimer::singleShot(late, &device, [&kvm, &device] {
+                kvm.shown = 1;
+                device.look();
+            });
+        };
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        disconnect(seen);
+        QCOMPARE(code(done), std::string("(ok)"));
+        QCOMPARE(kvm.did, QList<QByteArray>{"atx reset"_ba});
+        QCOMPARE(note(done), u"pressed; another computer came onto its screen while its restart was looked for, so it "
+                             u"could no longer be seen: look at it before pressing again"_s);
+    }
+
+    // F8 of the outside code review of 0.4.0: its screen is looked at every resetLookEveryMs from when each look
+    // began, not that long after a slow one ended (a picture that takes 700 ms to come gave 1.7 s between looks): a
+    // restart whose signal goes for a little longer than that is not missed between two of them.
+    void aResetsLooksGoAtTheirPaceHoweverLongEachTakes()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = resetPace();
+        pace.resetLookEveryMs = 1000;
+        pace.seenWithinMs = 4500;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QVERIFY(lookedAt(device).state.size() > 0);
+        QElapsedTimer clock;
+        clock.start();
+        QList<qint64> streamerAt;
+        bool pressed = false;
+        // (Its state, not its pictures: /api/streamer/snapshot.)
+        kvm.stand->beforeAnswer = [&kvm, &clock, &streamerAt, &pressed] {
+            const QByteArray& path = kvm.stand->asked.constLast().path;
+            if (pressed && (path == "/api/streamer" || path.startsWith("/api/streamer?"))) {
+                streamerAt.append(clock.elapsed());
+            }
+        };
+        kvm.whenPressed = [&kvm, &pressed](const QByteArray&) {
+            pressed = true;
+            kvm.pictureAfterMs = 700;
+        };
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        kvm.stand->beforeAnswer = {};
+        QCOMPARE(code(done), std::string("(ok)"));
+        QVERIFY2(note(done).startsWith(u"pressed; its screen was not seen to change"_s), qPrintable(note(done)));
+        QStringList gaps;
+        for (qsizetype at = 1; at < streamerAt.size(); ++at) {
+            gaps.append(QString::number(streamerAt.at(at) - streamerAt.at(at - 1)));
+        }
+        const QByteArray said = gaps.join(u", "_s).toUtf8();
+        QVERIFY2(streamerAt.size() >= 4, said.constData());
+        for (qsizetype at = 1; at < streamerAt.size(); ++at) {
+            const qint64 gap = streamerAt.at(at) - streamerAt.at(at - 1);
+            QVERIFY2(gap >= 900 && gap < 1400, said.constData());
+        }
+        kvm.pictureAfterMs = 0;
+    }
+
+    // F9 of the outside code review of 0.4.0: what a reset's look at its screen read of the signal is the KVM's
+    // last word on it, as a look's is (D5): where its streamer rests after, the card does not go back to the picture
+    // that was said before the press.
+    void aResetsReadingOfTheSignalIsItsLastWord()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = resetPace();
+        pace.restAfterMs = 300;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        kvm.whenPressed = [&kvm](const QByteArray&) { kvm.signal = false; };
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        QCOMPARE(code(done), std::string("(ok)"));
+        QCOMPARE(note(done), QString());
+        // Its streamer rests, and says nothing.
+        kvm.instead.insert("/api/streamer"_ba, good(QJsonObject{{u"streamer"_s, QJsonValue::Null}}));
+        QTest::qWait(pace.restAfterMs + 100);
+        QCOMPARE(lookedAt(device).state, u"no_signal"_s);
+    }
+
+    // F1 of the outside code review of 0.4.0: a reset reads its board once more after its screen was read, which
+    // may take a second and more, and goes only where the board is not busy then: a press begun at the KVM's own page
+    // meanwhile is not pressed into.
+    void aResetReadsItsBoardAgainAfterItsScreen()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice device(kvm.where(), u"secret"_s, resetPace());
+        QVERIFY(lookedAt(device).state.size() > 0);
+        // (Its board busy from the moment the picture read before the press is asked.)
+        kvm.stand->beforeAnswer = [&kvm] {
+            if (kvm.stand->asked.constLast().path.startsWith("/api/streamer/snapshot")) {
+                kvm.boardBusy = true;
+            }
+        };
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        kvm.stand->beforeAnswer = {};
+        QCOMPARE(code(done), std::string("busy"));
+        QVERIFY(kvm.did.isEmpty());
+    }
+
+    // F4 of the outside code review of 0.4.0: on a KVM of several inputs, the screen a reset is judged by is the
+    // input's on screen as it is pressed, read with it; a change is taken for the restart only where its switch, read
+    // again, still shows that input under that name. Another input put on screen at the KVM, not looked at by this
+    // driver yet, whose picture has another size: that one's, said so. Its switch not read then: not judged, said so.
+    // And another computer found on its screen after the last look at it: the end of its time says so too.
+    void aResetIsJudgedOnlyWhileItsInputIsOnScreen_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::addColumn<QString>("said");
+        const QString another = u"pressed; another computer came onto its screen while its restart was looked for, so "
+                                u"it could no longer be seen: look at it before pressing again"_s;
+        QTest::newRow("another input of another size, not looked at") << u"unlooked"_s << another;
+        QTest::newRow("its switch not read after the change")
+            << u"unread"_s
+            << u"pressed; its screen changed, and which computer is on it could not be read, so the change was not "
+               u"taken for its restart: look at it before pressing again"_s;
+        QTest::newRow("another input found after the last look at it") << u"late"_s << another;
+    }
+    void aResetIsJudgedOnlyWhileItsInputIsOnScreen()
+    {
+        QFETCH(QString, how);
+        QFETCH(QString, said);
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.ports = {true, true};
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = resetPace();
+        if (how == u"late"_s) {
+            // (Its streamer read 0 and 1 s after the hold; the other input found by a look at 1.15 s; its time over at
+            // 1.5 s.)
+            pace.resetLookEveryMs = 1000;
+            pace.seenWithinMs = 1500;
+        }
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        // (Its video is known from the look after the one that first saw the input on screen.)
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        const int late = pace.pressHeldMs + (how == u"late"_s ? 1150 : 300);
+        kvm.whenPressed = [&kvm, &device, late, how](const QByteArray&) {
+            QTimer::singleShot(late, &device, [&kvm, &device, how] {
+                kvm.shown = 1;
+                if (how == u"late"_s) {
+                    device.look();
+                    return;
+                }
+                kvm.width = 1280;
+                kvm.height = 720;
+                if (how == u"unread"_s) {
+                    kvm.instead.insert("/api/switch"_ba, Answered{500, "<html>busy</html>"_ba, "text/html"_ba});
+                }
+            });
+        };
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        kvm.instead.remove("/api/switch"_ba);
+        QCOMPARE(code(done), std::string("(ok)"));
+        QCOMPARE(kvm.did, QList<QByteArray>{"atx reset"_ba});
+        QCOMPARE(note(done), said);
+    }
+
+    // C6 of the release review of 0.4.0: where a reset's time ends while its switch is read again after a change of its
+    // screen was seen (a KVM of several inputs), the change is said, and that it was not judged: never "not seen to
+    // change". A change half a second before its time is over (its twenty seconds made two here), and a switch that
+    // answers 1.2 s after it is asked.
+    void aResetsTimeThatEndsWhileItsInputIsReadAgainSaysItsScreenChanged()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.ports = {true, true};
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = resetPace();
+        pace.seenWithinMs = 2000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        // (Its video is known from the look after the one that first saw the input on screen.)
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+        const int changeAt = pace.pressHeldMs + 1500;
+        kvm.whenPressed = [&kvm, &device, changeAt](const QByteArray&) {
+            QTimer::singleShot(changeAt, &device, [&kvm] {
+                kvm.width = 1280;
+                kvm.height = 720;
+                kvm.switchAfterMs = 1200;
+            });
+        };
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        QCOMPARE(code(done), std::string("(ok)"));
+        QCOMPARE(kvm.did, QList<QByteArray>{"atx reset"_ba});
+        QCOMPARE(note(done), u"pressed; its screen changed, and which computer is on it could not be read, so the "
+                             u"change was not taken for its restart: look at it before pressing again"_s);
+    }
+
+    // F6 of the outside code review of 0.4.0 (F2 of its security review): what a reset's read of its streamer says
+    // of the signal is the KVM's word only while that read is still wanted, and where no reading of the signal begun
+    // after it was taken first; otherwise it says nothing, of the signal nor of the restart. One before the press that
+    // answered after its time, with no look after it ("expired") or with one ("before"); the first after the press
+    // that answered after its watch was over, a look after it ("after"); and one after the press, its watch still on,
+    // that answered after a look begun after it ("outdone": not taken for the restart either, so its time runs out).
+    // Where its streamer rests after, the card goes by the last word that was taken.
+    void aResetsReadThatIsOverOrOutdoneSaysNothingOfTheSignal_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::newRow("its read before the press, over its time, nothing after it") << u"expired"_s;
+        QTest::newRow("its read before the press, over its time, a look after it") << u"before"_s;
+        QTest::newRow("its read after the press, its watch over, a look after it") << u"after"_s;
+        QTest::newRow("its read after the press, a look begun after it said first") << u"outdone"_s;
+    }
+    void aResetsReadThatIsOverOrOutdoneSaysNothingOfTheSignal()
+    {
+        QFETCH(QString, how);
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = resetPace();
+        pace.restAfterMs = 300;
+        pace.seenWithinMs = 1500; // (its watch over while its first read after the press is held)
+        pace.patienceMs = 6000;   // (the held read is waited for)
+        pace.quietMs = 6000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        // Its streamer's next read answers "no signal", 3 s after it was asked (0.8 s where it is outdone); those after
+        // it at once, with a signal. Where it is outdone, a look begins 100 ms after it was asked.
+        const int heldMs = how == u"outdone"_s ? 800 : 3000;
+        QElapsedTimer heldSince;
+        const auto holdTheNext = [&kvm, &heldSince, &device, heldMs, how] {
+            kvm.signal = false;
+            kvm.stateAfterMs = heldMs;
+            kvm.stand->beforeAnswer = [&kvm, &heldSince, &device, how] {
+                const QByteArray& path = kvm.stand->asked.constLast().path;
+                if (!heldSince.isValid() && (path == "/api/streamer" || path.startsWith("/api/streamer?"))) {
+                    heldSince.start();
+                    QTimer::singleShot(0, [&kvm] {
+                        kvm.signal = true;
+                        kvm.stateAfterMs = 0;
+                    });
+                    if (how == u"outdone"_s) {
+                        QTimer::singleShot(100, &device, [&device] { device.look(); });
+                    }
+                }
+            };
+        };
+        if (how == u"expired"_s || how == u"before"_s) {
+            holdTheNext();
+        } else {
+            kvm.whenPressed = [&holdTheNext](const QByteArray&) { holdTheNext(); };
+        }
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        QCOMPARE(code(done), std::string("(ok)"));
+        QVERIFY(heldSince.isValid());
+        if (how == u"outdone"_s) {
+            QCOMPARE(note(done), u"pressed; its screen was not seen to change within 1.5 seconds, and some machines "
+                                 u"keep their picture a while through a restart: look at it before pressing again"_s);
+        }
+        if (how != u"expired"_s) {
+            QCOMPARE(lookedAt(device).state, u"online"_s);
+        }
+        // (The held read answers meanwhile.)
+        QTest::qWait(static_cast<int>(std::max<qint64>(0, heldMs + 300 - heldSince.elapsed())));
+        kvm.stand->beforeAnswer = {};
+        // Its streamer rests, and says nothing.
+        kvm.instead.insert("/api/streamer"_ba, good(QJsonObject{{u"streamer"_s, QJsonValue::Null}}));
+        QTest::qWait(pace.restAfterMs + 100);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+    }
+
+    // F6 of the outside code review of 0.4.0, for a picture: what a picture says of the signal is the KVM's word
+    // only where no reading of it begun after the picture was asked was taken first. A picture of no signal that comes
+    // after a look begun after it said there is one says nothing of the signal: where its streamer rests after, the
+    // card goes by that look.
+    void aPictureOlderThanALookSaysNothingOfTheSignal()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = quick();
+        pace.restAfterMs = 300;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        // The picture asked next says "no signal", 800 ms after it was asked; what is asked after it, at once, a
+        // signal.
+        kvm.signal = false;
+        kvm.pictureAfterMs = 800;
+        bool asked = false;
+        kvm.stand->beforeAnswer = [&kvm, &asked] {
+            if (!asked && kvm.stand->asked.constLast().path.startsWith("/api/streamer/snapshot")) {
+                asked = true;
+                QTimer::singleShot(0, [&kvm] {
+                    kvm.signal = true;
+                    kvm.pictureAfterMs = 0;
+                });
+            }
+        };
+        bool came = false;
+        device.askNewSnapshot(640, [&came](const base::Result<core::Snapshot>&) { came = true; });
+        QTRY_VERIFY(asked);
+        QTest::qWait(50);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(came, 3000);
+        kvm.stand->beforeAnswer = {};
+        // Its streamer rests, and says nothing.
+        kvm.instead.insert("/api/streamer"_ba, good(QJsonObject{{u"streamer"_s, QJsonValue::Null}}));
+        QTest::qWait(pace.restAfterMs + 100);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+    }
+
+    // ...and for a look: what a look says of the signal is the KVM's word only where no reading of it begun after the
+    // look began was taken first. A look whose answer is held while a picture asked after it says there is no signal
+    // says nothing of the signal when it comes: where its streamer rests after, the card goes by that picture.
+    void aLookOlderThanAPictureSaysNothingOfTheSignal()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = quick();
+        pace.restAfterMs = 300;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).state, u"online"_s);
+        // The next look's streamer says there is a signal, 800 ms after it was asked; what is asked after it, at once,
+        // none.
+        kvm.stateAfterMs = 800;
+        QElapsedTimer clock;
+        clock.start();
+        qint64 lookAskedAt = -1;
+        qint64 pictureAskedAt = -1;
+        kvm.stand->beforeAnswer = [&kvm, &clock, &lookAskedAt, &pictureAskedAt] {
+            const QByteArray& path = kvm.stand->asked.constLast().path;
+            if (lookAskedAt < 0 && path == "/api/streamer") {
+                lookAskedAt = clock.elapsed();
+                QTimer::singleShot(0, [&kvm] {
+                    kvm.signal = false;
+                    kvm.stateAfterMs = 0;
+                });
+            } else if (lookAskedAt >= 0 && pictureAskedAt < 0 && path.startsWith("/api/streamer/snapshot")) {
+                pictureAskedAt = clock.elapsed();
+            }
+        };
+        device.look();
+        QTRY_VERIFY(lookAskedAt >= 0);
+        QTest::qWait(50);
+        bool came = false;
+        device.askNewSnapshot(640, [&came](const base::Result<core::Snapshot>&) { came = true; });
+        QTRY_VERIFY_WITH_TIMEOUT(came, 3000);
+        // (The picture was asked, and answered, while the look's answer was held.)
+        QVERIFY2(pictureAskedAt >= 0 && pictureAskedAt - lookAskedAt < 600,
+                 QByteArray::number(pictureAskedAt - lookAskedAt).constData());
+        kvm.stand->beforeAnswer = {};
+        // The look's answer comes after it; then its streamer rests, and says nothing.
+        QTest::qWait(1200);
+        kvm.instead.insert("/api/streamer"_ba, good(QJsonObject{{u"streamer"_s, QJsonValue::Null}}));
+        QTest::qWait(pace.restAfterMs + 100);
+        QCOMPARE(lookedAt(device).state, u"no_signal"_s);
+    }
+
+    // F7 of the outside code review of 0.4.0: a reset's streamer is read every resetLookEveryMs on a timer of its
+    // own, one read of it out at a time, whatever a picture of its screen takes: a picture still being read is not
+    // waited for, and no other is asked meanwhile. A signal that goes for 1.6 s while a picture of 3 s is read (from
+    // 200 ms after the first picture after the press is asked) is seen to go.
+    void aResetsStreamerIsReadAtItsPaceWhileAPictureIsSlow()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = jpeg(640, 480) + "a";
+        KvmdDevice::Pace pace = resetPace();
+        pace.resetLookEveryMs = 1000;
+        pace.seenWithinMs = 4500;
+        pace.patienceMs = 6000; // (the slow picture is waited for)
+        pace.quietMs = 6000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QVERIFY(lookedAt(device).state.size() > 0);
+        bool pressed = false;
+        bool first = true;
+        kvm.whenPressed = [&kvm, &pressed](const QByteArray&) {
+            pressed = true;
+            kvm.pictureAfterMs = 3000;
+        };
+        // (Its signal goes 200 ms after the first picture after the press is asked, for 1.6 s.)
+        kvm.stand->beforeAnswer = [&kvm, &pressed, &first, &device] {
+            const QByteArray& path = kvm.stand->asked.constLast().path;
+            if (pressed && first && path.startsWith("/api/streamer/snapshot")) {
+                first = false;
+                QTimer::singleShot(200, &device, [&kvm] { kvm.signal = false; });
+                QTimer::singleShot(1800, &device, [&kvm] { kvm.signal = true; });
+            }
+        };
+        QElapsedTimer took;
+        took.start();
+        const base::Result<core::Done> done = doneBy(device, u"atx_reset"_s);
+        kvm.stand->beforeAnswer = {};
+        kvm.pictureAfterMs = 0;
+        QCOMPARE(code(done), std::string("(ok)"));
+        QCOMPARE(note(done), QString());
+        QVERIFY2(took.elapsed() < pace.pressHeldMs + 2500, qPrintable(QString::number(took.elapsed())));
+    }
+
+    // F1 of the outside code review of 0.4.0, for any press: a click that goes again, signed in anew after the KVM
+    // refused its session, reads its board first, as the board may have changed while it signed in: busy, or a power
+    // light gone out beside a picture (noWitnessOfThePower, as at the press's first read), nothing goes.
+    void aPressSentAgainSignedInAnewReadsItsBoardFirst_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("busy");
+        QTest::addColumn<std::string>("said");
+        QTest::newRow("busy") << u"atx_reset"_s << true << std::string("busy");
+        QTest::newRow("its power light gone out beside a picture")
+            << u"atx_power"_s << false << std::string("power_unknown");
+    }
+
+    void aPressSentAgainSignedInAnewReadsItsBoardFirst()
+    {
+        QFETCH(QString, kind);
+        QFETCH(bool, busy);
+        QFETCH(std::string, said);
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        const core::Status status = lookedAt(device);
+        QCOMPARE(status.state, u"online"_s);
+        QCOMPARE(status.power, std::optional<bool>(true));
+        kvm.first["/api/atx/click"_ba].append(refusal(401, u"UnauthorizedError"_s));
+        const int signIns = kvm.signIns;
+        kvm.whenSignedInTo = [&kvm, busy] {
+            if (busy) {
+                kvm.boardBusy = true;
+            } else {
+                kvm.powerLight = false;
+            }
+        };
+        const base::Result<core::Done> done = doneBy(device, kind);
+        QCOMPARE(kvm.signIns, signIns + 1);
+        QVERIFY(kvm.first.value("/api/atx/click"_ba).isEmpty());
+        QVERIFY(kvm.did.isEmpty());
+        QCOMPARE(code(done), said);
     }
 
     void whatSaysNeitherYesNorNoHoldsTheBoard_data()

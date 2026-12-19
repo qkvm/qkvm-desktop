@@ -290,9 +290,11 @@ private:
     friend class LocalWall;
     base::Result<ForOneRun> forOneRun(const OwnAction& action);
 
-    // Keeps a text, by its bytes, as a new writing in a place: whole or not at all. What the
-    // list is to name that writing by (OwnAction::writing), or why none of it is kept.
-    base::Result<QString> keepText(const QString& id, QChar place, const SecretBytes& text);
+    // Keeps a text, by its bytes, as a new writing in a place: whole or not at all. What the list is to name that
+    // writing by (OwnAction::writing), or why none of it is kept. `stayed`: the first entry Windows did not let go of,
+    // where one stayed, of this writing taken back, or of an earlier one behind a shorter writing.
+    base::Result<QString> keepText(const QString& id, QChar place, const SecretBytes& text,
+                                   std::optional<QString>& stayed);
     // The bytes of an action's text as the store holds it: the writing the list names for it,
     // whole. Nothing: it has none (own_actions.h, above, says what is none). The one place
     // where a text is read, which the two doors go through.

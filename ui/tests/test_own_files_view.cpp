@@ -1,7 +1,9 @@
 #include <array>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
 #include <QAbstractItemModelTester>
 #include <QByteArray>
@@ -23,6 +25,7 @@
 #include <qkvm/core/wall_exchange.h>
 
 #include "own_files_view.h"
+#include "place_that_does_not_answer.h"
 #include "wall_files_by_hand.h"
 
 // Windows' own header, for how Windows takes the name of a file.
@@ -109,11 +112,27 @@ struct Desk {
         return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray("(no such file)");
     }
 
+    // What the view reads or writes beside the window (1-F2) is waited for, as its window waits
+    // for it; and the two that read or write, with that wait.
+    void onTheDisk() const
+    {
+        QVERIFY(QTest::qWaitFor([this] { return !view.isOnTheDisk(); }, 10'000));
+    }
+    void chooseFile()
+    {
+        view.chooseFile();
+        onTheDisk();
+    }
+    void saveFile()
+    {
+        view.saveFile();
+        onTheDisk();
+    }
     // A file is chosen, as somebody chooses it in Windows' box.
     void choose(const QString& name, const QByteArray& text)
     {
         opens = write(name, text);
-        view.chooseFile();
+        chooseFile();
     }
     // And read: true once what it holds is laid out; false where it was refused.
     bool layOut(const QByteArray& text, const QString& passphrase = thePassphrase())
@@ -323,7 +342,7 @@ private slots:
         desk.view.makeSelectedFile({}, false, true, false);
         QTRY_VERIFY(desk.view.isMade());
         QVERIFY(desk.onShowForItsMoment());
-        desk.view.saveFile();
+        desk.saveFile();
         const auto read = core::exchange::read(Desk::read(desk.savesTo), {});
         QVERIFY(read);
         QVERIFY(!read.value().devices);
@@ -379,18 +398,18 @@ private slots:
         // program, which is as long as the box that changes a KVM holds back a yes.)
         QCOMPARE(OwnFilesView::saveRestsMs, 1000);
         desk.view.restFor(Desk::longRest, Desk::longRest);
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY(!desk.view.maySave());
         QVERIFY(desk.suggestions.isEmpty());
         QElapsedTimer since;
         since.start();
         desk.view.setBesideOnShow(true);
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY(desk.suggestions.isEmpty());
         QVERIFY(!QFile::exists(desk.savesTo));
         QTest::qWait(Desk::longRest / 6);
         QVERIFY2(!desk.view.maySave(), qPrintable(QString::number(since.elapsed())));
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY(desk.suggestions.isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(desk.view.maySave(), 20000);
         // (All of the moment, but for what a timer of Windows' may be early by: a twentieth,
@@ -400,14 +419,14 @@ private slots:
         // And taken off show again, the moment begins anew.
         desk.view.setBesideOnShow(false);
         QVERIFY(!desk.view.maySave());
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY(desk.suggestions.isEmpty());
         desk.view.restFor(Desk::quickRest, Desk::quickRest);
         QVERIFY(desk.onShowForItsMoment());
 
         // "Save": where it is kept is asked in Windows' own box, under the name the page's
         // files have, and the file is written there whole.
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.suggestions.size(), 1);
         QVERIFY2(QRegularExpression(u"^qkvm-\\d{4}-\\d{2}-\\d{2}\\.qkvm$"_s).match(desk.suggestions[0]).hasMatch(),
                  qPrintable(desk.suggestions[0]));
@@ -429,7 +448,7 @@ private slots:
         // The box keeps nothing of it: there is no file to save a second time.
         QVERIFY(!desk.view.isMade());
         QVERIFY(desk.view.notInIt().isEmpty());
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.suggestions.size(), 1);
         QCOMPARE(desk.exported.count(), 1);
     }
@@ -443,7 +462,7 @@ private slots:
         QVERIFY(desk.make(QString()));
         QVERIFY(!desk.view.isMadeEncrypted());
         QVERIFY(desk.onShowForItsMoment());
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.suggestions.size(), 1);
         QVERIFY2(desk.suggestions[0].endsWith(u".json"_s), qPrintable(desk.suggestions[0]));
         QCOMPARE(desk.exported.count(), 1);
@@ -486,7 +505,7 @@ private slots:
         // Nobody says where: nothing is written, nothing is said to be wrong, and the box is as
         // it was, with its file and its lines.
         desk.savesTo.clear();
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.suggestions.size(), 1);
         QVERIFY(desk.view.isMade());
         QCOMPARE(desk.view.notInIt(), lines);
@@ -496,19 +515,19 @@ private slots:
         QCOMPARE(desk.exported.count(), 0);
         // Windows' own box that does not come up is said, and is not taken for a no.
         desk.doorIsStuck = true;
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(), u"Windows did not open its box for choosing a file."_s);
         QVERIFY(desk.view.isMade());
         desk.doorIsStuck = false;
         // A place that cannot be written to: said, and the file is still there to be saved.
         desk.savesTo = desk.folder.filePath(u"no such folder/wall.qkvm"_s);
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY2(desk.view.problem().startsWith(u"The file could not be written: "_s), qPrintable(desk.view.problem()));
         QVERIFY(desk.view.isMade());
         QCOMPARE(desk.exported.count(), 0);
         // And somewhere it can be: written, and what was wrong is not said any more.
         desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.exported.count(), 1);
         QCOMPARE(desk.view.problem(), QString());
         QVERIFY(core::exchange::read(Desk::read(desk.savesTo), thePassphrase()).ok());
@@ -557,7 +576,7 @@ private slots:
         QCOMPARE(desk.fileWasMade.count(), 0);
         desk.view.setBesideOnShow(true);
         QTest::qWait(Desk::pastAQuickRest);
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY(desk.suggestions.isEmpty());
         QVERIFY(!QFile::exists(desk.savesTo));
         // And it has passed: the next file is made.
@@ -581,10 +600,10 @@ private slots:
             heldTheWindow = desk.view.holdsItsWindow();
             // And nothing is asked from behind it.
             desk.view.makeFile(thePassphrase());
-            desk.view.saveFile();
-            desk.view.chooseFile();
+            desk.saveFile();
+            desk.chooseFile();
         };
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY(heldTheWindow);
         QVERIFY(!desk.view.holdsItsWindow());
         QCOMPARE(desk.suggestions.size(), 1);
@@ -644,7 +663,7 @@ private slots:
         // Whatever name comes back from Windows' box, the file is kept under one that says
         // what it is: a sealed file is no ".json", and a plain one no ".qkvm".
         desk.savesTo = desk.folder.filePath(chosen);
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(), QString());
         QCOMPARE(desk.exported.count(), 1);
         // The window's corner names the file that was written, by its name: above all where it
@@ -679,7 +698,7 @@ private slots:
         QVERIFY(desk.make(QString()));
         QVERIFY(desk.onShowForItsMoment());
         desk.savesTo = sealedThere;
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(),
                  u"This file is kept under a name that says what it is: wall.json. A file of that name is there "
                  "already, and nobody was asked whether to write over it. Choose another name."_s);
@@ -687,10 +706,13 @@ private slots:
         QVERIFY(desk.view.isMade());
         QCOMPARE(Desk::read(sealedThere), QByteArray("a sealed file that was there"));
         QCOMPARE(Desk::read(plainThere), QByteArray("a plain file that was there"));
+        // (And nothing of what was written is left beside them.)
+        QCOMPARE(QDir(desk.folder.path()).entryList(QDir::Files | QDir::Hidden | QDir::System),
+                 (QStringList{u"wall.json"_s, u"wall.qkvm"_s}));
         // Chosen by its own name, Windows' box has asked: it is written over, and the sealed
         // one beside it is as it was.
         desk.savesTo = plainThere;
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(), QString());
         QCOMPARE(desk.exported.count(), 1);
         QVERIFY(Desk::read(plainThere).contains("Build server"));
@@ -701,7 +723,7 @@ private slots:
         QVERIFY(desk.onShowForItsMoment());
         const QByteArray plainNow = Desk::read(plainThere);
         desk.savesTo = plainThere;
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY2(desk.view.problem().startsWith(u"This file is kept under a name that says what it is: wall.qkvm."_s),
                  qPrintable(desk.view.problem()));
         QCOMPARE(desk.exported.count(), 1);
@@ -709,7 +731,7 @@ private slots:
         QCOMPARE(Desk::read(sealedThere), QByteArray("a sealed file that was there"));
         // And under a name that is free, it is kept as what it is.
         desk.savesTo = desk.folder.filePath(u"another.json"_s);
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.exported.count(), 2);
         QVERIFY(!QFile::exists(desk.folder.filePath(u"another.json"_s)));
         QVERIFY(core::exchange::read(Desk::read(desk.folder.filePath(u"another.qkvm"_s)), thePassphrase()).ok());
@@ -725,7 +747,7 @@ private slots:
         QVERIFY(desk.make(QString()));
         QVERIFY(desk.onShowForItsMoment());
         desk.savesTo = desk.folder.filePath(u"box.qkvm"_s);
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(),
                  u"This file is kept under a name that says what it is: box.json. A folder of that "
                  "name is there already. Choose another name."_s);
@@ -756,7 +778,7 @@ private slots:
         QVERIFY(desk.make(thePassphrase()));
         QVERIFY(desk.onShowForItsMoment());
         desk.savesTo = sealedThere + u"."_s;
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(), QString());
         QCOMPARE(desk.exported.count(), 1);
         QCOMPARE(desk.exported.at(0).at(0).toString(),
@@ -767,7 +789,7 @@ private slots:
         QVERIFY(desk.make(thePassphrase()));
         QVERIFY(desk.onShowForItsMoment());
         desk.savesTo = sealedThere + u" . "_s;
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(), QString());
         QCOMPARE(desk.exported.count(), 2);
         // What the box did not ask about is not written over: a name that is made another by
@@ -777,7 +799,7 @@ private slots:
         QVERIFY(desk.onShowForItsMoment());
         const QByteArray now = Desk::read(sealedThere);
         desk.savesTo = desk.folder.filePath(u"wall.json."_s);
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.view.problem(),
                  u"This file is kept under a name that says what it is: wall.qkvm. A file of that name is there "
                  "already, and nobody was asked whether to write over it. Choose another name."_s);
@@ -795,7 +817,7 @@ private slots:
         QVERIFY(!desk.view.isSealed());
         QCOMPARE(desk.view.fileName(), QString());
         // Nobody chooses one: nothing changes, and nothing is said to be wrong.
-        desk.view.chooseFile();
+        desk.chooseFile();
         QCOMPARE(desk.opened, 1);
         QCOMPARE(desk.view.fileName(), QString());
         QCOMPARE(desk.view.problem(), QString());
@@ -946,7 +968,7 @@ private slots:
         QCOMPARE(toldSince(before), 0);
         // Windows' box for another file, given up: the same file is chosen still.
         desk.opens.clear();
-        desk.view.chooseFile();
+        desk.chooseFile();
         QCOMPARE(toldSince(before), 0);
         // Another sealed file is chosen: what was typed was the first one's.
         desk.choose(u"second.qkvm"_s, sealed);
@@ -1828,12 +1850,12 @@ private slots:
         since.start();
         QVERIFY(desk.view.setProperty("boxPlace", QRectF(0, 0, 520, 400)));
         QVERIFY2(!desk.view.maySave(), "the box changed size, and what saves saved at once");
-        desk.view.saveFile();
+        desk.saveFile();
         static_cast<void>(QMetaObject::invokeMethod(&desk.view, "saveFile"));
         QVERIFY(desk.suggestions.isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(desk.view.maySave(), 20000);
         QVERIFY2(since.elapsed() >= Desk::longRest * 9 / 10, qPrintable(QString::number(since.elapsed())));
-        desk.view.saveFile();
+        desk.saveFile();
         QCOMPARE(desk.suggestions.size(), 1);
         QCOMPARE(desk.exported.count(), 1);
     }
@@ -2096,7 +2118,7 @@ private slots:
         QCOMPARE(desk.view.offered()->rowCount(), 0);
         QCOMPARE(desk.exchange.passwordsHeld(), 0);
         const int openedBefore = desk.opened;
-        desk.view.chooseFile();
+        desk.chooseFile();
         desk.view.readFile(thePassphrase());
         desk.view.setTicked(2, true);
         desk.view.take();
@@ -2244,7 +2266,7 @@ private slots:
         desk.view.readFile(thePassphrase());
         QCOMPARE(desk.view.problem(), u"Choose a file first."_s);
         desk.opens.clear();
-        desk.view.chooseFile();
+        desk.chooseFile();
         QVERIFY(desk.view.isKeptNoLonger());
         // Chosen and read again, it is laid out again, and the sentence is gone.
         QVERIFY(desk.layOut(file));
@@ -2362,7 +2384,7 @@ private slots:
         // "Choose a file" once more, and Windows' box given up: the list is as it was, with
         // its ticks.
         desk.opens.clear();
-        desk.view.chooseFile();
+        desk.chooseFile();
         QVERIFY(desk.view.isLaidOut());
         QCOMPARE(desk.view.fileName(), name);
         QCOMPARE(tickedIn(desk.view), (QList<int>{1}));
@@ -2370,7 +2392,7 @@ private slots:
         QVERIFY(!desk.view.isBusy());
         // So where Windows' box did not come up, which is said.
         desk.doorIsStuck = true;
-        desk.view.chooseFile();
+        desk.chooseFile();
         QCOMPARE(desk.view.problem(), u"Windows did not open its box for choosing a file."_s);
         QVERIFY(desk.view.isLaidOut());
         QCOMPARE(tickedIn(desk.view), (QList<int>{1}));
@@ -2400,10 +2422,10 @@ private slots:
             desk.view.take();
             desk.view.readFile(thePassphrase());
             desk.view.makeFile(QString());
-            desk.view.chooseFile();
+            desk.chooseFile();
             openedBehind = desk.opened;
         };
-        desk.view.chooseFile();
+        desk.chooseFile();
         QCOMPARE(openedBehind, 1 + 1);
         QVERIFY(own.wall.kvms().isEmpty());
         QCOMPARE(tickedIn(desk.view), (QList<int>{1, 2}));
@@ -2543,7 +2565,7 @@ private slots:
         QVERIFY(!desk.view.isMade());
         QVERIFY(desk.view.notInIt().isEmpty());
         QVERIFY(!desk.view.maySave());
-        desk.view.saveFile();
+        desk.saveFile();
         QVERIFY(desk.suggestions.isEmpty());
 
         desk.choose(u"wall.qkvm"_s, fileOf({ticked(1, u"One"_s)}));
@@ -2555,6 +2577,181 @@ private slots:
         QCOMPARE(desk.view.fileName(), QString());
         QVERIFY(!desk.view.isSealed());
         QCOMPARE(desk.view.bytesHeld(), 0);
+    }
+
+    // 1-F2: the file kept, or read, at a place that does not answer (a share whose server went away). The window goes
+    // on meanwhile, busy, and nothing else is asked; past the door's time it says so. A file that is read is given up
+    // then, and what the place answers later is nobody's. One that is written is not (F1 of the second outside code
+    // review of 0.4.0: the place may still put it in place): its box says that it is waited for still, and may be
+    // closed; its window stays until the place has answered, and what came of it is said there. So too for a box
+    // closed while its file is written, before that time.
+    void aPlaceThatDoesNotAnswerHoldsNothingAndIsSaidInTime()
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(ui::fileWorksUnderWay(), 0, 10'000);
+        WallOfOneTest own;
+        QVERIFY(!own.put(u"http://127.0.0.1:20001"_s, u"Build server"_s).isEmpty());
+        Desk desk(own);
+        QSignalSpy unwatched(&desk.view, &OwnFilesView::endedUnwatched);
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        desk.opens = desk.folder.filePath(u"wall-read.qkvm"_s);
+        const ui::testing::PlaceThatDoesNotAnswer writing;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; },
+                          [&]() -> base::Result<QString> { return desk.opens; }};
+        writing.into(door, std::chrono::milliseconds(400));
+        desk.view.setDoor(door);
+        QVERIFY(desk.make(thePassphrase()));
+        QVERIFY(desk.onShowForItsMoment());
+        desk.view.saveFile();
+        // (Back at once, before the place answered: the window goes on, and holds its box.)
+        QVERIFY(!writing.ended());
+        QVERIFY(desk.view.isBusy());
+        QVERIFY(desk.view.isWriting());
+        QVERIFY(desk.view.holdsItsWindow());
+        QTRY_VERIFY(writing.began());
+        QTRY_COMPARE_WITH_TIMEOUT(desk.view.problem(), ui::saidOfAPlaceThatHasNotAnswered(), 2'000);
+        QVERIFY(desk.view.isBusy());
+        QVERIFY(!writing.ended());
+        QCOMPARE(desk.exported.count(), 0);
+        // Closed meanwhile: the window still writes.
+        desk.view.reset();
+        QVERIFY(!desk.view.isBusy());
+        QVERIFY(!desk.view.holdsItsWindow());
+        QVERIFY(desk.view.isWriting());
+        writing.letGo();
+        QTRY_VERIFY(writing.ended());
+        QVERIFY(writing.wrote());
+        QTRY_COMPARE(unwatched.count(), 1);
+        QVERIFY(!desk.view.isWriting());
+        QVERIFY(core::exchange::read(Desk::read(desk.savesTo), thePassphrase()).ok());
+        QCOMPARE(unwatched.at(0).at(0).toString(),
+                 u"Exported to wall.qkvm. The file opens with its passphrase only: keep the two apart."_s);
+        QCOMPARE(unwatched.at(0).at(1).toBool(), true);
+        QCOMPARE(desk.exported.count(), 0);
+
+        // A file that is read is given up at that time.
+        const ui::testing::PlaceThatDoesNotAnswer reading;
+        reading.holds(fileOf({ticked(1, u"One"_s)}));
+        reading.into(door, std::chrono::milliseconds(400));
+        desk.view.setDoor(door);
+        desk.view.reset();
+        desk.view.chooseFile();
+        QVERIFY(!reading.ended());
+        QVERIFY(desk.view.isBusy());
+        QVERIFY(desk.view.holdsItsWindow());
+        QTRY_VERIFY_WITH_TIMEOUT(!desk.view.isBusy(), 2'000);
+        QCOMPARE(desk.view.problem(), u"The file did not come: the place it is kept did not answer within a minute. "
+                                      u"Choose it again, or copy it to this PC first."_s);
+        reading.letGo();
+        QTRY_VERIFY(reading.ended());
+        QTest::qWait(100);
+        QCOMPARE(desk.view.fileName(), QString());
+        QCOMPARE(desk.view.bytesHeld(), 0);
+
+        // A box closed while its file is written, before the door's time: put in place, and said where the window is.
+        QVERIFY(QFile::remove(desk.savesTo));
+        const ui::testing::PlaceThatDoesNotAnswer closed;
+        closed.into(door, std::chrono::milliseconds(60'000));
+        desk.view.setDoor(door);
+        desk.view.reset();
+        QVERIFY(desk.make(thePassphrase()));
+        QVERIFY(desk.onShowForItsMoment());
+        desk.view.saveFile();
+        QTRY_VERIFY(closed.began());
+        desk.view.reset();
+        QVERIFY(!desk.view.isBusy());
+        QVERIFY(desk.view.isWriting());
+        closed.letGo();
+        QTRY_VERIFY(closed.ended());
+        QTRY_COMPARE(unwatched.count(), 2);
+        QVERIFY(core::exchange::read(Desk::read(desk.savesTo), thePassphrase()).ok());
+        QCOMPARE(desk.exported.count(), 0);
+        QCOMPARE(desk.view.problem(), QString());
+    }
+
+    // F1 of the second outside code review of 0.4.0: a file whose place stops answering as it is put in place, past
+    // the door's time. Never said not to be kept while it may still be: the box says that the place has not answered
+    // for a minute, that the file may still be kept, and that qKVM goes on waiting; and once the place answers, the
+    // file is there as it was asked for, and that is said.
+    void aFileWhosePlaceStallsPastItsTimeIsNotSaidToBeNotKept()
+    {
+        WallOfOneTest own;
+        QVERIFY(!own.put(u"http://127.0.0.1:20001"_s, u"Build server"_s).isEmpty());
+        Desk desk(own);
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.savesTo; }, {}};
+        place.into(door, std::chrono::milliseconds(400));
+        desk.view.setDoor(door);
+        QVERIFY(desk.make(thePassphrase()));
+        QVERIFY(desk.onShowForItsMoment());
+        desk.view.saveFile();
+        QTRY_VERIFY(place.began());
+        QTRY_COMPARE_WITH_TIMEOUT(desk.view.problem(), ui::saidOfAPlaceThatHasNotAnswered(), 5'000);
+        QVERIFY(desk.view.isBusy());
+        QCOMPARE(desk.exported.count(), 0);
+        place.letGo();
+        QTRY_VERIFY(place.ended());
+        QTRY_COMPARE(desk.exported.count(), 1);
+        QVERIFY(core::exchange::read(Desk::read(desk.savesTo), thePassphrase()).ok());
+        QVERIFY(!desk.view.isBusy());
+    }
+
+    // F2 of the second outside code review of 0.4.0: a file whose name was made to say what it is (wall.qkvm chosen
+    // for a plain one: kept as wall.json), and a file of that name made by somebody else while it is written (another
+    // window; a program that keeps folders alike). That one is not written over: nobody was asked about it.
+    void aFileThatComesUnderTheNameItWasGivenMeanwhileIsNotWrittenOver()
+    {
+        WallOfOneTest own;
+        QVERIFY(!own.put(u"http://127.0.0.1:20001"_s, u"Build server"_s).isEmpty());
+        Desk desk(own);
+        const ui::testing::PlaceThatDoesNotAnswer place;
+        ui::FileDoor door{[&](const QString&) -> base::Result<QString> { return desk.folder.filePath(u"wall.qkvm"_s); },
+                          {}};
+        place.into(door, std::chrono::milliseconds(60'000));
+        desk.view.setDoor(door);
+        QVERIFY(desk.make(QString()));
+        QVERIFY(desk.onShowForItsMoment());
+        desk.view.saveFile();
+        QTRY_VERIFY(place.began());
+        const QString keptAs = desk.write(u"wall.json"_s, "somebody else's file");
+        place.letGo();
+        QTRY_VERIFY(place.ended());
+        desk.onTheDisk();
+        QCOMPARE(Desk::read(keptAs), QByteArray("somebody else's file"));
+        QCOMPARE(desk.view.problem(),
+                 u"This file is kept under a name that says what it is: wall.json. A file of that name is there "
+                 "already, and nobody was asked whether to write over it. Choose another name."_s);
+        QCOMPARE(desk.exported.count(), 0);
+        QVERIFY(desk.view.isMade());
+        QCOMPARE(QDir(desk.folder.path()).entryList(QDir::Files | QDir::Hidden | QDir::System),
+                 QStringList{u"wall.json"_s});
+    }
+
+    // F9 of the second outside code review of 0.4.0: the box reset by whoever is told that it changed as its file goes
+    // to the disk (a handler on a direct connection). Nothing of what was made is touched after that, and what was
+    // asked for is written all the same, at the name that was agreed to.
+    void aBoxResetAsItsFileGoesToTheDiskTouchesNothingGone()
+    {
+        WallOfOneTest own;
+        QVERIFY(!own.put(u"http://127.0.0.1:20001"_s, u"Build server"_s).isEmpty());
+        Desk desk(own);
+        desk.savesTo = desk.folder.filePath(u"wall.qkvm"_s);
+        QVERIFY(desk.make(thePassphrase()));
+        QVERIFY(desk.onShowForItsMoment());
+        bool resetThere = false;
+        QObject::connect(
+            &desk.view, &OwnFilesView::changed, &desk.view,
+            [&desk, &resetThere] {
+                if (desk.view.isOnTheDisk() && !std::exchange(resetThere, true)) {
+                    desk.view.reset();
+                }
+            },
+            Qt::DirectConnection);
+        desk.view.saveFile();
+        QVERIFY(resetThere);
+        QVERIFY(!desk.view.isBusy());
+        QTRY_VERIFY(QFile::exists(desk.savesTo));
+        QTRY_VERIFY(core::exchange::read(Desk::read(desk.savesTo), thePassphrase()).ok());
     }
 };
 

@@ -5,6 +5,7 @@
 #include <thread>
 #include <utility>
 
+#include <QBuffer>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QGuiApplication>
@@ -15,6 +16,8 @@
 
 #include <windows.h>
 
+#include "notices.h"
+#include "place_that_does_not_answer.h"
 #include "relative_pointer.h"
 #include "screen_capture.h"
 #include "win/pointer_capture.h"
@@ -150,9 +153,131 @@ private slots:
         QCOMPARE(asked, 0);
         screen.pending(picture());
         QCOMPARE(asked, 1);
+        // (Written beside the window, which goes on meanwhile: 1-F2.)
+        QTRY_VERIFY(!screen.capture.holdsWindow());
         QCOMPARE(QImage(path), picture());
         QCOMPARE(screen.copies, 0);
+    }
+
+    // 1-F2: a picture kept at a place that does not answer (a share whose server went away). The window goes on
+    // meanwhile, busy. Where its turn ends meanwhile (another machine enlarged), the picture is not given up (F1 of the
+    // second outside code review of 0.4.0: the place may still put it in place): the window stays until the place has
+    // answered (its actions say it writes), and what came of it is said in its corner. Another picture under the same
+    // name meanwhile is refused, with words that say why.
+    void aScreenshotAtAPlaceThatDoesNotAnswerHoldsNothingAndIsSaidWhenItEnds()
+    {
+        QTRY_COMPARE_WITH_TIMEOUT(fileWorksUnderWay(), 0, 10'000);
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(u"picture.png"_s);
+        Screen screen;
+        QStringList told;
+        QObject::connect(screen.actions.notices(), &QAbstractItemModel::rowsInserted, &screen.actions,
+                         [&](const QModelIndex&, int first, int) {
+                             told.append(screen.actions.notices()->index(first, 0).data(Notices::TextRole).toString());
+                         });
+        const qkvm::ui::testing::PlaceThatDoesNotAnswer place;
+        FileDoor door{[&](const QString&) -> qkvm::base::Result<QString> { return path; }, {}};
+        place.into(door, std::chrono::milliseconds(60'000));
+        screen.capture.setDoor(door);
+        screen.capture.save();
+        screen.pending(picture());
+        // (Back at once, before the place answered.)
+        QVERIFY(!place.ended());
+        QVERIFY(screen.capture.busy());
+        QVERIFY(screen.capture.holdsWindow());
+        QVERIFY(!screen.capture.possible());
+        QVERIFY(screen.actions.isWritingFiles());
+        QTRY_VERIFY(place.began());
+        screen.wall.enlarge(u"b"_s);
         QVERIFY(!screen.capture.holdsWindow());
+        QVERIFY(screen.actions.isWritingFiles());
+        // Another under the same name meanwhile.
+        QVERIFY(screen.capture.possible());
+        screen.capture.save();
+        screen.pending(picture());
+        QCOMPARE(told, QStringList{u"Earlier file work at this place has not ended: a file is still being written "
+                                   u"there. Try again once it has, or choose another name."_s});
+        QVERIFY(!screen.capture.holdsWindow());
+        place.letGo();
+        QTRY_VERIFY(place.ended());
+        QTRY_COMPARE(told.size(), 2);
+        QCOMPARE(told.at(1), u"Screenshot saved."_s);
+        QVERIFY(!screen.actions.isWritingFiles());
+        QCOMPARE(QImage(path), picture());
+    }
+
+    // F1 and F15 of the second outside code review of 0.4.0: a picture whose place stops answering as it is put in
+    // place, past the door's time. Never said not to be saved while it may still be: the corner says that the place
+    // did not answer within a minute, that the picture may still be saved, and that qKVM goes on waiting; and once the
+    // place answers, the picture is there, and that is said.
+    void aScreenshotWhosePlaceStallsIsNotSaidNotToBeSaved()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(u"picture.png"_s);
+        Screen screen;
+        QStringList told;
+        QObject::connect(screen.actions.notices(), &QAbstractItemModel::rowsInserted, &screen.actions,
+                         [&](const QModelIndex&, int first, int) {
+                             told.append(screen.actions.notices()->index(first, 0).data(Notices::TextRole).toString());
+                         });
+        const qkvm::ui::testing::PlaceThatDoesNotAnswer place;
+        FileDoor door{[&](const QString&) -> qkvm::base::Result<QString> { return path; }, {}};
+        place.into(door, std::chrono::milliseconds(400));
+        screen.capture.setDoor(door);
+        screen.capture.save();
+        screen.pending(picture());
+        QTRY_VERIFY(place.began());
+        QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 5'000);
+        QCOMPARE(told.constFirst(),
+                 u"The place the screenshot is to be kept did not answer within a minute. It may still be saved "
+                 u"there: qKVM goes on waiting for it while the rest of the window works, and says here what came of "
+                 u"it."_s);
+        place.letGo();
+        QTRY_VERIFY(place.ended());
+        QTRY_COMPARE(told.size(), 2);
+        QCOMPARE(told.at(1), u"Screenshot saved."_s);
+        QCOMPARE(QImage(path), picture());
+        QVERIFY(!screen.actions.isWritingFiles());
+    }
+
+    // F13 of the second outside code review of 0.4.0: a large picture is made a PNG beside the window, not on it: the
+    // window is held for a small part of what making it takes.
+    void aLargePictureIsMadeAPngBesideTheWindow()
+    {
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(u"large.png"_s);
+        // (Of a 4K screen, and full of detail: what compresses worst takes longest.)
+        QImage large(3840, 2160, QImage::Format_ARGB32);
+        quint32 noise = 12345;
+        for (int line = 0; line < large.height(); ++line) {
+            auto* const pixels = reinterpret_cast<quint32*>(large.scanLine(line));
+            for (int at = 0; at < large.width(); ++at) {
+                noise = noise * 1'664'525U + 1'013'904'223U;
+                pixels[at] = noise | 0xFF000000U;
+            }
+        }
+        QElapsedTimer making;
+        making.start();
+        {
+            QByteArray png;
+            QBuffer buffer(&png);
+            QVERIFY(buffer.open(QIODevice::WriteOnly) && large.save(&buffer, "PNG"));
+        }
+        const qint64 makingMs = making.elapsed();
+        Screen screen;
+        screen.capture.setDoor({[&](const QString&) -> qkvm::base::Result<QString> { return path; }, {}});
+        screen.capture.save();
+        QElapsedTimer held;
+        held.start();
+        screen.pending(large);
+        const qint64 heldMs = held.elapsed();
+        QVERIFY2(heldMs < makingMs / 4,
+                 qPrintable(u"the window was held %1 ms; the PNG takes %2 ms to make"_s.arg(heldMs).arg(makingMs)));
+        QTRY_VERIFY_WITH_TIMEOUT(!screen.capture.holdsWindow(), 120'000);
+        QCOMPARE(QImage(path).size(), large.size());
     }
 
     void aPendingScreenshotIsDiscarded_data()

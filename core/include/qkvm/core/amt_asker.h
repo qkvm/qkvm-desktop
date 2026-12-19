@@ -232,8 +232,9 @@ public:
     // has them.
     static base::Error engineRefusing(bool last, const Pace& pace);
     // What asks for a Digest sign-in and does not say it is an engine: nothing of the password went to it; or, where it
-    // refused a question signed for the engine that was there before (`itRefusedASignedOne`), that question's Digest
-    // answer did, and nothing more goes (1-N3).
+    // refused a question signed for the engine that was there before (`itRefusedASignedOne`: that question, or a
+    // command or question before it since an engine's last word), that question's Digest answer did, and nothing more
+    // goes (1-N3, 030e-1-N3).
     static base::Error notAnEngine(bool itRefusedASignedOne = false);
     // Of a command: not sent, as this is signed in under another nonce than the one it was bound to; sent and refused
     // with a fresh challenge (it was not done); sent, and its answer not come or not readable (it may have been done:
@@ -324,6 +325,10 @@ private:
     // (waitForTheOther, W1): what is signed with it answers that 401, and may follow it to where it came from where its
     // line ended with it (asking).
     bool m_challengeJustGiven = false;
+    // ...and whether a question signed with the password (a Digest answer made with it) met a 401 that came from what
+    // does not say it is an engine, or said no challenge, since an engine's last: what is said of what is no engine
+    // from then says that answer went (notAnEngine, 1-N3 and its variant of a command, 030e-1-N3).
+    bool m_signedToNoEngine = false;
     QByteArray m_realmSeen; // the realm of the last challenge it gave
     bool m_realmChanged = false;
     // Which of its lines, realms and sign-ins answers come on (R7, T14): one more at each question asked without the

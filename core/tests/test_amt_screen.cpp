@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -13,6 +14,7 @@
 #include <QElapsedTimer>
 #include <QHostAddress>
 #include <QPointer>
+#include <QSet>
 #include <QSignalSpy>
 #include <QTest>
 #include <QTimer>
@@ -348,6 +350,54 @@ private:
     bool m_cameAbout = false;
 };
 
+// The keys of keysGoThroughItsKvm as the engine got them, whole and in their order (F12 of the outside code review of
+// 0.4.0: a check of each key's moment let Control go down while b was still down): a down and up, b down and up,
+// Ctrl+Alt+Del as one chord (Control and Alt down in either order, nothing else held, Delete down and up, the two let
+// go of in either order), then c down and up, the mark of their end.
+constexpr std::uint32_t controlKey = 0xFFE3U;
+constexpr std::uint32_t altKey = 0xFFE9U;
+constexpr std::uint32_t deleteKey = 0xFFFFU;
+bool areTheKeysWanted(const QList<AmtByHand::Key>& keys)
+{
+    QList<std::pair<std::uint32_t, bool>> got;
+    for (const AmtByHand::Key& key : keys) {
+        got.append({key.keysym, key.down});
+    }
+    for (const bool controlFirst : {true, false}) {
+        for (const bool controlUpFirst : {true, false}) {
+            const std::uint32_t first = controlFirst ? controlKey : altKey;
+            const std::uint32_t upFirst = controlUpFirst ? controlKey : altKey;
+            const std::uint32_t second = first == controlKey ? altKey : controlKey;
+            const std::uint32_t upSecond = upFirst == controlKey ? altKey : controlKey;
+            QList<std::pair<std::uint32_t, bool>> wanted;
+            for (const std::uint32_t key : {0x61U, 0x62U}) {
+                wanted.append({key, true});
+                wanted.append({key, false});
+            }
+            wanted.append({first, true});
+            wanted.append({second, true});
+            wanted.append({deleteKey, true});
+            wanted.append({deleteKey, false});
+            wanted.append({upFirst, false});
+            wanted.append({upSecond, false});
+            wanted.append({0x63U, true});
+            wanted.append({0x63U, false});
+            if (got == wanted) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+QString namesOf(const QList<AmtByHand::Key>& keys)
+{
+    QStringList named;
+    for (const AmtByHand::Key& key : keys) {
+        named.append(QString::number(key.keysym, 16) + (key.down ? u" down"_s : u" up"_s));
+    }
+    return named.join(u", "_s);
+}
+
 } // namespace
 
 class TestAmtScreen : public QObject {
@@ -437,26 +487,63 @@ private slots:
             engine.answersChanges = false; // (a screen that does not change: nothing after that update)
         }
         Run run;
-        const auto device = driverOf(engine, run);
+        // What its client had read whole as it read each piece, and as it made each still (F11 of the outside code
+        // review of 0.4.0): seen where the client is, not where the engine wrote or a card was answered.
+        struct Seen {
+            std::atomic<bool> firstRectangleRead = false; // of its picture's update, the one that ends it still to come
+            std::atomic<int> stills = 0;
+            std::atomic<int> stillsOfAPart = 0; // made before an update that drew something was read whole
+        };
+        const auto seen = std::make_shared<Seen>();
+        AmtDevice::Times times = quick(engine);
+        times.screen.limits.readSeen = [seen](std::uint64_t updates, std::uint64_t frames, int left, bool still) {
+            if (still) {
+                ++seen->stills;
+                if (updates == 0 || frames == 0) {
+                    ++seen->stillsOfAPart;
+                }
+            } else if (frames == 0 && left == 1) {
+                seen->firstRectangleRead = true;
+            }
+        };
+        const auto device = driverOf(engine, run, u"stills"_s, times);
         QVERIFY(lookedAt(*device).hasScreen);
         if (keysFirst) {
             QCOMPARE(codeOf(pressed(*device, core::Action::press(u"KeyA"_s))), std::string("done"));
             QTRY_VERIFY_WITH_TIMEOUT(engine.updateRequests >= 2, 5000); // (its picture asked for: its top half came)
         }
-        QElapsedTimer took;
-        took.start();
+        if (endsApart) {
+            // (Every row there, and the rectangle that ends its update held for as long as the case likes: no still is
+            // made of the rows alone meanwhile, and one is once it comes. F13 of the outside code review of 0.4.0:
+            // a still made of them early and handed out late passed a count and a time looked at afterwards.)
+            engine.holdsPictureEnd = true;
+            const base::Result<core::Snapshot> first = snapshotOf(*device);
+            QVERIFY(!(first && first.value().still));
+            QTRY_VERIFY_WITH_TIMEOUT(engine.pictureEndHeld, 10'000);
+            // (Its client has read the rectangle of rows whole, and waits for the one that ends the update.)
+            QTRY_VERIFY_WITH_TIMEOUT(seen->firstRectangleRead, 10'000);
+            QElapsedTimer held;
+            held.start();
+            while (held.elapsed() < 1500) {
+                const base::Result<core::Snapshot> early = snapshotOf(*device);
+                QVERIFY2(!(early && early.value().still), "a still handed out before its first frame was read whole");
+                QTest::qWait(100);
+            }
+            QCOMPARE(seen->stills.load(), 0);
+            QCOMPARE(engine.picturesEnded, 0);
+            QVERIFY(engine.endThePicture());
+        }
         const base::Result<core::Snapshot> still = stillOf(*device);
         QVERIFY2(still, qPrintable(wordsOf(still)));
         QVERIFY(still.value().still);
+        QVERIFY(seen->stills >= 1);
+        QCOMPARE(seen->stillsOfAPart.load(), 0);
         QCOMPARE(blackRowsOf(still.value().picture), 0);
         QCOMPARE(engine.kvmSessions, 1);
-        if (endsApart) {
-            // (Made once the rectangle that ends its update came, two seconds after its rows: every row of it was there
-            // before that, so only the time tells a still made too soon, 030c-2-F9. Its rows went after this clock
-            // began, in the session the still opened; 1.9 s leaves the stand-in's two-second timer the 5% early Qt
-            // allows a coarse one, and a still made at 1.6 s fails: 2-F9.)
-            QVERIFY2(took.elapsed() >= 1900, qPrintable(QString::number(took.elapsed())));
-        }
+        // (Made once the second write of its first picture went: the rest of its rows, or the rectangle that ends its
+        // update, held above. In that second case every row was there before, so only the rectangle tells a still
+        // made too soon, 030c-2-F9.)
+        QCOMPARE(engine.picturesEnded, 1);
     }
 
     // ...and where its first frame is not whole within the still's wait, no still is made: one that came to nothing,
@@ -573,6 +660,23 @@ private slots:
             << 2 << enabled << false << true << QByteArray("ListenerEnabled")
             << u"Whether its KVM can be used is not known."_s
             << u"KVM: enabled, no consent needed, admin control mode, over plain HTTP"_s << QString();
+        // 3-F6: each of the four in a text not as written ("~": cleaned of a sign that cannot be shown), as unreadable.
+        QTest::newRow("whether consent is asked for in a text not as written")
+            << 2 << enabled << false << true << QByteArray("~OptInRequired")
+            << u"Whether a session needs the code shown on the PC is not known, so none is opened."_s
+            << u"KVM: enabled, consent not known, admin control mode, over plain HTTP"_s << u"kvm_off"_s;
+        QTest::newRow("its control mode in a text not as written")
+            << 2 << enabled << false << true << QByteArray("~CurrentControlMode")
+            << u"Which control mode the PC was set up in is not known, so no session is opened."_s
+            << u"KVM: enabled, no consent needed, over plain HTTP"_s << u"kvm_off"_s;
+        QTest::newRow("its KVM's state in a text not as written")
+            << 2 << enabled << false << true << QByteArray("~EnabledState")
+            << u"Whether its KVM can be used is not known."_s
+            << u"KVM: not known, admin control mode, over plain HTTP"_s << QString();
+        QTest::newRow("its listener in a text not as written")
+            << 2 << enabled << false << true << QByteArray("~ListenerEnabled")
+            << u"Whether its KVM can be used is not known."_s
+            << u"KVM: enabled, no consent needed, admin control mode, over plain HTTP"_s << QString();
     }
     void noSessionWhereItsKvmSaysNo()
     {
@@ -592,6 +696,11 @@ private slots:
         if (unreadable == "saysNoConsent") {
             engine.sayInstead.insert("OptInRequired", "0"); // (Intel's rule says otherwise in client control mode)
             engine.sayInstead.insert("OptInPolicy", "false");
+        } else if (unreadable.startsWith('~')) {
+            engine.notAsWritten.insert(unreadable.mid(1));
+            if (unreadable == "~OptInRequired") {
+                engine.notAsWritten.insert("OptInPolicy");
+            }
         } else if (!unreadable.isEmpty()) {
             engine.sayInstead.insert(unreadable, "maybe");
             if (unreadable == "OptInRequired") {
@@ -1324,7 +1433,8 @@ private slots:
 
     // 2-F7: the last picture stands in for the moments the next session takes only where it is itself no older than
     // those moments (the web's BRIDGE): one made long before the engine ended its session is not handed out as the
-    // screen. Its age passes on the driver's own clock; the next session is held at its start by the stand-in.
+    // screen. Its age passes on the driver's own clock; the sessions after the first never show a whole first picture,
+    // so none is made of them, and the last picture made is the one that grows old.
     void anOldPictureDoesNotStandInForTheNextSession()
     {
         AmtByHand engine;
@@ -1341,21 +1451,39 @@ private slots:
         QVERIFY(lookedAt(*device).hasScreen);
         const base::Result<core::Snapshot> shown = shownOf(*device);
         QVERIFY2(shown && !shown.value().still, qPrintable(wordsOf(shown)));
-        // Its picture made, it grows older than the moments a next session takes; the next is held at its start.
-        jumped += times.screen.bridgeMs + 1000;
-        engine.stallAt = AmtByHand::Step::Start;
         QTRY_COMPARE_WITH_TIMEOUT(engine.sessionsTimedOut, 1, 10'000);
+        engine.firstPictureApartMs = 60'000; // (from now on a session's first picture is never whole in time)
+        // (The engine counts its session ended as it hangs up; until the driver has seen its line end, a picture asked
+        // for is of that session, which it still holds, and made then, so the last picture made, and as young as any:
+        // the debug build with its checks of memory asked so on 2026-12-18. Asked for until the next session is under
+        // way, which comes only once that one is over, no picture is made after this.)
         QElapsedTimer took;
         took.start();
-        while (took.elapsed() < 1500) {
-            const base::Result<core::Snapshot> one = snapshotOf(*device);
-            QVERIFY2(!one, "a picture older than the moments a next session takes stood in for it");
+        while (engine.kvmSessions < 2 && took.elapsed() < 10'000) {
+            static_cast<void>(snapshotOf(*device));
             QTest::qWait(100);
         }
-        // Let go of, the next session's own picture comes.
-        engine.stallAt.reset();
-        engine.letGo();
-        const base::Result<core::Snapshot> next = shownOf(*device);
+        QVERIFY2(engine.kvmSessions >= 2, "the session after the one ended did not begin");
+        const int atTheJump = engine.kvmSessions;
+        // The last picture made grows older than the moments a next session takes; this session ends at the engine's
+        // time as the first did, the next begins, and no picture stands in, all along. (An old picture standing in
+        // would answer once this one ended, before the next began, and after.)
+        jumped += times.screen.bridgeMs + 1000;
+        took.restart();
+        qint64 nextAt = -1;
+        while ((nextAt < 0 || took.elapsed() - nextAt < 1500) && took.elapsed() < 15'000) {
+            const base::Result<core::Snapshot> one = snapshotOf(*device);
+            QVERIFY2(!one, "a picture older than the moments a next session takes stood in for it");
+            if (nextAt < 0 && engine.kvmSessions > atTheJump) {
+                nextAt = took.elapsed();
+            }
+            QTest::qWait(100);
+        }
+        QVERIFY2(nextAt >= 0, "the session after the second did not begin");
+        QVERIFY(engine.sessionsTimedOut >= 2);
+        // Its first picture whole again, the next session's own picture comes.
+        engine.firstPictureApartMs = 0;
+        const base::Result<core::Snapshot> next = shownOf(*device, 15'000);
         QVERIFY2(next && !next.value().still, qPrintable(wordsOf(next)));
     }
 
@@ -1418,30 +1546,29 @@ private slots:
         QCOMPARE(codeOf(pressed(*device, core::Action::press(u"KeyA"_s))), std::string("done"));
         QCOMPARE(codeOf(pressed(*device, core::Action::type(u"b"_s, false))), std::string("done"));
         QCOMPARE(codeOf(pressed(*device, u"ctrl_alt_del"_s)), std::string("done"));
+        // (A key after them, whose letting go marks the end of what the engine got of them: they go in turn, on one
+        // line. A wait of 300 ms was no such mark: F12 of the outside code review of 0.4.0.)
+        QCOMPARE(codeOf(pressed(*device, core::Action::press(u"KeyC"_s))), std::string("done"));
+        QTRY_VERIFY(!engine.keys.isEmpty() && engine.keys.constLast().keysym == 0x63U && !engine.keys.constLast().down);
         QCOMPARE(engine.keysDropped, 0);
         QCOMPARE(engine.kvmSessions, 1);
         // (Each down and let go of again, Alt among them, 030c-2-F12; in that order, and Ctrl+Alt+Del as one chord:
-        // Control and Alt down before Delete, and let go of after it, 2-F12.)
-        using Went = std::pair<std::uint32_t, bool>;
-        const auto inOrder = [&engine](const QList<Went>& expected) {
-            qsizetype next = 0;
-            for (const AmtByHand::Key& key : engine.keys) {
-                if (next < expected.size() && key.keysym == expected.at(next).first &&
-                    key.down == expected.at(next).second) {
-                    ++next;
-                }
-            }
-            return next == expected.size();
-        };
-        QTRY_VERIFY2(inOrder({{0x61U, true}, {0x61U, false}}), "a");
-        QTRY_VERIFY2(inOrder({{0x62U, true}, {0x62U, false}}), "b");
-        QTRY_VERIFY2(inOrder({{0xFFE3U, true},
-                              {0xFFE9U, true},
-                              {0xFFFFU, true},
-                              {0xFFFFU, false},
-                              {0xFFE9U, false},
-                              {0xFFE3U, false}}),
-                     "Ctrl+Alt+Del");
+        // Control and Alt held, whichever went first, and nothing else, while Delete goes down and up again; no key
+        // let go of that was not down; nothing held at the end, 2-F12 and 030e-2-F12. What the engine got, whole.)
+        QVERIFY2(areTheKeysWanted(engine.keys), qPrintable(namesOf(engine.keys)));
+        // (And the check tells from them the keys the review named, Control down before b was let go of.)
+        QVERIFY(!areTheKeysWanted({{0x61U, true},
+                                   {0x61U, false},
+                                   {0x62U, true},
+                                   {controlKey, true},
+                                   {0x62U, false},
+                                   {altKey, true},
+                                   {deleteKey, true},
+                                   {deleteKey, false},
+                                   {altKey, false},
+                                   {controlKey, false},
+                                   {0x63U, true},
+                                   {0x63U, false}}));
     }
 
     // (The outside security review of 0.3.0, 6-F2; another PC is sent no key: the design's section 1.) A live of the
@@ -1749,6 +1876,87 @@ private slots:
                      qPrintable(wordsOf(came)));
             QCOMPARE(engine.kvmChanges, QList<QByteArray>{"RequestedState=2"});
         }
+    }
+
+    // The listener's Put gives back what was read of its service: only where it was read as written. A name with two
+    // blanks in a row is read as one blank, and would be set so (the outside security review of 0.4.0, its
+    // question on texts not as written).
+    void aListenerIsPutOnlyWithItsServiceReadAsWritten()
+    {
+        AmtByHand engine;
+        engine.kvm = AmtByHand::Kvm::Disabled;
+        engine.listener = false;
+        engine.listenerName = "Intel(r) AMT  Redirection Service";
+        Run run;
+        const auto device = driverOf(engine, run);
+        QVERIFY(lookedAt(*device).state == u"online"_s);
+        const base::Result<core::Done> came = pressed(*device, u"kvm_on"_s);
+        QCOMPARE(codeOf(came), std::string("action_failed"));
+        QVERIFY2(wordsOf(came).startsWith(
+                     u"Its KVM was switched on on the engine, and its redirection listener was not: "_s),
+                 qPrintable(wordsOf(came)));
+        QCOMPARE(engine.kvmChanges, QList<QByteArray>{"RequestedState=2"});
+        QVERIFY(!engine.listener);
+        QCOMPARE(engine.listenerName, "Intel(r) AMT  Redirection Service"_ba);
+    }
+
+    // F9 of the outside code review of 0.4.0: a property of its service the Put would give back that is said, but
+    // not as one text (twice, or as a record), is not left out of it either, which would set the service without it:
+    // nothing is given back. Only one not said at all is left out.
+    void aListenerIsPutOnlyWithEachPropertyOfItsServiceReadAsOneText_data()
+    {
+        QTest::addColumn<int>("shape");
+        QTest::newRow("its name said twice") << static_cast<int>(AmtByHand::Shape::Twice);
+        QTest::newRow("its name as a record") << static_cast<int>(AmtByHand::Shape::AsARecord);
+    }
+    void aListenerIsPutOnlyWithEachPropertyOfItsServiceReadAsOneText()
+    {
+        QFETCH(int, shape);
+        AmtByHand engine;
+        engine.kvm = AmtByHand::Kvm::Disabled;
+        engine.listener = false;
+        Run run;
+        const auto device = driverOf(engine, run);
+        QVERIFY(lookedAt(*device).state == u"online"_s);
+        engine.reshaped.insert("AMT_RedirectionService.ElementName", static_cast<AmtByHand::Shape>(shape));
+        const base::Result<core::Done> came = pressed(*device, u"kvm_on"_s);
+        QCOMPARE(codeOf(came), std::string("action_failed"));
+        QVERIFY2(wordsOf(came).startsWith(u"Its KVM was switched on on the engine, and its redirection listener was "
+                                          u"not: its redirection service's settings could not be read as written"_s),
+                 qPrintable(wordsOf(came)));
+        QCOMPARE(engine.kvmChanges, QList<QByteArray>{"RequestedState=2"});
+        QVERIFY(!engine.listener);
+        // (Not said at all: left out, and the Put goes.)
+        engine.reshaped.clear();
+        engine.unsaid.insert("AMT_RedirectionService.ElementName");
+        engine.kvm = AmtByHand::Kvm::Disabled;
+        QTRY_VERIFY_WITH_TIMEOUT(can(lookedAt(*device), u"kvm_on"_s), 5000);
+        const base::Result<core::Done> again = pressed(*device, u"kvm_on"_s);
+        QVERIFY2(again, qPrintable(wordsOf(again)));
+        QVERIFY(engine.listener);
+    }
+
+    // F10 of the outside code review of 0.4.0: the Put's answer that says its listener, in a way that cannot be
+    // read ("false" with a sign after it that cannot be shown), is no yes: whether its listener was switched on is
+    // said not known, never done.
+    void aListenerPutsAnswerThatCannotBeReadIsNoYes()
+    {
+        AmtByHand engine;
+        engine.kvm = AmtByHand::Kvm::Disabled;
+        engine.listener = false;
+        engine.keepsListenerOff = true;
+        engine.putAnswerNotAsWritten = true;
+        Run run;
+        const auto device = driverOf(engine, run);
+        QVERIFY(lookedAt(*device).state == u"online"_s);
+        const base::Result<core::Done> came = pressed(*device, u"kvm_on"_s);
+        QCOMPARE(codeOf(came), std::string("timeout"));
+        QVERIFY(AmtDevice::mayHaveBeenDone(came.error()));
+        QVERIFY2(wordsOf(came).startsWith(u"Its KVM was switched on on the engine, and whether its redirection "
+                                          u"listener was is not known"_s),
+                 qPrintable(wordsOf(came)));
+        QCOMPARE(engine.kvmChanges, (QList<QByteArray>{"RequestedState=2", "ListenerEnabled=true"}));
+        QVERIFY(!engine.listener);
     }
 
     // T12, its rest: a status other than 200 without a Fault element, or another output than the method's own, says

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <limits>
 #include <utility>
 
 #include <QCryptographicHash>
@@ -94,7 +95,34 @@ int SignInPacing::times(const Mark& what) const
 qint64 SignInPacing::waitLeftMs(const Mark& what) const
 {
     const auto found = m_known.constFind(what);
-    return found == m_known.constEnd() ? 0 : std::max<qint64>(0, found->kept.untilMs - now());
+    if (found == m_known.constEnd()) {
+        return std::max(waitForRoomMs(), overflowLeftMs());
+    }
+    return std::max<qint64>(0, found->kept.untilMs - now());
+}
+
+qint64 SignInPacing::overflowLeftMs() const
+{
+    return std::max<qint64>(0, m_overflowUntilMs - now());
+}
+
+qint64 SignInPacing::waitForRoomMs() const
+{
+    if (m_known.size() < m_most * mostAtAllTimes) {
+        return 0;
+    }
+    const qint64 at = now();
+    qint64 soonest = std::numeric_limits<qint64>::max();
+    for (const Held& held : m_known) {
+        if (held.kept.out != 0) {
+            continue; // (let go of only once what it came to is heard)
+        }
+        if (held.kept.untilMs <= at) {
+            return 0;
+        }
+        soonest = std::min(soonest, held.kept.untilMs);
+    }
+    return soonest == std::numeric_limits<qint64>::max() ? roomLookedForAgainMs : soonest - at;
 }
 
 void SignInPacing::drop(const Mark& what)
@@ -125,6 +153,12 @@ qint64 SignInPacing::keep(const Mark& what, int noes, int silent, qint64 waitMs,
         wasOut = found->kept.out;
     }
     drop(what);
+    // (One new to this, past four times the most with none that can go: not kept, and it waits for room, as waitLeftMs
+    // says to whoever would offer it. N2 of the outside security review of 0.3.0, 1-F3: what was kept had no bound.)
+    if (const qint64 room = waitForRoomMs(); room > 0) {
+        settled(what);
+        return std::max(waitMs, room);
+    }
     const qint64 until = std::max(at + waitMs, standing);
     m_order.push_back(what); // (the newest last)
     m_known.insert(what, Held{Kept{noes, silent, until, out.value_or(wasOut)}, std::prev(m_order.end())});
@@ -350,6 +384,7 @@ void SignInPacing::clear()
 {
     m_known.clear();
     m_order.clear();
+    m_overflowUntilMs = 0;
     for (const Mark& mark : m_waiting.keys()) {
         settled(mark);
     }
@@ -368,9 +403,10 @@ QList<SignInPacing::Saved> SignInPacing::saved() const
     return all;
 }
 
-void SignInPacing::restore(const QList<Saved>& kept)
+void SignInPacing::restore(const QList<Saved>& kept, qint64 overflowLeftMs)
 {
     const qint64 at = now();
+    qint64 overflowUntil = at + std::max<qint64>(0, overflowLeftMs);
     for (const Saved& one : kept) {
         if (one.mark.digest.isEmpty() || (one.noes <= 0 && one.silent <= 0 && one.leftMs <= 0)) {
             continue;
@@ -386,9 +422,19 @@ void SignInPacing::restore(const QList<Saved>& kept)
             found->kept = taken;
             continue;
         }
+        // (Nor past four times the most, with none that can go: N2 of 1-F3. Its hold, where it had not run out, holds
+        // every one not kept as long: F7 of the second outside code review of 0.4.0.)
+        if (m_known.size() >= m_most * mostAtAllTimes) {
+            makeRoom();
+            if (waitForRoomMs() > 0) {
+                overflowUntil = std::max(overflowUntil, taken.untilMs);
+                continue;
+            }
+        }
         m_order.push_back(one.mark);
         m_known.insert(one.mark, Held{taken, std::prev(m_order.end())});
     }
+    m_overflowUntilMs = std::max(m_overflowUntilMs, overflowUntil > at ? overflowUntil : 0);
     makeRoom();
     touched();
 }

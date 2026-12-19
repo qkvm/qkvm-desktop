@@ -196,6 +196,8 @@ public:
     // Updates that arrived, and those of them that drew something.
     std::uint64_t updates() const noexcept { return m_updates; }
     std::uint64_t frames() const noexcept { return m_frames; }
+    // Rectangles of the update under way not read whole yet (0 between updates).
+    int rectanglesLeft() const noexcept { return m_rectsLeft; }
     // What the updates that arrived changed since the last take, in their order (the whole screen where it changed its
     // size, or where they changed more rectangles than mostChanged); and whether the size changed meanwhile.
     struct Changed {

@@ -54,7 +54,11 @@ class JetKvmDevice;
 //   ended without coming about, cards make no offer (they are told `not_through`, and a look says it on
 //   the card, with "Show here"); only a window that is opened, and resume(), offer again. A window that
 //   stays open retries at the driver's growing hold, as before: the person is watching it, and asked for it.
-//   A connection that comes about ends that.
+//   A connection that comes about ends that. An offer the JetKVM refused in so many words ({"error": ...} in the
+//   answer's place) took the viewer from nobody: there cards offer again by themselves, offerAgainFirstMs after it and
+//   twice as long after each such refusal in a row, offerAgainMostMs at the longest, and are told so meanwhile; a
+//   window, "Show here" and what a person asks go at once, as before (the web's OFFER_AGAIN_FIRST and
+//   OFFER_AGAIN_MOST, 0.4.1; D15).
 // * Another JetKVM at its address (J5: its driver asks which JetKVM answers before every line, JetKvmDevice): no line
 //   and no offer; every card is told so (`another_machine`) until the one it is known by answers again, and a card's
 //   connection asks again at the driver's sameJetKvmEveryMs; "Show here", a window that is opened, and what a person
@@ -75,9 +79,16 @@ public:
         int unwatchedEveryMs = 10'000; // how often that is looked at
         int endingWaitMs = 8'000;      // the web's HAND_OVER_GRACE and 6 s
         int retryPauseMs = 3'000;      // the web's RETRY_PAUSE
+        // After an offer the JetKVM refused, a card's next, doubled after each refusal in a row up to the second (the
+        // web's OFFER_AGAIN_FIRST and OFFER_AGAIN_MOST).
+        int offerAgainFirstMs = 5'000;
+        int offerAgainMostMs = 120'000;
         // How long keyboard and mouse wait for a connection whose keys are ready: the web's _keys_ready (twice the
         // handshake's window and four TAKE_WITHIN), and the connecting before it (CONNECT_TIMEOUT).
         int inputReadyWithinMs = 39'000;
+        // The clock its pauses go by, in milliseconds: a test's where one is given (F14 of the outside code review of
+        // 0.4.0), else the PC's steady clock from the viewer's making.
+        std::function<qint64()> clockMs;
     };
 
     JetKvmViewer(JetKvmDevice& device, std::shared_ptr<JetKvmKept> kept, Pace pace, QObject* parent = nullptr);
@@ -133,7 +144,7 @@ private:
     // What its five questions of a look were answered: its video, its USB, its extension, its version, its drive.
     using Said = std::array<std::optional<base::Result<json::Value>>, 5>;
 
-    qint64 now() const { return m_clock.elapsed(); }
+    qint64 now() const { return m_pace.clockMs ? m_pace.clockMs() : m_clock.elapsed(); }
     // `eventsAtAsking`: what the connection had said of its input in events when the look was asked; an answer to
     // getVideoState asked before an event that came since is older than it, and the event's word stands (10f).
     std::optional<Status> made(const Said& said, const std::optional<base::Result<json::Value>>& atx,
@@ -167,6 +178,9 @@ private:
     qint64 m_newestKeyUs = 0;
     std::optional<base::Error> m_lastError;
     qint64 m_retryAt = 0;
+    // After offers the JetKVM refused, how many in a row, and when a card may make the next (above).
+    int m_offersRefused = 0;
+    qint64 m_offerAgainAt = 0;
     QTimer m_tick;
     QTimer m_retry;
     QTimer m_endingWait;

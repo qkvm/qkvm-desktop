@@ -93,6 +93,14 @@ Dialog {
                 tone: "warn"
                 text: box.menu.warning ?? ""
             }
+            // Why nothing is offered that would act on it: a qKVM server older than 0.4.0 (as far as it says).
+            Note {
+                objectName: "menuKeptToLooking"
+                width: parent.width
+                visible: text !== ""
+                tone: "warn"
+                text: box.menu.keptToLooking ?? ""
+            }
             // The battery of its Fingerbot, where that is low (as the page warns of it).
             Note {
                 objectName: "menuBattery"

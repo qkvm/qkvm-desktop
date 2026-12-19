@@ -1,11 +1,13 @@
 #include <qkvm/core/live_link.h>
 
 #include <algorithm>
+#include <memory>
 #include <optional>
 #include <utility>
 
 #include <QJsonArray>
 #include <QJsonDocument>
+#include <QPointer>
 #include <QtEndian>
 
 #include <qkvm/core/server_client.h>
@@ -266,8 +268,88 @@ void LiveLink::askForAKeyFrame()
     say({{u"t"_s, u"key_frame"_s}});
 }
 
+void LiveLink::keepToLooking(const QString& code, const QString& sentence)
+{
+    m_lookOnly = std::pair{code, sentence};
+}
+
+void LiveLink::askFirst(std::function<void(std::function<void(Refusal)>)> ask)
+{
+    m_askFirst = std::move(ask);
+}
+
 void LiveLink::askControl(bool on)
 {
+    if (!m_askFirst) {
+        control(on);
+        return;
+    }
+    // A giving back that comes while its own asking (the last, with none behind it) still waits for the server's word
+    // calls that asking off: neither goes, both are answered here, the asking with no, and the word is nobody's when
+    // it comes. A word slow to come held such a giving back past the time the windows that share a line wait for it,
+    // and that ended the line (shared_live.cpp; the outside review of 0.4.0, A3).
+    if (!on && m_askingFirst != nullptr && m_turns.isEmpty()) {
+        *std::exchange(m_askingFirst, nullptr) = true;
+        answerHere(false, {}, {});
+        answerHere(false, {}, {});
+        return;
+    }
+    m_turns.append(Turn{on, false, {}});
+    nextTurn();
+}
+
+void LiveLink::nextTurn()
+{
+    // One asked at a time; a giving back goes as it comes to its turn, asking nothing (it goes where the line holds
+    // keyboard and mouse, and is answered here where it does not).
+    while (!m_askingFirst && !m_turns.isEmpty() && !m_ended && !m_closing) {
+        const Turn turn = m_turns.takeFirst();
+        if (!turn.on) {
+            control(false);
+            continue;
+        }
+        // (Each answer taken once, and only its own asking's: one answered twice would otherwise answer the asking
+        // after it, which is out by then; nor that of an asking called off.)
+        auto answered = std::make_shared<bool>(false);
+        m_askingFirst = answered;
+        m_askFirst([self = QPointer<LiveLink>(this), turn, answered](Refusal refused) {
+            if (self == nullptr || std::exchange(*answered, true)) {
+                return;
+            }
+            self->m_askingFirst = nullptr;
+            // (Once the line has ended, neither says anything on it, nor asks again: nextTurn.)
+            self->m_lookOnly = std::move(refused);
+            if (turn.take) {
+                self->takeOverNow(turn.from);
+            } else {
+                self->control(true);
+            }
+            self->nextTurn();
+        });
+    }
+}
+
+void LiveLink::answerHere(bool on, const QString& code, const QString& message)
+{
+    // (A turn later, in the order asked, as the server would answer it; never once the line has ended, whose last word
+    // was that.)
+    QMetaObject::invokeMethod(
+        this,
+        [this, on, code, message] {
+            if (!m_ended) {
+                emit controlChanged(on, code, message);
+            }
+        },
+        Qt::QueuedConnection);
+}
+
+void LiveLink::control(bool on)
+{
+    if (m_lookOnly) {
+        // (Nothing goes: answered here.)
+        answerHere(false, on ? m_lookOnly->first : QString(), on ? m_lookOnly->second : QString());
+        return;
+    }
     if (!on) {
         // Given back: what is down is let go first, while the line still holds it.
         releaseAll();
@@ -280,7 +362,30 @@ void LiveLink::askControl(bool on)
 
 void LiveLink::takeOver(const QString& expectedOwner)
 {
-    if (!m_open || m_control || expectedOwner.isEmpty() || expectedOwner != m_owner.reference) {
+    if (!m_askFirst) {
+        takeOverNow(expectedOwner);
+        return;
+    }
+    m_turns.append(Turn{true, true, expectedOwner});
+    nextTurn();
+}
+
+void LiveLink::takeOverNow(const QString& expectedOwner)
+{
+    if (m_lookOnly) {
+        control(true);
+        return;
+    }
+    // (Not sent: answered here, never left without an answer, which on a line that windows share would have its next
+    // giving back taken for it and the line ended; where the line holds them already, with yes, and otherwise in the
+    // words those windows say it in, shared_live.cpp. The holder may have changed while the server's word was asked
+    // for: the outside review of 0.4.0, A2.)
+    if (m_control) {
+        answerHere(true, {}, {});
+        return;
+    }
+    if (!m_open || expectedOwner.isEmpty() || expectedOwner != m_owner.reference) {
+        answerHere(false, u"desktop:owner_changed"_s, u"The control holder changed. Ask for control again."_s);
         return;
     }
     m_asked.append(Asked::on);

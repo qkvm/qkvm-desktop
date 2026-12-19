@@ -3,6 +3,7 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
@@ -13,6 +14,7 @@
 #include <qkvm/core/pacing_file.h>
 #include <qkvm/core/sign_in_pacing.h>
 
+#include "deny_this_user.h"
 #include "memory_secrets.h"
 
 using namespace Qt::StringLiterals;
@@ -274,15 +276,119 @@ private slots:
         QCOMPARE(order.constLast().mark.digest, refused.constLast().digest);
     }
 
+    // F7 of the second outside code review of 0.4.0: holds taken back at a start and not kept, for want of room past
+    // four times the most, hold every one not kept as long as the longest of them (of unequal lengths here: an hour and
+    // five minutes); that is written down with the rest, and holds after the next start too.
+    void holdsThatWereNotKeptHoldAfterARestartToo()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.sign-ins"_s);
+        MemorySecrets secrets;
+        qint64 wallMs = 1'750'000'000'000;
+        qint64 steadyMs = 5'000;
+        QList<SignInPacing::Mark> marks;
+        {
+            SignInPacing pacing(SignInPacing::mostKept, [&steadyMs] { return steadyMs; });
+            PacingFile kept(pacing, file, secrets, Run::pace(wallMs));
+            kept.read();
+            // Four of a minute, then one of an hour and one of five minutes, the newest.
+            for (const int noes : {1, 1, 1, 1, 4, 2}) {
+                marks.append(SignInPacing::what(u"login", kvm, u"admin"_s, u"wrong-%1"_s.arg(marks.size())));
+                for (int no = 0; no < noes; ++no) {
+                    pacing.saidNo(marks.constLast(), steps);
+                }
+            }
+            QCOMPARE(pacing.waitLeftMs(marks.at(4)), 3'600'000);
+            QCOMPARE(pacing.waitLeftMs(marks.at(5)), 300'000);
+            QVERIFY(kept.waitForWritten(5000));
+        }
+        // Read back by a pacing that keeps four at all times: the hour and the five minutes are not kept.
+        wallMs += 10'000;
+        steadyMs = 70;
+        const SignInPacing::Mark another = SignInPacing::what(u"login", other, u"admin"_s, u"another"_s);
+        {
+            SignInPacing pacing(1, [&steadyMs] { return steadyMs; });
+            PacingFile kept(pacing, file, secrets, Run::pace(wallMs));
+            kept.read();
+            QVERIFY(kept.putAside().isEmpty());
+            QCOMPARE(pacing.kept(), SignInPacing::mostAtAllTimes);
+            QCOMPARE(pacing.waitLeftMs(marks.at(0)), 50'000);
+            QCOMPARE(pacing.times(marks.at(4)), 0);
+            QCOMPARE(pacing.waitLeftMs(marks.at(4)), 3'590'000);
+            QCOMPARE(pacing.waitLeftMs(marks.at(5)), 3'590'000);
+            QCOMPARE(pacing.waitLeftMs(another), 3'590'000);
+            QCOMPARE(pacing.overflowLeftMs(), 3'590'000);
+            // Written down again with the next change.
+            pacing.saidNo(marks.at(0), steps);
+            QVERIFY(kept.waitForWritten(5000));
+        }
+        wallMs += 10'000;
+        steadyMs = 900;
+        SignInPacing pacing(SignInPacing::mostKept, [&steadyMs] { return steadyMs; });
+        PacingFile kept(pacing, file, secrets, Run::pace(wallMs));
+        kept.read();
+        QVERIFY(kept.putAside().isEmpty());
+        QCOMPARE(pacing.waitLeftMs(marks.at(4)), 3'580'000);
+        QCOMPARE(pacing.waitLeftMs(another), 3'580'000);
+        QCOMPARE(pacing.times(marks.at(0)), 2);
+        steadyMs += 3'580'000;
+        QCOMPARE(pacing.waitLeftMs(another), 0);
+    }
+
+    // F7 still: a hold that stands and does not fit in what is written (the oldest of holds of some 40 KB each, its
+    // hold an hour and theirs a minute) holds every one not written as long, after the next start: behind twice as many
+    // as fit, or as the one that does not fit itself (a name of 3 MB behind 6 MB of the others).
+    void aHoldThatDoesNotFitInTheFileStillHolds_data()
+    {
+        QTest::addColumn<int>("hoursUser"); // characters of its user's name
+        QTest::addColumn<int>("many");      // minute holds after it
+        QTest::newRow("older than those that fill the file") << 40'000 << 420;
+        QTest::newRow("itself the one that does not fit") << 3'000'000 << 150;
+    }
+    void aHoldThatDoesNotFitInTheFileStillHolds()
+    {
+        QFETCH(const int, hoursUser);
+        QFETCH(const int, many);
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.sign-ins"_s);
+        MemorySecrets secrets;
+        qint64 wallMs = 1'750'000'000'000;
+        const QString user(40'000, u'u');
+        const SignInPacing::Mark hour = SignInPacing::what(u"login", kvm, QString(hoursUser, u'h'), u"wrong"_s);
+        QList<SignInPacing::Mark> refused;
+        {
+            Run first(file, secrets, wallMs);
+            first.kept.read();
+            for (int no = 0; no < 4; ++no) {
+                first.pacing.saidNo(hour, steps);
+            }
+            for (qsizetype one = 0; one < many; ++one) {
+                refused.append(SignInPacing::what(u"login", kvm, user, u"wrong-%1"_s.arg(one)));
+                first.pacing.saidNo(refused.constLast(), steps);
+            }
+            QVERIFY(first.kept.waitForWritten(60'000));
+        }
+        wallMs += 10'000;
+        Run second(file, secrets, wallMs);
+        second.kept.read();
+        QVERIFY(second.kept.putAside().isEmpty());
+        QCOMPARE(second.pacing.times(hour), 0);
+        QCOMPARE(second.pacing.waitLeftMs(hour), 3'590'000);
+        QCOMPARE(second.pacing.waitLeftMs(refused.constLast()), 50'000);
+    }
+
     void aFileThatCannotBeReadIsPutAsideAndNothingIsHeld_data()
     {
         QTest::addColumn<int>("how"); // 0: not JSON; 1: another version; 2: sealed under another key; 3: cut short;
-                                      // 4: its key gone from the store
+                                      // 4: its key gone from the store; 5: larger than is read
         QTest::newRow("not JSON") << 0;
         QTest::newRow("another version") << 1;
         QTest::newRow("sealed under another key") << 2;
         QTest::newRow("cut short") << 3;
         QTest::newRow("its key gone") << 4;
+        // (F8 of the outside code review of 0.4.0: the reader held it open as it moved it, and Windows refused the
+        // move; nothing was kept on disk in that run, nor in any after it.)
+        QTest::newRow("larger than is read") << 5;
     }
 
     void aFileThatCannotBeReadIsPutAsideAndNothingIsHeld()
@@ -311,6 +417,8 @@ private slots:
         } else if (how == 3) {
             top.insert(u"sealed"_s, top.value("sealed"_L1).toString().left(20));
             written = QJsonDocument(top).toJson();
+        } else if (how == 5) {
+            written.append(QByteArray(qint64{16} * 1024 * 1024 + 1 - written.size(), ' '));
         } else {
             secrets.all.remove(QString::fromLatin1(PacingFile::keyName));
         }
@@ -335,6 +443,41 @@ private slots:
         Run third(file, secrets, wallMs);
         third.kept.read();
         QCOMPARE(third.pacing.times(refused), 1);
+    }
+
+    // F1 of the outside code review of 0.4.0: a file Windows cannot tell of (a share gone for a moment, a folder this
+    // user may not look into, a file whose own list shuts them out: Qt's look says "not there" for each) is not taken
+    // for none, for the next change to write a file of its own over it. It is tried, and put aside where it cannot be
+    // read; where it cannot be put aside either, nothing is written over it.
+    void aFileThatCannotBeLookedAtIsNotTakenForNone()
+    {
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json.sign-ins"_s);
+        MemorySecrets secrets;
+        qint64 wallMs = 1'750'000'000'000;
+        const SignInPacing::Mark refused = SignInPacing::what(u"login", kvm, u"admin"_s, u"wrong"_s);
+        const SignInPacing::Mark later = SignInPacing::what(u"login", other, u"admin"_s, u"wrong"_s);
+        {
+            Run first(file, secrets, wallMs);
+            first.kept.read();
+            first.pacing.saidNo(refused, steps);
+            QVERIFY(first.kept.waitForWritten(5000));
+        }
+        const QByteArray written = bytesOf(file);
+        Run second(file, secrets, wallMs);
+        {
+            const qkvm::core::testing::DenyThisUser listing(folder.path(), FILE_LIST_DIRECTORY);
+            const qkvm::core::testing::DenyThisUser looking(file, FILE_READ_ATTRIBUTES | FILE_READ_DATA | FILE_READ_EA);
+            QVERIFY(listing.ok() && looking.ok());
+            QVERIFY2(!QFileInfo::exists(file), "the file could still be looked at: the case does not stand");
+            second.kept.read();
+        }
+        second.pacing.saidNo(later, steps);
+        if (second.kept.keeps()) {
+            QVERIFY(second.kept.waitForWritten(5000));
+        }
+        QVERIFY2(bytesOf(file) == written || bytesOf(second.kept.putAside()) == written,
+                 "a file that could not be looked at was written over");
     }
 
     void itIsWrittenOffTheInterfaceThreadOneWriteForWhatChangesMeanwhile()

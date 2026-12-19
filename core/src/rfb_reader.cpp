@@ -109,9 +109,9 @@ rfb::Options withClocks(rfb::Options options, const std::atomic<bool>* stopping)
 
 } // namespace
 
-RfbReader::RfbReader(QObject* home, std::function<void()> ready, rfb::Options options, SecretText password)
+RfbReader::RfbReader(QObject* home, std::function<void()> ready, rfb::Options options, SecretText password, Seen seen)
     : m_client(withClocks(std::move(options), &m_stopping)), m_password(std::move(password)),
-      m_holdsAPassword(!m_password.isEmpty()), m_home(home), m_ready(std::move(ready))
+      m_holdsAPassword(!m_password.isEmpty()), m_seen(std::move(seen)), m_home(home), m_ready(std::move(ready))
 {}
 
 RfbReader::~RfbReader() = default;
@@ -221,6 +221,9 @@ void RfbReader::readOne(const QByteArray& bytes)
     const int width = m_client.width();
     const int height = m_client.height();
     m_over = !fed.ok();
+    if (m_seen) {
+        m_seen(m_client.updates(), m_client.frames(), m_client.rectanglesLeft(), false);
+    }
     // The hand-over is brought up to the screen whole where its picture is not the screen's (another size, or the
     // screen has it), or the update changed the most of it: copied before the lock, with which the screen takes. And
     // all of it is told where the screen holds another size, or the update changed the size or the most of it.
@@ -317,6 +320,9 @@ base::Result<void> RfbReader::answerTheChallenge(const std::array<std::uint8_t, 
 
 void RfbReader::makeStill(const Item& item)
 {
+    if (m_seen) {
+        m_seen(m_client.updates(), m_client.frames(), m_client.rectanglesLeft(), true);
+    }
     QByteArray made;
     if (m_client.width() > 0) {
         made = base::screen::still<QByteArray>(m_client.width(), m_client.height(), m_client.rgb(), item.asked);

@@ -63,6 +63,7 @@ QtObject {
     // for questions of its own: the second security review of 0.3.0, 3-C1.)
     readonly property string notEncryptedHintOwnWall: qsTr("A KVM or VNC server of this wall is spoken to unencrypted: what is seen and typed there can be read on the way, and its password read or worked out from what goes. Anything on the way can make a PC's Intel AMT engine over http:// do whatever its account may, and work out a weak password from what it sees. Its card says which, with http:// or vnc:// before its address.")
     readonly property string restartedLocked: qsTr("This qKVM was restarted locked, and reaches no machine until somebody has signed in.")
+    readonly property string providerAccounts: qsTr("An account that signs in through an identity provider cannot sign in here: qKVM Desktop does not sign in through one. Ask an admin of this qKVM for an account with a password.")
     readonly property string tryingAgainByItsLink: qsTr("This screen opens by its display link, and asks again by itself until its qKVM answers.")
 
     // The bar.

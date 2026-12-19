@@ -8,6 +8,7 @@
 #include <utility>
 #include <vector>
 
+#include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QHash>
 #include <QJsonArray>
@@ -231,11 +232,26 @@ struct Qkvm {
     int liveAsked = 0;
     bool liveInUse = false;
     // A refusal of every pass in the server's own shape (409), where there is one. And the machine each tile is at, as
-    // a server 0.4.0 names it (`target`), by its id; none: none named, as before 0.4.0. (Its word of what it is says
-    // so too: 0.4.0 where it names one. What names its machine is sent after a word asked after it, and one of 0.1.0
-    // would refuse it: the seventh re-check of the outside review of 0.2.1, t3.1.)
+    // a server 0.4.0 names it (`target`), by its id: where `targets` has none, one of its own. And what it says it is:
+    // a server before 0.4.0 (before040) names none, and its machines are only looked at (the outside security review of
+    // 0.3.0, 8-F2).
     QByteArray liveRefusal;
     QHash<QString, QString> targets;
+    QByteArray version = "0.4.0";
+    bool namesTargets = true;
+    void before040()
+    {
+        version = "0.3.2";
+        namesTargets = false;
+    }
+    QString targetOf(const QString& machine) const
+    {
+        if (targets.contains(machine) || !namesTargets) {
+            return targets.value(machine);
+        }
+        return QString::fromLatin1(
+            QCryptographicHash::hash((called + u'/' + machine).toUtf8(), QCryptographicHash::Md5).toHex());
+    }
     // Where each of its machines is (`host`), by its id; none: 192.168.1.20.
     QHash<QString, QString> hosts;
     // Every pass asked for, by its address.
@@ -279,8 +295,8 @@ struct Qkvm {
     Answered answered(const Asked& asked)
     {
         if (asked.path == "/healthz") {
-            return {200, R"({"status": "ok", "version": ")" + QByteArray(targets.isEmpty() ? "0.1.0" : "0.4.0") +
-                             R"(", "api": )" + apis + R"(, "page": "3f2a9c", "locked": false})"};
+            return {200, R"({"status": "ok", "version": ")" + version + R"(", "api": )" + apis +
+                             R"(, "page": "3f2a9c", "locked": false})"};
         }
         if (asked.path == "/api/v1/display") {
             if (QJsonDocument::fromJson(asked.body).object()[u"key"_s].toString().toLatin1() != displayKey) {
@@ -330,8 +346,8 @@ struct Qkvm {
                 if (consoles) {
                     device[u"open_url"_s] = u"http://192.168.1.20/"_s;
                 }
-                if (targets.contains(machine)) {
-                    device[u"target"_s] = targets.value(machine);
+                if (const QString target = targetOf(machine); !target.isEmpty()) {
+                    device[u"target"_s] = target;
                 }
                 devices.append(device);
             }
@@ -356,9 +372,9 @@ struct Qkvm {
                 all[machine] = QJsonObject{{u"state"_s, state}, {u"console"_s, consoles}};
                 // (Each row of the machine its wall names, as a server 0.4.0 says it: one that names none is not taken
                 // for a tile the wall names one at, the outside review of 0.2.1, 3.1.)
-                if (targets.contains(machine)) {
+                if (const QString target = targetOf(machine); !target.isEmpty()) {
                     auto status = all[machine].toObject();
-                    status[u"target"_s] = targets.value(machine);
+                    status[u"target"_s] = target;
                     all[machine] = status;
                 }
                 if (capabilities) {
@@ -382,7 +398,9 @@ struct Qkvm {
             rows.afterMs = statusAfterMs;
             return rows;
         }
-        if (asked.method == "POST" && asked.path.endsWith("/console")) {
+        // (A route by its path: a server 0.4.0 is asked a machine's console and the computers it wakes for the machine
+        // the tile was at, `?target=`.)
+        if (asked.method == "POST" && asked.path.split('?').value(0).endsWith("/console")) {
             ++consoleAsked;
             Answered pass = json({{u"url"_s, u"http://192.168.1.20/console?pass=one-use"_s}});
             pass.afterMs = consoleAfterMs;
@@ -408,7 +426,7 @@ struct Qkvm {
             saved.afterMs = savedAfterMs;
             return saved;
         }
-        if (asked.path.endsWith("/wol")) {
+        if (asked.path.split('?').value(0).endsWith("/wol")) {
             return json({{u"targets"_s, QJsonArray()}});
         }
         if (asked.method == "POST" && asked.path.endsWith("/actions")) {
@@ -1266,6 +1284,11 @@ private slots:
         const QString ofFirst = key(desk.first, u"a"_s);
         const QString ofSecond = key(desk.second, u"a"_s);
         QTRY_COMPARE(keysOf(window.wall), (QStringList{ofFirst, ofSecond}));
+        // (Keys go only where the computer on screen is known, by its status, which comes after its wall (core::aimed):
+        // chosen before it, they are refused and nothing is sent. On a busy machine it came after the choice on
+        // 2026-12-18.)
+        QTRY_COMPARE(stateOnTheCardOf(window.wall, ofFirst), u"online"_s);
+        QTRY_COMPARE(stateOnTheCardOf(window.wall, ofSecond), u"online"_s);
         // Two cards, each with a stream of its own in the window's engine.
         const quint32 firstStream = onTheCardOf(window.wall, ofFirst, ui::WallModel::StreamRole).toUInt();
         const quint32 secondStream = onTheCardOf(window.wall, ofSecond, ui::WallModel::StreamRole).toUInt();
@@ -1345,6 +1368,8 @@ private slots:
         const QString secondB = key(desk.second, u"b"_s);
         const QString kvm = key(desk.pc, build);
         QTRY_COMPARE(stateOnTheCardOf(picking.wall, kvm), u"online"_s);
+        QTRY_COMPARE(stateOnTheCardOf(picking.wall, firstA), u"online"_s);
+        QTRY_COMPARE(stateOnTheCardOf(picking.wall, secondA), u"online"_s);
         // Machines of each are picked; a menu is open of each server's, and a box for keys; and a
         // run goes over a machine of each server, and another over the second's and this PC's.
         picking.pick({firstA, secondA, kvm});
@@ -1411,6 +1436,10 @@ private slots:
         QTRY_COMPARE(keysOf(one.wall).size(), 6);
         const QString secondA = key(desk.second, u"a"_s);
         const QString secondB = key(desk.second, u"b"_s);
+        // (Keys go only where the computer on screen is known, by its status, which comes after its wall (core::aimed):
+        // chosen before it, they are refused and nothing is sent. On a busy machine it came after the choice on
+        // 2026-12-18.)
+        QTRY_COMPARE(stateOnTheCardOf(one.wall, secondA), u"online"_s);
         // An action to the second's machine, and the menu of another of its machines, whose saved
         // actions are on their way.
         one.actions.open(secondA);
@@ -1425,7 +1454,15 @@ private slots:
 
         // The second's answers come, and are taken: the action is told, its machine is free, and
         // the menu has the saved actions.
-        QTRY_COMPARE(toldIn(one.actions), QStringList{u"ok: a at second: Shift sent"_s});
+        const auto diagnose = [&] {
+            QStringList paths;
+            for (const Asked& heard : std::as_const(desk.secondServer.asked)) {
+                paths.append(QString::fromLatin1(heard.method + ' ' + heard.path));
+            }
+            return (toldIn(one.actions).join(u" | "_s) + u" // two: "_s + toldIn(two.actions).join(u" | "_s) +
+                    u" // acted "_s + QString::number(desk.secondQkvm.acted.size()) + u" // "_s + paths.join(u", "_s));
+        };
+        QTRY_VERIFY2(toldIn(one.actions) == QStringList{u"ok: a at second: Shift sent"_s}, qPrintable(diagnose()));
         QTRY_VERIFY(offers(two.actions, u"saved:1"_s));
         QCOMPARE(two.actions.menu().value(u"title"_s).toString(), u"b at second"_s);
         one.actions.open(secondA);
@@ -1552,6 +1589,10 @@ private slots:
         QVERIFY(actable(kvm));
         QVERIFY(!actable(secondA));
         QVERIFY(window.actions.allowed());
+        // (Keys go only where the computer on screen is known, by its status, which comes after its wall (core::aimed):
+        // chosen before it, they are refused and nothing is sent. On a busy machine it came after the choice on
+        // 2026-12-18.)
+        QTRY_COMPARE(stateOnTheCardOf(window.wall, firstA), u"online"_s);
 
         // The viewer's machine has no menu; the operator's has, and what is chosen there goes to
         // its server.
@@ -1574,13 +1615,15 @@ private slots:
         window.actions.open(firstB);
         QVERIFY(!window.actions.menu().isEmpty());
         desk.firstQkvm.role = u"viewer"_s;
-        QTRY_VERIFY_WITH_TIMEOUT(!actable(firstA), 5000);
+        // (Heard at the next asking of who is signed in, which waits on the status rounds: with the status 300 ms slow
+        // it took 5.45 s on 2026-12-18.)
+        QTRY_VERIFY_WITH_TIMEOUT(!actable(firstA), 15'000);
         QVERIFY(window.actions.menu().isEmpty());
         QCOMPARE(window.wall.pickedMachines(), QStringList{kvm});
         QVERIFY(window.wall.selecting());
         // And the second makes its viewer an operator: its machines may be acted on.
         desk.secondQkvm.role = u"operator"_s;
-        QTRY_VERIFY_WITH_TIMEOUT(actable(secondA), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(actable(secondA), 15'000);
         window.actions.open(secondA);
         QCOMPARE(window.actions.menu().value(u"title"_s).toString(), u"a at second"_s);
     }
@@ -2498,6 +2541,7 @@ private slots:
     void aTileOfAServerBefore040ListedAtAnotherAddressIsDrawnAfresh()
     {
         Desk desk;
+        desk.firstQkvm.before040();
         Window& one = desk.window(true);
         desk.comeTo(desk.first);
         QTRY_COMPARE(keysOf(one.wall).size(), 2);
@@ -2717,6 +2761,37 @@ private slots:
         QTRY_VERIFY(!desk.firstServer.live.isConnected());
     }
 
+    // The outside security review of 0.3.0, 8-F2: a machine of a server before 0.4.0 is had live, large, as before, and
+    // its keyboard and mouse are not asked for: taking them says what the user can do instead, and nothing of it goes
+    // on the line or to the server.
+    void theLargeViewOfAServerBefore040IsOnlyLookedAt()
+    {
+        Desk desk;
+        desk.firstQkvm.before040();
+        desk.firstQkvm.live = true;
+        desk.firstQkvm.capabilities = QStringList{u"live"_s, u"control"_s, u"text"_s};
+        Window& window = desk.window();
+        ui::ControlView view;
+        ui::KeysByHand keys;
+        ui::MachineControl machine(view, keys);
+        machine.setInFront(true);
+        desk.merged.drive(window.wall, machine);
+        desk.comeTo(desk.first);
+        QTRY_COMPARE(keysOf(window.wall).size(), 2);
+        window.wall.setEnlargedPixels(1000);
+        window.wall.enlarge(key(desk.first, u"a"_s));
+        QTRY_VERIFY(desk.firstServer.live.isConnected());
+        QTRY_VERIFY(view.isPossible());
+        view.take();
+        QTRY_COMPARE(view.problem(), QString::fromUtf8(core::olderServerSaid));
+        QVERIFY(!view.isOn());
+        QVERIFY(!keys.listens);
+        QTest::qWait(300);
+        QVERIFY(desk.firstServer.live.saidOf(u"control"_s).isEmpty());
+        QVERIFY(desk.firstQkvm.acted.isEmpty());
+        QVERIFY(desk.firstServer.live.isConnected());
+    }
+
     // The outside review of 0.2.1, 4.6: the input the KVM of the machine shown large says it shows reaches its keyboard
     // and mouse at every word of the wall. Once it says another than the one they were taken on, they are given back,
     // and the picture stays.
@@ -2826,14 +2901,19 @@ private slots:
             client.setVersionWordMs(50);
             // (Its word older than allowed. Waited for longer, it is only older.)
             QTest::qWait(200);
+            // (Named, as the program names each machine it acts on: so it waits for a word asked after it, whatever a
+            // look said a moment before. Unnamed, as it was, a look at how the machines are answered in the last 50 ms
+            // made the word fresh, and the server's refusal of what names no machine came at once, before the lock or
+            // the leaving: seen in 2 of 10 runs on a test machine. And named, it would go where nothing stopped it.)
+            core::Action action = core::Action::plain(u"atx_power"_s);
+            action.target = desk.firstQkvm.targetOf(u"a"_s);
             const auto held = std::make_shared<std::atomic<bool>>(true);
             const auto letGo = qScopeGuard([held] { held->store(false); });
             desk.firstQkvm.healthHeld = held;
             const int asked = desk.firstServer.count("/healthz");
             const qsizetype acted = desk.firstQkvm.acted.size();
             QList<base::Result<core::Done>> told;
-            client.act(u"a"_s, core::Action::plain(u"atx_power"_s),
-                       [&told](const base::Result<core::Done>& one) { told.append(one); });
+            client.act(u"a"_s, action, [&told](const base::Result<core::Done>& one) { told.append(one); });
             QTRY_VERIFY(desk.firstServer.count("/healthz") > asked);
             if (byLock) {
                 desk.merged.setAppRestricted(true);
@@ -2938,12 +3018,17 @@ private slots:
         const qint64 after = givenBackAt - lastWordAt;
         QVERIFY2(after >= pace.inputWordOldAfterMs - 50,
                  qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
-        // (Within 0.45 s of the time allowed, and heard on the line within 0.25 s of that, whatever the load: one given
+        // (Within a look's time and 0.4 s of the time allowed, and heard on the line within 0.25 s of that: one given
         // back 5.4 s after the last word of a time allowed of 3 s passed the bound of twice it before, the fourth
         // re-check of the outside review of 0.2.1, of r3.7; one given back at 4.4 s, heard on the line at 5.3 s, the
         // bounds of 1.5 s and 1 s after it, the fifth; and one given back at 3.5 s, heard on the line at 3.8 s, those
-        // of 0.6 s and 0.4 s, the sixth. A look comes every 0.25 s.)
-        QVERIFY2(after < pace.inputWordOldAfterMs + 450,
+        // of 0.6 s and 0.4 s, the sixth, which the count of late looks below fails whatever the load where a look was
+        // asked when they were to be given back. A look comes every 0.25 s; 0.2 s for the load was 7 ms short once, on
+        // Arm in debug with real windows, 0.3.0's release. The bound has the load in it: a turn left out, given back at
+        // the next and asking nothing, may pass it, and is failed by the control's own test in steps of its own,
+        // test_control's keyboardAndMouseAreGivenBackAtTheFirstTurnOnceTheWordIsOld; the outside review of 0.4.0's
+        // test timings, F5.)
+        QVERIFY2(after < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
                  qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
         // (And at the first of its looks once the word was older than allowed, whatever the load: the control asked
         // none while they were held, after that time. Each look it asks while the word is fresh, and at the first once
@@ -3059,12 +3144,17 @@ private slots:
         const qint64 after = givenBackAt - lastWordAt;
         QVERIFY2(after >= pace.inputWordOldAfterMs - 50,
                  qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
-        // (Within 0.45 s of the time allowed, and heard on the line within 0.25 s of that, whatever the load: one given
+        // (Within a look's time and 0.4 s of the time allowed, and heard on the line within 0.25 s of that: one given
         // back 5.4 s after the last word of a time allowed of 3 s passed the bound of twice it before, the fourth
         // re-check of the outside review of 0.2.1, of r3.7; one given back at 4.4 s, heard on the line at 5.3 s, the
         // bounds of 1.5 s and 1 s after it, the fifth; and one given back at 3.5 s, heard on the line at 3.8 s, those
-        // of 0.6 s and 0.4 s, the sixth. A look comes every 0.25 s.)
-        QVERIFY2(after < pace.inputWordOldAfterMs + 450,
+        // of 0.6 s and 0.4 s, the sixth, which the count of late looks below fails whatever the load where a look was
+        // asked when they were to be given back. A look comes every 0.25 s; 0.2 s for the load was 7 ms short once, on
+        // Arm in debug with real windows, 0.3.0's release. The bound has the load in it: a turn left out, given back at
+        // the next and asking nothing, may pass it, and is failed by the control's own test in steps of its own,
+        // test_control's keyboardAndMouseAreGivenBackAtTheFirstTurnOnceTheWordIsOld; the outside review of 0.4.0's
+        // test timings, F5.)
+        QVERIFY2(after < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
                  qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
         // (And at the first of its looks once the word was older than allowed, whatever the load: the control asked
         // none while they were held, after that time. Each look it asks while the word is fresh, and at the first once
@@ -3179,12 +3269,17 @@ private slots:
         const qint64 after = givenBackAt - lastWordAt;
         QVERIFY2(after >= pace.inputWordOldAfterMs - 50,
                  qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
-        // (Within 0.45 s of the time allowed, and heard on the line within 0.25 s of that, whatever the load: one given
+        // (Within a look's time and 0.4 s of the time allowed, and heard on the line within 0.25 s of that: one given
         // back 5.4 s after the last word of a time allowed of 3 s passed the bound of twice it before, the fourth
         // re-check of the outside review of 0.2.1, of r3.7; one given back at 4.4 s, heard on the line at 5.3 s, the
         // bounds of 1.5 s and 1 s after it, the fifth; and one given back at 3.5 s, heard on the line at 3.8 s, those
-        // of 0.6 s and 0.4 s, the sixth. A look comes every 0.25 s.)
-        QVERIFY2(after < pace.inputWordOldAfterMs + 450,
+        // of 0.6 s and 0.4 s, the sixth, which the count of late looks below fails whatever the load where a look was
+        // asked when they were to be given back. A look comes every 0.25 s; 0.2 s for the load was 7 ms short once, on
+        // Arm in debug with real windows, 0.3.0's release. The bound has the load in it: a turn left out, given back at
+        // the next and asking nothing, may pass it, and is failed by the control's own test in steps of its own,
+        // test_control's keyboardAndMouseAreGivenBackAtTheFirstTurnOnceTheWordIsOld; the outside review of 0.4.0's
+        // test timings, F5.)
+        QVERIFY2(after < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
                  qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
         // (And at the first of its looks once the word was older than allowed, whatever the load: the control asked
         // none while they were held, after that time. Each look it asks while the word is fresh, and at the first once
@@ -3421,6 +3516,7 @@ private slots:
         // under way still.
         desk.comeTo(desk.first);
         QTRY_COMPARE(keysOf(window.wall).size(), 4);
+        QTRY_COMPARE(stateOnTheCardOf(window.wall, firstA), u"online"_s);
         window.actions.open(firstA);
         window.actions.choose(u"keys:ShiftLeft"_s);
         QTRY_COMPARE(desk.firstQkvm.acted.size(), 2);

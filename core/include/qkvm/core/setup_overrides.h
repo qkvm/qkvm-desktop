@@ -240,6 +240,12 @@ private:
     // Records kept beside those kept now: one of the same server keeps the later doubt, and its mark where either had
     // one.
     void takeIn(const QList<Kept>& others);
+    // What a file that could not be read whole holds, read again where it can be now, else the file put aside; it
+    // stays in the way (m_inTheWay) where neither can be done.
+    void takeInWhatWasInTheWay();
+    // The file as it would be written with `left`: none where it would hold more than the reader takes (more than
+    // mostKept records, or more than mostFileBytes).
+    static std::optional<QByteArray> fileOf(const QList<Kept>& left);
     void write();
     qsizetype indexOf(const QUrl& address, const QString& machine) const;
     // The prune itself, by a list that was read whole (prune).

@@ -219,12 +219,13 @@ QNetworkRequest asJson(QNetworkRequest asked)
     return asked;
 }
 
-// A body that carries a secret (a password, a passphrase), made once (secretJson, exportBody, importBody): held through
-// this one by every copy of the call that sends it, and written over by whoever lets go of it last (wipeInPlace passes
-// by what another still holds). Qt holds what it was handed until the reply goes, and lets go of it as the reply goes,
-// after the reply's own children; the line it went on goes a turn after that (onALineOfItsOwn), and keeps this until
-// then (sentKept). So the last copy is written over, as a driver's sign-in is (DeviceAsker's SentBody): it went in JSON
-// that Qt's documents made, and nothing wrote that over (the second security review of 0.3.0, 1-C4).
+// A body that carries a secret (a password, a passphrase, a display link's key), made once (secretJson, exportBody,
+// importBody): held through this one by every copy of the call that sends it, and written over by whoever lets go of
+// it last (wipeInPlace passes by what another still holds). Qt holds what it was handed until the reply goes, and lets
+// go of it as the reply goes, after the reply's own children; the line it went on goes a turn after that
+// (onALineOfItsOwn), and keeps this until then (sentKept). So the last copy is written over, as a driver's sign-in is
+// (DeviceAsker's SentBody): it went in JSON that Qt's documents made, and nothing wrote that over (the second security
+// review of 0.3.0, 1-C4).
 class SecretBody final {
 public:
     explicit SecretBody(QByteArray bytes) : m_bytes(std::move(bytes)) {}
@@ -299,49 +300,55 @@ void takeBack(const QList<QPointer<QNetworkReply>>& out)
 }
 
 // A server's version as its word of what it is says it, read whole: its first, second and third numbers (a version
-// without its third is taken as its first release), where it is one in the shape a QKVM gives it in (as Python's
-// packages write them: "0.4.0", "0.4", "0.4.0rc1", "0.4.0.post1", "0.4.0.dev2", "0.4.0+local"). Anything else cannot be
-// read, and is none: a version damaged after numbers that read ("0.4..", "0.3.2..0") among it (the fifth re-check of
-// the outside review of 0.2.1, of t3.1, r3.1 and n3.3: it was read by its first numbers).
-std::optional<std::array<int, 3>> versionNumbers(const QString& version)
+// without its third is taken as its first release), and whether it says a pre-release of them (a, b, rc or dev), where
+// it is one in the shape a QKVM gives it in (as Python's packages write them: "0.4.0", "0.4", "0.4.0rc1",
+// "0.4.0.post1", "0.4.0.dev2", "0.4.0+local"). Anything else cannot be read, and is none: a version damaged after
+// numbers that read ("0.4..", "0.3.2..0") among it (the fifth re-check of the outside review of 0.2.1, of t3.1, r3.1
+// and n3.3: it was read by its first numbers).
+struct VersionRead {
+    std::array<int, 3> numbers{};
+    bool third = false;      // its third number is written
+    bool preRelease = false; // a pre-release of those numbers: before them
+};
+std::optional<VersionRead> versionRead(const QString& version)
 {
     static const QRegularExpression whole(
-        u"\\A(\\d{1,4})\\.(\\d{1,4})(?:\\.(\\d{1,4}))?(?:(?:a|b|rc)\\d{1,4})?(?:\\.post\\d{1,4})?(?:\\.dev\\d{1,4})?"
+        u"\\A(\\d{1,4})\\.(\\d{1,4})(?:\\.(\\d{1,4}))?((?:a|b|rc)\\d{1,4})?(?:\\.post\\d{1,4})?(\\.dev\\d{1,4})?"
         u"(?:\\+[a-z0-9]{1,32}(?:\\.[a-z0-9]{1,32}){0,7})?\\z"_s);
     const QRegularExpressionMatch found = whole.match(version);
     if (!found.hasMatch()) {
         return std::nullopt;
     }
-    return std::array<int, 3>{found.captured(1).toInt(), found.captured(2).toInt(), found.captured(3).toInt()};
+    return VersionRead{{found.captured(1).toInt(), found.captured(2).toInt(), found.captured(3).toInt()},
+                       found.hasCaptured(3),
+                       found.hasCaptured(4) || found.hasCaptured(5)};
 }
 
 // Whether a server's version, as its word of what it is says it, is one that names the machine at each tile: 0.4.0
-// and later. `before`, where it is given, is whether it is not known to be one: a version before that, which reads no
-// `target`, and does what it is asked to whatever machine is at the tile (the outside re-check of 0.2.1, n3.3), or one
-// that cannot be read, taken as such (the fourth re-check of the outside review of 0.2.1, of t3.1: it was taken as a
-// version that reads it; and the fifth, of a damaged one).
+// and later, a pre-release of 0.4.0 among them. `before`, where it is given, is whether it is not known to be one: a
+// version before that, which reads no `target`, and does what it is asked to whatever machine is at the tile (the
+// outside re-check of 0.2.1, n3.3), or one that cannot be read, taken as such (the fourth re-check of the outside
+// review of 0.2.1, of t3.1: it was taken as a version that reads it; and the fifth, of a damaged one).
 bool namesItsMachines(const QString& version, bool* before = nullptr)
 {
-    const std::optional<std::array<int, 3>> numbers = versionNumbers(version);
-    const bool names = numbers && ((*numbers)[0] > 0 || (*numbers)[1] >= 4);
+    const std::optional<VersionRead> read = versionRead(version);
+    const bool names = read && (read->numbers[0] > 0 || read->numbers[1] >= 4);
     if (before != nullptr) {
         *before = !names;
     }
     return names;
 }
 
-// Whether a server's version, as its word of what it is says it, is not known to be 0.3.2 or later: one before, which
-// lists no mark of the list its images are on (MediaList::listed), and reads none with a change of media, which it then
-// does to whatever machine of that name is at the tile (the third re-check of the outside review of 0.2.1, t3.1); or
-// one that cannot be read, taken as such (the fourth re-check of it; and the fifth, of a damaged one: versionNumbers).
-bool listsBefore032(const QString& version)
+// Whether a server's version, as its word of what it is says it, is 0.4.0 or later: one that does what is to be done
+// to a machine only to the machine the mark it is sent with names (an action's `target`, a change of media's `listed`),
+// and nothing where the tile is at another by then. Its three numbers, as numbers; a pre-release of 0.4.0 is before
+// it, as is one with two numbers, one that says none and one that cannot be read (the outside security review of
+// 0.3.0, 8-F2). A pre-release of a later one is after it.
+bool actsByItsMarks(const QString& version)
 {
-    const std::optional<std::array<int, 3>> numbers = versionNumbers(version);
-    if (!numbers) {
-        return true;
-    }
-    const auto [major, minor, patch] = *numbers;
-    return major == 0 && (minor < 3 || (minor == 3 && patch < 2));
+    const std::optional<VersionRead> read = versionRead(version);
+    constexpr std::array<int, 3> first{0, 4, 0};
+    return read && read->third && (read->numbers > first || (read->numbers == first && !read->preRelease));
 }
 
 // Whether a machine's `target`, as a wall or a row of how the machines are gives it, names a machine: one in the shape
@@ -511,9 +518,9 @@ base::Result<void> ServerClient::setAddress(const QString& typed)
         // Nor whether it names its machines, nor when it last said what it is.
         m_namesHere = false;
         m_saysBeforeNaming = false;
-        m_saysBeforeListing = false;
         m_versionUnread = false;
         m_versionDoubted = false;
+        m_saysItActs = false;
         m_namedAsOf = m_wallsAsked;
         m_versionHeardAtMs.reset();
         // Nor which machine its tiles were at. (And what its lines show of their certificates is shown to nobody from
@@ -731,6 +738,15 @@ void ServerClient::watchCertificate(QNetworkReply* reply)
 void ServerClient::sendOut(const std::function<QNetworkReply*()>& send, qsizetype largest, bool signInCall, Answer done,
                            int takenBack, bool unnamed, bool does, Aim aimed, bool bound, const QString& tile)
 {
+    // What acts on a machine goes only to a server whose word of what it is, asked after it (ask), says 0.4.0 or
+    // later, and only where it names its machine: refused here otherwise, a turn later, with nothing sent (the outside
+    // security review of 0.3.0, 8-F2).
+    if (does) {
+        if (std::optional<base::Error> refused = refusedToAct(unnamed)) {
+            QTimer::singleShot(0, this, [done = std::move(done), why = std::move(*refused)] { done(why, nullptr); });
+            return;
+        }
+    }
     QNetworkReply* made = send();
     if (made == nullptr) {
         // (Held back by whoever made it as it was to go: an upload stopped while it waited for contact, or a live pass
@@ -822,36 +838,39 @@ void ServerClient::ask(std::function<QNetworkReply*()> send, qsizetype largest, 
                        std::optional<quint64> askedAfter)
 {
     // Of a machine, and naming none, to a server that names the machine at each tile: a server 0.4.0 takes it as an
-    // older program's, and does it to whatever machine is at the tile by then (the outside review of 0.2.1, 3.1). Not
-    // sent; told a turn later. So too what names it in a way the server last said it does not read (a version before
-    // 0.4.0 reads no `target`, before 0.3.2 no `listed`): also where contact came back by another call before this one
-    // was made, which then had nothing to wait for (the fourth re-check of the outside review of 0.2.1, of t3.1, r3.1
-    // and n3.3: it went, and reached whatever machine of that name was at the tile).
+    // older program's, and gives what is of whatever machine is at the tile by then (the outside review of 0.2.1, 3.1).
+    // Not sent; told a turn later. So too what names it by a `target` where the server last said a version before
+    // 0.4.0, which reads none: also where contact came back by another call before this one was made, which then had
+    // nothing to wait for (the fourth re-check of the outside review of 0.2.1, of t3.1, r3.1 and n3.3: it went, and
+    // reached whatever machine of that name was at the tile).
     // (Not where it is refused by what the server last said of its version, and that word is older than one look of
     // the wall: a server put to 0.3.2 or 0.4.0 in place since says so in nothing the wall hears, and is asked anew,
     // below; the fifth re-check of the outside review of 0.2.1, v3.7, where such a call stayed refused until contact
     // was lost and found again.)
+    // (What acts on a machine is not refused here, but held to the server's word asked after it, and refused or let go
+    // as it leaves, sendOut: the outside security review of 0.3.0, 8-F2.)
     const bool byItsVersion =
-        (aimed == Aim::byTarget && m_saysBeforeNaming) || (aimed == Aim::byListed && m_saysBeforeListing) ||
-        (aimed == Aim::unlisted && !m_saysBeforeListing) || (unnamed && m_versionUnread && !m_namesHere);
-    if (notForWhatAnswers(unnamed, aimed) && !(byItsVersion && versionWordIsOld())) {
+        (aimed == Aim::byTarget && m_saysBeforeNaming) || (unnamed && m_versionUnread && !m_namesHere);
+    if (!does && notForWhatAnswers(unnamed, aimed) && !(byItsVersion && versionWordIsOld())) {
         QTimer::singleShot(0, this,
                            [done = std::move(done)] { done(base::Error{notWhereItWas, notWhereItWasSaid}, nullptr); });
         return;
     }
-    // Something done to a machine that names none, where what the server last said of what it is may be out of date
-    // (older than one look of the wall: a server put to 0.4.0 in place since says so in nothing the wall heard yet):
-    // asked anew first, as after contact was lost, below (the review of the 0.2.1 round, of the limit of 3.1). So is
-    // what was refused by that word, above (v3.7).
-    // So is what names its machine, whatever that word says (a server put back in place before 0.4.0 or 0.3.2, with
+    // Something done to a machine that names none goes nowhere (sendOut); where what the server last said of what it is
+    // may be out of date (older than one look of the wall: a server put to 0.4.0 in place since says so in nothing the
+    // wall heard yet), that is asked anew first, as after contact was lost, below, and the refusal says what answers
+    // now (the review of the 0.2.1 round, of the limit of 3.1). So is what was refused by that word, above (v3.7).
+    // So is what names its machine, whatever that word says (a server put back in place before 0.4.0, with
     // nothing failing meanwhile, says so in nothing the wall hears either: the sixth re-check of the outside review of
     // 0.2.1, of t3.1, r3.1 and n3.3, where such a call went by the word of before).
     // And what names its machine and does something to it, or asks a pass of it, waits for a word asked after it,
     // however fresh the last one: a server put back a moment before says so in nothing the wall hears (the seventh
     // re-check of the outside review of 0.2.1, t3.1, r3.1 and n3.3, where such a call went in the time a word was
-    // fresh). What is left is the moment between that answer and this call reaching the server. (None heard: nothing to
-    // hold it to, as for a word that is old, versionWordIsOld.)
-    const bool wordAfterIt = m_versionHeardAtMs && aimed != Aim::none && (does || bound);
+    // fresh). What is left is the moment between that answer and this call reaching the server. (A pass with none
+    // heard: nothing to hold it to, as for a word that is old, versionWordIsOld.) What acts on a machine and names it
+    // waits for a word asked after it also where none was heard yet: it goes only where that word says 0.4.0 or later
+    // (sendOut; the outside security review of 0.3.0, 8-F2).
+    const bool wordAfterIt = aimed != Aim::none && (does || (bound && m_versionHeardAtMs));
     // (A pass of a machine that names none, a live view's or a console's, as something done to it: the outside review
     // of 0.3.0, part B, z3.1, where such a pass went at once after a word that was old.)
     const bool askItsVersion =
@@ -884,18 +903,18 @@ void ServerClient::ask(std::function<QNetworkReply*()> send, qsizetype largest, 
                              "The session changed, the program was locked, or the wall was left before this was "
                              "sent. Nothing was sent."},
                  nullptr);
-        } else if (!elsewhere &&
-                   ((wordAfterIt && m_versionAsOf <= after) || (aimed != Aim::none && m_versionDoubted))) {
+        } else if (!elsewhere && ((wordAfterIt && (does ? m_actsAsOf : m_versionAsOf) <= after) ||
+                                  (aimed != Aim::none && m_versionDoubted))) {
             // (A word asked before it, an asking under way as it was made: the one asked after it is waited for, t3.1.
             // Its tile is held to where it was from here, as it is now. Any word asked after it lets it go, the next
             // asking's as well as one asked for another call that waited: y3.2. And a word that came after a wall that
             // named no machine, and was asked before that wall, says nothing of what answers since: of r3.1.)
             ask(send, largest, signInCall, done, takenBack, unnamed, does, aimed, bound, tile, after);
-        } else if (elsewhere || notForWhatAnswers(unnamed, aimed)) {
-            // (Its tile elsewhere, above. Or it names the machine, and what answers now says it is a server before the
-            // version that reads how, put back in place meanwhile: before 0.4.0 it reads no `target`, before 0.3.2 no
-            // `listed`, and would do it to whatever machine is at the tile; the outside re-check of 0.2.1, n3.3, and
-            // the third, t3.1.)
+        } else if (elsewhere || (!does && notForWhatAnswers(unnamed, aimed))) {
+            // (Its tile elsewhere, above. Or it reads of the machine by its `target`, and what answers now says it is a
+            // server before 0.4.0, put back in place meanwhile, which reads none, and would give what is of whatever
+            // machine is at the tile; the outside re-check of 0.2.1, n3.3, and the third, t3.1. What acts on a machine
+            // is held to that word as it leaves, sendOut.)
             done(base::Error{notWhereItWas, notWhereItWasSaid}, nullptr);
         } else {
             sendOut(send, largest, signInCall, done, takenBack, unnamed, does, aimed, bound, tile);
@@ -908,11 +927,20 @@ void ServerClient::ask(std::function<QNetworkReply*()> send, qsizetype largest, 
 
 bool ServerClient::notForWhatAnswers(bool unnamed, Aim aimed) const
 {
-    // (A change of media picked from a list with no mark, which a server before 0.3.2 gives, where the server says it
-    // reads the mark by now: the list is to be asked again; the seventh re-check of the outside review of 0.2.1, x3.4.)
-    return (unnamed && (m_namesHere || m_versionUnread)) || (aimed == Aim::byTarget && m_saysBeforeNaming) ||
-           (aimed == Aim::byListed && m_saysBeforeListing) ||
-           (aimed == Aim::unlisted && m_versionHeardAtMs && !m_saysBeforeListing);
+    return (unnamed && (m_namesHere || m_versionUnread)) || (aimed == Aim::byTarget && m_saysBeforeNaming);
+}
+
+std::optional<base::Error> ServerClient::refusedToAct(bool unnamed) const
+{
+    if (!m_saysItActs) {
+        return base::Error{olderServer, std::string(olderServerSaid) + " Nothing was sent."};
+    }
+    // (A server 0.4.0 takes what names no machine as an older program's, and does it to whatever machine is at the
+    // tile: the outside review of 0.2.1, 3.1. Its wall names each machine, and is asked for again.)
+    if (unnamed) {
+        return base::Error{notWhereItWas, notWhereItWasSaid};
+    }
+    return std::nullopt;
 }
 
 bool ServerClient::versionWordIsOld() const
@@ -1180,12 +1208,18 @@ void ServerClient::askHealth(std::function<void(base::Result<Health>)> done)
                    if (namesItsMachines(health.value().version, &m_saysBeforeNaming)) {
                        heardItNames(word);
                    }
-                   m_saysBeforeListing = listsBefore032(health.value().version);
                    // (One said in a shape this program does not read may be of a server that names its machines: what
                    // names none is not sent while it is so, ask. None said is of a server from before it was said; the
                    // sixth re-check of the outside review of 0.2.1, w3.1. Said, in no shape a QKVM says it in, as a
                    // number or nothing among them, is not none: the seventh re-check, w3.1.)
-                   m_versionUnread = health.value().versionSaid && !versionNumbers(health.value().version);
+                   m_versionUnread = health.value().versionSaid && !versionRead(health.value().version);
+               }
+               // And whether what acts on a machine may go to it: 0.4.0 or later, by this word alone, a wall that names
+               // its machines among nothing (a pre-release of 0.4.0 names them too). By the newest word of its own
+               // asked, whatever was asked since of the wall (the outside security review of 0.3.0, 8-F2; ask).
+               if (speaksOurs && of == m_serverTurn && word > m_actsAsOf) {
+                   m_actsAsOf = word;
+                   m_saysItActs = actsByItsMarks(health.value().version);
                }
                if (health && !speaksOurs) {
                    done(speaksOtherVersions(health.value().apis));
@@ -1312,7 +1346,12 @@ void ServerClient::signOut(std::function<void(base::Result<void>)> done)
 
 void ServerClient::openDisplay(const QByteArray& key, std::function<void(base::Result<Account>)> done)
 {
-    const QJsonObject body{{u"key"_s, QString::fromLatin1(key)}};
+    // (The link's key, which lets in whoever holds it as the screen, made once and written over once nothing holds it,
+    // as a sign-in's password is: SecretBody. It went in JSON that Qt's documents made, and nothing wrote that over;
+    // what the second security review of 0.3.0, 1-C4, left of the server client.)
+    QString text = QString::fromLatin1(key);
+    const auto said = std::make_shared<const SecretBody>(secretJson({{"key", text}}));
+    wipeInPlace(text);
     // Its refusal is the server's own word about the link, and not the news that a session is gone. Sent with no
     // session, whatever session this PC had for the server (a person's, or one a proxy vouched for): a QKVM gives the
     // screen's own then, always, and none where the question carries the screen's already (the second re-check of the
@@ -1320,9 +1359,9 @@ void ServerClient::openDisplay(const QByteArray& key, std::function<void(base::R
     // (An attempt of its own, as a sign-in is: signIn.)
     const quint64 had = ++m_sessionsHad;
     ask(
-        [this, had, said = QJsonDocument(body).toJson(QJsonDocument::Compact)] {
+        [this, had, said] {
             return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return line.post(asJson(marked(request(u"api/v1/display"_s, answerWithinMs, false), had)), said);
+                return sentKept(line, asJson(marked(request(u"api/v1/display"_s, answerWithinMs, false), had)), said);
             });
         },
         largestAnswerBytes, true,
@@ -1402,6 +1441,19 @@ void ServerClient::askWall(std::function<void(base::Result<Wall>)> done)
             // machines. An answer that is no wall was not a QKVM's: contact is lost, and the
             // next asking has what answers there asked what it is.
             base::Result<Wall> wall = wallFrom(answer.value());
+            // (0.4.0) No MeshCentral page, nor a machine's own page (Open console), on the host name this server is
+            // reached under (sharesHostName): a browser would hand that page what signs it in to the server (the
+            // outside review of 0.4.0, A1, as the server's page offers no console there).
+            if (wall) {
+                for (Machine& machine : wall.value().machines) {
+                    if (sharesHostName(QUrl(machine.openIn.meshCentral), m_address)) {
+                        machine.openIn.meshCentral.clear();
+                    }
+                    if (sharesHostName(machine.page, m_address)) {
+                        machine.page.clear();
+                    }
+                }
+            }
             if (!wall) {
                 lostContact(of);
             } else if (of == m_serverTurn) {
@@ -1630,6 +1682,38 @@ std::unique_ptr<LiveLink> ServerClient::openLive(const QString& machine, QByteAr
     // what the pass is for.
     asked.setRawHeader("X-QKVM"_ba, "1"_ba);
     auto line = std::make_unique<LiveLink>(asked, std::move(pass), need, m_knownCertificate, watch);
+    // Keyboard and mouse only on a line of a server whose word of what it is says 0.4.0 or later: on any other its
+    // machines are only looked at, and the line asks for neither (the outside security review of 0.3.0, 8-F2).
+    if (!m_saysItActs) {
+        line->keepToLooking(QString::fromLatin1(olderServer), QString::fromUtf8(olderServerSaid));
+    }
+    // And by its word asked anew at each asking for them, as an action's is, on a line that stays open while the server
+    // is put to another version in place: by that word, not the one heard as the line was opened (the outside review
+    // of 0.4.0, F3).
+    line->askFirst([self = QPointer<ServerClient>(this),
+                    of = m_serverTurn](std::function<void(LiveLink::Refusal)> told) {
+        const auto left = [] {
+            return LiveLink::Refusal{std::pair{QString::fromLatin1(notSent),
+                                               u"qKVM was left before keyboard and mouse could be asked for."_s}};
+        };
+        if (self == nullptr || of != self->m_serverTurn) {
+            told(left());
+            return;
+        }
+        self->askHealth([self, of, told = std::move(told), left](const base::Result<Health>& health) {
+            if (self == nullptr || of != self->m_serverTurn) {
+                told(left());
+            } else if (!health) {
+                told(LiveLink::Refusal{std::pair{QString::fromStdString(health.error().code),
+                                                 QString::fromStdString(health.error().message)}});
+            } else if (!self->m_saysItActs) {
+                told(
+                    LiveLink::Refusal{std::pair{QString::fromLatin1(olderServer), QString::fromUtf8(olderServerSaid)}});
+            } else {
+                told(std::nullopt);
+            }
+        });
+    });
     // Ended since its tile was edited or removed (`bye gone`; 0.4.0 also for a pass given before such an edit): the
     // wall is asked for again, so that every view shows the tile as it is now. The line is not opened again by itself.
     connect(line.get(), &Live::closed, this, [this](const QString& code, const QString&) {
@@ -1786,6 +1870,11 @@ void ServerClient::act(const QString& machine, const Action& what, std::function
         what.target.isEmpty() ? Aim::none : Aim::byTarget, false, machine);
 }
 
+QString ServerClient::keptToLooking() const
+{
+    return m_saysItActs ? QString() : QString::fromUtf8(olderServerSaid);
+}
+
 void ServerClient::startIntoSetup(const QString& machine, const Action& what, std::function<QNetworkReply*()> send,
                                   Answer answered, std::function<void(base::Result<Done>)> done)
 {
@@ -1815,10 +1904,10 @@ void ServerClient::startIntoSetup(const QString& machine, const Action& what, st
          answered = std::move(answered), done = std::move(done), of = m_serverTurn, turn = m_sessionTurn,
          had = m_sessionsHad, stopped = m_actsStopped, seen = m_tileIs.value(machine),
          readFrom](const base::Result<QByteArray>& answer, QNetworkReply*) {
-            if (!answer && answer.error().code == notWhereItWas) {
-                // (Not asked, for another machine at its tile by now, or a server that reads no `target`: told so, and
-                // the wall asked for again, as for the start itself, below; the eighth re-check of the outside review
-                // of 0.2.1, y3.4.)
+            if (!answer && (answer.error().code == notWhereItWas || answer.error().code == olderServer)) {
+                // (Not asked, for another machine at its tile by now: told so, and the wall asked for again, as for the
+                // start itself, below; the eighth re-check of the outside review of 0.2.1, y3.4. Nor of a server that
+                // does not say 0.4.0 or later, which is told that: 8-F2.)
                 heardOfAChange(answer.error());
                 done(answer.error());
                 return;
@@ -1843,8 +1932,7 @@ void ServerClient::startIntoSetup(const QString& machine, const Action& what, st
                 return;
             }
             const Status row = rows.value().value(machine);
-            if ((!seen.picture.isEmpty() && m_tileIs.value(machine) != seen) || row.target != target ||
-                notForWhatAnswers(unnamed, aimed)) {
+            if ((!seen.picture.isEmpty() && m_tileIs.value(machine) != seen) || row.target != target) {
                 // (And the wall asked for again, as where the server refuses an action for another machine at the tile:
                 // y3.4.)
                 const base::Error why{notWhereItWas, notWhereItWasSaid};
@@ -1908,7 +1996,9 @@ void ServerClient::askConsole(const QString& machine, const QString& target,
             }
             done(answer ? consoleFrom(answer.value()) : base::Result<QUrl>(answer.error()));
         },
-        0, target.isEmpty(), false, target.isEmpty() ? Aim::none : Aim::byTarget, true, machine);
+        // (Acts on the machine, as an action does: a pass into its console signs whoever has it in there. The outside
+        // security review of 0.3.0, 8-F2.)
+        0, target.isEmpty(), true, target.isEmpty() ? Aim::none : Aim::byTarget, true, machine);
 }
 
 void ServerClient::askSavedActions(std::function<void(base::Result<QList<SavedAction>>)> done)
@@ -1961,7 +2051,6 @@ void ServerClient::heardItNames(quint64 word)
         m_versionAsOf = word;
         m_versionHeardAtMs = m_clock.elapsed();
         m_saysBeforeNaming = false;
-        m_saysBeforeListing = false;
         m_versionUnread = false;
         m_versionDoubted = m_versionDoubted && word < m_doubtedAsOf; // (r3.1, as askHealth)
     }
@@ -1987,11 +2076,8 @@ void ServerClient::setView(const QString& machine, const QString& view, const QS
     if (refusesTheMark(this, target, done)) {
         return;
     }
-    QJsonObject body{{u"view"_s, view}};
-    // (0.4.0: the PC the tile was at, where the wall named one; a server before it is sent what it was sent before.)
-    if (!target.isEmpty()) {
-        body[u"target"_s] = target;
-    }
+    // (0.4.0: the PC the tile was at. One that names none goes to no server: sendOut.)
+    const QJsonObject body{{u"view"_s, view}, {u"target"_s, target}};
     ask(
         [this, machine, said = QJsonDocument(body).toJson(QJsonDocument::Compact)] {
             return onALineOfItsOwn([&](QNetworkAccessManager& line) {
@@ -2141,7 +2227,8 @@ void ServerClient::askMedia(const QString& machine, const QString& target,
             // held to its machine (a change would go named by nothing, and is not sent: ask; the outside review of
             // 0.2.1, 3.7).
             if (list && named && list.value().listed.isEmpty()) {
-                done(base::Error{"bad_answer", "The server answered in a way this program does not understand."});
+                done(base::Error{MediaPlace::listedByNone,
+                                 "The server answered in a way this program does not understand."});
                 return;
             }
             done(std::move(list));
@@ -2178,7 +2265,7 @@ void ServerClient::changeMedia(const QString& machine, const QString& path, cons
             }
             done(said ? mediaDoneFrom(said.value()) : base::Result<MediaDone>(said.error()));
         },
-        0, unnamed, true, unnamed ? Aim::unlisted : Aim::byListed, false, machine);
+        0, unnamed, true, unnamed ? Aim::none : Aim::byListed, false, machine);
 }
 
 void ServerClient::mountMedia(const QString& machine, const MediaMount& mount,
@@ -2249,12 +2336,11 @@ std::function<void()> ServerClient::uploadMedia(const QString& machine, const QS
         QPointer<QNetworkReply> reply;
     };
     const auto carrying = std::make_shared<Carrying>();
-    // (The mark of the list it was picked from, 0.3.2, only where the list said one: a server before 0.3.2 is asked as
-    // before.)
-    const QString path =
-        ofMachine(machine, u"media/upload"_s) + u"?name="_s + QString::fromLatin1(QUrl::toPercentEncoding(name)) +
-        u"&machine="_s + QString::fromLatin1(QUrl::toPercentEncoding(named)) +
-        (listed.isEmpty() ? QString() : u"&listed="_s + QString::fromLatin1(QUrl::toPercentEncoding(listed)));
+    // (With the mark of the list it was picked from: one without it goes to no server, sendOut.)
+    const QString path = ofMachine(machine, u"media/upload"_s) + u"?name="_s +
+                         QString::fromLatin1(QUrl::toPercentEncoding(name)) + u"&machine="_s +
+                         QString::fromLatin1(QUrl::toPercentEncoding(named)) + u"&listed="_s +
+                         QString::fromLatin1(QUrl::toPercentEncoding(listed));
     ask(
         [this, path, file, size, carrying]() -> QNetworkReply* {
             // Stopped while it waited for contact: not begun (its question made and its stop queued to it a turn
@@ -2312,7 +2398,7 @@ std::function<void()> ServerClient::uploadMedia(const QString& machine, const QS
             }
             done(said ? uploadedFrom(said.value()) : base::Result<MediaUploaded>(said.error()));
         },
-        0, listed.isEmpty(), true, listed.isEmpty() ? Aim::unlisted : Aim::byListed, false, machine);
+        0, listed.isEmpty(), true, listed.isEmpty() ? Aim::none : Aim::byListed, false, machine);
     return [carrying] {
         carrying->stopped = true;
         if (carrying->reply != nullptr && !carrying->reply->isFinished()) {

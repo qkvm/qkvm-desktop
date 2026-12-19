@@ -1350,7 +1350,15 @@ private slots:
         }
         const QByteArray jpeg = jpegOf(frame, 50);
         QVERIFY2(jpeg.size() < qsizetype{2} * 1024 * 1024, QByteArray::number(jpeg.size())); // (fits Tight's length)
-        Rig rig;
+        // (The server's deadlines at the program's scale to what a picture costs: quick()'s 400 ms to a pixel asked for
+        // and 800 ms to its answer are about what one of these pictures takes the debug build on ARM64 to draw, and
+        // beside three other programs a session was ended so, 2026-12-17, the server blamed for this reader's own pace.
+        // The program's are 25 s and 60 s. The drawing share, which is what is looked at here, is as before.)
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = 5000;
+        limits.messageWithinMs = 10000;
+        limits.pieceWithinMs = 8000;
+        Rig rig(limits);
         rig.console.width = 1920;
         rig.console.height = 1200;
         rig.console.answersChanges = false;

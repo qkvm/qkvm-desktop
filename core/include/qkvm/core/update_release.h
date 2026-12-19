@@ -1,5 +1,7 @@
 #pragma once
 
+#include <optional>
+
 #include <QByteArray>
 #include <QDateTime>
 #include <QString>
@@ -41,6 +43,11 @@ struct UpdateChannel {
     // of its own version as well as of a later one (Updates).
     base::Architecture machine = base::programArchitecture();
     base::Architecture program = base::programArchitecture();
+    // Setup's marker lies beside the program and could not be read (updateKindOf): what kind of copy this is cannot be
+    // told, and so it has no feed (nothing is asked), its kind says Portable only for want of another (nothing listens
+    // for Setup, and Setup is never run: Updates::runSetup reads the marker again), and Updates says why there are no
+    // updates.
+    bool kindUnread = false;
 };
 
 // The channel of a copy that runs from `programFolder` on a PC of the kind `machine`: its kind (updateKindOf), and the
@@ -52,8 +59,10 @@ UpdateChannel updateChannelFor(const QUrl& builtInFeed, const QByteArray& public
 // it.
 UpdateChannel desktopUpdateChannel();
 // Setup's when its marker lies in `programFolder` with exactly its content; else an MSIX copy where Windows says the
-// program is `packaged`; else portable.
-UpdateKind updateKindOf(const QString& programFolder, bool packaged);
+// program is `packaged`; else portable. None where the marker is there and could not be read (held by another program,
+// or of rights that do not let this account read it): that is never taken for no marker (SPEC.md, what cannot be read
+// is never taken for nothing; the outside security review of 0.3.0, 10-F5).
+std::optional<UpdateKind> updateKindOf(const QString& programFolder, bool packaged);
 // The feed a copy of the kind reads on a PC of the kind `machine`, in the folder of the built-in one (none where that
 // is none): on x64 the built-in feed itself (stable.json), and stable-setup.json for a Setup copy, as 0.1.0 to 0.1.2
 // read them; on Windows on Arm stable-arm64.json, and stable-arm64-setup.json for a Setup copy.
@@ -65,6 +74,27 @@ bool updateAddress(const QUrl& address);
 // SHA-256 as ever: this only says where it may come from.
 bool updatePackageRedirect(const QUrl& from, const QUrl& to);
 QVersionNumber updateVersion(const QString& text);
+
+// The highest version a verified feed offered, kept by channel: the kind of Windows whose release it is and the kind of
+// package (updateChannelName: "windows-x64-setup"), so that one kind of copy's offer never holds back another's on the
+// same profile (Q4 of the outside code review of 0.4.0, as decided). A feed that offers an older one than that is
+// refused, whatever the copy is (an older feed still in its time, sent again by whoever answers for the feed's host:
+// the outside security review of 0.3.0, 10-F3). Kept in a file of its own beside the settings
+// (highestOfferedFile: settings.json.updates-seen, SPEC.md section 11.2), which no version before 0.4.0 writes: the
+// settings themselves are written whole by whatever version runs, and 0.3.0 dropped it from them (the outside security
+// pass of 0.4.0, F3).
+QString updateChannelName(UpdateKind kind, base::Architecture machine);
+QString highestOfferedFile(const QString& settingsFile);
+// Of `channel`: empty where none was offered yet. An error where the file is there and cannot be read ("unreadable":
+// another program holds it, Windows cannot tell of it, its bytes do not come whole), or is not as this version writes
+// it ("unread": of another version, too large, anything in it that is not a channel and a version of the feed's
+// shape, a name twice). Neither is ever taken for none, nor written over (F5 of the second outside code review of
+// 0.4.0, F2 of its security pass).
+base::Result<QString> highestOffered(const QString& file, const QString& channel);
+// `version` kept as `channel`'s, beside the others' as the file holds them, and written down before this returns;
+// the error where it cannot be, and "older" where the file holds a higher one for the channel by then (kept by
+// another copy since it was read): that one stays.
+base::Result<void> keepHighestOffered(const QString& file, const QString& channel, const QString& version);
 
 struct UpdateRelease {
     QString version;

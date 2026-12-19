@@ -171,7 +171,7 @@ private:
     // after every few pieces would be the test's slowness, not the program's).
     static base::Result<core::MediaUploaded> upload(core::ServerClient& client, std::unique_ptr<QIODevice> image,
                                                     const QString& name = u"debian 13+.iso"_s, int withinMs = 60000,
-                                                    const QString& listed = QString())
+                                                    const QString& listed = QString::fromLatin1(aMark))
     {
         Heard<core::MediaUploaded> answer;
         QEventLoop waiting;
@@ -200,10 +200,13 @@ private slots:
         QCOMPARE(server.received(), qint64{8'000'001});
         QCOMPARE(server.sha256(), sha);
         QCOMPARE(done.value().sha256, QString::fromLatin1(sha));
-        // (A server before 0.3.2 listed no mark: none is named, and the address is as it was.)
+        // (With the mark of the list it was picked from: one without goes to no server, ServerClient. And the server's
+        // word of what it is asked right before it: a qKVM 0.4.0.)
         QCOMPARE(server.asked().first(),
-                 QByteArray("POST /api/v1/devices/kvm/media/upload?name=debian%2013%2B.iso&machine=Build%20server "
-                            "HTTP/1.1"));
+                 QByteArray("POST /api/v1/devices/kvm/media/upload?name=debian%2013%2B.iso&machine=Build%20server"
+                            "&listed=") +
+                     QByteArray(aMark) + " HTTP/1.1");
+        QCOMPARE(server.healthAsked(), 1);
     }
 
     void theImageGoesWithTheMarkOfTheListItWasPickedFrom()
@@ -430,8 +433,8 @@ private slots:
         QString path;
         fileOf(u"stop.iso"_s, 6'000'000, path);
         Heard<core::MediaUploaded> answer;
-        const std::function<void()> stop =
-            client.uploadMedia(u"kvm"_s, u"stop.iso"_s, u"Build server"_s, QString(), opened(path), answer.taker());
+        const std::function<void()> stop = client.uploadMedia(u"kvm"_s, u"stop.iso"_s, u"Build server"_s,
+                                                              QString::fromLatin1(aMark), opened(path), answer.taker());
         QVERIFY(QTest::qWaitFor([&] { return server.received() > 100'000; }, 10000));
         stop();
         QVERIFY(QTest::qWaitFor([&] { return answer.came; }, 5000));
@@ -484,8 +487,8 @@ private slots:
         int answers = 0;
         Heard<core::MediaUploaded> answer;
         const std::function<void()> stop =
-            client.uploadMedia(u"kvm"_s, u"waits.iso"_s, u"Build server"_s, QString(), std::move(image),
-                               [&](const base::Result<core::MediaUploaded>& said) {
+            client.uploadMedia(u"kvm"_s, u"waits.iso"_s, u"Build server"_s, QString::fromLatin1(aMark),
+                               std::move(image), [&](const base::Result<core::MediaUploaded>& said) {
                                    ++answers;
                                    answer.taker()(said);
                                });
@@ -499,18 +502,56 @@ private slots:
         QCOMPARE(answers, 1);
         QCOMPARE(server.uploads(), 0);
         const auto asksWhatAnswers = [](const QByteArray& first) { return first.startsWith("GET /healthz"); };
-        QVERIFY(std::ranges::any_of(server.asked(), asksWhatAnswers));
+        QVERIFY(server.healthAsked() > 0 || std::ranges::any_of(server.asked(), asksWhatAnswers));
     }
 
     // The second re-check of the outside review of 0.2.1, r3.4: ...and is not begun at all once contact is there
     // again. Its question was made before its stop was looked at, its start and its stop queued to it in turn: whatever
-    // held this program's loop between the two let Qt send it, a small image whole. No question of it is made now: none
-    // is there as the call behind it is told (refused as contact comes back, in the same turn: it names its machine,
-    // and what answers is before 0.4.0), and nothing of the upload reaches the server, not its first line either.
+    // held this program's loop between the two let Qt send it, a small image whole. Of a server 0.4.0, with the mark of
+    // its list, whose word of what it is comes only after the stop (the outside review of 0.4.0, F10: of one before
+    // 0.4.0, its version alone kept it from going): no question of it is made, and nothing of it reaches the server,
+    // not its first line either.
     void anUploadStoppedWhileItWaitsForContactIsNotBegunOnceContactIsBack()
     {
+        UploadByHand server({});
+        core::ServerClient client;
+        sessionFor(client, server);
+        Heard<QHash<QString, core::Status>> status;
+        client.askStatus(status.taker());
+        QVERIFY(QTest::qWaitFor([&] { return status.came; }, 10000));
+        QVERIFY(!status.what.ok());
+        QString path;
+        fileOf(u"small.iso"_s, 1000, path);
+        server.holdHealth(true);
+        const int asked = server.healthAsked();
+        Heard<core::MediaUploaded> answer;
+        const std::function<void()> stop = client.uploadMedia(u"kvm"_s, u"small.iso"_s, u"Build server"_s,
+                                                              QString::fromLatin1(aMark), opened(path), answer.taker());
+        // (What answers is asked as contact is to come back: its answer held.)
+        QVERIFY(QTest::qWaitFor([&] { return server.healthAsked() > asked; }, 10000));
+        QVERIFY(!answer.came);
+        stop();
+        server.holdHealth(false);
+        QVERIFY(QTest::qWaitFor([&] { return answer.came; }, 10000));
+        QVERIFY(!answer.what.ok());
+        QCOMPARE(answer.what.error().code, std::string(core::ServerClient::uploadStopped));
+        QVERIFY2(std::ranges::none_of(
+                     client.findChildren<QNetworkReply*>(),
+                     [](const QNetworkReply* reply) { return reply->url().path().contains(u"media/upload"_s); }),
+                 "A question of the stopped upload was made.");
+        QTest::qWait(300);
+        QCOMPARE(server.uploads(), 0);
+        const auto anUpload = [](const QByteArray& first) { return first.startsWith("POST "); };
+        QVERIFY2(std::ranges::none_of(server.asked(), anUpload), server.asked().join(", ").constData());
+        // (And of one before 0.4.0, below, as before: a call behind it told in the same turn.)
+    }
+
+    // The same of a server before 0.4.0: refused as contact comes back, in the same turn as the call behind it, whose
+    // questions there are as it is told.
+    void anUploadStoppedWhileItWaitsForContactGoesNowhereAtAServerBefore040()
+    {
         UploadByHand::Way way;
-        way.answersHealth = true;
+        way.version = "0.3.1";
         UploadByHand server(way);
         core::ServerClient client;
         sessionFor(client, server);
@@ -521,8 +562,8 @@ private slots:
         QString path;
         fileOf(u"small.iso"_s, 1000, path);
         Heard<core::MediaUploaded> answer;
-        const std::function<void()> stop =
-            client.uploadMedia(u"kvm"_s, u"small.iso"_s, u"Build server"_s, QString(), opened(path), answer.taker());
+        const std::function<void()> stop = client.uploadMedia(u"kvm"_s, u"small.iso"_s, u"Build server"_s,
+                                                              QString::fromLatin1(aMark), opened(path), answer.taker());
         stop();
         core::Action aimed = core::Action::plain(u"atx_power_short"_s);
         aimed.target = u"9f86d081884c7d659a2feaa0c55ad015"_s;
@@ -538,7 +579,7 @@ private slots:
         QVERIFY2(std::ranges::none_of(madeBy, [](const QString& path) { return path.contains(u"media/upload"_s); }),
                  qPrintable(madeBy.join(u", "_s)));
         QVERIFY(!behind.what.ok());
-        QCOMPARE(behind.what.error().code, std::string(core::notWhereItWas));
+        QCOMPARE(behind.what.error().code, std::string(core::olderServer));
         QVERIFY(!answer.what.ok());
         QCOMPARE(answer.what.error().code, std::string(core::ServerClient::uploadStopped));
         QTest::qWait(300);
@@ -565,7 +606,8 @@ private slots:
             image.get(), &QObject::destroyed, image.get(), [&fileEndedOn] { fileEndedOn = QThread::currentThread(); },
             Qt::DirectConnection);
         Heard<core::MediaUploaded> answer;
-        client->uploadMedia(u"kvm"_s, u"kept.iso"_s, u"Build server"_s, QString(), std::move(image), answer.taker());
+        client->uploadMedia(u"kvm"_s, u"kept.iso"_s, u"Build server"_s, QString::fromLatin1(aMark), std::move(image),
+                            answer.taker());
         QVERIFY(QTest::qWaitFor([&] { return server.received() > 100'000; }, 10000));
         QNetworkReply* const reply = client->findChild<QNetworkReply*>();
         QVERIFY(reply != nullptr);
@@ -658,7 +700,8 @@ private slots:
         QString path;
         fileOf(u"on.iso"_s, 8'000'000, path);
         Heard<core::MediaUploaded> answer;
-        client.uploadMedia(u"kvm"_s, u"on.iso"_s, u"Build server"_s, QString(), opened(path), answer.taker());
+        client.uploadMedia(u"kvm"_s, u"on.iso"_s, u"Build server"_s, QString::fromLatin1(aMark), opened(path),
+                           answer.taker());
         QVERIFY(QTest::qWaitFor([&] { return server.received() > 200'000; }, 10000));
         Heard<QHash<QString, core::Status>> status;
         client.askStatus(status.taker());
@@ -668,11 +711,8 @@ private slots:
         const qint64 atTheLoss = server.received();
         // Lost, and not refused: the next call asks first what answers there now. (Outside review 4.9: the line for
         // the status was answered once with a refusal in a server's words, and contact was never lost.)
-        const auto healthAsked = [&server] {
-            return std::ranges::count_if(server.asked(),
-                                         [](const QByteArray& first) { return first.startsWith("GET /healthz"); });
-        };
-        const qsizetype before = healthAsked();
+        const auto healthAsked = [&server] { return server.healthAsked(); };
+        const int before = healthAsked();
         Heard<QHash<QString, core::Status>> again;
         client.askStatus(again.taker());
         QVERIFY(QTest::qWaitFor([&] { return again.came; }, 10000));
@@ -706,8 +746,9 @@ private slots:
         QVERIFY(server.asked().isEmpty());
         // Sixteen gigabytes, exactly, go.
         Heard<core::MediaUploaded> answer;
-        const std::function<void()> stop = client.uploadMedia(u"kvm"_s, u"sixteen.img"_s, u"Build server"_s, QString(),
-                                                              std::make_unique<Zeros>(16'000'000'000), answer.taker());
+        const std::function<void()> stop =
+            client.uploadMedia(u"kvm"_s, u"sixteen.img"_s, u"Build server"_s, QString::fromLatin1(aMark),
+                               std::make_unique<Zeros>(16'000'000'000), answer.taker());
         QVERIFY(QTest::qWaitFor([&] { return server.received() > 0; }, 10000));
         stop();
         QVERIFY(QTest::qWaitFor([&] { return answer.came; }, 5000));

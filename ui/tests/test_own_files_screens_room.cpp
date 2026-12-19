@@ -300,6 +300,7 @@ private slots:
             desk.write(u"plain.json"_s,
                        fileWithSoManyLeftOut(1, {kvmAt(u"http://192.0.2.3:8080"_s, u"One"_s), ticked(4, u"Two"_s)}));
         clickOn(desk.window, theOne(desk.window, u"ownImportChoose"_s));
+        QTRY_VERIFY(!desk.ownFiles.isOnTheDisk());
         // (From the press that reads the file: the list's moment begins after it, when the list
         // has come, and what is looked at here is to have been within that moment.)
         QElapsedTimer since;

@@ -448,8 +448,8 @@ private:
     // What a look came to; `overItsConnection`: it went over its connection, and asked its drive too.
     void lookOver(Status status, bool overItsConnection = false);
 
-    // Its virtual media (jetkvm_media.cpp). What its notes of images carried there know it by: its address and the
-    // mark of its number.
+    // Its virtual media (jetkvm_media.cpp). What its notes of images carried there know it by: its address, the mark
+    // of its number, and its certificate where it is known by one.
     QString mediaKey() const;
     // What getVirtualMediaState answered beside a look (an error where it did not): kept, and whether it has the
     // methods (the web's `_vm_said`: "Method not found" says it has none; any other error, nothing, and what was known

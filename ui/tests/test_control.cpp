@@ -225,6 +225,22 @@ void rest()
 // windows have together; none: this control has its own, as where there is one window. The
 // machine says a word for every asking and every giving back, unless a test says otherwise
 // (`Says`): a test of askings says which of the two it is.
+} // namespace
+
+namespace qkvm::ui {
+
+// The timer of the looks at the KVM's input of a control, as a test hears its turns.
+class MachineControlTestAccess {
+public:
+    static QTimer& inputLooks(MachineControl& control) { return control.m_inputLooks; }
+};
+
+} // namespace qkvm::ui
+
+using qkvm::ui::MachineControlTestAccess;
+
+namespace {
+
 struct Desk {
     explicit Desk(MachineControl::Pace pace = {20, 40, 150}, ui::KeysKept* shared = nullptr)
     {
@@ -1539,11 +1555,16 @@ private slots:
         desk.view.setRelative(false);
         QVERIFY(desk.view.isRelative());
         QVERIFY(desk.take());
+        // (Where that is set is said while they are held, C7: the web's focus note, 0.4.0.)
+        QCOMPARE(desk.view.note(), u"This KVM's mouse moves by steps only: it can be set to absolute on the KVM's own "
+                                   u"page."_s);
         desk.live.mode = core::Live::Pointer::Absolute;
         emit desk.live.pointerModeChanged();
         QVERIFY(!desk.view.isOn());
         QVERIFY(!desk.view.isRelative());
         QCOMPARE(desk.live.take(), letGo);
+        QVERIFY(desk.take());
+        QCOMPARE(desk.view.note(), QString());
         desk.live.mode = core::Live::Pointer::Both;
         emit desk.live.pointerModeChanged();
         QVERIFY(desk.view.mouseSelectable());
@@ -4653,6 +4674,90 @@ private slots:
         QVERIFY(quiet.take());
         QTest::qWait(700);
         QVERIFY(quiet.view.isOn());
+    }
+
+    // The outside review of 0.4.0's test timings, F5, and of 0.4.0, F8: the turns of the looks at the KVM's input as
+    // the control's own timer hands them over, each heard once the control has had it. Every turn while keyboard and
+    // mouse are held either asks a look, while the word is young, or gives them back, once it is old, and nothing else:
+    // a turn left out once the word is old would be one that does neither. Young and old by clocks of the test's own,
+    // not the control's: a look asked no later than the word's time, by a clock started after the word came; given
+    // back no sooner than that, by one started before it. Asking nothing after.
+    void keyboardAndMouseAreGivenBackAtTheFirstTurnOnceTheWordIsOld()
+    {
+        MachineControl::Pace pace{20, 40, 150};
+        pace.inputLookEveryMs = 50;
+        pace.inputWordOldAfterMs = 1000;
+        Desk desk(pace);
+        QElapsedTimer before;
+        QElapsedTimer after;
+        QList<qint64> lookedAt;
+        desk.control->useInputLook([&lookedAt, &after](const QString& machine) {
+            if (machine == u"a"_s) {
+                lookedAt.append(after.isValid() ? after.elapsed() : -1);
+            }
+        });
+        desk.control->setShownInput(0);
+        QVERIFY(desk.take());
+        // (Held longer than the word's time from the taking, words coming meanwhile: from here on the word's own time
+        // alone decides when they are given back, not the time a first word is waited for after a taking, which ends
+        // about when this word would go old if it came at once.)
+        QElapsedTimer taken;
+        taken.start();
+        while (taken.elapsed() <= pace.inputWordOldAfterMs + 100) {
+            QTest::qWait(150);
+            desk.control->inputWordCame();
+            QVERIFY(desk.view.isOn());
+        }
+        std::optional<qint64> givenBackAt;
+        QObject listening;
+        QObject::connect(&desk.view, &ControlView::changed, &listening, [&] {
+            if (!desk.view.isOn() && !givenBackAt && before.isValid()) {
+                givenBackAt = before.elapsed();
+            }
+        });
+        QTimer& turns = MachineControlTestAccess::inputLooks(*desk.control);
+        bool heldThen = true;
+        qsizetype looksThen = 0;
+        int heldTurns = 0;
+        QStringList wrong;
+        QObject::connect(&turns, &QTimer::timeout, &listening, [&] {
+            if (!after.isValid()) {
+                return;
+            }
+            const bool heldNow = desk.view.isOn();
+            const bool looked = lookedAt.size() > looksThen;
+            if (heldThen) {
+                ++heldTurns;
+                if (looked != heldNow) {
+                    wrong.append(u"a turn at %1 ms %2"_s.arg(after.elapsed())
+                                     .arg(looked ? u"looked and gave them back"_s : u"did neither"_s));
+                }
+            } else if (looked) {
+                wrong.append(u"a turn at %1 ms looked with nothing held"_s.arg(after.elapsed()));
+            }
+            heldThen = heldNow;
+            looksThen = lookedAt.size();
+        });
+        before.start();
+        desk.control->inputWordCame();
+        after.start();
+        looksThen = lookedAt.size();
+        const qsizetype looksBefore = looksThen;
+        QTRY_VERIFY_WITH_TIMEOUT(!desk.view.isOn(), 10'000);
+        QTest::qWait(200);
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u"; "_s)));
+        QVERIFY2(heldTurns >= 5, qPrintable(QString::number(heldTurns)));
+        for (const qint64 at : lookedAt.mid(looksBefore)) {
+            QVERIFY2(at >= 0 && at < pace.inputWordOldAfterMs, qPrintable(u"a look at %1 ms"_s.arg(at)));
+        }
+        if (!givenBackAt) {
+            QFAIL("not given back");
+        }
+        QVERIFY2(*givenBackAt >= pace.inputWordOldAfterMs, qPrintable(u"given back at %1 ms"_s.arg(*givenBackAt)));
+        QCOMPARE(desk.live.take(), letGo);
+        QVERIFY2(desk.view.problem().contains(u"did not say which computer it shows"_s),
+                 qPrintable(desk.view.problem()));
+        qInfo("%d turns while held, given back at %lld ms", heldTurns, static_cast<long long>(*givenBackAt));
     }
 
     // The outside review of 0.3.0, z4.1: a KVM that has several inputs says none on screen now (a read of its switch

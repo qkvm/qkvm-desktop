@@ -18,6 +18,7 @@
 #include <windows.h>
 
 #include <aclapi.h>
+#include <sddl.h>
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
@@ -65,6 +66,26 @@ private:
     }
 
     ui::QuitNames names() const { return {m_event, m_window, m_wanted, m_setup}; }
+
+    // This process's Windows user as Windows names it, read here as a test reads it.
+    static QString account()
+    {
+        HANDLE token = nullptr;
+        if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) == FALSE) {
+            return {};
+        }
+        std::vector<BYTE> user(256);
+        DWORD size = 0;
+        QString sid;
+        LPWSTR named = nullptr;
+        if (GetTokenInformation(token, TokenUser, user.data(), static_cast<DWORD>(user.size()), &size) != FALSE &&
+            ConvertSidToStringSidW(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, &named) != FALSE) {
+            sid = QString::fromWCharArray(named);
+            LocalFree(named);
+        }
+        CloseHandle(token);
+        return sid;
+    }
     static ui::QuitPace pace() { return ui::QuitPace{fresh}; }
 
     // Setup gives up on its request (Cancel, or a silent install that changed nothing), as packaging/qkvm-desktop.iss
@@ -248,6 +269,34 @@ private slots:
         // request is refused as too late only once Setup has given up on it; until then it is Setup's withdrawal that
         // says. Review N1.)
         QVERIFY(ui::QuitPace{}.fresh >= std::chrono::milliseconds(11'000));
+        // And from 0.4.0 of this Windows account's own (the second security review of 0.3.0, 10-C2): each event's name
+        // followed by "-" and the account's SID; the window's class and Setup's mutex as they are.
+        const QString sid = account();
+        QVERIFY(sid.startsWith(u"S-1-"_s));
+        const ui::QuitNames own = ui::ofThisAccount(names());
+        QCOMPARE(own.event, m_event + u'-' + sid);
+        QCOMPARE(own.wanted, m_wanted + u'-' + sid);
+        QCOMPARE(own.window, m_window);
+        QCOMPARE(own.setup, m_setup);
+    }
+
+    // 10-C2: another account's copy in this Windows session made the session's names first (a copy before 0.4.0 makes
+    // them alone, with rules that may let anybody at them). This account's copy listens all the same, under its own,
+    // and its Setup is heard there.
+    void anotherAccountsCopyInThisSessionLeavesThisOneItsOwnNames()
+    {
+        const std::wstring shared = m_event.toStdWString();
+        const HANDLE another = CreateEventW(nullptr, FALSE, FALSE, shared.c_str());
+        QVERIFY(another != nullptr);
+        const auto gone = qScopeGuard([another] { CloseHandle(another); });
+        const ui::QuitNames own = ui::ofThisAccount(names());
+        int ended = 0;
+        const ui::QuitRequests requests(own, [] { return QString(); }, [&] { ++ended; }, pace());
+        QVERIFY2(requests.listens(), "a name another account's copy made first deafened this one");
+        // (Setup's ticket of this account's, then the request.)
+        m_wanted = own.wanted;
+        QVERIFY(ask(own.event));
+        QTRY_COMPARE(ended, 1);
     }
 
     // Review N1's scene: the interface busy for 6 s (a wall opening) while Setup still waits, as it does for 10 s: the

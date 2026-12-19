@@ -7,6 +7,7 @@
 #include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSignalSpy>
@@ -136,6 +137,205 @@ private slots:
         QCOMPARE(bmc.stand->count(reset), 1);
         QVERIFY(doneBy(again, button("atx_reset")));
         QCOMPARE(bmc.actions, (QStringList{u"system PowerCycle"_s, u"system PowerCycle"_s}));
+    }
+
+    // 6-F1 of the outside security review of 0.3.0: an action is sent only to a place among the actions of the one
+    // it is for, the server judged or its controller: a place the controller names elsewhere (another server's, its
+    // own restart for the server's, one beside the actions, one whose name only begins the same) is not sent to, and
+    // that is said.
+    void p2bAnActionIsSentOnlyAmongTheActionsOfTheOneItIsFor_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("ofTheController");
+        QTest::addColumn<QString>("target"); // ({server} and {controller}: their places)
+        QTest::newRow("the server's, at its controller's restart")
+            << u"atx_reset"_s << false << u"{controller}/Actions/Manager.Reset"_s;
+        QTest::newRow("the server's, at another server's")
+            << u"atx_reset"_s << false << u"/redfish/v1/Systems/Other/Actions/ComputerSystem.Reset"_s;
+        QTest::newRow("the server's, beside its actions") << u"atx_reset"_s << false << u"{server}/Reset"_s;
+        QTest::newRow("the server's, at one whose name begins the same")
+            << u"atx_reset"_s << false << u"{server}Two/Actions/ComputerSystem.Reset"_s;
+        QTest::newRow("the controller's, at the server's")
+            << u"reboot"_s << true << u"{server}/Actions/ComputerSystem.Reset"_s;
+        QTest::newRow("a start into BIOS setup, its restart at the controller's")
+            << u"bios_setup"_s << false << u"{controller}/Actions/Manager.Reset"_s;
+    }
+    void p2bAnActionIsSentOnlyAmongTheActionsOfTheOneItIsFor()
+    {
+        QFETCH(QString, kind);
+        QFETCH(bool, ofTheController);
+        QFETCH(QString, target);
+        RedfishByHand bmc;
+        bmc.offeredOnTheAction = true;
+        const QString place =
+            QString(target).replace(u"{server}"_s, bmc.system()).replace(u"{controller}"_s, bmc.manager());
+        (ofTheController ? bmc.managerResetTargetInstead : bmc.resetTargetInstead) = place;
+        const bool setup = kind == u"bios_setup"_s;
+        if (setup) {
+            bmc.bootTargets = QJsonArray{u"None"_s, u"Pxe"_s, u"Hdd"_s, u"Cd"_s, u"BiosSetup"_s};
+        }
+        RedfishDevice::Pace pace = quick();
+        pace.overrides = std::make_shared<qkvm::core::SetupOverrides>();
+        RedfishDevice device(at(bmc), u"secret"_s, pace);
+        const auto refused = doneBy(device, button(kind.toLatin1().constData()));
+        QCOMPARE(codeOf(refused), std::string("action_failed"));
+        const QString said = QString::fromStdString(refused.error().message);
+        QVERIFY2(said.startsWith(setup ? u"Nothing was done: the controller gave a place for its restart that is not "
+                                         u"among the server's own actions"_s
+                                 : ofTheController ? u"Nothing was sent: the controller gave a place for this that is "
+                                                     u"not among its own actions"_s
+                                                   : u"Nothing was sent: the controller gave a place for this that is "
+                                                     u"not among the server's own actions"_s),
+                 qPrintable(said));
+        QVERIFY(bmc.actions.isEmpty());
+        QVERIFY(std::ranges::none_of(bmc.stand->asked, [](const Asked& one) {
+            return (one.method == "POST" && one.path != "/redfish/v1/SessionService/Sessions") || one.method == "PATCH";
+        }));
+        if (setup) {
+            return; // (Its own place goes as test_redfish_setup has it.)
+        }
+        // Its own place, the same press goes.
+        (ofTheController ? bmc.managerResetTargetInstead : bmc.resetTargetInstead) = QString();
+        RedfishDevice again(at(bmc), u"secret"_s, quick());
+        QVERIFY(doneBy(again, button(kind.toLatin1().constData())));
+        QCOMPARE(bmc.actions.size(), qsizetype{1});
+    }
+
+    // F1 of the outside security review of 0.4.0 (on 6-F1), and F3 of the outside code review of 0.4.0: a place
+    // the controller gives for an action that cannot be read as a place of its own (one that leads back up out of
+    // where it is, by dot segments however they are spelt, or one outside /redfish/v1) is no place, and no place not
+    // said either: nothing goes, there or anywhere, on all three roads (a power button, the controller's own restart,
+    // the restart of a start into BIOS setup), whether its choices are said on the action or on a page of their own;
+    // and a start into BIOS setup sets no boot override first. (redfish::link reads no such place,
+    // redfish_answers.cpp; redfish::offeredKinds says it was given.)
+    void p2cAPlaceThatCannotBeReadIsNoPlace_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("ofTheController");
+        // ({server} and {controller}: their places. "number", "action", "actions": the place a number, the action a
+        // text, its actions a text.)
+        QTest::addColumn<QString>("target");
+        QTest::addColumn<bool>("onTheAction"); // its choices said on the action; else on a page of their own
+        for (const bool onTheAction : {true, false}) {
+            const char* const where = onTheAction ? "its choices on the action" : "its choices on their own page";
+            const auto row = [where](const char* name) -> QTestData& { return QTest::addRow("%s, %s", name, where); };
+            row("two dots") << u"atx_reset"_s << false << u"{server}/Actions/../../Other/Actions/R"_s << onTheAction;
+            row("escaped") << u"atx_reset"_s << false << u"{server}/Actions/%2e%2e/%2E%2E/Other/Actions/R"_s
+                           << onTheAction;
+            row("half escaped") << u"atx_reset"_s << false << u"{server}/Actions/.%2e/%2E./Other/Actions/R"_s
+                                << onTheAction;
+            row("one dot") << u"atx_reset"_s << false << u"{server}/Actions/./ComputerSystem.Reset"_s << onTheAction;
+            row("one escaped") << u"atx_reset"_s << false << u"{server}/Actions/%2E/ComputerSystem.Reset"_s
+                               << onTheAction;
+            row("outside its tree") << u"atx_reset"_s << false << u"/elsewhere/Actions/ComputerSystem.Reset"_s
+                                    << onTheAction;
+            row("BIOS setup") << u"bios_setup"_s << false << u"{server}/Actions/%2e%2e/%2e%2e/Other/Actions/R"_s
+                              << onTheAction;
+            row("BIOS setup, outside its tree") << u"bios_setup"_s << false << u"/elsewhere/Actions/R"_s << onTheAction;
+            row("a place that is a number") << u"atx_reset"_s << false << u"number"_s << onTheAction;
+            row("BIOS setup, a place that is a number") << u"bios_setup"_s << false << u"number"_s << onTheAction;
+            row("the controller's") << u"reboot"_s << true << u"{controller}/Actions/../../../Systems/S/Actions/R"_s
+                                    << onTheAction;
+            row("the controller's, outside its tree")
+                << u"reboot"_s << true << u"/elsewhere/Actions/R"_s << onTheAction;
+        }
+        // (And the action, or its list of actions, said in a shape that is not read: no choices are read either.)
+        QTest::newRow("the action a text") << u"atx_reset"_s << false << u"action"_s << true;
+        QTest::newRow("its actions a text") << u"atx_reset"_s << false << u"actions"_s << true;
+        QTest::newRow("BIOS setup, the action a text") << u"bios_setup"_s << false << u"action"_s << true;
+        QTest::newRow("BIOS setup, its actions a text") << u"bios_setup"_s << false << u"actions"_s << true;
+    }
+    void p2cAPlaceThatCannotBeReadIsNoPlace()
+    {
+        QFETCH(QString, kind);
+        QFETCH(bool, ofTheController);
+        QFETCH(QString, target);
+        QFETCH(bool, onTheAction);
+        RedfishByHand bmc;
+        bmc.offeredOnTheAction = onTheAction;
+        bmc.managerChoicesOnTheirOwnPage = !onTheAction;
+        if (target == u"number"_s) {
+            bmc.resetTargetNotText = true;
+        } else if (target == u"action"_s) {
+            bmc.resetActionNotAnObject = true;
+        } else if (target == u"actions"_s) {
+            bmc.resetActionsNotAnObject = true;
+        } else {
+            const QString place =
+                QString(target).replace(u"{server}"_s, bmc.system()).replace(u"{controller}"_s, bmc.manager());
+            (ofTheController ? bmc.managerResetTargetInstead : bmc.resetTargetInstead) = place;
+        }
+        const bool setup = kind == u"bios_setup"_s;
+        if (setup) {
+            bmc.bootTargets = QJsonArray{u"None"_s, u"Pxe"_s, u"Hdd"_s, u"Cd"_s, u"BiosSetup"_s};
+        }
+        RedfishDevice::Pace pace = quick();
+        pace.overrides = std::make_shared<qkvm::core::SetupOverrides>();
+        RedfishDevice device(at(bmc), u"secret"_s, pace);
+        const auto refused = doneBy(device, button(kind.toLatin1().constData()));
+        QCOMPARE(codeOf(refused), std::string("action_failed"));
+        const QString said = QString::fromStdString(refused.error().message);
+        QVERIFY2(said.startsWith(setup ? u"Nothing was done: the controller gave a place for its restart that could "
+                                         u"not be read"_s
+                                       : u"Nothing was sent: the controller gave a place for this that could not be "
+                                         u"read"_s),
+                 qPrintable(said));
+        QVERIFY(bmc.actions.isEmpty());
+        for (const Asked& one : std::as_const(bmc.stand->asked)) {
+            const QString path = QString::fromLatin1(one.path);
+            const bool signIn = one.method == "POST" && path == u"/redfish/v1/SessionService/Sessions"_s;
+            QVERIFY2(one.method != "PATCH" && (one.method != "POST" || signIn),
+                     qPrintable(QString::fromLatin1(one.method) + u" "_s + path));
+        }
+    }
+
+    // ...and only where it says no place at all for the action is the standard one taken, among the actions of the one
+    // it is for (Redfish's own place): there it goes, on all three roads.
+    void p2dAPlaceNotSaidIsTheStandardOne_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("ofTheController");
+        QTest::newRow("a power button") << u"atx_reset"_s << false;
+        QTest::newRow("the controller's own restart") << u"reboot"_s << true;
+        QTest::newRow("a start into BIOS setup") << u"bios_setup"_s << false;
+    }
+    void p2dAPlaceNotSaidIsTheStandardOne()
+    {
+        QFETCH(QString, kind);
+        QFETCH(bool, ofTheController);
+        RedfishByHand bmc;
+        bmc.offeredOnTheAction = true;
+        (ofTheController ? bmc.managerResetTargetUnsaid : bmc.resetTargetUnsaid) = true;
+        const bool setup = kind == u"bios_setup"_s;
+        RedfishDevice::Pace pace = quick();
+        pace.overrides = std::make_shared<qkvm::core::SetupOverrides>();
+        if (setup) {
+            bmc.bootTargets = QJsonArray{u"None"_s, u"Pxe"_s, u"Hdd"_s, u"Cd"_s, u"BiosSetup"_s};
+            // (Its times made short, as test_redfish_setup has them: the server is seen in its setup.)
+            bmc.setupTakesMs = 300;
+            pace.setupWithinMs = 4000;
+            pace.setupPatienceMs = 6000;
+            pace.bootQuietMs = 1500;
+            pace.confirmWithinMs = 600;
+            pace.confirmEveryMs = 100;
+            pace.setupClearWithinMs = 4000;
+        }
+        RedfishDevice device(at(bmc), u"secret"_s, pace);
+        const auto done = doneBy(device, button(kind.toLatin1().constData()));
+        QVERIFY2(done, done ? "" : done.error().message.c_str());
+        if (setup) {
+            QVERIFY(bmc.inSetup);
+        }
+        const QString own = ofTheController ? bmc.manager() + u"/Actions/Manager.Reset"_s
+                                            : bmc.system() + u"/Actions/ComputerSystem.Reset"_s;
+        QStringList sent;
+        for (const Asked& one : std::as_const(bmc.stand->asked)) {
+            if (one.method == "POST" && one.path != "/redfish/v1/SessionService/Sessions") {
+                sent.append(QString::fromLatin1(one.path));
+            }
+        }
+        QCOMPARE(sent, QStringList{own});
+        QCOMPARE(bmc.actions.size(), qsizetype{1});
     }
 
     void p3SwitchingOnLeavesAloneWhatIsOn()

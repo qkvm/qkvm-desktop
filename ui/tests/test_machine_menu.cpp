@@ -1226,6 +1226,41 @@ private slots:
                  "own page."_s);
     }
 
+    // (0.4.0, B10r) Where else a machine is opened, as its server lists it: after its console, before it shown large,
+    // as the page's menu has them (app.js, openInLinks), each leading elsewhere and sending nothing; the RustDesk ID,
+    // and that Remote Desktop is a file, beside them. None where none is listed.
+    void aMachineIsOfferedWhereElseItsServerSaysItIsOpened()
+    {
+        MenuOf of;
+        of.machine = kvm();
+        of.machine.page = QUrl(u"http://192.168.1.22/"_s);
+        of.status = online();
+        of.machine.openIn.meshCentral = u"https://mesh.example.org/?gotonode=abc"_s;
+        of.machine.openIn.rustDesk = u"123456789"_s;
+        of.machine.openIn.rdp = u"pc-7.example.org"_s;
+        Menu menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, QString()), (QStringList{u"console"_s, u"openIn:meshcentral"_s, u"openIn:rustdesk"_s,
+                                                     u"openIn:rdp"_s, u"enlarge"_s}));
+        QCOMPARE(menu.row(u"openIn:meshcentral"_s)->label, u"MeshCentral"_s);
+        QCOMPARE(menu.row(u"openIn:meshcentral"_s)->icon, u"external"_s);
+        QCOMPARE(menu.row(u"openIn:meshcentral"_s)->hint, QString());
+        QCOMPARE(menu.row(u"openIn:rustdesk"_s)->label, u"RustDesk"_s);
+        QCOMPARE(menu.row(u"openIn:rustdesk"_s)->hint, u"123456789"_s);
+        QCOMPARE(menu.row(u"openIn:rdp"_s)->label, u"Remote Desktop"_s);
+        QCOMPARE(menu.row(u"openIn:rdp"_s)->icon, u"download"_s);
+        QCOMPARE(menu.row(u"openIn:rdp"_s)->hint, u".rdp"_s);
+        for (const QString& row : {u"openIn:meshcentral"_s, u"openIn:rustdesk"_s, u"openIn:rdp"_s}) {
+            QVERIFY(!menu.row(row)->ask.has_value());
+        }
+        of.machine.openIn = core::OpenIn{};
+        of.machine.openIn.rustDesk = u"123456789"_s;
+        menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, QString()), (QStringList{u"console"_s, u"openIn:rustdesk"_s, u"enlarge"_s}));
+        of.machine.openIn = core::OpenIn{};
+        menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, QString()), (QStringList{u"console"_s, u"enlarge"_s}));
+    }
+
     void aMachineWithAConsoleOfItsOwnIsOfferedTheWayThere()
     {
         MenuOf of;
@@ -1260,6 +1295,67 @@ private slots:
         menu = ui::menuFor(of);
         QVERIFY(menu.row(u"console"_s) == nullptr);
         QCOMPARE(titles(menu).constFirst(), u"Keyboard"_s);
+    }
+
+    // A machine of a qKVM server that does not say it is 0.4.0 or later is only looked at (the outside security review
+    // of 0.3.0, 8-F2): its menu has the way to its console's page (not signed in: that pass acts on it), where else it
+    // is opened and its large view, nothing that would act on it, and says why, and what to do about it.
+    void aMachineOfAServerBefore040IsOnlyLookedAt()
+    {
+        MenuOf of;
+        of.machine = kvm();
+        of.machine.page = QUrl(u"http://192.168.1.22/"_s);
+        of.machine.openIn.rustDesk = u"123456789"_s;
+        of.status = online();
+        of.status->opensSignedIn = true;
+        of.status->powerIsKnown = true;
+        of.status->ports = {core::Port{}, core::Port{}};
+        of.wake = {core::WakeTarget{u"Backup box"_s, u"00:11:22:aa:bb:cc"_s}};
+        core::SavedAction saved;
+        saved.id = u"a1"_s;
+        saved.name = u"Lock it"_s;
+        saved.keys = u"MetaLeft,KeyL"_s;
+        of.saved = {saved};
+        of.media = true;
+        const Menu acts = ui::menuFor(of);
+        QVERIFY(acts.sections.size() > 1);
+        QCOMPARE(acts.keptToLooking, QString());
+        QCOMPARE(ui::shown(acts).value(u"keptToLooking"_s).toString(), QString());
+
+        of.keptToLooking = QString::fromUtf8(core::olderServerSaid);
+        Menu menu = ui::menuFor(of);
+        QCOMPARE(menu.sections.size(), 1);
+        QCOMPARE(rows(menu, QString()), (QStringList{u"console"_s, u"openIn:rustdesk"_s, u"enlarge"_s}));
+        QCOMPARE(menu.row(u"console"_s)->hint, QString());
+        for (const MenuSection& section : menu.sections) {
+            for (const MenuRow& row : section.rows) {
+                QVERIFY2(!row.ask.has_value(), qPrintable(row.id));
+            }
+        }
+        QCOMPARE(menu.keptToLooking, QString::fromUtf8(core::olderServerSaid));
+        QCOMPARE(
+            ui::shown(menu).value(u"keptToLooking"_s).toString(),
+            u"Update this qKVM server to 0.4.0 or later to act on its machines; until then they can only be looked "
+            u"at here."_s);
+        // Shown large already: the way to its console's page, where else it is opened, and the sentence.
+        of.enlarged = true;
+        menu = ui::menuFor(of);
+        QCOMPARE(rows(menu, QString()), (QStringList{u"console"_s, u"openIn:rustdesk"_s}));
+        QCOMPARE(menu.keptToLooking, QString::fromUtf8(core::olderServerSaid));
+
+        // Among several machines: said; and of nothing but such machines, nothing is offered.
+        MenuOf other;
+        other.machine = kvm();
+        other.machine.id = u"k2"_s;
+        other.status = online();
+        other.status->powerIsKnown = true;
+        Menu several = ui::menuForSeveral({of, other});
+        QCOMPARE(several.keptToLooking, QString::fromUtf8(core::olderServerSaid));
+        QVERIFY(several.row(u"power:atx_power"_s) != nullptr);
+        other.keptToLooking = of.keptToLooking;
+        several = ui::menuForSeveral({of, other});
+        QCOMPARE(several.keptToLooking, QString::fromUtf8(core::olderServerSaid));
+        QVERIFY(several.sections.isEmpty());
     }
 
     // b5: a PC with Intel AMT has its three views under "View", in the page's words and order, the

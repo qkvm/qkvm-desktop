@@ -81,20 +81,25 @@ struct Media {
     // The machine at the tile (`target`) as each change the server took was done there, in the order they came: what
     // was mounted, taken out or deleted on which machine. A change refused is done nowhere.
     QStringList doneOn;
-    // As a server 0.4.0 (server.py, media_target and not_as_seen): the machine the tile is at now. A list asked for
-    // another (`?target=`) is refused, 409 machine_changed, nothing asked of the machine; one asked with none is served
-    // as before. Empty: a server before 0.4.0, which reads none. And the address of every list asked, as it came.
-    QString target;
+    // As a server 0.4.0 (server.py, media_target and not_as_seen): the machine the tile is at now, one of its own
+    // unless a case says another (the box is opened for it, Box::open). A list asked for another (`?target=`) is
+    // refused, 409 machine_changed, nothing asked of the machine; one asked with none is served as before. Empty: a
+    // server before 0.4.0, which reads none. And the address of every list asked, as it came.
+    QString target = QString::fromLatin1(aMachine);
     QList<QByteArray> listsAsked;
-    // A look at how the machines are, answered by a gateway's page in the server's place (contact lost: the next call
-    // asks first what answers there); and what answers there (GET /healthz) said only after this long.
-    bool statusThroughAGateway = false;
+    // What it says it is (GET /healthz): a change of media goes to a server 0.4.0 or later alone (the outside security
+    // review of 0.3.0, 8-F2).
+    QByteArray version = "0.4.0";
+    // A list of its images, answered by a gateway's page in the server's place (contact lost: the next call asks first
+    // what answers there); and what answers there (GET /healthz) said only after this long.
+    bool listsThroughAGateway = false;
     int healthAfterMs = 0;
     // ...and, where a test holds that answer itself (stored false to let go of it: the second re-check of the outside
     // review of 0.2.1, r4.9), how many times it was asked.
     std::shared_ptr<std::atomic<bool>> healthHeld;
     std::atomic<int> healthAsked{0};
 
+    static constexpr const char* aMachine = "c4ca4238a0b923820dcc509a6f75849b";
     static constexpr const char* firstMark = "5d41402abc4b2a76b9719d911017c592";
     static constexpr const char* otherMark = "7d793037a0760186574b0282f2f435e7";
 
@@ -141,18 +146,12 @@ struct Media {
 
     Answered answer(const Asked& asked)
     {
-        // (Its version as what it names and lists says: what names its machine or its list is sent after a word asked
-        // after it, and one of before would refuse it; the seventh re-check of the outside review of 0.2.1, t3.1.)
         if (asked.path == "/healthz") {
-            const QByteArray version = !target.isEmpty() ? "0.4.0" : !listed.isEmpty() ? "0.3.2" : "0.3.0";
             Answered health{200, R"({"status": "ok", "version": ")" + version + R"(", "api": ["v1"]})"};
             health.afterMs = healthAfterMs;
             health.held = healthHeld;
             ++healthAsked;
             return health;
-        }
-        if (statusThroughAGateway && asked.path == "/api/v1/status") {
-            return {502, "<html><head><title>502 Bad Gateway</title></head><body>502</body></html>"_ba};
         }
         if (asked.method == "GET" && asked.path == "/api/v1/devices/kvm/media/upload") {
             return {200, QJsonDocument(QJsonObject{{u"uploading"_s, uploading}}).toJson(QJsonDocument::Compact)};
@@ -161,6 +160,9 @@ struct Media {
                                                                : asked.path) == "/api/v1/devices/kvm/media") {
             ++listAsked;
             listsAsked.append(asked.path);
+            if (listsThroughAGateway) {
+                return {502, "<html><head><title>502 Bad Gateway</title></head><body>502</body></html>"_ba};
+            }
             const QUrlQuery query(QString::fromLatin1(asked.path.mid(asked.path.indexOf('?') + 1)));
             if (!target.isEmpty() && asked.path.contains('?') && query.queryItemValue(u"target"_s) != target) {
                 return {409, R"({"code": "machine_changed", "message": "Build server is not the machine you saw any )"
@@ -319,7 +321,7 @@ bool offersMedia(core::LocalWall& wall, const QString& id)
 }
 
 struct Box {
-    explicit Box(Media& media) : server([&media](const Asked& asked) { return media.answer(asked); })
+    explicit Box(Media& served) : media(served), server([&served](const Asked& asked) { return served.answer(asked); })
     {
         static_cast<void>(client.setAddress(server.address()));
         client.setSession(QByteArray(43, 's'));
@@ -346,7 +348,9 @@ struct Box {
         return path;
     }
 
-    void open(const QString& name = u"Build server"_s, const QString& target = {})
+    // Opened for the machine at the tile as the server names it now (none: a server before 0.4.0), or for another.
+    void open(const QString& name = u"Build server"_s) { open(name, media.target); }
+    void open(const QString& name, const QString& target)
     {
         view.open(&place, u"kvm"_s, target, name, u"wall:kvm"_s, &underWay, u"one:kvm"_s, u"one"_s);
     }
@@ -363,6 +367,7 @@ struct Box {
         return all;
     }
 
+    const Media& media;
     QTemporaryDir folder{QCoreApplication::applicationDirPath() + u"/media-view-XXXXXX"_s};
     QString chosen;
     StandIn server;
@@ -1170,20 +1175,19 @@ private slots:
     void closingTheBoxStopsAnUploadThatWaitsForContact()
     {
         Media media;
-        media.listed.clear(); // (a server 0.3.1: no look before the upload, which is handed over at once)
-        media.statusThroughAGateway = true;
         media.healthHeld = std::make_shared<std::atomic<bool>>(true);
         Box box(media);
         box.file(u"waits.img"_s, 300'000);
         box.open();
         QVERIFY(box.listed());
-        bool lost = false;
-        box.client.askStatus([&lost](const base::Result<QHash<QString, core::Status>>&) { lost = true; });
-        QVERIFY(QTest::qWaitFor([&] { return lost; }, 10000));
+        // (The look before the upload is answered by a gateway's page: contact is lost by it, and the upload, which
+        // goes where the look gets no answer, waits for contact.)
+        media.listsThroughAGateway = true;
         box.view.upload();
         QVERIFY(QTest::qWaitFor([&] { return !box.view.question().isEmpty(); }, 5000));
         box.view.answer(true);
         QVERIFY(QTest::qWaitFor([&] { return box.place.sent == 1; }, 10000));
+        media.listsThroughAGateway = false;
         QVERIFY(box.view.busy());
         QVERIFY(box.underWay.contains(u"one:kvm"_s));
         // (What answers there was asked for it, and is not answered: contact is not back.)
@@ -1409,7 +1413,8 @@ private slots:
     {
         QTest::addColumn<QString>("mark"); // what the look before the upload lists the tile's machine by
         QTest::newRow("another machine") << QString::fromLatin1(Media::otherMark);
-        // (Stricter than the page, which lets the upload go where that list names no machine.)
+        // (A list of the tile's machine that names no mark is of no machine the box can hold to: the same; an outside
+        // review of 0.4.0.)
         QTest::newRow("no mark any more") << QString();
     }
 
@@ -1501,12 +1506,15 @@ private slots:
         QCOMPARE(media.changes.size(), 1);
         QCOMPARE(box.told, QStringList{refused});
         QVERIFY(!box.underWay.contains(u"one:kvm"_s));
-        // A server before 0.4.0: none is named, as before.
-        media.target.clear();
-        box.told.clear();
-        box.open();
-        QVERIFY(box.listed());
-        QCOMPARE(media.listsAsked.constLast(), QByteArray("/api/v1/devices/kvm/media"));
+        // A server before 0.4.0: none is named, as before (and it is only looked at:
+        // aServerBefore040IsSentNoChangeOfMedia).
+        Media before;
+        before.version = "0.3.2";
+        before.target.clear();
+        Box older(before);
+        older.open();
+        QVERIFY(older.listed());
+        QCOMPARE(before.listsAsked, QList<QByteArray>{"/api/v1/devices/kvm/media"});
     }
 
     // The outside review of 0.2.1, 4.9: where a change goes is the server's to decide as it takes it, by the list it
@@ -1891,11 +1899,14 @@ private slots:
             QVERIFY(box.view.opened());
             media.listFails = false;
         }
+        // (A list of the machine the box was opened for that says no mark, which every server 0.4.0 says, is of no
+        // machine the box can hold to: it closes as on another mark, as the page's does; it stayed, its drive not
+        // known: an outside review of 0.4.0.)
         QVERIFY(QTest::qWaitFor([&] { return !box.view.opened(); }, 15000));
         QCOMPARE(box.place.looked, again ? 3 : 2);
+        QCOMPARE(box.told, (QStringList{u"ok: Build server: Mount debian-13.iso done"_s, movedSaid()}));
         QCOMPARE(box.place.sent, 1);
         QCOMPARE(Media::listedBy(media.changes.first()), QString::fromLatin1(Media::firstMark));
-        QCOMPARE(box.told, (QStringList{u"ok: Build server: Mount debian-13.iso done"_s, movedSaid()}));
         // B's drive was never shown as the box's machine's.
         QVERIFY2(!shown.join(u'\n').contains(u"mounted by bob"_s), qPrintable(shown.join(u'\n')));
         // Unmount pressed then: nothing is asked, and nothing goes.
@@ -1948,66 +1959,65 @@ private slots:
         QCOMPARE(box.told.last(), u"ok: Build server: Unmount debian-13.iso done"_s);
     }
 
-    void aServerBefore032ListsNoMarkAndIsAskedAsBefore()
+    void aServerBefore040IsSentNoChangeOfMedia_data()
     {
-        // A server 0.3.0 or 0.3.1 says no `listed`: nothing of it is sent, nothing more is asked or said, and every
-        // change goes and is told as before.
+        QTest::addColumn<QByteArray>("version");
+        QTest::addColumn<bool>("marks"); // its lists say the mark of the machine they are of (from 0.3.2)
+        QTest::addColumn<bool>("names"); // it names the machine at its tile (from a pre-release of 0.4.0)
+        QTest::newRow("0.3.2") << QByteArray("0.3.2") << true << false;
+        QTest::newRow("0.3.1, no mark") << QByteArray("0.3.1") << false << false;
+        QTest::newRow("0.4.0rc1") << QByteArray("0.4.0rc1") << true << true;
+    }
+
+    void aServerBefore040IsSentNoChangeOfMedia()
+    {
+        // The outside security review of 0.3.0, 8-F2: a server before 0.4.0 may do a change to whatever machine is at
+        // the tile by then, and is sent none. Its images are listed as before; a mount, an unmount, a deletion and an
+        // upload each send nothing, and say what can be done about it.
+        QFETCH(const QByteArray, version);
+        QFETCH(const bool, marks);
+        QFETCH(const bool, names);
         Media media;
-        media.listed.clear();
+        media.version = version;
+        if (!marks) {
+            media.listed.clear();
+        }
+        if (!names) {
+            media.target.clear();
+        }
         media.mounted = QJsonObject{
             {u"drive"_s, u"cd"_s}, {u"image"_s, u"win11.iso"_s}, {u"name"_s, u"win11.iso"_s}, {u"read_only"_s, true}};
-        media.onChange = [](const Asked& asked) {
-            if (asked.path.contains("/media/upload")) {
-                const QByteArray sha = QCryptographicHash::hash(asked.body, QCryptographicHash::Sha256).toHex();
-                return Answered{200, "{\"ok\": true, \"image\": null, \"sha256\": \"" + sha + "\"}"};
-            }
-            return Answered{200, R"({"ok": true, "note": null, "mounted": null})"};
-        };
         Box box(media);
         box.file(u"tools.img"_s, 300'000);
         box.open();
         QVERIFY(box.listed());
         QVERIFY(box.view.said().isEmpty());
-        const auto carried = [&](qsizetype count) {
-            return QTest::qWaitFor([&] { return media.changes.size() == count && !box.view.busy(); }, 10000);
+        // Each refused in the box, which stays (what was done from it is said there), once it was handed to the client.
+        const QString said = QString::fromUtf8(core::olderServerSaid) + u" Nothing was sent."_s;
+        const auto refused = [&](int count) {
+            return QTest::qWaitFor(
+                [&] { return box.place.sent == count && !box.view.busy() && box.view.said().contains(said); }, 10000);
         };
         box.view.pick(u"debian-13.iso"_s);
         box.view.mount();
         box.view.answer(true);
-        QVERIFY(carried(1));
+        QVERIFY(refused(1));
         box.view.unmount();
         box.view.answer(true);
-        QVERIFY(carried(2));
+        QVERIFY(refused(2));
         box.view.pick(u"debian-13.iso"_s);
         box.view.remove();
         box.view.answer(true);
-        QVERIFY(carried(3));
-        // (Its first list, and a look after each change.)
-        QVERIFY(QTest::qWaitFor([&] { return media.listAsked == 4; }, 10000));
+        QVERIFY(refused(3));
         box.view.upload();
         QVERIFY(QTest::qWaitFor([&] { return !box.view.question().isEmpty(); }, 5000));
         box.view.answer(true);
-        QVERIFY(carried(4));
-        // Nothing is asked before the upload goes (its list said no mark): the look after it, and no other. (Asked as
-        // the upload's answer is handed over, before the box holds still no longer.)
-        QCOMPARE(box.place.looks, 5);
-        QVERIFY(QTest::qWaitFor([&] { return media.listAsked == 5; }, 10000));
-        QCOMPARE(bodyOf(media.changes[0]), QJsonObject({{u"image"_s, u"debian-13.iso"_s},
-                                                        {u"machine"_s, u"Build server"_s},
-                                                        {u"drive"_s, u"cd"_s},
-                                                        {u"writable"_s, false},
-                                                        {u"boot"_s, u"none"_s},
-                                                        {u"restart"_s, false}}));
-        QCOMPARE(bodyOf(media.changes[1]),
-                 QJsonObject({{u"image"_s, u"win11.iso"_s}, {u"machine"_s, u"Build server"_s}}));
-        QCOMPARE(bodyOf(media.changes[2]),
-                 QJsonObject({{u"image"_s, u"debian-13.iso"_s}, {u"machine"_s, u"Build server"_s}}));
-        QCOMPARE(media.changes[3].path,
-                 QByteArray("/api/v1/devices/kvm/media/upload?name=tools.img&machine=Build%20server"));
-        QCOMPARE(box.told, (QStringList{u"ok: Build server: Mount debian-13.iso done"_s,
-                                        u"ok: Build server: Unmount win11.iso done"_s,
-                                        u"ok: Build server: Delete debian-13.iso done"_s,
-                                        u"ok: Build server: Upload tools.img done"_s}));
+        QVERIFY(refused(4));
+        // Each was handed to the client, which sent none of them.
+        QCOMPARE(box.place.sent, 4);
+        QVERIFY(media.changes.isEmpty());
+        QVERIFY(box.told.isEmpty());
+        QVERIFY(box.view.saidBad());
         QVERIFY(box.view.opened());
     }
 

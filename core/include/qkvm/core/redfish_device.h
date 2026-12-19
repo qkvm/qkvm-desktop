@@ -770,7 +770,8 @@ private:
     bool underJudged() const { return !m_checkedToken.isEmpty() && m_answeredToken == m_checkedToken; }
 
     // The press of a button: the kinds of it that would do what is wanted, as the resource (its computer, or its
-    // controller) offers them; the command; what came of it; whether it was carried out.
+    // controller) offers them; the command, sent only among that resource's own actions (6-F1); what came of it;
+    // whether it was carried out.
     void offer(const std::shared_ptr<Pressing>& pressing, const QJsonObject& resource, QLatin1StringView action,
                const QString& place, const QStringList& wanted);
     void press(const std::shared_ptr<Pressing>& pressing, const QString& target, const QString& kind);

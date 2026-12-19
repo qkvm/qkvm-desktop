@@ -2,8 +2,9 @@
 #
 #   tools\test_review_guards.ps1
 #       What the files say: the gate's retry runs one program at a time, the gate and every build run
-#       these guards and the margin step, the documents name the Credential Manager boundary, and the
-#       WebRTC receiver calls its library only with none of its own locks held (M-D4).
+#       these guards and the margin step, the documents name the Credential Manager boundary, the
+#       WebRTC receiver calls its library only with none of its own locks held (M-D4), and every licence of
+#       the parts of other projects inside Qt has its text with a copy of the program.
 #   tools\test_review_guards.ps1 -BuildDir <build folder> -Config <configuration> -Ctest <ctest>
 #       All of the above, and what a build does (L-3): the limits CTest itself will apply there, and that
 #       it runs the programs judged by the clock alone, read from CTest. CTest runs this in every preset
@@ -1041,6 +1042,57 @@ foreach ($keeper in $knownLines.Keys | Where-Object { $keepers -notcontains $_ }
     $problems.Add("L5: this guard knows lines of $keeper, which neither holds nor keeps a tests' seam: its table is to follow them.")
 }
 
+# Every licence of the parts of other projects inside the Qt files that ship (licenses/Qt-bundled-parts.md, made from
+# Qt's own bills of materials) has its text with a copy of the program, or is one that asks for none there (the outside
+# review of 0.4.0, C7: six were named without their texts). Of each part's licence, each licence of an AND or a WITH,
+# and of an OR the one taken, the first, as the file says: its text in the file's appendix (a heading of its id, and its
+# text right below it), or in a file the appendix names that the package holds; or it is one of those that ask nothing
+# of a copy of the program (their notices go with the source, which is offered), or only the lines at the file's top.
+# (A text given may have a line or more of where it is from between its heading and itself.)
+# A licence written with brackets is not read here, and is said.
+$partsText = (Get-Content -LiteralPath "$root/licenses/Qt-bundled-parts.md" -Raw -Encoding utf8) -replace "`r`n", "`n"
+$appendixAt = $partsText.IndexOf("`n## The licences above that are not SPDX's own")
+$firstPartAt = $partsText.IndexOf("`n## ")
+if ($appendixAt -lt 0 -or $firstPartAt -lt 0 -or $firstPartAt -ge $appendixAt) {
+    $problems.Add('C7: licenses/Qt-bundled-parts.md no longer has its parts and, after them, its appendix of the licences'' texts.')
+} else {
+    $partsTop = $partsText.Substring(0, $firstPartAt)
+    $appendix = $partsText.Substring($appendixAt)
+    $textGiven = @{}
+    foreach ($given in [regex]::Matches($appendix, '(?m)^### (\S+)\n\n(?:(?!```)[^\n]+\n)*\n?```\n([\s\S]*?)```$')) {
+        if ($given.Groups[2].Value.Trim()) { $textGiven[$given.Groups[1].Value] = $true }
+    }
+    $packaging = Get-Content -LiteralPath "$root/tools/package.ps1" -Raw
+    $textInFile = @{ 'Apache-2.0' = 'Mbed-TLS-license.txt'; 'MPL-2.0' = 'libdatachannel-MPL-2.0.txt' }
+    $asksNothing = @('Zlib', 'Libpng', 'libpng-2.0', 'CC0-1.0')
+    $linesAtTop = @{
+        'IJG' = 'This software is based in part on the work of the Independent JPEG Group.'
+        'FTL' = 'Portions of this software are copyright (C) The FreeType Project (https://freetype.org). All rights reserved.'
+    }
+    foreach ($part in @($partsText.Substring($firstPartAt + 1, $appendixAt - $firstPartAt) -split '(?m)^(?=## )' | Where-Object { $_ })) {
+        $name = ($part -split "`n", 2)[0].Substring(3).Trim()
+        $licences = @([regex]::Matches($part, '(?m)^- Licence: (.+)$') | ForEach-Object { $_.Groups[1].Value.Trim() })
+        if ($licences.Count -ne 1) {
+            $problems.Add("C7: licenses/Qt-bundled-parts.md, ${name}: $($licences.Count) lines of its licence, where one is read.")
+            continue
+        }
+        $expression = $licences[0]
+        if ($expression -match '[()]') {
+            $problems.Add("C7: licenses/Qt-bundled-parts.md, ${name}: its licence ($expression) has brackets, which this guard does not read.")
+            continue
+        }
+        $taken = ($expression -csplit '\s+OR\s+')[0]
+        foreach ($id in @($taken -csplit '\s+(?:AND|WITH)\s+' | ForEach-Object { $_.Trim() })) {
+            if ($textGiven.ContainsKey($id)) { continue }
+            if ($textInFile.ContainsKey($id) -and $appendix.Contains('`' + $textInFile[$id] + '`') -and
+                ((Test-Path -LiteralPath "$root/licenses/$($textInFile[$id])" -PathType Leaf) -or $packaging.Contains("'$($textInFile[$id])'"))) { continue }
+            if ($asksNothing -ccontains $id -and $appendix -cmatch "(?<![\w-])$([regex]::Escape($id))(?![\w-])") { continue }
+            if ($linesAtTop.ContainsKey($id) -and $partsTop.Contains($linesAtTop[$id])) { continue }
+            $problems.Add("C7: licenses/Qt-bundled-parts.md, $name ($expression): the text of $id is neither in its appendix (### $id, its text below it) nor in a file the appendix names, and $id is not one known here to ask for none.")
+        }
+    }
+}
+
 if ($problems.Count) { $problems | Write-Output; exit 1 }
 # (The screens programs' limits for the address sanitizer are Debug's, borrowed: said so.)
 $limitsSaid = if ($Config -eq 'RelWithDebInfo') { 'the ones written down, the screens programs'' borrowed from Debug, test_engine_scene''s measured here' } else { 'the measured ones' }
@@ -1048,4 +1100,4 @@ $limitsSaid = if ($Config -eq 'RelWithDebInfo') { 'the ones written down, the sc
 # one. Outside review of 0.2.1: 87 in 17, where 90 was said.)
 $known = @($knownLines.Values | ForEach-Object { $_ }).Count
 Write-Output ('Isolated retries, the guards in the gate and in every build, the margin step, the fuzz step, the Credential Manager ' +
-    'boundary wording, the WebRTC files'' lock rule and the library''s boundary (tried on a scratch copy), the decoding threads'' order and the tests'' seams named nowhere else in the program, nor filled by place (their holders'' ' + $known + ' lines in ' + $knownLines.Count + ' files that name one known word for word) passed' + $(if ($BuildDir) { "; the limits CTest applies in $Config are $limitsSaid, and it runs the programs judged by the clock alone (tried on a scratch copy)." } else { '.' }))
+    'boundary wording, the Qt parts'' licence texts, the WebRTC files'' lock rule and the library''s boundary (tried on a scratch copy), the decoding threads'' order and the tests'' seams named nowhere else in the program, nor filled by place (their holders'' ' + $known + ' lines in ' + $knownLines.Count + ' files that name one known word for word) passed' + $(if ($BuildDir) { "; the limits CTest applies in $Config are $limitsSaid, and it runs the programs judged by the clock alone (tried on a scratch copy)." } else { '.' }))

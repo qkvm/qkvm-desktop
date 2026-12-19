@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QByteArrayView>
+#include <QHostAddress>
 #include <QList>
 #include <QObject>
 #include <QString>
@@ -45,10 +46,16 @@ public:
         qint64 mostWaitingBytes = qint64{1} << 20;
         // Remote addresses taken at most: those said after the answer and those inside it alike.
         int mostCandidates = 40;
-        // Whether an address of this PC's own loopback is taken: only where the far end's signalling address
-        // is itself loopback (a test's stand-in). Otherwise a device could have this PC send to its own
-        // services.
+        // Remote addresses said at most, taken or refused, before anything of one is read: past it, none is read at all
+        // (SPEC.md, the far end's addresses).
+        int mostReceived = 128;
+        // Whether an address of this PC's own loopback, or its own on a network, is taken: only where the far
+        // end's signalling address is itself loopback (a test's stand-in). Otherwise a device could have this
+        // PC send to its own services.
         bool loopbackAllowed = false;
+        // This PC's own addresses as its interfaces say them, read as each address of the far end's is judged; a
+        // test's own in their place (none: QNetworkInterface::allAddresses).
+        std::function<QList<QHostAddress>()> ownAddresses;
         PictureBox::Pace pictures{8, 1'000};
     };
     // What a channel said, stamped as it was read on the library's thread.
@@ -66,8 +73,9 @@ public:
         quint64 malformedCandidates = 0;   // no address of the kind ICE says (or a NUL, or too long)
         quint64 candidatesNotUdp = 0;      // TCP, or another transport
         quint64 namedCandidates = 0;       // a host by a name, which is never looked up
-        quint64 unreachableCandidates = 0; // unspecified, multicast, the broadcast, or a loopback not allowed
+        quint64 unreachableCandidates = 0; // unspecified, multicast, the broadcast, or this PC's own not allowed
         quint64 candidatesBeyond = 0;      // beyond the most taken
+        quint64 candidatesPastBudget = 0;  // said past the most said, not read at all
     };
 
     explicit WebRtcOffer(Setup setup, QObject* parent = nullptr);
@@ -86,7 +94,8 @@ public:
     bool answer(const QByteArray& sdp);
     // One of the far end's addresses, as "candidate:" and the text after it, 2048 bytes at most, no NUL,
     // `mostCandidates` at most: UDP, to a host by its number (a name is never looked up), and not to one
-    // that is unspecified, multicast, the broadcast, or this PC's loopback where that is not allowed. The
+    // that is unspecified, multicast, the broadcast, or this PC's loopback or own address on a network
+    // where that loopback is not allowed. The
     // library is handed it made anew of what was judged, never its text (rtc_sdp.h, judgeAddress). Its
     // mid is the library's (the bundle's): the far end's is not trusted.
     bool candidate(const QByteArray& text);
@@ -155,6 +164,7 @@ private:
     QList<int> m_channels;
     QList<int> m_offered;
     int m_candidates = 0;
+    int m_received = 0; // said, taken or refused
     bool m_begun = false;
     bool m_offerSaid = false;
     QByteArray m_applicationMid; // as offered

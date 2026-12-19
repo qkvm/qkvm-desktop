@@ -515,13 +515,26 @@ void RedfishDevice::setupRead(const std::shared_ptr<Setup>& setup, bool meant)
                 setTheOverride(setup, mark, meant);
             };
             const redfish::Offered offered = redfish::offeredKinds(system, "#ComputerSystem.Reset"_L1);
+            if (offered.targetUnreadable) {
+                // (Before anything is set, as every press's: RedfishDevice::offer, F3 of the outside code review of
+                // 0.4.0.)
+                setupOver(setup, base::Error{"action_failed", "Nothing was done: the controller gave a place for its "
+                                                              "restart that could not be read. Look at it on the "
+                                                              "controller's own page."});
+                return;
+            }
+            QString base = setup->place;
+            while (base.endsWith(u'/')) {
+                base.chop(1);
+            }
             QString target = offered.target;
             if (target.isEmpty()) {
-                QString base = setup->place;
-                while (base.endsWith(u'/')) {
-                    base.chop(1);
-                }
                 target = base + u"/Actions/ComputerSystem.Reset"_s;
+            } else if (!target.startsWith(base + u"/Actions/"_s)) {
+                // (Its restart only among the server's own actions, as every press's: RedfishDevice::offer, 6-F1.)
+                setupOver(setup, base::Error{"action_failed", "Nothing was done: the controller gave a place for its "
+                                                              "restart that is not among the server's own actions"});
+                return;
             }
             if (offered.kinds || offered.described.isEmpty()) {
                 choose(target, offered.kinds.value_or(QStringList()));

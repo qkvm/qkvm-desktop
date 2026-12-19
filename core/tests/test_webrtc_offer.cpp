@@ -1,8 +1,14 @@
 #include "jetkvm_peer_by_hand.h"
 #include "rtc_sdp.h"
 #include <QElapsedTimer>
+#include <QFile>
+#include <QHostAddress>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QNetworkInterface>
 #include <QRegularExpression>
 #include <QSignalSpy>
+#include <QTemporaryDir>
 #include <QTest>
 #include <atomic>
 #include <chrono>
@@ -10,6 +16,7 @@
 #include <cstdlib>
 #include <memory>
 #include <qkvm/base/clock.h>
+#include <qkvm/core/video_diagnostics.h>
 #include <qkvm/core/webrtc_offer.h>
 #include <thread>
 
@@ -43,6 +50,20 @@ WebRtcOffer::Setup jetKvmSetup()
     // (The far end is on this PC's loopback, as the device's signalling address is in these tests.)
     setup.loopbackAllowed = true;
     return setup;
+}
+
+// This PC's own addresses on its networks, as numbers alone (an IPv6 one without its interface's name).
+QList<QByteArray> ownAddresses()
+{
+    QList<QByteArray> found;
+    for (QHostAddress one : QNetworkInterface::allAddresses()) {
+        if (one.isLoopback()) {
+            continue;
+        }
+        one.setScopeId(QString());
+        found.append(one.toString().toLatin1());
+    }
+    return found;
 }
 
 // An answer with `lines` put in at the end of its video section, as a device that puts its addresses
@@ -501,6 +522,131 @@ private slots:
         QCOMPARE(refused.candidatesNotUdp, quint64(reason == "notUdp" ? 1 : 0));
         QCOMPARE(refused.namedCandidates, quint64(reason == "named" ? 1 : 0));
         QCOMPARE(refused.unreachableCandidates, quint64(reason == "unreachable" ? 1 : 0));
+    }
+
+    // 5-F3 of the outside security review of 0.3.0: an address of this PC's own on a network is refused as its
+    // loopback is, where the device is not on loopback: a device could otherwise have this PC send to its own services
+    // there. (Each as this PC's interfaces say it, without its interface's name; refused before it is handed on, and
+    // one handed on stays on this PC.)
+    void anAddressOfThisPcsOwnIsRefusedAsItsLoopbackIs()
+    {
+        const QList<QByteArray> own = ownAddresses();
+        QVERIFY2(!own.isEmpty(), "This PC says no address of its own on a network.");
+        for (const QByteArray& address : own) {
+            JetKvmPeerByHand peer;
+            WebRtcOffer::Setup setup = jetKvmSetup();
+            setup.loopbackAllowed = false;
+            WebRtcOffer offer(setup);
+            QVERIFY(offer.answer(peer.answer(awaitOffer(offer))));
+            QVERIFY2(!offer.candidate("candidate:1 1 UDP 2122317823 " + address + " 9 typ host"), address.constData());
+            QCOMPARE(offer.refused().unreachableCandidates, quint64(1));
+        }
+    }
+
+    // F2 of the outside security review of 0.4.0: this PC's own addresses are read as each address of the far end's
+    // is judged, and not once as the offer is made: one this PC was given after that is refused as its own. Where they
+    // cannot be read (not one said, its loopback's neither), every one is refused. (Each address said is one of this
+    // PC's own, so that one handed on stays on this PC.)
+    void anAddressOfThisPcsOwnIsJudgedByItsAddressesAsTheyAreNow_data()
+    {
+        QTest::addColumn<bool>("unread");
+        QTest::newRow("given to this PC after the offer") << false;
+        QTest::newRow("its addresses unread") << true;
+    }
+    void anAddressOfThisPcsOwnIsJudgedByItsAddressesAsTheyAreNow()
+    {
+        QFETCH(bool, unread);
+        const QList<QByteArray> own = ownAddresses();
+        QVERIFY2(!own.isEmpty(), "This PC says no address of its own on a network.");
+        for (const QByteArray& address : own) {
+            JetKvmPeerByHand peer;
+            WebRtcOffer::Setup setup = jetKvmSetup();
+            setup.loopbackAllowed = false;
+            // (As the offer is made, this PC has its loopback alone; its networks' addresses come after.)
+            auto given = std::make_shared<bool>(false);
+            setup.ownAddresses = [given, unread] {
+                if (unread) {
+                    return QList<QHostAddress>();
+                }
+                return *given ? QNetworkInterface::allAddresses() : QList<QHostAddress>{QHostAddress::LocalHost};
+            };
+            WebRtcOffer offer(setup);
+            QVERIFY(offer.answer(peer.answer(awaitOffer(offer))));
+            *given = true;
+            QVERIFY2(!offer.candidate("candidate:1 1 UDP 2122317823 " + address + " 9 typ host"), address.constData());
+            QCOMPARE(offer.refused().unreachableCandidates, quint64(1));
+        }
+    }
+
+    // F13 of the outside code review of 0.4.0, and F1 of its security review: this PC's own addresses are read (its
+    // interfaces asked, which takes a while on a PC of many) only for an address of the far end's that would be taken:
+    // never for one its own text refuses (unspecified, not one, TCP, by a name, this PC's loopback), nor for one beyond
+    // the most taken. And every address said counts toward the most said, taken or refused: past it, none is read at
+    // all, and that is said once. (None is taken here: one that would be is beyond, and nothing is sent anywhere.)
+    void thisPcsAddressesAreReadOnlyForAnAddressThatWouldBeTaken()
+    {
+        const QList<QByteArray> own = ownAddresses();
+        QVERIFY2(!own.isEmpty(), "This PC says no address of its own on a network.");
+        const QByteArray ours = "candidate:1 1 UDP 1 " + own.first() + " 9 typ host";
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const QString path = directory.filePath(u"video.jsonl"_s);
+        {
+            core::VideoDiagnostics log(path);
+            QVERIFY(log.isOpen());
+            JetKvmPeerByHand peer;
+            WebRtcOffer::Setup setup = jetKvmSetup();
+            setup.loopbackAllowed = false;
+            setup.mostCandidates = 0;
+            const auto reads = std::make_shared<int>(0);
+            setup.ownAddresses = [reads] {
+                ++*reads;
+                return QNetworkInterface::allAddresses();
+            };
+            WebRtcOffer offer(setup);
+            // (Its answer without addresses of its own: those below are all it says.)
+            QByteArray answer;
+            for (const QByteArray& line : peer.answer(awaitOffer(offer)).split('\n')) {
+                if (!line.startsWith("a=candidate") && !line.startsWith("a=end-of-candidates") && !line.isEmpty()) {
+                    answer += line + '\n';
+                }
+            }
+            QVERIFY(offer.answer(answer));
+            const QList<QByteArray> refusedByTheirText{
+                "candidate:1 1 UDP 1 0.0.0.0 9 typ host", "candidate:x", "candidate:1 1 TCP 1 192.0.2.1 9 typ host",
+                "candidate:1 1 UDP 1 n1.example 9 typ host", "candidate:1 1 UDP 1 127.0.0.1 9 typ host"};
+            for (const QByteArray& text : refusedByTheirText) {
+                QVERIFY2(!offer.candidate(text), text.constData());
+            }
+            QCOMPARE(*reads, 0);
+            QVERIFY(!offer.candidate(ours));
+            QCOMPARE(*reads, 0);
+            QCOMPARE(offer.refused().candidatesBeyond, quint64{1});
+            for (int said = 6; said < setup.mostReceived; ++said) {
+                QVERIFY(!offer.candidate(refusedByTheirText.first()));
+            }
+            QCOMPARE(offer.refused().candidates, quint64(setup.mostReceived));
+            QCOMPARE(offer.refused().candidatesPastBudget, quint64{0});
+            for (int more = 0; more < 3; ++more) {
+                QVERIFY(!offer.candidate(more == 0 ? ours : refusedByTheirText.at(more)));
+            }
+            QCOMPARE(*reads, 0);
+            QCOMPARE(offer.refused().candidatesPastBudget, quint64{3});
+            QCOMPARE(offer.refused().candidates, quint64(setup.mostReceived + 3));
+            QCOMPARE(offer.refused().candidatesBeyond, quint64{1});
+            offer.close();
+        }
+        QFile written(path);
+        QVERIFY(written.open(QIODevice::ReadOnly));
+        int saidPast = 0;
+        for (const QByteArray& line : written.readAll().split('\n')) {
+            const QJsonObject one = QJsonDocument::fromJson(line).object();
+            if (one.value(u"event"_s).toString() == u"rtc_addresses_past_budget"_s) {
+                ++saidPast;
+                QCOMPARE(one.value(u"values"_s).toObject().value(u"most"_s).toInteger(), 128);
+            }
+        }
+        QCOMPARE(saidPast, 1);
     }
 
     // 2e's reading (L3): it is begun once: begun again, after it was closed or not, it refuses.

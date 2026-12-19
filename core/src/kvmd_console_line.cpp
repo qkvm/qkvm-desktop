@@ -134,6 +134,9 @@ KvmdConsoleLine::KvmdConsoleLine(Where where, Pace pace, QObject* parent)
     // then whether it is there, and one of which nothing at all has come for too long is gone:
     // cut without a goodbye, so that nothing which still waits to go to it goes later.
     m_silence.setSingleShot(true);
+    // (To the millisecond: a coarse timer may end a line a twentieth of its time early, which is no silence that long;
+    // the outside review of 0.4.0's test timings, F6.)
+    m_silence.setTimerType(Qt::PreciseTimer);
     m_silence.setInterval(pace.silentAfterMs);
     connect(&m_silence, &QTimer::timeout, this, [this] {
         m_line.cut();

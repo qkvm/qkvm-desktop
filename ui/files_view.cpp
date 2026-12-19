@@ -308,6 +308,18 @@ QVariantMap wallPart(const core::FileWallSettings& wall)
 
 FilesView::FilesView(QObject* parent) : QObject(parent) {}
 
+FilesView::~FilesView()
+{
+    leaveTheDisk();
+}
+
+void FilesView::leaveTheDisk()
+{
+    if (const std::shared_ptr<FileWork> work = std::exchange(m_reading, nullptr); work != nullptr) {
+        work->giveUp();
+    }
+}
+
 QVariantList FilesView::partsOfAFile()
 {
     QVariantList all;
@@ -337,8 +349,10 @@ void FilesView::reset()
     // A taking that is under way is not given up at the server by this: it may take the file in
     // all the same. Said, so that the file is not handed in a second time unlooked.
     const bool wasTaking = isTaking();
-    // (Nothing is waited for: whatever is answered from now on is nobody's.)
+    // (Nothing is waited for: whatever is answered from now on is nobody's. A file that is being
+    // written goes on being written, and what came of it is told where the window is seen.)
     m_waits = Waits::ForNothing;
+    leaveTheDisk();
     m_savesTo.clear();
     m_problem.clear();
     forgetTheFile();
@@ -442,24 +456,59 @@ void FilesView::exported(quint64 turn, const base::Result<core::WallFile>& file)
         fail(u"qKVM answered with another kind of file than was asked for. It was not kept."_s);
         return;
     }
-    // Whole, or not at all: a file with half a wall in it is worse than none.
-    if (const base::Result<void> kept = writeWholeFile(savesTo, file.value().text); !kept) {
-        fail(QString::fromStdString(kept.error().message));
+    // Whole, or not at all: a file with half a wall in it is worse than none. Beside the window,
+    // which goes on meanwhile (1-F2). Everything it needs is taken first, and it is under way before
+    // anything is told: whoever is told may close the box (F9 of the second outside code review of
+    // 0.4.0). It is never given up: a place that has not answered within the door's time may still
+    // put it in place (F1), and the box says so then, and what came of it when it has ended.
+    const int notOpened = file.value().notOpened;
+    const bool sealed = m_savesSealed;
+    const quint64 writing = waitFor(Waits::ForTheDisk);
+    FileWriting work;
+    work.bytes = [text = file.value().text] { return base::Result<QByteArray>(text); };
+    work.overdue = [this, writing] {
+        if (writing == m_turn && m_waits == Waits::ForTheDisk) {
+            fail(saidOfAPlaceThatHasNotAnswered());
+        }
+    };
+    work.ended = [this, writing, notOpened, sealed](const base::Result<void>& kept) {
+        wasWritten(writing, kept, notOpened, sealed);
+    };
+    if (const base::Result<void> started = writeBeside(m_door, this, savesTo, std::move(work)); !started) {
+        m_waits = Waits::ForNothing;
+        fail(QString::fromStdString(started.error().message));
+        return;
+    }
+    ++m_writes;
+    emit changed();
+}
+
+void FilesView::wasWritten(quint64 turn, const base::Result<void>& kept, int notOpened, bool sealed)
+{
+    --m_writes;
+    // A saved password or text that does not open any more is not in the file: said, since the
+    // file is kept for what is in it.
+    QString said = kept ? saidOfAFileThatWasKept(sealed) : QString::fromStdString(kept.error().message);
+    if (kept && notOpened > 0) {
+        said =
+            u"Exported, without %1 not open any more. qKVM's log says which. Give %2 again on the wall, then export once more."_s
+                .arg(notOpened == 1 ? u"one saved password or text that does"_s
+                                    : u"%1 saved passwords or texts that do"_s.arg(notOpened),
+                     notOpened == 1 ? u"it"_s : u"them"_s);
+    }
+    const bool good = kept && notOpened == 0;
+    if (!isAnswer(turn, Waits::ForTheDisk)) {
+        // (Its box was closed meanwhile: told where the window is seen.)
+        emit changed();
+        emit endedUnwatched(said, good);
+        return;
+    }
+    if (!kept) {
+        fail(said);
         return;
     }
     emit changed();
-    // A saved password or text that does not open any more is not in the file: said, since the
-    // file is kept for what is in it.
-    if (const int without = file.value().notOpened; without > 0) {
-        emit done(
-            u"Exported, without %1 not open any more. qKVM's log says which. Give %2 again on the wall, then export once more."_s
-                .arg(without == 1 ? u"one saved password or text that does"_s
-                                  : u"%1 saved passwords or texts that do"_s.arg(without),
-                     without == 1 ? u"it"_s : u"them"_s),
-            false);
-        return;
-    }
-    emit done(saidOfAFileThatWasKept(m_savesSealed), true);
+    emit done(said, good);
 }
 
 void FilesView::chooseFile()
@@ -487,14 +536,35 @@ void FilesView::chooseFile()
     forgetTheFile();
     m_problem.clear();
     // (The server has the last word on what is too large. This keeps a film or a disk image from
-    // being read in, and something that only calls itself a file and has no end.)
-    const base::Result<QByteArray> text = readChosenFile(chosen.value(), core::largestFileBytes);
+    // being read in, and something that only calls itself a file and has no end.) Beside the
+    // window, which goes on meanwhile, for as long as the door gives it (1-F2).
+    const quint64 reading = waitFor(Waits::ForTheDisk);
+    base::Result<std::shared_ptr<FileWork>> work =
+        readBeside(m_door, this, chosen.value(), core::largestFileBytes,
+                   [this, reading, name = QFileInfo(chosen.value()).fileName()](const base::Result<QByteArray>& text) {
+                       wasReadOff(reading, name, text);
+                   });
+    if (!work) {
+        m_waits = Waits::ForNothing;
+        fail(QString::fromStdString(work.error().message));
+        return;
+    }
+    m_reading = std::move(work).value();
+    emit changed();
+}
+
+void FilesView::wasReadOff(quint64 turn, const QString& name, const base::Result<QByteArray>& text)
+{
+    if (!isAnswer(turn, Waits::ForTheDisk)) {
+        return;
+    }
+    m_reading.reset();
     if (!text) {
         fail(QString::fromStdString(text.error().message));
         return;
     }
     m_file = text.value();
-    m_fileName = QFileInfo(chosen.value()).fileName();
+    m_fileName = name;
     // An encrypted file says so in the open: only then is there a passphrase to ask for.
     m_sealed = core::isSealedFile(m_file);
     emit changed();

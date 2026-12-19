@@ -346,6 +346,7 @@ public:
     Kvm kvm = Kvm::Enabled;
     bool consent = false; // OptInRequired 1 (client control mode asks it whatever this says)
     bool listener = true; // AMT_RedirectionService.ListenerEnabled: the redirection port answers only while on
+    QByteArray listenerName = "Intel(r) AMT Redirection Service"; // AMT_RedirectionService.ElementName
     int sessionTimeoutMinutes = 0;
     QByteArray guid = "3C4A5B6C7D8E4F60A1B2C3D4E5F60718"; // PlatformGUID; empty: none said
     QByteArray hostname = "desk-7";
@@ -377,6 +378,11 @@ public:
     enum class Shape { Twice, AsARecord, AgainLate };
     QHash<QByteArray, Shape> reshaped;
     QHash<QByteArray, int> saidLast;
+    // A property written with a sign after its value that a reader cannot show (a zero-width space, U+200B): read as
+    // the same text, and not as written (Node::exact; 3-F6). And one left out of whichever instance has it: not said.
+    // By name or "Class.Property", as above.
+    QSet<QByteArray> notAsWritten;
+    QSet<QByteArray> unsaid;
     // CIM_ComputerSystemPackage lists one instance more for each, after its own, with this PlatformGUID (empty: none
     // said): which of them is the PC's is not known (T6).
     QList<QByteArray> morePackages;
@@ -445,6 +451,10 @@ public:
     std::optional<int> consentRefusal; // StartOptIn answered with this, and nothing shown
     int wrongCodeReturns = 1;          // SendOptInCode with another code
     qint64 codeLastsMs = 120'000;      // the code shown, before it times out (OptInCodeTimeout)
+    // The listener's Put answered as done, and its listener left off; and its answer's ListenerEnabled written not as
+    // written (with a sign after it that cannot be shown), as notAsWritten has it, in that answer alone.
+    bool keepsListenerOff = false;
+    bool putAnswerNotAsWritten = false;
 
     // --- Its redirection port -----------------------------------------------------------------------------------
     std::optional<QByteArray> redirectionPassword; // where it takes another than `password`
@@ -472,6 +482,22 @@ public:
     // rows, then the empty rectangle that ends that update. 0: in one write.
     int firstPictureApartMs = 0;
     bool pictureEndsApart = false;
+    // Where set, the second write is held, not sent firstPictureApartMs later: `pictureEndHeld` says when it waits, and
+    // endThePicture() sends it (F13 of the outside code review of 0.4.0: a case can look at what was made of the
+    // first write alone for as long as it likes).
+    bool holdsPictureEnd = false;
+    bool pictureEndHeld = false;
+    // The held second write sent, where one waits.
+    bool endThePicture()
+    {
+        if (!m_heldPictureEnd) {
+            return false;
+        }
+        const std::function<void()> send = std::exchange(m_heldPictureEnd, {});
+        pictureEndHeld = false;
+        send();
+        return true;
+    }
     int serialStatus = 0;
     QList<QByteArray> serialText;
     SerialOdd serialOdd = SerialOdd::None;
@@ -508,6 +534,7 @@ public:
     int redirectionRejections = 0;
     int hungUp = 0;
     int kvmSessions = 0;
+    int picturesEnded = 0; // second writes of a first picture sent apart (firstPictureApartMs), counted as they go
     int kvmOpen = 0;
     int sessionsTimedOut = 0;
     QList<QByteArray> clientVersions;
@@ -667,7 +694,13 @@ private:
         QByteArray last;
         int others = 0;
         for (const auto& [name, value] : props) {
-            const QByteArray text = escaped(sayInstead.value(faultKey(sayInstead, of, name), value));
+            if (unsaid.contains(faultKey(unsaid, of, name))) {
+                continue;
+            }
+            QByteArray text = escaped(sayInstead.value(faultKey(sayInstead, of, name), value));
+            if (notAsWritten.contains(faultKey(notAsWritten, of, name))) {
+                text += "\xE2\x80\x8B"; // (U+200B in UTF-8)
+            }
             QByteArray one = "<g:" + name + ">" + text + "</g:" + name + ">";
             if (const QByteArray shaped = faultKey(reshaped, of, name); reshaped.contains(shaped)) {
                 const Shape shape = reshaped.value(shaped);
@@ -812,10 +845,15 @@ private:
             QList<QByteArray> banks;
             for (qsizetype bank = 0; bank < memory.size(); ++bank) {
                 Props props{{"BankLabel", "BANK " + number(static_cast<int>(bank))}};
-                if (!memory.at(bank).isEmpty()) {
+                // ("late 8589934592": its Capacity written after 300 other properties, past what a reader reads.)
+                const bool late = memory.at(bank).startsWith("late ");
+                if (!memory.at(bank).isEmpty() && !late) {
                     props.append({"Capacity", memory.at(bank)});
                 }
-                banks.append(instance(of, props));
+                banks.append(instance(of, props,
+                                      late ? QByteArray("<g:Other>0</g:Other>").repeated(300) + "<g:Capacity>" +
+                                                 memory.at(bank).mid(5) + "</g:Capacity>"
+                                           : QByteArray()));
             }
             return banks;
         }
@@ -920,7 +958,7 @@ private:
     QByteArray redirectionInstance() const
     {
         return instance("AMT_RedirectionService", {{"CreationClassName", "AMT_RedirectionService"},
-                                                   {"ElementName", "Intel(r) AMT Redirection Service"},
+                                                   {"ElementName", listenerName},
                                                    {"EnabledState", "32771"},
                                                    {"ListenerEnabled", flag(listener)},
                                                    {"Name", "Intel(r) AMT Redirection Service"},
@@ -1059,9 +1097,16 @@ private:
         if (!whole || !asked.fields.contains("ListenerEnabled")) {
             return schemaFault(asked);
         }
-        listener = asked.fields.value("ListenerEnabled") == "true";
+        listener = asked.fields.value("ListenerEnabled") == "true" && !keepsListenerOff;
+        listenerName = asked.fields.value("ElementName", listenerName); // (a Put sets what it is given)
         kvmChanges.append("ListenerEnabled=" + asked.fields.value("ListenerEnabled"));
-        return soapAnswer(QByteArray(amt_names::transfer) + "/PutResponse", asked, redirectionInstance());
+        const QSet<QByteArray> asWritten = notAsWritten;
+        if (putAnswerNotAsWritten) {
+            notAsWritten.insert("AMT_RedirectionService.ListenerEnabled");
+        }
+        const QByteArray answer = redirectionInstance();
+        notAsWritten = asWritten;
+        return soapAnswer(QByteArray(amt_names::transfer) + "/PutResponse", asked, answer);
     }
 
     Answered bootPut(const Message& asked)
@@ -1917,8 +1962,19 @@ private:
                 // (The empty rectangle's head; or half of the rows, at two bytes a pixel.)
                 const qsizetype rest = pictureEndsApart ? 12 : qsizetype{picture.width} * picture.height;
                 line->socket->write(out + update.first(update.size() - rest));
-                QTimer::singleShot(firstPictureApartMs, Qt::CoarseTimer, line->socket.data(),
-                                   [line, last = update.last(rest)] { line->socket->write(last); });
+                const auto send = [this, line, last = update.last(rest)] {
+                    if (line->socket == nullptr) {
+                        return;
+                    }
+                    line->socket->write(last);
+                    ++picturesEnded;
+                };
+                if (holdsPictureEnd) {
+                    m_heldPictureEnd = send;
+                    pictureEndHeld = true;
+                } else {
+                    QTimer::singleShot(firstPictureApartMs, Qt::CoarseTimer, line->socket.data(), send);
+                }
                 return true;
             } else if (!incremental || answersChanges) {
                 out += fromBytes(rfb::tests::update({rfb::tests::raw565Rect(0, 0, picture)}));
@@ -2052,6 +2108,7 @@ private:
     quint16 m_port = 0;
     QElapsedTimer m_clock;
     std::shared_ptr<std::atomic<bool>> m_gate;
+    std::function<void()> m_heldPictureEnd; // (holdsPictureEnd)
     std::unique_ptr<QTcpServer> m_redirection;
     QHash<QByteArray, int> m_nonces; // each nonce given, and the highest count seen with it
     QHash<QByteArray, int> m_nonceUsed;

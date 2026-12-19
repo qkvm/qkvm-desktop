@@ -68,7 +68,10 @@ public:
     // answered with, where the options let the server ask for it (vnc_auth.h, on the reader's thread); empty: a server
     // that asks is sent nothing, and the session ends ("no_password"). Let go of (written over) once it has answered,
     // or once the handshake is over or the session has ended without it.
-    RfbReader(QObject* home, std::function<void()> ready, rfb::Options options, SecretText password = {});
+    // `seen`: a test's (RfbScreen::Limits::readSeen), on the reader's thread.
+    using Seen = std::function<void(std::uint64_t updates, std::uint64_t frames, int rectanglesLeft, bool still)>;
+    RfbReader(QObject* home, std::function<void()> ready, rfb::Options options, SecretText password = {},
+              Seen seen = {});
     ~RfbReader();
     RfbReader(const RfbReader&) = delete;
     RfbReader& operator=(const RfbReader&) = delete;
@@ -121,6 +124,7 @@ private:
     bool m_over = false;
     SecretText m_password;
     std::atomic<bool> m_holdsAPassword = false;
+    Seen m_seen;
 
     std::mutex m_out;
     QObject* m_home;

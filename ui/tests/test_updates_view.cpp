@@ -207,6 +207,23 @@ private slots:
         QVERIFY(network.requests.isEmpty());
     }
 
+    // A copy whose Setup marker could not be read (the outside security review of 0.3.0, 10-F5) is no development
+    // build: it says that updates are off for now, and why.
+    void aCopyWhoseKindIsNotKnownSaysUpdatesAreOffAndWhy()
+    {
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        UpdateNetwork network;
+        core::UpdateChannel channel{{}, QByteArray(64, 'k'), u"0.1.0"_s};
+        channel.kindUnread = true;
+        core::Updates updates(channel, settings, network, folder.path());
+        ui::UpdatesView view(updates);
+        QCOMPARE(view.status(), u"Updates are off for now."_s);
+        QVERIFY(view.problem().contains(u"could not read the note qKVM Setup leaves"_s));
+        QVERIFY(!view.canCheck());
+        QVERIFY(network.requests.isEmpty());
+    }
+
     void installerNeedsAnExplicitChoiceAndAllWindowsToBeIdle()
     {
         QTemporaryDir folder;

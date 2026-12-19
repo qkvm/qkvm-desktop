@@ -1,3 +1,5 @@
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QTest>
 
 #include "wall_cards.h"
@@ -658,6 +660,145 @@ private slots:
         QCOMPARE(card.server[u"powerWord"_s].toString(), u"Shutting down"_s);
         QCOMPARE(card.server[u"powerLate"_s].toString(),
                  u"It was asked to shut down more than 3 minutes ago and is still on."_s);
+    }
+
+    void anAmtPcOverPlainHttpSaysSoAndItsPowerWordUnderItsScreen()
+    {
+        // (0.4.0, C2r and C4r) As the page's tile says it (app.js, machineText and powerNote): a PC with Intel AMT
+        // reached over plain HTTP says so on its line, every time, after what it is; with its screen on the card, the
+        // line has its power word where "On" or "Off" is not all of it; and a shutdown that is late is in its Details.
+        core::Machine machine = kvm();
+        machine.kind = u"amt"_s;
+        machine.hasPicture = false;
+        core::Status status;
+        status.state = u"online"_s;
+        status.hasPicture = false;
+        status.powerIsKnown = true;
+        status.power = true;
+        status.model = u"Example Mini"_s;
+        status.server = core::ServerReadings{};
+        WallTile card = ui::cardFor(machine, &status, 0, false);
+        QCOMPARE(card.meta, u"Example Mini"_s);
+        QCOMPARE(card.powerNote, QString());
+        status.server->overPlainHttp = true;
+        status.server->powerWord = u"Shutting down"_s;
+        status.server->powerLate = u"It was asked to shut down more than 3 minutes ago and is still on."_s;
+        card = ui::cardFor(machine, &status, 0, false);
+        QCOMPARE(card.meta, u"Example Mini · over plain HTTP"_s);
+        QCOMPARE(card.powerNote, u"It was asked to shut down more than 3 minutes ago and is still on."_s);
+        status.model.clear();
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta, u"over plain HTTP"_s);
+        // Its screen on the card: what the panel would have said, then how it is reached.
+        status.width = 1280;
+        status.height = 1024;
+        status.temperature = 41.4;
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta, u"1280×1024 · Shutting down · 41°C · over plain HTTP"_s);
+        status.server->overPlainHttp = false;
+        status.server->powerWord.clear();
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta, u"1280×1024 · 41°C"_s);
+    }
+
+    // The outside reviews of 0.4.0's AMT tile: the power word of a PC with Intel AMT whose screen is on its card is on
+    // its line whether or not its status says how large the screen is (F2 of the code review: it was in neither line
+    // nor panel); "over plain HTTP" is on its line whatever its status says of a picture (F2 of the security review:
+    // a status with no `picture` hid it); "Off" is its panel's word where the board says nothing (F3).
+    void anAmtPcSaysItsPowerAndPlainHttpWhateverItsStatusLeavesOut()
+    {
+        core::Machine machine = kvm();
+        machine.kind = u"amt"_s;
+        machine.hasPicture = false;
+        core::Status status;
+        status.state = u"online"_s;
+        status.hasPicture = false;
+        status.hasScreen = true;
+        status.powerIsKnown = true;
+        status.power = true;
+        status.model = u"Example Mini"_s;
+        status.server = core::ServerReadings{};
+        status.server->powerWord = u"Shutting down"_s;
+        // Its screen on the card, no size said: the word on its line, as the panel is not shown.
+        WallTile card = ui::cardFor(machine, &status, 7, true);
+        QCOMPARE(card.stream, quint32{7});
+        QVERIFY(card.server.isEmpty());
+        QCOMPARE(card.meta, u"Shutting down"_s);
+        // Its panel shown: the panel says it, the line says which machine it is.
+        card = ui::cardFor(machine, &status, 0, false);
+        QVERIFY(!card.server.isEmpty());
+        QCOMPARE(card.server.value(u"powerWord"_s).toString(), u"Shutting down"_s);
+        QCOMPARE(card.meta, u"Example Mini"_s);
+        // A status that says nothing of a picture (read as one that has a picture): over plain HTTP all the same.
+        status.server->overPlainHttp = true;
+        status.hasPicture = true;
+        QVERIFY2(ui::cardFor(machine, &status, 0, false).meta.endsWith(u"over plain HTTP"_s),
+                 qPrintable(ui::cardFor(machine, &status, 0, false).meta));
+        QVERIFY2(ui::cardFor(machine, &status, 7, true).meta.endsWith(u"over plain HTTP"_s),
+                 qPrintable(ui::cardFor(machine, &status, 7, true).meta));
+        // "Off" said where the board says nothing: the panel's word, not left to "on"; never on the line.
+        status.hasPicture = false;
+        status.power.reset();
+        status.server->powerWord = u"Off"_s;
+        card = ui::cardFor(machine, &status, 7, true);
+        QCOMPARE(card.meta, u"over plain HTTP"_s);
+        card = ui::cardFor(machine, &status, 0, false);
+        QCOMPARE(card.server.value(u"powerWord"_s).toString(), u"Off"_s);
+    }
+
+    // A PC with Intel AMT whose status says nothing of a picture (read as one that has one), with its screen on its
+    // card: its power word on its line and its late shutdown in its Details, as its panel, not on the card, would have
+    // said them, and over plain HTTP; read from a server's status as it comes (the outside security review of 0.4.0,
+    // F3; the outside review of 0.4.0, F1). And one whose board says nothing, whose server says "Off": no sentence that
+    // it is still on beside that (F2).
+    void anAmtPcsScreenCarriesWhatItsPanelWouldSay()
+    {
+        const QString late = u"It was asked to shut down more than 3 minutes ago and is still on."_s;
+        const auto read = [&late](const QJsonValue& power, const QString& word) {
+            const QJsonObject row{
+                {u"state"_s, u"online"_s},
+                {u"screen"_s, true},
+                {u"model"_s, u"Example Mini"_s},
+                {u"atx"_s, QJsonObject{{u"enabled"_s, true}, {u"power"_s, power}}},
+                {u"server"_s,
+                 QJsonObject{{u"power"_s, word}, {u"amt"_s, QJsonObject{{u"shutdown"_s, late}, {u"plain"_s, true}}}}}};
+            const auto all = core::statusFrom(QJsonDocument(QJsonObject{{u"pc"_s, row}}).toJson());
+            return all ? all.value().value(u"pc"_s) : core::Status{};
+        };
+        core::Machine machine = kvm();
+        machine.kind = u"amt"_s;
+        machine.hasPicture = false;
+        core::Status status = read(true, u"Shutting down"_s);
+        QVERIFY(status.hasPicture);
+        if (!status.server) {
+            QFAIL("read with no server part");
+        }
+        QCOMPARE(status.server->powerWord, u"Shutting down"_s);
+        QCOMPARE(status.server->powerLate, late);
+        // Its screen on the card, in place of its panel.
+        WallTile card = ui::cardFor(machine, &status, 7, true);
+        QCOMPARE(card.stream, quint32{7});
+        QVERIFY(card.server.isEmpty());
+        QCOMPARE(card.meta, u"Shutting down · over plain HTTP"_s);
+        QCOMPARE(card.powerNote, late);
+        // Its panel on the card: the panel says both.
+        card = ui::cardFor(machine, &status, 0, false);
+        QVERIFY(!card.server.isEmpty());
+        QCOMPARE(card.server.value(u"powerWord"_s).toString(), u"Shutting down"_s);
+        QCOMPARE(card.server.value(u"powerLate"_s).toString(), late);
+        // Its board says nothing, its server "Off": Off, and no sentence that it is still on, on the card or in its
+        // Details, whichever the card shows.
+        status = read(QJsonValue(), u"Off"_s);
+        QVERIFY(!status.power.has_value());
+        if (!status.server) {
+            QFAIL("read with no server part");
+        }
+        QCOMPARE(status.server->powerWord, u"Off"_s);
+        QCOMPARE(status.server->powerLate, QString());
+        card = ui::cardFor(machine, &status, 7, true);
+        QCOMPARE(card.meta, u"over plain HTTP"_s);
+        QCOMPARE(card.powerNote, QString());
+        card = ui::cardFor(machine, &status, 0, false);
+        QCOMPARE(card.server.value(u"powerWord"_s).toString(), u"Off"_s);
+        QCOMPARE(card.server.value(u"powerLate"_s).toString(), QString());
+        QCOMPARE(card.powerNote, QString());
     }
 
     void anAmtPcsPanelSaysWhatItIs()

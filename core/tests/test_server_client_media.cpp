@@ -47,17 +47,17 @@ private:
                    "uploading": null})";
     }
 
+    // A qKVM server's machine "kvm": the server says it is 0.4.0 (to which a change of media goes; one before goes to
+    // none: ServerClient, olderServer), or what a case has it say, apart from what it is asked of the machine.
     struct Wall {
         std::function<Answered(const Asked&)> media;
         StandIn server{[this](const Asked& asked) {
-            if (asked.path == "/healthz") {
-                return Answered{200, aQkvm};
-            }
             return media ? media(asked) : Answered{404, R"({"code": "not_found", "message": "Unknown"})"};
         }};
         core::ServerClient client;
         Wall()
         {
+            server.saysItIs = core::testing::aQkvm040;
             static_cast<void>(client.setAddress(server.address()));
             client.setSession(QByteArray(43, 's'));
         }
@@ -66,7 +66,9 @@ private:
 private slots:
     void theImagesAndWhatIsMountedAreAskedOfTheMachine()
     {
+        // (A server 0.3.0's list, asked by the machine's tile: its images are looked at as ever.)
         Wall wall;
+        wall.server.saysItIs = aQkvm;
         wall.media = [](const Asked&) { return Answered{200, aList()}; };
         const base::Result<core::MediaList> list =
             answerTo<core::MediaList>([&](const auto& done) { wall.client.askMedia(u"kvm 1"_s, {}, done); });
@@ -141,10 +143,13 @@ private slots:
                  QJsonObject({{u"image"_s, u"old.iso"_s}, {u"machine"_s, u"Build server"_s}, {u"listed"_s, mark}}));
     }
 
-    void aListOfAServerBefore032NamesNoMarkAndNoneIsSent()
+    void aListOfAServerBefore032NamesNoMarkAndNothingIsChangedFromIt()
     {
-        // A server 0.3.0 or 0.3.1 lists no `listed`, and reads none: what goes to it is as it was.
+        // A server 0.3.0 or 0.3.1 lists no `listed`, and reads none: its list is looked at, and nothing is changed from
+        // it. A change goes only with its list's mark, and only to a server 0.4.0 or later (the outside security
+        // review of 0.3.0, 8-F2): nothing of one is sent.
         Wall wall;
+        wall.server.saysItIs = aQkvm;
         wall.media = [](const Asked& asked) {
             return asked.method == "GET" ? Answered{200, aList()}
                                          : Answered{200, R"({"ok": true, "note": null, "mounted": null})"};
@@ -157,32 +162,25 @@ private slots:
         mount.image = u"debian-13.iso"_s;
         mount.machine = u"Build server"_s;
         mount.listed = list.value().listed;
+        const auto older = [](const base::Result<core::MediaDone>& done) {
+            return !done.ok() && done.error().code == core::olderServer;
+        };
         QVERIFY(
-            answerTo<core::MediaDone>([&](const auto& told) { wall.client.mountMedia(u"kvm"_s, mount, told); }).ok());
-        QVERIFY(answerTo<core::MediaDone>([&](const auto& told) {
-                    wall.client.unmountMedia(u"kvm"_s, u"debian-13.iso"_s, u"Build server"_s, list.value().listed,
-                                             told);
-                }).ok());
-        QVERIFY(answerTo<core::MediaDone>([&](const auto& told) {
-                    wall.client.deleteMedia(u"kvm"_s, u"old.iso"_s, u"Build server"_s, list.value().listed, told);
-                }).ok());
-        QCOMPARE(wall.server.asked.size(), 4);
-        QCOMPARE(QJsonDocument::fromJson(wall.server.asked[1].body).object(),
-                 QJsonObject({{u"image"_s, u"debian-13.iso"_s},
-                              {u"machine"_s, u"Build server"_s},
-                              {u"drive"_s, u"cd"_s},
-                              {u"writable"_s, false},
-                              {u"boot"_s, u"none"_s},
-                              {u"restart"_s, false}}));
-        QCOMPARE(QJsonDocument::fromJson(wall.server.asked[2].body).object(),
-                 QJsonObject({{u"image"_s, u"debian-13.iso"_s}, {u"machine"_s, u"Build server"_s}}));
-        QCOMPARE(QJsonDocument::fromJson(wall.server.asked[3].body).object(),
-                 QJsonObject({{u"image"_s, u"old.iso"_s}, {u"machine"_s, u"Build server"_s}}));
+            older(answerTo<core::MediaDone>([&](const auto& told) { wall.client.mountMedia(u"kvm"_s, mount, told); })));
+        QVERIFY(older(answerTo<core::MediaDone>([&](const auto& told) {
+            wall.client.unmountMedia(u"kvm"_s, u"debian-13.iso"_s, u"Build server"_s, list.value().listed, told);
+        })));
+        QVERIFY(older(answerTo<core::MediaDone>([&](const auto& told) {
+            wall.client.deleteMedia(u"kvm"_s, u"old.iso"_s, u"Build server"_s, list.value().listed, told);
+        })));
+        // (Its list, and nothing after it.)
+        QCOMPARE(wall.server.asked.size(), 1);
     }
 
     void aListOfAServer032NamesTheMachineItWasMadeOf()
     {
         Wall wall;
+        wall.server.saysItIs = aQkvm;
         // (Written by QJsonDocument: moc misreads a raw text that ends in a quote, and loses the slots after it.)
         QJsonObject list032 = QJsonDocument::fromJson(aList()).object();
         list032[u"listed"_s] = QString::fromLatin1(aMark);
@@ -238,6 +236,7 @@ private slots:
         core::MediaMount mount;
         mount.image = u"debian-13.iso"_s;
         mount.machine = u"Build server"_s;
+        mount.listed = QString::fromLatin1(aMark);
         const base::Result<core::MediaDone> done =
             answerTo<core::MediaDone>([&](const auto& told) { wall.client.mountMedia(u"kvm"_s, mount, told); });
         QVERIFY(!done.ok());

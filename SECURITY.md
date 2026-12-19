@@ -52,6 +52,10 @@ reproduce it helps most.
 - A qKVM server the program signs in to is trusted with what it shows and what it is asked to
   do. Its accounts, roles and device passwords stay on that server; the program keeps none of
   that server's device passwords.
+- From 0.4.0, nothing that acts on a machine (power, keys, text, mouse, media, BIOS setup, a
+  console's pass, a PC's view) goes to a qKVM server that does not say it is 0.4.0 or later, or
+  whose version cannot be read: one before 0.4.0 acts on whatever machine is at a tile by then,
+  so its machines are only looked at until it is updated.
 - **A server's controller over plain HTTP.** Its password and its web page's password go only
   on the connection where qKVM read the controller's service root just before (and compared the
   controller's number, where one is kept), and the console's pass is asked for only there; where
@@ -73,6 +77,13 @@ reproduce it helps most.
   that address later. A KVM added by a name is asked what it is, and signed in to, at the address
   that answered when it is added; later, a JetKVM's number and its line go to one address of its
   name, and other connections look the name up anew. Use HTTPS where the KVM offers it.
+- **A qKVM server over plain HTTP.** qKVM speaks plain HTTP to a qKVM server only where you
+  typed http://, and its bar then says the connection is not encrypted. Anything on the way can
+  read the password and the session there. Nothing holds them to the server that just answered
+  either: the program asks whether the server is there on one connection and may sign in on
+  another, and the session goes with every later question on whatever connection there is, so
+  whatever answers at that address at the next sign-in is given the password. Use HTTPS: there
+  the server's certificate holds all of them.
 - **A PC with Intel AMT over plain HTTP.** Its password never goes, only a Digest answer, and that
   signs who asks and where, not what is asked. So anything on the way can hold back one of qKVM's
   questions and send another in its place: whatever the card's account may do, the PC's power, how
@@ -107,15 +118,22 @@ reproduce it helps most.
   connection has begun to send, and a KVM that took them has done them. What is typed after the
   stop is not sent, and what the KVM refuses for its session after it is not sent again (the
   outside review of 0.2.1, 2.4).
+- Known limit: a restart asked with a mount on a PiKVM or GL.iNet KVM is pressed only within
+  half a second of the read of the KVM's switch, and its board is read again inside that half
+  second, as the last read before the press. Where the KVM's board cannot be read within half a
+  second of its switch, as over a slow line, the image is mounted and the restart is refused, said
+  so: nothing is pressed (C4 of the release review of 0.4.0).
 - Known limit: qKVM reads and compares the first 40 characters of a KVM input's label. Keys typed
   for an input whose label was changed only after its 40th character go where the KVM shows it now.
   Another computer put on an input under the same label is told by nothing the KVM says either
   (the outside review of 0.2.1, 2.5).
 - Known limit: a picture of a KVM's screen that was already on its way to a window's drawing when
-  another computer came onto the screen is drawn once for that window. Of a computer put on the
-  same input under the same name, nothing is said to qKVM, so what was seen of its screen is let
-  go of only when a look finds another input or another name there (the outside review of 0.2.1,
-  2.15).
+  another computer came onto the screen is drawn once for that window. That holds too for a picture
+  that was still coming in from the KVM then, begun before the switch and whole only after it: it
+  is drawn once as the screen's newest (the outside security review of 0.3.0, 4-F4). Of a
+  computer put on the same input under the same name, nothing is said to qKVM, so what was seen of
+  its screen is let go of only when a look finds another input or another name there (the outside
+  review of 0.2.1, 2.15).
 - Known limit: where a JetKVM's hold for its twin is whole in the settings file and the certificate
   it was made for is damaged, the hold is read as made for the certificate its twin card is known
   by then, as a hold written by 0.2.0 is: where that card was renewed since, the hold goes by the
@@ -134,6 +152,29 @@ reproduce it helps most.
 - Known limit, which remains: over plain HTTP, an answer that has no length and ends where the
   line closes is taken whole where the KVM resets the line after a part of it. Nothing of such a
   line tells a cut from an end.
+- A power button, a restart or a start into BIOS setup pressed on a server's controller goes only
+  to the place the controller gives for it among the actions of that server, or of the controller
+  for its own restart. Where the controller gives a place that cannot be read as one of its own,
+  nothing is sent, there or anywhere, and no boot override is set; Redfish's own place is taken only
+  where the controller gives none at all (F3 of the outside code review of 0.4.0).
+- Known limit: a power button or a restart pressed on a server's controller goes once qKVM has
+  asked which server answers at the controller's address. Where the controller describes that
+  button's choices on a page of their own, that page is read in between, and the press goes by the
+  answer from before that read: which server answers is not asked again after it (the outside
+  security review of 0.3.0, 6-F3).
+- Known limit, which remains: memory a device can make qKVM hold for a moment. As a line to a
+  device ends, Windows hands the program at once all it still holds for that line, up to the
+  line's receive window, whatever qKVM's own bound for that line is. Windows sets that window and
+  qKVM does not: 64 KB to 256 KB was measured over this PC's own address, it reaches about 16 MB
+  at Windows' default tuning on a busy far line, and more only where Windows is set to tune
+  experimentally. A VNC server's update may hold one rectangle of up to about 64 MB compressed
+  and, at the same time, about 66 MB unpacked, beside the screen, as a valid VNC stream may (at
+  the largest screen qKVM takes, 16 million pixels). Each lasts that moment, for that one line.
+- Known limit, which remains: a picture is decoded in one call that cannot be stopped partway.
+  qKVM holds each picture to the shape, size and bytes a KVM or a server sends before the call.
+  After it, the time a VNC server's JPEG took is charged to that server's drawing time, which ends
+  a server whose pictures keep taking far too long; other pictures are decoded with no time
+  limit. So a picture just inside those bounds takes as long as its decoding takes.
 - Known limit, which remains: Start into BIOS setup on a machine of a qKVM server. The program
   asks the server for the machine's power again when you say Yes, and sends nothing where it has
   changed since the question. The server answers from its own look, up to four seconds old, and
@@ -158,15 +199,25 @@ reproduce it helps most.
   leaves the wall; and the alerts, in `settings.json.incidents`. A screen can show anything, so
   they are as private as the screens were: they are not sealed, nothing is uploaded, and Forgot
   password leaves them.
-- **A secret Windows would not remove** (a saved action's text that was changed or taken off, a
-  server's session or a display link): qKVM says so, with the name it stands under in Credential
+- **A secret Windows would not remove** (a saved action's text that was changed or taken off, or
+  written for a change that could not be saved, a server's session or a display link): qKVM says so, with the name it stands under in Credential
   Manager. From 0.3.0 a server's session or display link that Windows kept is named in
   `settings.json` (`secrets_left`) and never used again; nothing uses an action's old text. Take
   them out of Credential Manager yourself.
+- **Wrong-password counts** of the sign-ins to the KVMs and servers on this PC's wall (a digest
+  of each password with where it went and who signed in, never the password) are in
+  `settings.json.sign-ins`, sealed under a key in Credential Manager. A refused password is not
+  sent again for a minute, then five, fifteen and sixty. At most 32,768 are kept: a hold that
+  stands is never let go of, and past that number a sign-in new to the program waits until the
+  soonest hold has run out, so what is kept, and the memory it takes, stay bounded.
 - **What is typed is never written down**: not keys, not pasted text, not passwords. The logs
   say that something was done, not what.
 - **A file of the wall** exported with a passphrase holds the KVMs' passwords, sealed with a
   key that the passphrase locks (scrypt, AES-256-GCM). It is as safe as its passphrase.
+  Written to a place that does not answer (a share whose server went away), it is never said
+  not to be kept while Windows may still put it there: qKVM says that it waits, and says what
+  came of it when the writing ends. It is only ever put at the name that was agreed to, and a
+  name qKVM corrects to say what the file is never replaces a file that stands there.
 
 ## What qKVM Desktop connects to
 
@@ -184,6 +235,27 @@ reproduce it helps most.
   for it (*Settings, Updates, Check automatically* switches the daily check off). Where the
   signed feed names a file of a GitHub release, the file comes from `github.com` and the one
   address GitHub sends the program on to, on GitHub's own file host.
+- Nothing of itself for *Open in* (0.4.0). Where a qKVM server lists where else one of its
+  machines is opened (to its operators and admins), that machine's menu offers it, and only a
+  row you choose is handed to Windows: a MeshCentral page only as an `https://` address with no
+  user, password or sign-in parameter in it, whose host is written in one way only (a name, or
+  an address in its plain form: no other spelling a browser reads as an address), and not on
+  the host name the server is reached under (your browser would hand it what signs you in
+  there), to your browser; a RustDesk ID only as `rustdesk://connection/new/<ID>`, of letters,
+  digits, hyphens and underscores, to the program that took that scheme; a Remote Desktop host
+  only as an `.rdp` file that holds the line `full address:s:` with that host (and its port)
+  and nothing else, written in a folder of its own in `remote-desktop` in this program's own data
+  folder under your account's `AppData\Local` (not your temporary folder, which another account
+  may be let write in), that folder made so that only you, SYSTEM and the administrators may
+  change it, and opened by Windows' Remote Desktop, which asks for the account and the password
+  itself; where another account could change the file, its folder or one above it up to the
+  drive's root (judged before anything is made in them), nothing is opened, and a notice says
+  so. Each such folder is taken away at an opening
+  a day or more after it was made. What the server sends is checked again here as the server
+  checks it: nothing it sends becomes a command line, a path, a setting of the file or a link of
+  another scheme, and what is not such a link is not offered. Nor is *Open console* offered for a
+  machine whose own page is on the host name the server is reached under, whatever its port (a
+  tunnel to `localhost` too), as the server's own page offers none there.
 
 Nothing else: no telemetry, no licence check, nothing that reports use. It takes no incoming
 network connection.
@@ -213,10 +285,12 @@ network connection.
   otherwise it stays, and says what holds it in the title of a
   hidden window of its own, which nothing else may set. A copy from the ZIP listens for no such
   request. Any program running as you could ask qKVM to close this way, as it could end qKVM in
-  any case. The event's name is the Windows session's: where another account's copy started
-  first in the same session (Run as different user), the name is that copy's, yours hears no
-  such request, and the setup says it cannot ask it and offers End it now (a silent setup ends
-  with its code for that, or, given `/FORCECLOSE=1`, ends it by force).
+  any case. From 0.4.0 the event's name, and the setup's ticket's, are your account's own in
+  that session (your account's SID after them): another account's copy started first in the
+  same session (Run as different user) no longer takes them from yours. A copy before 0.4.0 is
+  asked by the session's name alone; where another account's copy took that name first, the
+  setup says it cannot ask it and offers End it now (a silent setup ends with its code for
+  that, or, given `/FORCECLOSE=1`, ends it by force).
 - The setup ends qKVM by force only when you choose End it now, or when a silent setup is
   given `/FORCECLOSE=1`.
 - While a setup or the uninstall works, a start of qKVM ends at once: the setup's mutex is
@@ -258,18 +332,41 @@ network connection.
 
 ## Checking what you install
 
+- A copy from the ZIP runs from the folder it was unpacked into, and takes the files there as its
+  own. Unpack it into a folder only your account can change, such as one under your own user
+  folder: in a folder other accounts of the PC may write (one at the root of a drive, or a shared
+  one), they could change or add a file there that qKVM then runs as you. The setup refuses such
+  a folder. A copy from the ZIP cannot check before it runs; as it starts, it reads who may change
+  its folder and every file and folder in it, and every folder above it up to the drive's root
+  (who may remove or rename a folder in one, or change its rights or owner, could put another
+  folder in its place), and where anybody but you, SYSTEM and the administrators may (another
+  account, or a group such as Users or Authenticated Users), or that could not be read (a link in
+  its folder, which leads elsewhere, counts so), a notice says so: unpack the ZIP again into a
+  new folder that only your account can change, and start it from there. It runs on all the
+  same.
 - Each release lists the SHA-256 of its files in `SHA256SUMS`, on its GitHub release page.
   Check the setup before you run it, or the ZIP before you unpack it:
 
-      Get-FileHash .\qKVM-Desktop-0.3.0-windows-setup.exe -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.3.0-windows-x64.zip -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.3.0-windows-arm64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.4.0-windows-setup.exe -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.4.0-windows-x64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.4.0-windows-arm64.zip -Algorithm SHA256
 
   A different value means: do not run it.
+- From 0.4.0 each release also lists what it ships, in `qKVM-Desktop-<version>-sbom.cdx.json` (an
+  SBOM in CycloneDX 1.5): every file of both ZIPs by its SHA-256, each as a file of its part (the
+  program, Qt, FFmpeg, libdatachannel, the Visual C++ runtime), the parts inside them that
+  THIRD-PARTY.md names, each at the version the release was built with (the Feather icons and
+  Pascal Script, whose versions are not recorded, say so), with its licence, and the release's
+  other files by their SHA-256. It is listed in `SHA256SUMS`, so the release's signature covers it
+  as it does the rest.
 - The program checks for updates against a feed signed with a key that is built into it, and
   checks a downloaded update against that signature, its SHA-256 and its size, wherever it
   came from. It follows no redirect but the one a GitHub release's download answers with,
-  to GitHub's own file host. A copy the
+  to GitHub's own file host. From 0.4.0 it keeps the highest version a signed feed offered,
+  for each kind of copy and of Windows, in a file of its own beside the settings that no
+  earlier version writes, and writes it down before it offers that version (where it cannot,
+  it offers nothing). An older signed feed, sent again while it is still valid, offers
+  nothing, and does not say that you have the latest version. A copy the
   setup installed takes only a setup from its own feed, and runs that verified setup with its
   own rights when you choose Install and restart; the setup never asks for an administrator's.
   From 0.3.0 a copy that runs as an administrator, or that cannot tell, refuses Install and
@@ -361,3 +458,8 @@ network connection.
 
 The newest release is the one that gets fixes. There is no promise of a response time; a
 report is answered as soon as it has been read and understood.
+
+A security fix is announced by a GitHub security advisory of `qkvm/qkvm-desktop`, by a line
+that starts "Security" in its version's part of CHANGELOG.md, and by the release itself, which
+the program offers to every copy that checks for updates. Before 1.0, a fix comes in the next
+release, and nothing is carried back to an older one.
