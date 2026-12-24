@@ -60,7 +60,8 @@ using core::testing::StandIn;
 namespace {
 
 // Every version that was published: a fixture of each, of a person at the PC and of a wall screen, and none may go.
-const QStringList published{u"0.1.0"_s, u"0.1.1"_s, u"0.1.2"_s};
+const QStringList published{u"0.1.0"_s, u"0.1.1"_s, u"0.1.2"_s, u"0.2.0"_s,
+                            u"0.2.1"_s, u"0.3.0"_s, u"0.4.0"_s, u"0.5.0"_s};
 const QString wallScreen = u"-wall-screen"_s;
 
 QJsonObject jsonIn(const QString& file)
@@ -541,6 +542,11 @@ private slots:
             }
             QCOMPARE(kvm.noSignalMinutes, made["no_signal_minutes"_L1].toInt());
             QCOMPARE(kvm.unchangedMinutes, made["unchanged_minutes"_L1].toInt());
+            // Where else it is opened (from 0.5.0's fixture on; none before it).
+            const QJsonValue links = made["open_in"_L1];
+            QVERIFY2(kvm.openIn == (core::OpenIn{links["meshcentral"_L1].toString(), links["rustdesk"_L1].toString(),
+                                                 links["rdp"_L1].toString()}),
+                     qPrintable(kvm.name));
             QCOMPARE(kvm.askedWhatItIs, old["kvms"_L1][index]["asked"_L1].toBool());
             QVERIFY(now.kvmPasswordsKept.contains(kvm.id));
             // And the certificate itself, where a file of the wall brought it.
@@ -651,6 +657,103 @@ private slots:
             asBefore.serverPlace = {};
             QVERIFY2(up.at(index) == asBefore, qPrintable(asBefore.name));
         }
+    }
+
+    // Where else a KVM is opened (OwnKvm::openIn, `open_in`, from 0.5.0): none in a profile of before, whose KVMs are
+    // as they were; set, it is there at the next start, and nothing else of the settings is another. The way back to
+    // 0.4.0, whose written() knows no such key, drops it and nothing else: up again, the KVM has none and the rest is
+    // as it was; and the settings as this version left them are kept beside them by 0.4.0's own start (recordStart).
+    void whereElseAKvmIsOpenedIsKeptAndTheWayBackTo040DropsItAlone_data() { fixtures(); }
+    void whereElseAKvmIsOpenedIsKeptAndTheWayBackTo040DropsItAlone()
+    {
+        const Fixture fixture = TestUpgradeContinuity::fixture();
+        QVERIFY2(fixture.whole(), "the fixture of a published version is missing or incomplete");
+        Profile profile(fixture);
+        const core::OpenIn links{u"https://mesh.example.org/?gotonode=a"_s, u"123456789"_s, u"pc-7:3390"_s};
+        QList<core::OwnKvm> noted;
+        QJsonObject before;
+        {
+            core::Settings settings(profile.settingsFile);
+            QVERIFY(settings.remember(settings.remembered()).ok());
+            before = jsonIn(profile.settingsFile);
+            core::Remembered with = settings.remembered();
+            QVERIFY(!with.kvms.isEmpty());
+            with.kvms.back().openIn = links;
+            QVERIFY(settings.remember(with).ok());
+            noted = with.kvms;
+        }
+        QVERIFY(core::Settings(profile.settingsFile).remembered().kvms == noted);
+        QJsonObject file = jsonIn(profile.settingsFile);
+        QJsonArray kvms = file["kvms"_L1].toArray();
+        const auto there = std::ranges::find_if(
+            kvms, [&noted](const QJsonValue& one) { return one["id"_L1].toString() == noted.back().id; });
+        QVERIFY(there != kvms.end());
+        QJsonObject one = there->toObject();
+        QCOMPARE(one["open_in"_L1].toObject(),
+                 (QJsonObject{
+                     {u"meshcentral"_s, links.meshCentral}, {u"rustdesk"_s, links.rustDesk}, {u"rdp"_s, links.rdp}}));
+        // Taken off again, as 0.4.0 writes the entry: the file is what it was before the links were set.
+        one.remove(u"open_in"_s);
+        *there = one;
+        file.insert(u"kvms"_s, kvms);
+        QJsonArray without = before["kvms"_L1].toArray();
+        const auto same = std::ranges::find_if(
+            without, [&noted](const QJsonValue& was) { return was["id"_L1].toString() == noted.back().id; });
+        QVERIFY(same != without.end());
+        QJsonObject was = same->toObject();
+        was.remove(u"open_in"_s);
+        *same = was;
+        before.insert(u"kvms"_s, without);
+        QCOMPARE(file, before);
+        QFile back(profile.settingsFile);
+        QVERIFY(back.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(back.write(QJsonDocument(file).toJson()) > 0);
+        back.close();
+        const QList<core::OwnKvm> up = core::Settings(profile.settingsFile).remembered().kvms;
+        noted.back().openIn = {};
+        QVERIFY(up == noted);
+    }
+
+    // The quiet hours and reminders of the alerts (`quiet_hours`, `remind_minutes`, from 0.5.0): none in a profile of
+    // before, whose alerts are told as they were; set, they are there at the next start. The way back to 0.4.0 drops
+    // the two keys and nothing else: its messages come at any hour again, and once.
+    void quietHoursAndRemindersAreKeptAndTheWayBackTo040DropsThemAlone_data() { fixtures(); }
+    void quietHoursAndRemindersAreKeptAndTheWayBackTo040DropsThemAlone()
+    {
+        const Fixture fixture = TestUpgradeContinuity::fixture();
+        QVERIFY2(fixture.whole(), "the fixture of a published version is missing or incomplete");
+        Profile profile(fixture);
+        const QJsonObject old = jsonIn(profile.settingsFile);
+        core::Remembered set;
+        QJsonObject before;
+        {
+            core::Settings settings(profile.settingsFile);
+            QCOMPARE(settings.remembered().quietHours, core::QuietHours::readFrom(old["quiet_hours"_L1]));
+            QCOMPARE(settings.remembered().remindAfter, old["remind_minutes"_L1].toInt());
+            QVERIFY(settings.remember(settings.remembered()).ok());
+            before = jsonIn(profile.settingsFile);
+            set = settings.remembered();
+            set.quietHours = {1320, 420, {u"sun"_s}};
+            set.remindAfter = 60;
+            QVERIFY(settings.remember(set).ok());
+        }
+        QVERIFY(core::Settings(profile.settingsFile).remembered() == set);
+        QJsonObject file = jsonIn(profile.settingsFile);
+        QCOMPARE(file["quiet_hours"_L1].toObject(),
+                 (QJsonObject{{u"from"_s, 1320}, {u"to"_s, 420}, {u"days"_s, QJsonArray{u"sun"_s}}}));
+        QCOMPARE(file["remind_minutes"_L1].toInt(), 60);
+        for (const QString& key : {u"quiet_hours"_s, u"remind_minutes"_s}) {
+            file.remove(key);
+            before.remove(key);
+        }
+        QCOMPARE(file, before);
+        QFile back(profile.settingsFile);
+        QVERIFY(back.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(back.write(QJsonDocument(file).toJson()) > 0);
+        back.close();
+        set.quietHours = {};
+        set.remindAfter = 0;
+        QVERIFY(core::Settings(profile.settingsFile).remembered() == set);
     }
 
     // Every KVM's password, and every saved action's typed text, is read by the code that uses it: none is missing.

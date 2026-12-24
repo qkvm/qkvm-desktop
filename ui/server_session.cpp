@@ -62,6 +62,22 @@ ServerSession::ServerSession(SessionView& view, WallView& wall, core::Settings& 
                     m_server.signIn(name, password, code, keep);
                 }
             });
+    connect(&m_view, &SessionView::browserSignInAsked, this, [this](bool keep) {
+        if (m_appLock == nullptr || !m_appLock->restricted()) {
+            m_server.signInInBrowser(keep);
+        }
+    });
+    connect(&m_view, &SessionView::browserPageAsked, this, [this] {
+        if (m_appLock == nullptr || !m_appLock->restricted()) {
+            m_server.openTheBrowserPage();
+        }
+    });
+    connect(&m_view, &SessionView::browserAccountAnswered, this, [this](bool meant) {
+        if (m_appLock == nullptr || !m_appLock->restricted()) {
+            m_server.useTheAccount(meant);
+        }
+    });
+    connect(&m_view, &SessionView::browserSignInCancelled, &m_server, &ServerSource::cancelBrowserSignIn);
     connect(&m_view, &SessionView::trustAsked, this, [this] {
         if (m_appLock == nullptr || !m_appLock->restricted()) {
             m_server.trust();
@@ -955,6 +971,7 @@ void ServerSession::serve(EditKvmView& editing)
 void ServerSession::openPagesWith(std::function<bool(const QUrl&)> opener)
 {
     m_opener = opener;
+    m_server.openPagesWith(opener);
     m_merged.openPagesWith(std::move(opener));
 }
 

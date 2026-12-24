@@ -1,14 +1,17 @@
+#include <atomic>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
 
 #include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
 #include <QScopeGuard>
+#include <QSemaphore>
 #include <QSignalSpy>
 #include <QSslCertificate>
 #include <QSslSocket>
@@ -19,6 +22,8 @@
 #include <QUrl>
 
 #include <qkvm/core/certificate_fetches.h>
+#include <qkvm/core/discovery.h>
+#include <qkvm/core/kvm_times.h>
 #include <qkvm/core/kvmd_console_line.h>
 #include <qkvm/core/tls.h>
 
@@ -61,6 +66,27 @@ bool fetcherInFrontIsThisProgramsFor(const char* kind)
                            static_cast<LPCWSTR>(first), &itsProgram);
     CryptFreeOIDFunctionAddress(handle, 0);
     return found != FALSE && itsProgram == GetModuleHandleW(nullptr);
+}
+
+// Asks Windows for a file of its list of roots, with fifteen seconds for it, as Windows asks itself. (Only where a
+// test's stand-in takes it: insteadOfWindows.)
+bool askedForAFileOfWindowsRootList(const QString& file)
+{
+    const std::wstring address =
+        (u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/"_s + file).toStdWString();
+    void* found = nullptr;
+    const BOOL fetched = CryptRetrieveObjectByUrlW(address.c_str(), CONTEXT_OID_CERTIFICATE, CRYPT_WIRE_ONLY_RETRIEVAL,
+                                                   15'000, &found, nullptr, nullptr, nullptr, nullptr);
+    if (found != nullptr) {
+        CertFreeCertificateContext(static_cast<PCCERT_CONTEXT>(found));
+    }
+    return fetched != FALSE;
+}
+
+// A made-up root of that list, by its number.
+QString rootOfTheList(int number)
+{
+    return QString::number(number).rightJustified(40, u'0') + u".crt"_s;
 }
 
 } // namespace
@@ -253,11 +279,20 @@ private slots:
             unsigned long flags = 0;
             const void* credentials = nullptr;
         };
-        QList<Forwarded> forwarded;
-        core::fetches::insteadOfWindows(
-            [&forwarded](const QString& address, unsigned long flags, const void* credentials) {
-                forwarded.append({address, flags, credentials});
-            });
+        struct Kept {
+            QMutex mutex;
+            QList<Forwarded> all;
+        };
+        const auto kept = std::make_shared<Kept>(); // (the first is on a thread of its own, which may be late)
+        core::fetches::insteadOfWindows([kept](const QString& address, unsigned long flags, const void* credentials) {
+            const QMutexLocker locked(&kept->mutex);
+            kept->all.append({address, flags, credentials});
+            return true;
+        });
+        const auto forwarded = [kept] {
+            const QMutexLocker locked(&kept->mutex);
+            return kept->all;
+        };
         const auto standIn = qScopeGuard([] { core::fetches::insteadOfWindows({}); });
         CRYPT_PASSWORD_CREDENTIALSW password{};
         password.cbSize = sizeof(password);
@@ -283,18 +318,90 @@ private slots:
         const QString roots =
             u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/authrootstl.cab"_s;
         QVERIFY(ask(roots) == FALSE); // (the stand-in fetched nothing)
-        QCOMPARE(forwarded.size(), 1);
-        QCOMPARE(forwarded.constFirst().address, roots);
-        QVERIFY2((forwarded.constFirst().flags & CRYPT_NO_AUTH_RETRIEVAL) != 0,
-                 qPrintable(u"flags 0x%1"_s.arg(forwarded.constFirst().flags, 8, 16, QChar(u'0'))));
-        QVERIFY((forwarded.constFirst().flags & CRYPT_WIRE_ONLY_RETRIEVAL) != 0); // (and what was asked for, kept)
-        QVERIFY(forwarded.constFirst().credentials == nullptr);
+        // Whether the place answers, and then what Windows asked for.
+        const QList<Forwarded> both = forwarded();
+        QCOMPARE(both.size(), 2);
+        for (const Forwarded& one : both) {
+            QCOMPARE(one.address, roots);
+            QVERIFY2((one.flags & CRYPT_NO_AUTH_RETRIEVAL) != 0,
+                     qPrintable(u"flags 0x%1"_s.arg(one.flags, 8, 16, QChar(u'0'))));
+            QVERIFY((one.flags & CRYPT_WIRE_ONLY_RETRIEVAL) != 0); // (and what was asked for, kept)
+            QVERIFY(one.credentials == nullptr);
+        }
+        // The place answers: that is not asked again for each file of it.
+        QVERIFY(ask(roots) == FALSE);
+        QCOMPARE(forwarded().size(), 3);
         QVERIFY(ask(u"http://www.microsoft.com/pkiops/certs/a.crt"_s) == FALSE);
-        QCOMPARE(forwarded.size(), 1);
+        QCOMPARE(forwarded().size(), 3);
         // Nor a name of a certificate's own choosing in the list's folder, which is none of the files Windows asks for
         // there.
         QVERIFY(ask(u"http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/signer.crt"_s) == FALSE);
-        QCOMPARE(forwarded.size(), 1);
+        QCOMPARE(forwarded().size(), 3);
+    }
+
+    void aPlaceOfWindowsListOfRootsThatDoesNotAnswerHoldsNoLinePastItsTime()
+    {
+        // A network without the internet, where Windows' own fetcher was about the list's name for up to 12 s while a
+        // line's TLS waited: a search gives a line 1.5 s in all, and a KVM's has 4.5 s.
+        QVERIFY(core::rootListWithinMs < core::Discovery::searchPace().connectWithinMs);
+        QVERIFY(core::useWindowsOwnTls());
+        QVERIFY2(fetcherInFrontIsThisProgramsFor("http"),
+                 "The fetcher in front for http is not this program's: not asked on");
+        struct Calls {
+            std::atomic<int> all{0};
+            std::atomic<int> passedOn{0};
+            QSemaphore answer;
+        };
+        const auto calls = std::make_shared<Calls>(); // (the thread that asks may outlast this case)
+        core::fetches::insteadOfWindows([calls](const QString&, unsigned long, const void*) {
+            if (++calls->all == 1) { // whether the place answers: not for a long while
+                static_cast<void>(calls->answer.tryAcquire(1, 30'000));
+            } else {
+                ++calls->passedOn;
+            }
+            return true;
+        });
+        const auto standIn = qScopeGuard([calls] {
+            calls->answer.release();
+            core::fetches::insteadOfWindows({});
+        });
+        QElapsedTimer took;
+        took.start();
+        QVERIFY(!askedForAFileOfWindowsRootList(u"disallowedcertstl.cab"_s));
+        const qint64 first = took.restart();
+        QVERIFY2(first >= core::rootListWithinMs - 100 && first < core::kvm::letInWithinMs,
+                 qPrintable(u"%1 ms"_s.arg(first)));
+        // The next list Windows asks for, and any line after: nobody waits for the same place again.
+        QVERIFY(!askedForAFileOfWindowsRootList(u"authrootstl.cab"_s));
+        QVERIFY(!askedForAFileOfWindowsRootList(u"pinrulesstl.cab"_s));
+        const qint64 others = took.elapsed();
+        QVERIFY2(others < core::rootListWithinMs, qPrintable(u"%1 ms"_s.arg(others)));
+        QCOMPARE(calls->all.load(), 1);
+        // It answers after all, late: from then on Windows is let through. (A root anew each time: Windows itself asks
+        // no more for a while for an address that did not answer.)
+        calls->answer.release();
+        int root = 0;
+        QTRY_VERIFY((askedForAFileOfWindowsRootList(rootOfTheList(++root)), calls->passedOn.load() > 0));
+        QCOMPARE(calls->all.load(), 1 + calls->passedOn.load());
+    }
+
+    void aPlaceOfWindowsListOfRootsThatIsNotThereIsNotAskedForEachLineAnew()
+    {
+        // Neither where it did not answer, nor where it did and then failed after all.
+        QVERIFY(core::useWindowsOwnTls());
+        QVERIFY2(fetcherInFrontIsThisProgramsFor("http"),
+                 "The fetcher in front for http is not this program's: not asked on");
+        for (const int answers : {0, 1}) {
+            const auto calls = std::make_shared<std::atomic<int>>(0);
+            core::fetches::insteadOfWindows(
+                [calls, answers](const QString&, unsigned long, const void*) { return ++*calls <= answers; });
+            const auto standIn = qScopeGuard([] { core::fetches::insteadOfWindows({}); });
+            // (Another file each time: Windows itself asks no more for a while for an address that did not answer.)
+            for (int line = 1; line <= 3; ++line) {
+                QVERIFY(!askedForAFileOfWindowsRootList(rootOfTheList(100 * (answers + 1) + line)));
+            }
+            QCOMPARE(calls->load(), 1 + answers);
+        }
     }
 
     void onlyWindowsListOfRootsAtItsOwnAddressGoesOn_data()

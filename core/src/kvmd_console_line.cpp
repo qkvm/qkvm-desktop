@@ -45,7 +45,7 @@ struct Said {
     const char* message;
 };
 
-Said saidOf(DeviceLine::End why)
+Said saidOf(DeviceLine::End why, const QString& host)
 {
     switch (why) {
     case DeviceLine::End::NotAsked:
@@ -64,8 +64,7 @@ Said saidOf(DeviceLine::End why)
     case DeviceLine::End::CertificateChainNotSent:
         return {"cert_invalid", kvm::chainNotSentSentence};
     case DeviceLine::End::CertificateOfUnknownSigner:
-        return {"cert_invalid", "The device's certificate was signed by a maker of certificates that Windows does not "
-                                "know. Have Windows trust that maker, and the device is let in by that."};
+        return {"cert_invalid", kvm::bySignerSentence(host)};
     case DeviceLine::End::Silent:
         return {"timeout", "Device did not respond in time"};
     case DeviceLine::End::SignedOut:
@@ -125,7 +124,7 @@ KvmdConsoleLine::KvmdConsoleLine(Where where, Pace pace, QObject* parent)
         }
     });
     connect(&m_line, &DeviceLine::ended, this, [this](DeviceLine::End why) {
-        const Said said = saidOf(why);
+        const Said said = saidOf(why, m_line.host());
         gone(said.code, said.message);
     });
     m_asking.setInterval(pace.askEveryMs);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -68,7 +69,9 @@ public:
 enum class AdapterChoice { MostPowerful, PowerSaving, AsWindowsChooses };
 
 // One graphics adapter: it owns the Direct3D device, loses it, and gets it back (DESIGN.md
-// section 3.4). Everything made from it must be gone before it is.
+// section 3.4). Everything made from it must be gone before it is. Its own end waits for no picture
+// that is still being decoded, of a scene that has ended: what that needs then ends by itself
+// afterwards, on a thread of the engine's, and at the latest as the program does.
 class Gpu {
 public:
     struct Options {
@@ -93,6 +96,10 @@ public:
         // pictures; two keep up with 64 cards at a picture every 500 ms, none waiting longer than 99 ms, SPEC.md
         // section 9). 0: no limit. For tests and the measuring rig to choose; the program has this.
         int stillsAtOnce = 2;
+        // Called on the decoding thread each time a stream takes up a packet, right before it is decoded or applied,
+        // with that stream's decoding in hand: for a test that holds a decoding where it needs it held, also past the
+        // end of its scene and of this. For tests.
+        std::function<void()> packetTaken;
     };
 
     // The adapters this PC has, as Windows lists them, by what they call themselves.
@@ -154,6 +161,11 @@ public:
     // How many packets the streams' decoding took up, to decode or to apply, since this Gpu exists: for a test that
     // sees whether one was taken up where none may be (a stream taken away: outside review of 0.2.1, 5.6). Any thread.
     virtual std::uint64_t packetsTaken() const = 0;
+    // How many streams there are, with those that were taken away, or whose scene ended, and that are still being
+    // decoded. For tests. Any thread.
+    virtual int streams() const = 0;
+    // How many devices whose Gpu is gone are still there for a picture that is being decoded. For tests. Any thread.
+    static int endingsUnderWay() noexcept;
     // How often the device was lost and made anew since this Gpu exists. Any thread.
     virtual std::uint64_t timesRecovered() const = 0;
     // Of the card stills that are key frames (Options::stillsAtOnce), since this was last asked: the most decoded at

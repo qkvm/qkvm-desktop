@@ -556,7 +556,12 @@ private slots:
             return out + payload;
         };
         SilentServer server(SilentServer::Does::TakesTheLine);
-        const Line line(server.address(), {}, LiveLink::Watch{1000, 60000, 60000});
+        // (A line ends where something it said waits a quarter of a second: Watch::lateAfterMs. Its answer to the ping
+        // in the middle of 32 MiB waited longer on a slow PC under AddressSanitizer, in six of eight tries, and the
+        // line ended before the picture was whole. What is held here is the framing: that watch is put far off.)
+        LiveLink::Watch watch{1000, 60000, 60000};
+        watch.lateAfterMs = 60'000;
+        const Line line(server.address(), {}, watch);
         QTRY_COMPARE(line.opened->count(), 1);
         QByteArray wire;
         if (kind == 1 || kind == 2) {

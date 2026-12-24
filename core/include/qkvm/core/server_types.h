@@ -10,6 +10,7 @@
 #include <QUrl>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/open_in.h>
 
 // What a QKVM server says, as types. The server's answers are JSON; nothing of an answer is used
 // before it has been read into one of these, and an answer that is not what these expect is refused
@@ -49,31 +50,35 @@ struct Session {
     bool setUp = false;    // a server that is not set up yet is set up on its page
     bool asksName = false; // with one account, its password alone is enough
     std::optional<Account> account;
+    // (0.5.0) Whether a sign-in in the browser would be begun now (ServerClient::beginHandoff). Nothing: the server
+    // does not say, as one before 0.5.0, which has none.
+    std::optional<bool> handoff;
 };
 
-// Where else a machine is opened, as a qKVM server 0.4.0 lists it to its operators and admins (`open_in`; the web's
-// open_in.py, "Open in" on a tile's menu): its MeshCentral page, its RustDesk ID, its Remote Desktop host. Each is what
-// the server sent, held to the web's own rules of what each is (openInFrom), and empty where it sent none or one that
-// is not one. Nothing in it is a secret, nor run: each is opened as a link of its own scheme, or an .rdp file of the
-// host alone (SECURITY.md, "Open in").
-struct OpenIn {
-    QString meshCentral; // an https:// address, with no user, password or sign-in parameter in it
-    QString rustDesk;    // 6 to 32 letters, digits, hyphens and underscores, opened as rustdesk://connection/new/<ID>
-    QString rdp;         // a host name or an address, with :port where it is not 3389
-    bool isEmpty() const { return meshCentral.isEmpty() && rustDesk.isEmpty() && rdp.isEmpty(); }
+// A sign-in begun that is said yes to in the browser, on the server's own page (0.5.0; RFC 8628's way of a device, with
+// RFC 7636's proof of who began it): what POST /api/v1/handoff/begin gave, held to its shape (handoffFrom).
+struct Handoff {
+    QString id;               // names it in the page's address, and in what is asked of it: 43 letters, digits, - and _
+    int expiresInSeconds = 0; // how long the code can be typed
+    int everySeconds = 0;     // how long to wait between two askings
+    // Where its page is: the server as it is spoken to, or where it says its people sign in (`at`). A scheme, a host
+    // and a port, and nothing else.
+    QUrl at;
+    bool elsewhere = false; // `at` is another place than the server is spoken to at: said before a browser opens
+    // Where this program is connected to, as a browser writes it (browserOrigin): told to the server as this is begun,
+    // shown beside the code, and part of it (HandoffVerifier::code). Never from an answer, nor `at`.
+    QString wall;
+    // SHA-256 of the certificate the server showed as this was begun, which it is held to as it is asked of
+    // (ServerClient::pollHandoff); empty over plain HTTP.
+    QByteArray certificate;
 };
 
-// One machine's `open_in` as the server sent it, each link as the web's open_in.checked takes it where it is set, and
-// as it is kept: what is not one is left out. An object of no such links, or no object at all: none.
-OpenIn openInFrom(const QJsonValue& said);
-// The link RustDesk's app opens at an ID openInFrom took; empty for anything else.
-QUrl rustDeskLink(const QString& id);
-// The Remote Desktop file of a host openInFrom took, as the page saves it: one line, the host and nothing else
-// (Windows' Remote Desktop asks for the account and password itself); empty for anything else.
-QByteArray rdpFileOf(const QString& host);
-// The name that file is saved under, made of the machine's name as the page makes it: letters, digits, dots, hyphens
-// and underscores, 60 at the most, "machine" where nothing is left; with ".rdp".
-QString rdpFileName(const QString& machineName);
+// What is said of it when it is asked of: who is signed in with it, or nothing yet.
+struct HandoffWord {
+    std::optional<Account> account;
+    int waitMs = 0; // how long the server asked not to be asked again (429); 0: no time of its own
+};
+
 // Whether `link` is on the host name of `address`: in small letters, with a dot at the end of a name dropped, an IP
 // address read one way, whatever their ports. A browser hands what signs it in at one to a page at the other, so a
 // MeshCentral page, or a machine's own page (Open console), on the name a server is reached under is not offered, as
@@ -125,8 +130,8 @@ struct Machine {
     // (notWhereItWas), and its tile's picture of before is not shown for it (MergedWall). Empty for every other
     // machine.
     QString ownMark;
-    // (0.4.0) Where else it is opened, where the server lists that for whoever is signed in (operators and admins):
-    // its menu's "Open in" rows. None for this PC's own machines.
+    // (0.4.0) Where else it is opened, where the server lists that for whoever is signed in (operators and admins), or
+    // as it was set here for a KVM of this PC's own wall (0.5.0, OwnKvm::openIn): its menu's "Open in" rows.
     OpenIn openIn;
 };
 
@@ -544,6 +549,10 @@ inline constexpr int mostSavedActions = 500;
 inline constexpr int mostWakeTargets = 200;
 inline constexpr qsizetype longestText = 300;
 inline constexpr qsizetype longestAddress = 2000;
+// The longest a sign-in in the browser may say its code is good for, and the longest pause between two askings of it: a
+// qKVM says five minutes and three seconds.
+inline constexpr int longestHandoffSeconds = 3600;
+inline constexpr int longestHandoffPauseSeconds = 60;
 // The most one action types, as the server has it: in characters, of which some take two places
 // in a text of this program's.
 inline constexpr qsizetype longestTypedText = 2000;
@@ -554,6 +563,23 @@ inline constexpr qsizetype longestTypedText = 2000;
 base::Result<Health> healthFrom(const QByteArray& answer);
 base::Result<Session> sessionFrom(const QByteArray& answer);
 base::Result<Account> accountFromSignIn(const QByteArray& answer);
+// (0.5.0) A sign-in in the browser, begun at a server spoken to at `address`: POST /api/v1/handoff/begin. What the
+// person is shown and what a browser is sent to are held to their shape here, whatever server answers (SECURITY.md,
+// "Signing in in the browser"): the id, the two times, and `at`, which is https:// (or http:// where `address` is), a
+// host and maybe a port as written, and nothing else, read as openInFrom reads a host. Anything else is no answer of a
+// qKVM's ("bad_answer"). A code in it is not read: the program works out its own (HandoffVerifier::code). The
+// certificate is the asker's to add.
+base::Result<Handoff> handoffFrom(const QByteArray& answer, const QUrl& address);
+// What POST /api/v1/handoff/poll says: `waiting`, or `signed_in` with whose session it is, a person's. A state this
+// program does not know is nothing yet.
+base::Result<HandoffWord> handoffWordFrom(const QByteArray& answer);
+// An address as a browser writes where a page is from (its `Origin`): the scheme, the host in small letters (a name in
+// its ASCII form, an IPv6 address shortened, in brackets), and the port where it is not the scheme's own. Empty where
+// no browser can be there: another scheme, no host, or an address of one network adapter (a zone, "%eth0").
+QString browserOrigin(const QUrl& address);
+// The page a browser is sent to for it, made here and nowhere else: `at`'s scheme, host and port, and "/#handoff=<id>".
+// Empty, and nothing is opened, where it is not of its shape (http or https, a host, no name or password; the id).
+QUrl handoffPage(const Handoff& begun);
 // The wall: GET /api/v1/wall. A machine's `target` is taken only in its shape (isListedMark); one in any other is
 // unknownMark, which refuses that machine's actions alone.
 base::Result<Wall> wallFrom(const QByteArray& answer);

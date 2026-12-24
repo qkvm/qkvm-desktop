@@ -2382,6 +2382,59 @@ private slots:
         QCOMPARE(deviceOf({{u"url"_s, written}}).address, asAKvms.value().toString(QUrl::FullyEncoded));
     }
 
+    // Where else a machine is opened (`open_in`, from the web's 0.4.0), as the web's reader takes it (_links in its
+    // exchange.py): each link as it is kept; none where the file says none; and where it says a kind this version does
+    // not know, or what is no link, the device is left out, in the web's words.
+    void whereElseADeviceIsOpenedIsReadAsTheWebReadsIt_data()
+    {
+        QTest::addColumn<QJsonValue>("written");
+        QTest::addColumn<QString>("leftOut");
+        QTest::addColumn<QStringList>("taken"); // MeshCentral, RustDesk, Remote Desktop
+        const QString unknown = u"Device 1: its Open in links are not said in a way this version knows"_s;
+        const QStringList none{QString(), QString(), QString()};
+        const auto row = [](const char* name, const QJsonValue& written, const QString& leftOut,
+                            const QStringList& taken) { QTest::newRow(name) << written << leftOut << taken; };
+        row("all three",
+            QJsonObject{{u"meshcentral"_s, u"https://Mesh.example.org:443/?gotonode=a"_s},
+                        {u"rustdesk"_s, u"123 456 789"_s},
+                        {u"rdp"_s, u"pc-7:3390"_s}},
+            QString(), {u"https://mesh.example.org/?gotonode=a"_s, u"123456789"_s, u"pc-7:3390"_s});
+        row("one", QJsonObject{{u"rdp"_s, u"fd00::7"_s}}, QString(), {QString(), QString(), u"[fd00::7]"_s});
+        row("one said to be none", QJsonObject{{u"rustdesk"_s, u""_s}, {u"rdp"_s, u"pc-7"_s}}, QString(),
+            {QString(), QString(), u"pc-7"_s});
+        row("none", QJsonObject(), QString(), none);
+        row("null", QJsonValue(), QString(), none);
+        row("a kind of later", QJsonObject{{u"rdp"_s, u"pc-7"_s}, {u"vnc"_s, u"pc-7"_s}}, unknown, none);
+        row("a list", QJsonArray{u"pc-7"_s}, unknown, none);
+        row("a text", u"pc-7"_s, unknown, none);
+        row("no link", QJsonObject{{u"rdp"_s, u"pc-7"_s}, {u"meshcentral"_s, u"http://mesh.example.org/"_s}},
+            u"Device 1: its Open in links: the MeshCentral link must be the https:// address of the machine's page on "
+            "your MeshCentral"_s,
+            none);
+        row("a line of its own", QJsonObject{{u"rdp"_s, u"pc-7\r\nusername:s:admin"_s}},
+            u"Device 1: its Open in links: the Remote Desktop link may have letters, digits and punctuation only, on "
+            "one line"_s,
+            none);
+        row("a number", QJsonObject{{u"rustdesk"_s, 123456789}},
+            u"Device 1: its Open in links: the RustDesk link is not a text"_s, none);
+        row("null for a link", QJsonObject{{u"rdp"_s, QJsonValue()}},
+            u"Device 1: its Open in links: the Remote Desktop link is not a text"_s, none);
+    }
+
+    void whereElseADeviceIsOpenedIsReadAsTheWebReadsIt()
+    {
+        QFETCH(QJsonValue, written);
+        QFETCH(QString, leftOut);
+        QFETCH(QStringList, taken);
+        QCOMPARE(leftOutOf(deviceWith({{u"open_in"_s, written}})), leftOut);
+        if (leftOut.isEmpty()) {
+            const core::OpenIn links = deviceOf({{u"open_in"_s, written}}).openIn;
+            QCOMPARE((QStringList{links.meshCentral, links.rustDesk, links.rdp}), taken);
+        }
+        // Not said at all, as in a file of a version before: none.
+        QVERIFY(deviceOf({}).openIn.isEmpty());
+    }
+
     // Its view: one of its three, or none said (null too), which is stills. Another word leaves the device out, of
     // whatever kind, in the web's words (its reader asks it of every entry); of a device of another kind, the view a
     // file says is not kept.

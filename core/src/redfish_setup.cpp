@@ -282,7 +282,10 @@ struct RedfishDevice::Setup {
     QString place;        // the computer
     QString resetTarget;
     QString resetKind;
-    // As it began, its controller's list read anew (Ask::listedFrom: for its change alone).
+    // The kinds of reset its controller describes on a page of their own, once read (setupRead, 6-F3).
+    std::optional<QStringList> described;
+    // As it began, or as its choices were read on a page of their own: its controller's list read anew since
+    // (Ask::listedFrom: for its change alone).
     qint64 listedFrom = 0;
     bool running = true;    // the server was on: it is restarted (else switched on)
     bool maySet = false;    // the change of the override may have been made (from when it can go out)
@@ -379,8 +382,12 @@ struct RedfishDevice::Setup {
     std::optional<base::Error> notAsDecided;
     // Another tool's override the last read before the restart showed in this press's place (notToRestart), in its
     // words: the clearing leaves it where its own read says nothing of the override, and does not write it over with
-    // "Disabled" for want of a mark (the third re-check of the outside review of 0.2.1, t1.2).
+    // "Disabled" for want of a mark (the third re-check of the outside review of 0.2.1, t1.2). And when the last
+    // answer that showed one came (ReadAt::answered; z1.5).
     QString anotherSeen;
+    quint64 anotherAnswered = 0;
+    // The clearing's own read was out as another tool's override was shown, and was made once more (z1.5).
+    bool readAgainToClear = false;
     // Why the clearing, asked again after a 401, was not sent: its computer, read anew under the new session, shows
     // what it is not to be sent over (notToClear; the seventh re-check of the outside review of 0.2.1, x1.7).
     std::optional<std::optional<QString>> clearingNotSent;
@@ -420,29 +427,42 @@ struct RedfishDevice::Setup {
     // it is this press's own, or off, ends that: the clearing then clears what is the press's (the seventh re-check,
     // x1.1: an older read of another tool's override kept the press's own standing). A read that says nothing of it
     // changes nothing.
-    void keepInMind(const QJsonObject& system)
+    // The latest is not the one that came last: a read held up on its way (past its press's grace, askAgainBefore)
+    // wiped what a newer one had shown (the outside review of 0.3.0, part B, z1.5). So the memory of another tool's
+    // override is ended only by a read asked after the answer that showed it came. Of two that were out together
+    // neither is known to be the later, and the other tool's stands: outdone() says so of the one that does not show
+    // it.
+    void keepInMind(const QJsonObject& system, const ReadAt& at)
     {
         if (const QString other = othersAfterTheChange(system); !other.isEmpty()) {
             anotherSeen = other;
-        } else if (redfish::overrideOff(system).has_value()) {
+            anotherAnswered = at.answered;
+        } else if (redfish::overrideOff(system).has_value() && at.asked > anotherAnswered) {
             anotherSeen.clear();
         }
     }
-    void keepInMind(const base::Result<QJsonObject>& read)
+    void keepInMind(const base::Result<QJsonObject>& read, const Checked& checked)
     {
         if (read) {
-            keepInMind(read.value());
+            keepInMind(read.value(), checked.at);
         }
+    }
+    // Whether a read, kept in mind, that shows this press's own override, or none set, is not known to be later than
+    // one that showed another tool's: nothing is decided on it (z1.5).
+    bool outdone(const QJsonObject& system) const
+    {
+        return !anotherSeen.isEmpty() && othersAfterTheChange(system).isEmpty() &&
+               redfish::overrideOff(system).has_value();
     }
 };
 
-void RedfishDevice::keepInMind(const QString& place, const QJsonObject& system)
+void RedfishDevice::keepInMind(const QString& place, const QJsonObject& system, const ReadAt& at)
 {
     for (const std::shared_ptr<Setup>& setup : std::as_const(m_setups)) {
         // (Only a press whose change may have gone out: a read before it says nothing of what it set, and was looked at
         // by setupRead.)
         if (!setup->over && setup->maySet && setup->place == place) {
-            setup->keepInMind(system);
+            setup->keepInMind(system, at);
         }
     }
 }
@@ -540,8 +560,16 @@ void RedfishDevice::setupRead(const std::shared_ptr<Setup>& setup, bool meant)
                 choose(target, offered.kinds.value_or(QStringList()));
                 return;
             }
-            read(offered.described, false, [choose, target](const base::Result<QJsonObject>& info) {
-                choose(target, info ? redfish::kindsIn(info.value()) : QStringList());
+            if (setup->described) {
+                choose(target, *setup->described);
+                return;
+            }
+            // (Read on a page of its own: which server answers is asked once more after it, and the change goes by
+            // that answer, as every press does; RedfishDevice::offer, 6-F3.)
+            read(offered.described, false, [this, setup, meant](const base::Result<QJsonObject>& info) {
+                setup->described = info ? redfish::kindsIn(info.value()) : QStringList();
+                setup->listedFrom = now();
+                setupRead(setup, meant);
             });
         });
 }
@@ -793,11 +821,11 @@ void RedfishDevice::followTheTask(const std::shared_ptr<Setup>& setup, const QSt
     // L1): a sign-in, the same read asked again after a 401, and the judge's own reads too (outside review of the fuzz
     // work, round 3, L3).
     checkedRead(setup->place, false, until,
-                [this, setup, place, until, looks](const base::Result<QJsonObject>& read, const Checked&) {
+                [this, setup, place, until, looks](const base::Result<QJsonObject>& read, const Checked& checked) {
                     if (setup->over) {
                         return;
                     }
-                    setup->keepInMind(read);
+                    setup->keepInMind(read, checked);
                     if (read && redfish::setupForEveryBoot(read.value())) {
                         keptForEveryBoot(setup);
                         return;
@@ -920,11 +948,11 @@ void RedfishDevice::lookAtTheTask(const std::shared_ptr<Setup>& setup, const QSt
 
 void RedfishDevice::lookForTheOverride(const std::shared_ptr<Setup>& setup, qint64 until)
 {
-    checkedRead(setup->place, false, [this, setup, until](const base::Result<QJsonObject>& read, const Checked&) {
+    checkedRead(setup->place, false, [this, setup, until](const base::Result<QJsonObject>& read, const Checked& how) {
         if (setup->over) {
             return;
         }
-        setup->keepInMind(read);
+        setup->keepInMind(read, how);
         if (read && redfish::bootOverride(read.value()) == std::pair<QString, QString>(ours0, ours1)) {
             setup->seenSet();
             // (A failure its task said at its first look is said beside the restart: outside review of the fuzz work,
@@ -995,11 +1023,11 @@ void RedfishDevice::failedAfterAll(const std::shared_ptr<Setup>& setup, const QS
         return;
     }
     checkedRead(setup->place, false,
-                [this, setup, note, cleared](const base::Result<QJsonObject>& read, const Checked& /*under*/) {
+                [this, setup, note, cleared](const base::Result<QJsonObject>& read, const Checked& checked) {
                     if (setup->over) {
                         return;
                     }
-                    setup->keepInMind(read);
+                    setup->keepInMind(read, checked);
                     if (read && redfish::bootOverride(read.value()) == std::pair<QString, QString>(ours0, ours1)) {
                         setup->restartNote = note;
                         restartIntoSetup(setup);
@@ -1062,14 +1090,14 @@ void RedfishDevice::restartIntoSetup(const std::shared_ptr<Setup>& setup)
     }
     checkedRead(
         setup->place, false, setup->restartBy,
-        [this, setup, lead](const base::Result<QJsonObject>& read, const Checked&) {
+        [this, setup, lead](const base::Result<QJsonObject>& read, const Checked& checked) {
             if (setup->over) {
                 return;
             }
             // (What this read shows of another tool's override is kept in mind before its time is looked at: a read
             // that comes at the deadline, and shows one, is no less what the clearing is held to. The fifth re-check
             // of the outside review of 0.2.1, t1.2.)
-            setup->keepInMind(read);
+            setup->keepInMind(read, checked);
             if (now() >= setup->restartBy) {
                 tooLateToRestart(setup); // (nothing sent)
                 return;
@@ -1098,9 +1126,8 @@ std::optional<base::Error> RedfishDevice::notToRestart(const std::shared_ptr<Set
     const QString what = setup->running ? u"restart"_s : u"switch-on"_s;
     const QString power = kvmd::plain(computer.value("PowerState"_L1), 20);
     setup->lastPower = power;
-    // (What that read shows of the override is kept in mind for the clearing, whatever else the read says: the power
-    // looked at first, and refused for, the fourth re-check of the outside review of 0.2.1, of t1.2.)
-    setup->keepInMind(computer);
+    // (What that read shows of the override was kept in mind for the clearing before this, whatever else the read says:
+    // the power looked at first, and refused for, the fourth re-check of the outside review of 0.2.1, of t1.2.)
     if (setup->running ? (power != "On"_L1 && power != "Paused"_L1) : power != "Off"_L1) {
         QString why;
         if (power == "On"_L1 || power == "Paused"_L1 || power == "Off"_L1) {
@@ -1124,6 +1151,14 @@ std::optional<base::Error> RedfishDevice::notToRestart(const std::shared_ptr<Set
     // sent either (the second re-check of the outside review of 0.2.1, r1.1). A change only queued that no read showed
     // made goes on the controller's word, as before that read was made (D1: such a board may show it only as the server
     // restarts; its mark stays, and the queue is said).
+    // (Before all of that: a read that was out as another one showed another tool's override does not say which stands,
+    // and the restart would go into that tool's choice. Not sent; the clearing reads anew. z1.5.)
+    if (setup->outdone(computer)) {
+        return base::Error{"action_failed",
+                           u"the server showed another boot override (%1) while it was read right before the %2"_s
+                               .arg(setup->anotherSeen, what)
+                               .toStdString()};
+    }
     if (redfish::bootOverride(computer) == std::pair<QString, QString>(ours0, ours1)) {
         setup->seenSet();
         // (The latest read decides: a board that moved its override from every boot to the next one only between two
@@ -1280,11 +1315,11 @@ void RedfishDevice::watchTheStart(const std::shared_ptr<Setup>& setup)
     }
     QTimer::singleShot(
         std::min<qint64>(m_pace.confirmEveryMs, std::max<qint64>(0, setup->endsAt - now())), this, [this, setup] {
-            checkedRead(setup->place, false, [this, setup](const base::Result<QJsonObject>& read, const Checked&) {
+            checkedRead(setup->place, false, [this, setup](const base::Result<QJsonObject>& read, const Checked& how) {
                 if (setup->over) {
                     return;
                 }
-                setup->keepInMind(read);
+                setup->keepInMind(read, how);
                 if (read) {
                     setup->lastPower = kvmd::plain(read.value().value("PowerState"_L1), 20);
                     setup->powerAfter = setup->lastPower;
@@ -1464,8 +1499,12 @@ void RedfishDevice::clearTheOverride(const std::shared_ptr<Setup>& setup,
 std::optional<std::optional<QString>> RedfishDevice::notToClear(const std::shared_ptr<Setup>& setup,
                                                                 const QJsonObject& read)
 {
-    // What this read shows is the latest word of the board: kept in mind before it is looked at.
-    setup->keepInMind(read);
+    // (What this read shows was kept in mind before this: it is the latest word of the board, or outdone, z1.5: then
+    // which override stands is not known, "Disabled" may go over another tool's, and nothing is sent. The clearing's
+    // own read is made once more first, clearTheOverride.)
+    if (setup->outdone(read)) {
+        return std::optional<QString>(notCleared());
+    }
     if (const QString other = othersAfterTheChange(read); !other.isEmpty()) {
         setup->seenOffAt = now(); // (the BIOS setup one is not set)
         return std::optional<QString>(
@@ -1535,6 +1574,13 @@ void RedfishDevice::clearTheOverride(const std::shared_ptr<Setup>& setup, const 
             }
             if (setup->restarted) {
                 setup->powerAfter = kvmd::plain(read.value().value("PowerState"_L1), 20);
+            }
+            // (Another read showed another tool's override while this one was out: read once more, asked now, after
+            // that one's answer, which says for certain what stands. Once: z1.5.)
+            setup->keepInMind(read, checked);
+            if (setup->outdone(read.value()) && !std::exchange(setup->readAgainToClear, true)) {
+                clearTheOverride(setup, refused, refusals, std::move(then));
+                return;
             }
             if (const std::optional<std::optional<QString>> notSent = notToClear(setup, read.value())) {
                 then(*notSent);

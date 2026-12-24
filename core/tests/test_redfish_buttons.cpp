@@ -338,6 +338,135 @@ private slots:
         QCOMPARE(bmc.actions.size(), qsizetype{1});
     }
 
+    // 6-F3 of the outside security review of 0.3.0: where the controller describes an action's choices on a page of
+    // their own, that page is read after which server answers was asked, and another server may answer there by its
+    // end (a node moved to the place, the session living on). It is asked once more after that page: nothing goes to
+    // the other server, no boot override either (before: the press went by the answer from before the page). A server
+    // that gives no number is told by its controller's list alone, which is read anew after that page too.
+    void p2eWhichServerAnswersIsAskedAgainAfterItsChoicesWereRead_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("numbered"); // else its server gives no number, and another node comes in beside it
+        QTest::newRow("a power button") << u"atx_reset"_s << true;
+        QTest::newRow("the controller's own restart") << u"reboot"_s << true;
+        QTest::newRow("a start into BIOS setup") << u"bios_setup"_s << true;
+        QTest::newRow("a power button, no number") << u"atx_reset"_s << false;
+        QTest::newRow("the controller's own restart, no number") << u"reboot"_s << false;
+        QTest::newRow("a start into BIOS setup, no number") << u"bios_setup"_s << false;
+    }
+    void p2eWhichServerAnswersIsAskedAgainAfterItsChoicesWereRead()
+    {
+        QFETCH(const QString, kind);
+        QFETCH(const bool, numbered);
+        RedfishByHand bmc;
+        bmc.uuid = numbered ? aSystem : zero;
+        bmc.rootUuid = aRoot;
+        bmc.managerChoicesOnTheirOwnPage = true;
+        bmc.bootTargets = QJsonArray{u"None"_s, u"Pxe"_s, u"Hdd"_s, u"Cd"_s, u"BiosSetup"_s};
+        RedfishDevice::Pace pace = quick();
+        pace.overrides = std::make_shared<qkvm::core::SetupOverrides>();
+        RedfishDevice device(
+            keptAs(bmc, markOf(aSystem) + digestOf(aRoot), qkvm::core::ServerPlace{bmc.system(), false}), u"secret"_s,
+            pace);
+        int pages = 0;
+        bmc.whenAsked = [&bmc, &pages, numbered](const Asked& asked) {
+            if (asked.method == "GET" && asked.path.endsWith("/ResetActionInfo")) {
+                ++pages;
+                if (numbered) {
+                    bmc.uuid = bSystem; // (another server at its place from here on, under the same session)
+                } else {
+                    bmc.others = {{u"Node2"_s, QJsonValue(), u"Off"_s}};
+                }
+            }
+        };
+        const auto refused = doneBy(device, button(kind.toLatin1().constData()));
+        bmc.whenAsked = nullptr;
+        const std::string told = refused.ok() ? "done" : refused.error().code + ": " + refused.error().message;
+        QCOMPARE(pages, 1);
+        QVERIFY2(bmc.actions.isEmpty(), bmc.actions.join(u", "_s).toStdString().c_str());
+        QVERIFY(std::ranges::none_of(bmc.stand->asked, [](const Asked& one) {
+            return (one.method == "POST" && one.path != "/redfish/v1/SessionService/Sessions") || one.method == "PATCH";
+        }));
+        QVERIFY2(codeOf(refused) == "another_machine", told.c_str());
+    }
+
+    // ...and the press is decided on that answer. The power button pressed on a server that was on shuts it down; one
+    // that went off while the page was read is sent nothing: neither that, nor what the button would do now, which is
+    // to switch it on again. One asked to be on, that came on meanwhile, is left as it is.
+    void p2fAPressIsDecidedOnTheAnswerAfterItsChoicesWereRead_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QString>("before");
+        QTest::addColumn<QString>("then");
+        QTest::addColumn<QString>("said"); // how the refusal begins; empty: done, with nothing sent
+        QTest::newRow("the power button, gone off")
+            << u"atx_power"_s << u"On"_s << u"Off"_s
+            << u"Nothing was sent: the server was switched on or off while its controller was asked"_s;
+        QTest::newRow("the power button, come on")
+            << u"atx_power"_s << u"Off"_s << u"On"_s
+            << u"Nothing was sent: the server was switched on or off while its controller was asked"_s;
+        QTest::newRow("switched on, come on") << u"power_on"_s << u"Off"_s << u"On"_s << QString();
+    }
+    void p2fAPressIsDecidedOnTheAnswerAfterItsChoicesWereRead()
+    {
+        QFETCH(const QString, kind);
+        QFETCH(const QString, before);
+        QFETCH(const QString, then);
+        QFETCH(const QString, said);
+        RedfishByHand bmc;
+        bmc.power = before;
+        RedfishDevice device(at(bmc), u"secret"_s, quick());
+        bmc.whenAsked = [&bmc, then](const Asked& asked) {
+            if (asked.method == "GET" && asked.path.endsWith("/ResetActionInfo")) {
+                bmc.power = then;
+            }
+        };
+        const auto came = doneBy(device, button(kind.toLatin1().constData()));
+        bmc.whenAsked = nullptr;
+        const std::string told = came.ok() ? "done" : came.error().message;
+        QVERIFY2(bmc.actions.isEmpty(), bmc.actions.join(u", "_s).toStdString().c_str());
+        if (said.isEmpty()) {
+            QVERIFY2(came.ok(), told.c_str());
+            return;
+        }
+        QCOMPARE(codeOf(came), std::string("action_failed"));
+        QVERIFY2(QString::fromStdString(told).startsWith(said), told.c_str());
+    }
+
+    // ...so the last thing read before the command goes is the server, also for its controller's own restart (whose
+    // page is read before the one its choices are on, and not again), and the command goes as ever where nothing
+    // changed.
+    void p2gTheLastReadBeforeAPressIsOfItsServer_data()
+    {
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<QString>("sent");
+        QTest::newRow("a power button") << u"atx_reset"_s << u"system ForceRestart"_s;
+        QTest::newRow("the controller's own restart") << u"reboot"_s << u"controller ForceRestart"_s;
+        QTest::newRow("a start into BIOS setup") << u"bios_setup"_s << u"system ForceRestart"_s;
+    }
+    void p2gTheLastReadBeforeAPressIsOfItsServer()
+    {
+        QFETCH(const QString, kind);
+        QFETCH(const QString, sent);
+        RedfishByHand bmc;
+        bmc.uuid = aSystem;
+        bmc.rootUuid = aRoot;
+        bmc.managerChoicesOnTheirOwnPage = true;
+        bmc.bootTargets = QJsonArray{u"None"_s, u"Pxe"_s, u"Hdd"_s, u"Cd"_s, u"BiosSetup"_s};
+        RedfishDevice::Pace pace = quick();
+        pace.overrides = std::make_shared<qkvm::core::SetupOverrides>();
+        RedfishDevice device(keptAs(bmc, markOf(aSystem) + digestOf(aRoot)), u"secret"_s, pace);
+        static_cast<void>(doneBy(device, button(kind.toLatin1().constData())));
+        QCOMPARE(bmc.actions.value(0), sent);
+        const auto& asked = bmc.stand->asked;
+        const auto command = std::ranges::find_if(asked, [](const Asked& one) {
+            return (one.method == "POST" && one.path != "/redfish/v1/SessionService/Sessions") || one.method == "PATCH";
+        });
+        QVERIFY(command != asked.end() && command != asked.begin());
+        QCOMPARE(std::prev(command)->method, QByteArray("GET"));
+        QCOMPARE(QString::fromUtf8(std::prev(command)->path), bmc.system());
+    }
+
     void p3SwitchingOnLeavesAloneWhatIsOn()
     {
         // (test_redfish.py:693) Asked for by what is wanted: a server that is there already is left as it is, and

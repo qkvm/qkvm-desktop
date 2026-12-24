@@ -6117,7 +6117,7 @@ private slots:
 
         // Among the rows that lead elsewhere, after the way to the machine shown large.
         desk.view.open(nas);
-        QCOMPARE(waysOf(desk.view), (QStringList{u"console"_s, u"enlarge"_s, u"edit"_s}));
+        QCOMPARE(waysOf(desk.view), (QStringList{u"console"_s, u"enlarge"_s, u"edit"_s, u"openInSet"_s}));
         const QVariantMap row =
             desk.view.menu().value(u"sections"_s).toList().value(0).toMap().value(u"rows"_s).toList().value(2).toMap();
         QCOMPARE(row.value(u"label"_s).toString(), u"Edit…"_s);
@@ -6144,7 +6144,7 @@ private slots:
         desk.wall.enlarge(build);
         QCOMPARE(desk.wall.enlarged(), build);
         desk.view.open(build);
-        QCOMPARE(waysOf(desk.view), (QStringList{u"console"_s, u"edit"_s}));
+        QCOMPARE(waysOf(desk.view), (QStringList{u"console"_s, u"edit"_s, u"openInSet"_s}));
         desk.view.choose(u"edit"_s);
         QCOMPARE(editAsked.count(), 2);
         QCOMPARE(editAsked.at(1).at(0).toString(), build);
@@ -6160,6 +6160,139 @@ private slots:
         QCOMPARE(editAsked.count(), 2);
     }
 
+    // (0.5.0) Where else a KVM of this PC's own wall is opened is set in a box of its menu, "Open in...", as an admin
+    // of a qKVM server sets a machine's on its page (app.js, openInDialog): it opens with the links the KVM has, says
+    // what is wrong with one that is none and stays open then, and saved, the links are rows of the KVM's menu and lead
+    // where a server's do. Nothing is sent to the KVM.
+    void whereElseAKvmOfThisPcsOwnWallIsOpenedIsSetInItsBox()
+    {
+        const MadeUpKvm kvm;
+        const MadeUpKvm other;
+        OwnDesk desk;
+        const QString nas = desk.add(kvm, u"NAS"_s);
+        const QString build = desk.add(other, u"Build server"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        QList<QUrl> opened;
+        desk.actions.openPagesWith([&opened](const QUrl& address) {
+            opened.append(address);
+            return true;
+        });
+        // (As the program does, PcSource: a wall that changed is asked for anew at once.)
+        QObject::connect(&desk.own, &core::LocalWall::changed, &desk.feed, &core::WallFeed::askAnew);
+        const auto form = [&desk](const QString& what) { return desk.view.form().value(what).toString(); };
+        const auto links = [&desk, &nas] { return std::ranges::find(desk.own.kvms(), nas, &core::OwnKvm::id)->openIn; };
+
+        desk.view.open(nas);
+        const QVariantMap row =
+            desk.view.menu().value(u"sections"_s).toList().value(0).toMap().value(u"rows"_s).toList().value(3).toMap();
+        QCOMPARE(row.value(u"id"_s).toString(), u"openInSet"_s);
+        QCOMPARE(row.value(u"label"_s).toString(), u"Open in…"_s);
+        QCOMPARE(row.value(u"icon"_s).toString(), u"external"_s);
+        desk.view.choose(u"openInSet"_s);
+        QVERIFY(desk.view.menu().isEmpty());
+        QCOMPARE(form(u"kind"_s), u"openIn"_s);
+        QCOMPARE(form(u"machine"_s), u"NAS"_s);
+        QVERIFY(form(u"problem"_s).isEmpty() && form(u"meshCentral"_s).isEmpty() && form(u"rustDesk"_s).isEmpty() &&
+                form(u"rdp"_s).isEmpty());
+
+        // One that is none: said in the box, which stays, and nothing is kept.
+        desk.view.saveOpenIn(QString(), u"12345"_s, u"pc-7"_s);
+        QTRY_COMPARE(form(u"problem"_s), u"A RustDesk ID has 6 to 32 letters, digits, hyphens and underscores (the ID "
+                                         "the RustDesk app shows), and no password."_s);
+        QCOMPARE(form(u"kind"_s), u"openIn"_s);
+        QVERIFY(links().isEmpty());
+        QVERIFY(desk.told.isEmpty());
+
+        // How the KVM is does not touch the box (nothing in it goes to the computer on its screen).
+        QTest::qWait(150);
+        QCOMPARE(form(u"kind"_s), u"openIn"_s);
+
+        // Taken: the box goes, and it is told.
+        desk.view.saveOpenIn(u"https://mesh.example.org/?gotonode=a"_s, u"123 456 789"_s, QString());
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        QCOMPARE(desk.told, QStringList{u"ok: NAS: Open in links saved"_s});
+        const core::OpenIn kept{u"https://mesh.example.org/?gotonode=a"_s, u"123456789"_s, QString()};
+        QCOMPARE(links(), kept);
+
+        // Rows of its menu, which open what they say; the other KVM has none.
+        desk.view.open(nas);
+        QTRY_COMPARE(waysOf(desk.view), (QStringList{u"console"_s, u"openIn:meshcentral"_s, u"openIn:rustdesk"_s,
+                                                     u"enlarge"_s, u"edit"_s, u"openInSet"_s}));
+        desk.view.choose(u"openIn:meshcentral"_s);
+        desk.view.choose(u"openIn:rustdesk"_s);
+        QCOMPARE(opened, (QList<QUrl>{QUrl(kept.meshCentral), QUrl(u"rustdesk://connection/new/123456789"_s)}));
+        desk.view.open(build);
+        QVERIFY(!waysOf(desk.view).contains(u"openIn:rustdesk"_s));
+
+        // Opened again, the box has what is kept; closed, nothing is changed; and what comes once it is closed changes
+        // nothing.
+        desk.view.open(nas);
+        desk.view.choose(u"openInSet"_s);
+        QCOMPARE(form(u"meshCentral"_s), kept.meshCentral);
+        QCOMPARE(form(u"rustDesk"_s), kept.rustDesk);
+        desk.view.closeForm();
+        QVERIFY(desk.view.form().isEmpty());
+        desk.view.saveOpenIn(QString(), QString(), u"pc-7"_s);
+        QTest::qWait(150);
+        QCOMPARE(links(), kept);
+
+        // The KVM is put at another address while its box is open: the box goes, as every other opened for it.
+        desk.view.open(nas);
+        desk.view.choose(u"openInSet"_s);
+        QCOMPARE(form(u"kind"_s), u"openIn"_s);
+        core::OwnKvm moved = *std::ranges::find(desk.own.kvms(), nas, &core::OwnKvm::id);
+        moved.user = u"operator"_s;
+        QVERIFY(desk.own.change(nas, moved, u"secret"_s).ok());
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        QCOMPARE(links(), kept);
+        QVERIFY(kvm.did.isEmpty() && other.did.isEmpty());
+        QCOMPARE(desk.told.size(), 1);
+
+        // Of several that are picked, none.
+        desk.pick({nas, build});
+        desk.view.openPicked();
+        QVERIFY(!desk.view.menu().isEmpty());
+        QVERIFY(!waysOf(desk.view).contains(u"openInSet"_s));
+    }
+
+    // The same box where its KVM is said to have several computers, or another on its screen, while it is open: it
+    // stays (it names none, unlike the box for keys, which goes: keepTheForm); and where its place keeps nothing, that
+    // is said in the box, with what was typed left in it.
+    void theBoxForWhereElseAKvmIsOpenedHasNothingToDoWithItsScreen()
+    {
+        ToldSource source;
+        source.add(u"nas"_s, true, u"online"_s);
+        core::WallFeed feed(source, 50);
+        ui::OnePlace place(source, feed);
+        ui::WallView wall;
+        ui::ActionsView view;
+        ui::UnderWay underWay;
+        ui::MachineActions actions(view, wall, place, underWay);
+        feed.start();
+        QTRY_COMPARE(feed.status().size(), 1);
+        core::Account account;
+        account.role = u"admin"_s;
+        actions.enter(account);
+        view.open(u"nas"_s);
+        view.choose(u"openInSet"_s);
+        QCOMPARE(view.form().value(u"kind"_s).toString(), u"openIn"_s);
+        source.status[u"nas"_s].severalInputs = true;
+        source.status[u"nas"_s].ports = {core::Port{}, core::Port{}};
+        QTRY_VERIFY(feed.status().value(u"nas"_s).severalInputs);
+        QTest::qWait(100);
+        QCOMPARE(view.form().value(u"kind"_s).toString(), u"openIn"_s);
+        view.saveOpenIn(QString(), QString(), u"pc-7"_s);
+        QTRY_COMPARE(view.form().value(u"problem"_s).toString(),
+                     u"The Open in links of a qKVM server's machine are set on its own page."_s);
+        QCOMPARE(view.form().value(u"kind"_s).toString(), u"openIn"_s);
+        QCOMPARE(view.notices()->count(), 0);
+        // The wall is left (the app lock, a sign-out): the box goes with it.
+        actions.leave();
+        QVERIFY(view.form().isEmpty());
+        QCOMPARE(source.acted, 0);
+    }
+
     void noMachineOfAServersWallIsOfferedTheBoxThatChangesAKvm()
     {
         // What a QKVM server lists is changed on the server's page, by whoever may there.
@@ -6171,8 +6304,11 @@ private slots:
             desk.view.open(machine);
             QVERIFY(!desk.view.menu().isEmpty());
             QVERIFY2(!desk.offers(u"edit"_s), qPrintable(machine));
+            QVERIFY2(!desk.offers(u"openInSet"_s), qPrintable(machine));
             // Nor is it to be had by naming the row all the same, or by a card's button.
             desk.view.choose(u"edit"_s);
+            desk.view.choose(u"openInSet"_s);
+            QVERIFY(desk.view.form().isEmpty());
             desk.view.cardAction(machine);
             QVERIFY(!desk.view.menu().isEmpty());
         }

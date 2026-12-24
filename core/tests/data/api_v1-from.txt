@@ -1,6 +1,9 @@
-core/tests/data/api_v1.json is a copy, byte for byte, of the web app's app/qkvm/api_v1.json as qKVM 0.4.0 was
-released with it (web-040 95056b25, the public tag v0.4.0). SHA-256:
-19c135e4ceec16ed9d6404d80d3f6a7f5660832459a67799dbb2c6aa09d734ae
+core/tests/data/api_v1.json is a copy, byte for byte, of the web app's app/qkvm/api_v1.json as it is being built for
+qKVM 0.5.0 (web branch w050-handoff, b38999887, 2026-12-22; to be copied again from the released 0.5.0). SHA-256:
+316b43a0de3d9c5a105e2a2feb056cbd8e50ba7a3e22df40e93b26abefacaf15
+
+Against 0.4.0's copy (web-040 95056b25, the public tag v0.4.0) it adds the sign-in in the browser: POST
+/api/v1/handoff/begin and /api/v1/handoff/poll, and `handoff` in GET /api/v1/session's answer.
 
 It is what a client of a qKVM wall may rely on under /api/v1/: each request with its method, path, query, body fields
 and codes; within v1 things are only added. core/tests/test_server_api.cpp (test_core_server_api) has every request

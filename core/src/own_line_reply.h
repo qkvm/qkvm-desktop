@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -8,12 +9,18 @@
 #include <QDeadlineTimer>
 #include <QHostAddress>
 #include <QNetworkReply>
+#include <QNetworkRequest>
+#include <QPointer>
 #include <QTimer>
 #include <QUrl>
 
+#include <qkvm/base/result.h>
 #include <qkvm/core/device_line.h>
 
 namespace qkvm::core {
+
+// A header's value as one line that prints: nothing that could end the line, or begin another.
+bool isOneLine(const QByteArray& value);
 
 // An answer that never ends, asked over plain HTTP, and read on a line of the program's own (a raw DeviceLine) rather
 // than on Qt's: a kvmd KVM's stream of pictures (DeviceAsker::sendOut, kvmd_stream.h); and, since 0.2.1, every answer
@@ -90,6 +97,12 @@ namespace qkvm::core {
 // (outside review of 0.2.0, 5.4: Qt's line made a new connection for the password, over plain HTTP, where nothing tells
 // of one; and, of 0.2.1's own line, what came on it before the question was read as its answer).
 // What it sent (a password, in a sign-in's body) it writes over as it goes, once nothing else holds it.
+//
+// A question to a qKVM server over plain HTTP (ServerLines) goes only on a line whose first question, what answers
+// there, was answered by a qKVM, and those lines are ServerLines' to make and to keep: a reply that waits is given one
+// (start), asks for another where that came to nothing before it was answered (Asked::another), and has it looked at
+// right before it goes whether it still may (askFirst). What it carries besides may be a file, read as the line takes
+// it (Asked::from).
 class OwnLineReply final : public QNetworkReply {
     Q_OBJECT
 
@@ -128,6 +141,26 @@ public:
         // so at once where that is over); where any of it went, on none (againOnce is not for it: "tooLate" says that
         // nothing went). Where something came before it on a line made for it, it ends with the mark "spokeFirst".
         QDeadlineTimer outBy{QDeadlineTimer::Forever};
+        // The question as whoever asks it made it, which request() gives back with its attributes and its times. None:
+        // one of the address alone.
+        std::optional<QNetworkRequest> request{};
+        // What it is asked of, in what is said of a line that came to nothing ("The device did not answer in time").
+        QString of = QStringLiteral("device");
+        // Where its lines are another's to make: told where it needs another one, none of it, or nothing of its answer,
+        // having come of the last (one handed on that ended before it went, held to no address; the line of one that is
+        // asked again once, `againOnce`: `went` is true of that alone). It waits then, as one that was not started,
+        // until `start` is said again. None: it makes itself a line, as ever.
+        std::function<void(bool went)> another{};
+        // What goes behind `asking`, `fromBytes` of it: read from there as the line takes it, mostAheadBytes and a
+        // piece at the most waiting to leave here. It has to outlast this. None: nothing goes behind it.
+        QIODevice* from = nullptr;
+        qint64 fromBytes = 0;
+    };
+    // Why a question was not sent, where whoever asks held it back before it went (askFirst, endUnsent); and whether
+    // that says that contact with what it was for is lost.
+    struct Unsent {
+        base::Error why;
+        bool contactLost = false;
     };
     // A line a reply before this one handed on (takeLine), and its number (lineNumber): none, and the reply makes one.
     struct Handed {
@@ -141,6 +174,16 @@ public:
     static constexpr qsizetype mostHeadBytes = qsizetype{16} * 1024;
     static constexpr qsizetype mostFramingBytes = 1024;
     static constexpr int mostHeaders = 100; // header lines of a head, a folded line counted with the one above it
+    // Of a body read as the line takes it (Asked::from): how much waits here to leave before no more is read, and how
+    // much is read at once.
+    static constexpr qint64 mostAheadBytes = qint64{1024} * 1024;
+    static constexpr qint64 pieceOfABody = qint64{256} * 1024;
+
+    // The whole question as it goes on a line of this program's own, its body with it: none where a part of it could
+    // split it. `fromBytes`, where given: how long the body is that goes behind it (Asked::from), which is not in it.
+    static std::optional<QByteArray> askingOf(const QByteArray& method, const QUrl& url, const QNetworkRequest& request,
+                                              const QByteArray& body, bool keeps,
+                                              std::optional<qint64> fromBytes = std::nullopt);
 
     OwnLineReply(Asked asked, QObject* parent);
     // On the line handed on (Asked::onlyOnThisLine says what where that ended meanwhile).
@@ -164,7 +207,21 @@ public:
     const QHostAddress& answeredFrom() const { return m_answeredFrom; }
     // Its turn came: on `line` (its number, and it is the kept one) or, where there is none, on one made for it.
     // Nothing where it was let go of while it waited.
-    void start(std::unique_ptr<DeviceLine> line, quint64 number);
+    // `at`, where set: it goes on that line or, once, where that ended before it went or there is none, on one made
+    // anew to that one address (the one the answer on that line came from), as Asked::at has it for the lines of an
+    // asker.
+    void start(std::unique_ptr<DeviceLine> line, quint64 number, const QHostAddress& at = {});
+    // Asked right before the question is said on a line, whichever that is: what it says of why not ends it there, with
+    // nothing sent (unsent).
+    void askFirst(std::function<std::optional<Unsent>()> mayGo) { m_mayGo = std::move(mayGo); }
+    // It is not sent, for this reason: it ends there and then (unsent), one that waits and one whose line stands alike.
+    void endUnsent(Unsent why);
+    // No line came about for one that waits: it ends as one whose own line did not.
+    void endWithoutALine(NetworkError error, const QString& said);
+    // Why it was not sent, where whoever asks held it back.
+    const std::optional<Unsent>& unsent() const { return m_unsent; }
+    // What came of its body and was not read yet, as it lies here.
+    QByteArrayView unreadBody() const { return QByteArrayView(m_body).sliced(m_bodyAt); }
     // Its turn came, and the line it goes only on is not the one that is there: nothing went, and a turn of the loop
     // later it ends so (lineMadeAnew, as DeviceAsker reads it).
     void refuse();
@@ -196,6 +253,12 @@ private:
     void letIn();
     // Nothing of it went on the line handed on, and nothing will.
     void nothingWent();
+    // It waits for another line of whoever makes them (Asked::another).
+    void waitForAnother(bool went);
+    // More of its body onto the line, as far as may wait there (Asked::from).
+    void sayMore();
+    // That body read from its beginning again, for a question said anew. False: it cannot be, and this has ended.
+    bool bodyFromItsBeginning();
     // On a line made for it, in the place of the one that ended (that nothing of it went on, or of whose answer nothing
     // came: Asked::againOnce). Where it goes out by a time that is over, nothing went and nothing will: it ends so.
     void askAnew();
@@ -213,7 +276,9 @@ private:
     void take(QByteArrayView& bytes, qint64 most);
     void lineEnded(DeviceLine::End why);
     void endWell();
+    // `said` of a device, or of what the question is asked of (Asked::of); and in these very words.
     void endBy(NetworkError error, const QString& said);
+    void endSaying(NetworkError error, const QString& said);
     // What waits here to be read, and whether the line is to be held back for it.
     qint64 unread() const { return m_body.size() - m_bodyAt; }
     void holdIfFull();
@@ -238,7 +303,18 @@ private:
     QTimer m_quiet;
     bool m_againOnce = false;
     bool m_onlyOnThisLine = false;
-    QHostAddress m_heldTo;       // Asked::at
+    QString m_of;
+    std::function<void(bool)> m_another;
+    std::function<std::optional<Unsent>()> m_mayGo;
+    std::optional<Unsent> m_unsent;
+    // What goes behind the question (Asked::from): how much, from where in it, how much of that is still to be read,
+    // and whether the question went, so that it may follow.
+    QPointer<QIODevice> m_from;
+    qint64 m_fromBytes = 0;
+    qint64 m_fromAt = 0;
+    qint64 m_fromLeft = 0;
+    bool m_fromMayGo = false;
+    QHostAddress m_heldTo;       // Asked::at, or what `start` said
     QHostAddress m_answeredFrom; // answeredFrom
     bool m_endless = false;
     QDeadlineTimer m_outBy{QDeadlineTimer::Forever};

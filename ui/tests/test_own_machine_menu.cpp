@@ -199,9 +199,10 @@ private slots:
         Menu menu = ui::menuFor(of);
         QCOMPARE(rows(menu, u"View"_s), (QStringList{u"view:health"_s, u"view:stills"_s, u"view:live"_s}));
         QVERIFY(!menu.row(u"view:stills"_s)->enabled);
-        // Its KVM switch with the rows at the top, after Edit..., as the page's Actions box has it (app.js, the action
-        // grid), and in the page's words: its button, its question (switchKvmOff), its yes, and what it says once done.
-        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s, u"kvm:off"_s}));
+        // Its KVM switch with the rows at the top, after Edit... and Open in..., as the page's Actions box has it
+        // (app.js, the action grid), and in the page's words: its button, its question (switchKvmOff), its yes, and
+        // what it says once done.
+        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s, u"openInSet"_s, u"kvm:off"_s}));
         QCOMPARE(menu.row(u"kvm:off"_s)->label, u"Switch off its KVM"_s);
         const ui::Ask off = menu.row(u"kvm:off"_s)->ask.value_or(ui::Ask{});
         QCOMPARE(off.action.kind, u"kvm_off"_s);
@@ -217,7 +218,7 @@ private slots:
         of.status->capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s, u"kvm_on"_s};
         menu = ui::menuFor(of);
         QCOMPARE(rows(menu, u"View"_s), (QStringList{u"view:health"_s, u"view:stills"_s, u"view:live"_s}));
-        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s, u"kvm:on"_s}));
+        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s, u"openInSet"_s, u"kvm:on"_s}));
         QCOMPARE(menu.row(u"kvm:on"_s)->label, u"Switch on its KVM"_s);
         const ui::Ask on = menu.row(u"kvm:on"_s)->ask.value_or(ui::Ask{});
         QCOMPARE(on.action.kind, u"kvm_on"_s);
@@ -245,7 +246,7 @@ private slots:
         of.status->capabilities = QStringList{u"power"_s, u"reset"_s, u"power_state"_s};
         menu = ui::menuFor(of);
         QCOMPARE(rows(menu, u"View"_s), (QStringList{u"view:health"_s, u"view:stills"_s, u"view:live"_s}));
-        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s}));
+        QCOMPARE(rows(menu, QString()), (QStringList{u"enlarge"_s, u"edit"_s, u"openInSet"_s}));
     }
 
     void aCometHasItsMediaWhereItsDriverSaysItsDriveIsOn()

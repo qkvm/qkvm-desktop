@@ -98,6 +98,12 @@ public:
     // wall) refuses, a turn later, as it refuses anything else.
     virtual void setView(const QString& machine, const QString& view, const QString& target,
                          std::function<void(base::Result<QString>)> done);
+    // Where else a KVM of this PC's own wall is opened (Machine::openIn), all three links at once, an empty one none of
+    // that kind; `typed` as somebody typed them (open_in.h), and what is kept of them after that. `ownMark`: what the
+    // wall knew the KVM by as they were typed for it (Machine::ownMark), which it is held to. Any other place refuses,
+    // a turn later: a qKVM server's machines have theirs set on its own page.
+    virtual void setOpenIn(const QString& machine, const OpenIn& typed, const QString& ownMark,
+                           std::function<void(base::Result<OpenIn>)> done);
 
 protected:
     WallSource() = default;
@@ -108,6 +114,14 @@ inline void WallSource::setView(const QString& /*machine*/, const QString& /*vie
 {
     QTimer::singleShot(
         0, [done = std::move(done)] { done(base::Error{"not_found", "No PC with Intel AMT is on this wall."}); });
+}
+
+inline void WallSource::setOpenIn(const QString& /*machine*/, const OpenIn& /*typed*/, const QString& /*ownMark*/,
+                                  std::function<void(base::Result<OpenIn>)> done)
+{
+    QTimer::singleShot(0, [done = std::move(done)] {
+        done(base::Error{"not_found", "The Open in links of a qKVM server's machine are set on its own page."});
+    });
 }
 
 } // namespace qkvm::core

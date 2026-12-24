@@ -57,6 +57,38 @@ public:
     }
 };
 
+// What is asked of a tailnet's command, held until the test answers: no command is looked for or run.
+class Tailnets : public QObject {
+public:
+    struct Request {
+        core::tailnet::Program program;
+        QPointer<QObject> lifetime;
+        std::function<void(core::tailnet::Said)> done;
+    };
+    QList<Request> requests;
+
+    Discovery::AskTailnet asking()
+    {
+        return [this](const core::tailnet::Program& program, QObject* lifetime,
+                      std::function<void(core::tailnet::Said)> done) {
+            requests.append({program, lifetime, std::move(done)});
+        };
+    }
+    void answer(int index, const core::tailnet::Said& said) { requests.at(index).done(said); }
+};
+
+const core::tailnet::Program tailscale{core::tailnet::Network::Tailscale, u"C:/made up/tailscale.exe"_s};
+const core::tailnet::Program netbird{core::tailnet::Network::NetBird, u"C:/made up/netbird.exe"_s};
+
+QStringList addressesOf(const Probes& probes)
+{
+    QStringList addresses;
+    for (const Probes::Request& each : probes.requests) {
+        addresses.append(each.address.toString(QUrl::FullyEncoded));
+    }
+    return addresses;
+}
+
 } // namespace
 
 class TestDiscovery : public QObject {
@@ -420,6 +452,206 @@ private slots:
         // Destroying an owning window releases it too.
         QVERIFY(second.start(scopes));
         second.cancel();
+    }
+
+    // The machines of the tailnets somebody chose are asked after this PC's own networks, each once, as they are, and
+    // each find is told with what that machine calls itself.
+    void theMachinesOfATailnetAreAskedAfterTheNetworks()
+    {
+        Probes probes;
+        Tailnets tailnets;
+        Discovery discovery(probes.probe());
+        discovery.askTailnetsBy(tailnets.asking());
+        QSignalSpy found(&discovery, &Discovery::found);
+        QSignalSpy progress(&discovery, &Discovery::progress);
+        QSignalSpy finished(&discovery, &Discovery::finished);
+        const QSignalSpy notes(&discovery, &Discovery::note);
+        QVERIFY(discovery.start({u"192.168.1.20"_s}, false, {tailscale, netbird}));
+        QVERIFY(tailnets.requests.isEmpty()); // (nothing before start has returned)
+        QTRY_COMPARE(tailnets.requests.size(), 2);
+        QCOMPARE(tailnets.requests.at(0).program.path, tailscale.path);
+        QCOMPARE(tailnets.requests.at(1).program.path, netbird.path);
+        tailnets.answer(1, {{{u"100.92.0.7"_s, u"office-kvm"_s}, {u"100.64.0.8"_s, u"the same address"_s}}, {}});
+        // Told twice by whatever asks a tailnet: the first is taken.
+        tailnets.answer(1, {{{u"100.64.0.98"_s, u"another"_s}}, u"another"_s});
+        QCoreApplication::processEvents();
+        QVERIFY(probes.requests.isEmpty() && progress.isEmpty());
+        // (An address outside the shared space is asked nothing, whoever lists it.)
+        tailnets.answer(0, {{{u"100.64.0.7"_s, u"rack-kvm"_s},
+                             {u"127.0.0.1"_s, u"this PC"_s},
+                             {u"8.8.8.8"_s, u"elsewhere"_s},
+                             {u"100.64.0.8"_s, u"nas"_s}},
+                            {}});
+        QTRY_COMPARE(probes.requests.size(), 4);
+        QCOMPARE(addressesOf(probes), (QStringList{u"https://192.168.1.20"_s, u"https://100.64.0.7"_s,
+                                                   u"https://100.64.0.8"_s, u"https://100.92.0.7"_s}));
+        QCOMPARE(progress.constFirst().at(0).toInt(), 0);
+        QCOMPARE(progress.constFirst().at(1).toInt(), 4);
+        // (And told once more when the machines are being asked: nothing.)
+        tailnets.answer(0, {{{u"100.64.0.99"_s, u"late"_s}}, u"late"_s});
+        probes.answer(0, KvmProbe::Kind::Kvmd);
+        probes.answer(1, KvmProbe::Kind::Kvmd);
+        probes.answer(2, KvmProbe::Kind::Nothing);
+        probes.answer(3, KvmProbe::Kind::JetKvm);
+        // (A machine that did not say what it is over HTTPS is asked over plain HTTP, as any other address.)
+        QTRY_COMPARE(probes.requests.size(), 5);
+        QCOMPARE(addressesOf(probes).constLast(), u"http://100.64.0.8"_s);
+        probes.answer(4, KvmProbe::Kind::JetKvm);
+        QTRY_COMPARE(finished.size(), 1);
+        QCOMPARE(finished.constFirst().at(0).toBool(), false);
+        QStringList named;
+        for (const auto& one : std::as_const(found)) {
+            const auto device = qvariant_cast<Discovery::Device>(one.at(0));
+            named.append(device.address.toString(QUrl::FullyEncoded) + u' ' + device.name);
+        }
+        QCOMPARE(named, (QStringList{u"https://192.168.1.20 "_s, u"https://100.64.0.7 rack-kvm"_s,
+                                     u"https://100.92.0.7 office-kvm"_s, u"http://100.64.0.8 nas"_s}));
+        QVERIFY(notes.isEmpty());
+        QCOMPARE(tailnets.requests.size(), 2);
+    }
+
+    // A PC with Intel AMT is looked for on a tailnet's machine as at any other address, and named too.
+    void anEngineOfATailnetsMachineIsNamed()
+    {
+        Probes probes;
+        QList<QUrl> engines;
+        Discovery discovery(probes.probe(), [&engines](const QUrl& address, QObject*,
+                                                       const std::function<void(KvmProbe::Found)>& done) {
+            engines.append(address);
+            KvmProbe::Found found;
+            found.kind = address.scheme() == u"https"_s ? KvmProbe::Kind::Amt : KvmProbe::Kind::Nothing;
+            done(found);
+        });
+        Tailnets tailnets;
+        discovery.askTailnetsBy(tailnets.asking());
+        QSignalSpy found(&discovery, &Discovery::found);
+        QVERIFY(discovery.start({}, false, {tailscale}));
+        QTRY_COMPARE(tailnets.requests.size(), 1);
+        tailnets.answer(0, {{{u"100.64.0.7"_s, u"office-pc"_s}}, {}});
+        QTRY_COMPARE(probes.requests.size(), 1);
+        QCOMPARE(engines, (QList<QUrl>{QUrl(u"https://100.64.0.7:16993"_s), QUrl(u"http://100.64.0.7:16992"_s)}));
+        probes.answer(0, KvmProbe::Kind::SomethingElse);
+        QTRY_COMPARE(probes.requests.size(), 2);
+        probes.answer(1, KvmProbe::Kind::Nothing);
+        QTRY_COMPARE(found.size(), 1);
+        const auto device = qvariant_cast<Discovery::Device>(found.at(0).at(0));
+        QCOMPARE(device.address, QUrl(u"https://100.64.0.7:16993"_s));
+        QCOMPARE(device.name, u"office-pc"_s);
+        QTRY_VERIFY(!discovery.running());
+    }
+
+    // A tailnet that could not be asked is said, and the search is made without it.
+    void aTailnetThatCouldNotBeAskedIsSaidAndTheSearchIsMade()
+    {
+        Probes probes;
+        Tailnets tailnets;
+        Discovery discovery(probes.probe());
+        discovery.askTailnetsBy(tailnets.asking());
+        QSignalSpy notes(&discovery, &Discovery::note);
+        QSignalSpy finished(&discovery, &Discovery::finished);
+        QVERIFY(discovery.start({u"https://192.168.1.20"_s}, false, {tailscale, netbird}));
+        QTRY_COMPARE(tailnets.requests.size(), 2);
+        tailnets.answer(0, {{}, u"why not"_s});
+        tailnets.answer(1, {{{u"100.92.0.7"_s, {}}}, u"and more"_s});
+        QTRY_COMPARE(probes.requests.size(), 2);
+        QCOMPARE(notes.size(), 2);
+        QCOMPARE(notes.at(0).at(0).toString(), u"why not"_s);
+        QCOMPARE(notes.at(1).at(0).toString(), u"and more"_s);
+        discovery.cancel();
+        // Tailnets alone, with no machine to ask: over at once, and complete.
+        QVERIFY(discovery.start({}, false, {tailscale}));
+        QTRY_COMPARE(tailnets.requests.size(), 3);
+        QVERIFY(discovery.running());
+        tailnets.answer(2, {{}, u"nobody"_s});
+        QTRY_COMPARE(finished.size(), 2);
+        QCOMPARE(finished.at(1).at(0).toBool(), false);
+        QCOMPARE(notes.size(), 3);
+        QCOMPARE(probes.requests.size(), 2);
+        QVERIFY(!discovery.running());
+    }
+
+    // Stopped while a tailnet's command is under way: that is ended with it, and what it says later is nothing.
+    void aSearchStoppedWhileATailnetIsAskedLetsItGo()
+    {
+        Probes probes;
+        Tailnets tailnets;
+        auto discovery = std::make_unique<Discovery>(probes.probe());
+        discovery->askTailnetsBy(tailnets.asking());
+        QSignalSpy notes(discovery.get(), &Discovery::note);
+        QSignalSpy finished(discovery.get(), &Discovery::finished);
+        QVERIFY(discovery->start({u"https://192.168.1.20"_s}, false, {tailscale}));
+        QTRY_COMPARE(tailnets.requests.size(), 1);
+        QVERIFY(!tailnets.requests.at(0).lifetime.isNull());
+        // (Answered, and stopped before that has been looked at.)
+        tailnets.answer(0, {{{u"100.64.0.7"_s, {}}}, u"late"_s});
+        discovery->cancel();
+        QVERIFY(tailnets.requests.at(0).lifetime.isNull());
+        QCOMPARE(finished.size(), 1);
+        QCOMPARE(finished.constFirst().at(0).toBool(), true);
+        tailnets.answer(0, {{{u"100.64.0.7"_s, {}}}, u"later"_s});
+        // The next search has its own.
+        QVERIFY(discovery->start({}, false, {netbird}));
+        QTRY_COMPARE(tailnets.requests.size(), 2);
+        QTest::qWait(20);
+        QVERIFY(probes.requests.isEmpty());
+        QVERIFY(notes.isEmpty());
+        discovery.reset();
+        QVERIFY(tailnets.requests.at(1).lifetime.isNull());
+        tailnets.answer(1, {{{u"100.64.0.7"_s, {}}}, {}});
+        QCoreApplication::processEvents();
+        QVERIFY(probes.requests.isEmpty());
+    }
+
+    // Whoever hears a note may stop the search there and then.
+    void aSearchStoppedAtATailnetsNoteAsksNothing()
+    {
+        Probes probes;
+        Tailnets tailnets;
+        Discovery discovery(probes.probe());
+        discovery.askTailnetsBy(tailnets.asking());
+        int heard = 0;
+        connect(&discovery, &Discovery::note, &discovery, [&] {
+            ++heard;
+            discovery.cancel();
+        });
+        const QSignalSpy finished(&discovery, &Discovery::finished);
+        const QSignalSpy progress(&discovery, &Discovery::progress);
+        QVERIFY(discovery.start({u"https://192.168.1.20"_s}, false, {tailscale, netbird}));
+        QTRY_COMPARE(tailnets.requests.size(), 2);
+        tailnets.answer(0, {{}, u"why not"_s});
+        tailnets.answer(1, {{}, u"nor this"_s});
+        QTRY_COMPARE(finished.size(), 1);
+        QTest::qWait(20);
+        QCOMPARE(heard, 1);
+        QCOMPARE(finished.size(), 1);
+        QVERIFY(progress.isEmpty());
+        QVERIFY(probes.requests.isEmpty());
+    }
+
+    // A tailnet's machines are never a range to sweep, whatever is chosen beside it; and a large range is confirmed
+    // as it is without one.
+    void aTailnetOpensNoRangeOfItsAddresses()
+    {
+        Probes probes;
+        Tailnets tailnets;
+        Discovery discovery(probes.probe());
+        discovery.askTailnetsBy(tailnets.asking());
+        for (const QString& scope : {u"100.64.0.1"_s, u"100.64.0.0/24"_s, u"https://100.64.0.7"_s}) {
+            QVERIFY(!Discovery::planFor({scope}, 1));
+            QVERIFY(!discovery.start({scope}, true, {tailscale}));
+        }
+        QVERIFY(!Discovery::planFor({}));
+        QVERIFY(!discovery.start({}, true));
+        const auto alone = Discovery::planFor({}, 1);
+        QVERIFY(alone);
+        QCOMPARE(alone.value().total, 0);
+        QVERIFY(!alone.value().needsConfirmation);
+        const auto large = discovery.start({u"192.168.0.0/23"_s}, false, {tailscale});
+        QVERIFY(!large);
+        QCOMPARE(large.error().code, std::string("confirmation_required"));
+        QVERIFY(!discovery.running());
+        QCoreApplication::processEvents();
+        QVERIFY(tailnets.requests.isEmpty() && probes.requests.isEmpty());
     }
 
     void realAnonymousProbeTalksOnlyToLoopbackStandIn()

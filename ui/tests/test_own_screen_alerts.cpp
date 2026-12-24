@@ -204,6 +204,48 @@ private slots:
         QCOMPARE(again.entries(u"pc"_s).constFirst().minutes, 30);
     }
 
+    // The end of a watch that was told before the quiet hours is told at the first look after them; and a dark screen
+    // is reminded of, in the watch's words.
+    void aScreenWatchKeepsToQuietHoursAndIsRemindedOf()
+    {
+        QTemporaryDir dir;
+        core::testing::MemorySecrets secrets;
+        ui::AppLock lock(secrets, fast, [] { return 1000; });
+        unlock(lock);
+        QDateTime now = QDateTime::currentDateTimeUtc();
+        core::Incidents incidents(dir.filePath(u"history"_s), [&now] { return now; });
+        ui::AlertsView view(incidents, lock);
+        core::Incidents::Telling how{.quiet = false, .remindAfter = 30};
+        view.tellAs([&how] { return how; });
+        view.watch(u"pc"_s, true, u"This PC"_s);
+        view.inventoryFor(u"pc"_s, {watched(u"k1"_s, u"NAS"_s, 5, 0)});
+        const QSignalSpy told(&view, &ui::AlertsView::notification);
+        const auto look = [&view](const QString& state) {
+            view.observeFor(u"pc"_s, {{u"k1"_s, status(state)}}, true);
+            view.observeFor(u"pc"_s, {{u"k1"_s, status(state)}}, true);
+        };
+        look(u"no_signal"_s);
+        view.screenAlertFor(u"pc"_s, alertOf(u"k1"_s, u"no_signal"_s, false, 5));
+        QCOMPARE(told.size(), 1);
+        now = now.addSecs(1800);
+        look(u"no_signal"_s);
+        QCOMPARE(told.size(), 2);
+        QCOMPARE(told.at(1).at(0).toString(), u"Still: NAS: No signal for 5 minutes"_s);
+        QCOMPARE(told.at(1).at(1).toString(), u"This PC - For 30 min now. Click to open in qKVM."_s);
+        how.quiet = true;
+        view.screenAlertFor(u"pc"_s, alertOf(u"k1"_s, u"no_signal"_s, true, 5));
+        look(u"online"_s);
+        QCOMPARE(told.size(), 2);
+        how.quiet = false;
+        look(u"online"_s);
+        QCOMPARE(told.size(), 3);
+        QCOMPARE(told.at(2).at(0).toString(), u"NAS: Back to normal: a picture again"_s);
+        QVERIFY(!told.at(2).at(2).toBool());
+        QCOMPARE(told.at(2).at(4).toString(), u"k1"_s);
+        look(u"online"_s);
+        QCOMPARE(told.size(), 3);
+    }
+
     void aWatchSwitchedOffIsNoLongerMonitored()
     {
         QTemporaryDir dir;

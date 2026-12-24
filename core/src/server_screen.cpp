@@ -67,7 +67,7 @@ QString passRefused(int answer)
 }
 
 // Why a line ended by itself, in the driver's codes and words.
-std::pair<QString, QString> saidOf(DeviceLine::End why)
+std::pair<QString, QString> saidOf(DeviceLine::End why, const QString& host)
 {
     switch (why) {
     case DeviceLine::End::NotAsked:
@@ -85,8 +85,7 @@ std::pair<QString, QString> saidOf(DeviceLine::End why)
     case DeviceLine::End::CertificateChainNotSent:
         return {u"cert_invalid"_s, QString::fromLatin1(kvm::chainNotSentSentence)};
     case DeviceLine::End::CertificateOfUnknownSigner:
-        return {u"cert_invalid"_s, u"The device's certificate was signed by a maker of certificates that Windows does "
-                                   "not know. Have Windows trust that maker, and the device is let in by that."_s};
+        return {u"cert_invalid"_s, QString::fromLatin1(kvm::bySignerSentence(host))};
     case DeviceLine::End::Silent:
         return {u"timeout"_s, u"The controller's console did not answer in time"_s};
     case DeviceLine::End::NotReached:
@@ -915,7 +914,7 @@ void ServerScreen::lineEnded(DeviceLine::End why)
         // It closed on the greeting, without a word about the pass: it wants to be greeted the other way.
         m_completeFirst = !*m_completeFirst;
     }
-    const auto [code, message] = saidOf(why);
+    const auto [code, message] = saidOf(why, m_session->line.host());
     m_session->over = true; // (the line is over by itself: nothing more is said on it)
     finish(code, message);
 }

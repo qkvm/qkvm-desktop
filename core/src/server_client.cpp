@@ -31,6 +31,9 @@
 #include <qkvm/core/read_ahead.h>
 #include <qkvm/core/tls.h>
 
+#include "own_line_reply.h"
+#include "server_lines.h"
+
 using namespace Qt::StringLiterals;
 
 namespace qkvm::core {
@@ -144,6 +147,17 @@ SessionGiven sessionGiven(const QNetworkReply& reply)
     return {one.value(), false};
 }
 
+// What is told of a call that waited, and is not sent (ServerClient::notSent).
+constexpr const char* anotherNamedSaid = "Another qKVM was named before this was sent. Nothing was sent.";
+constexpr const char* signedOutSaid = "You were signed out before this was sent. Nothing was sent.";
+constexpr const char* changedSaid =
+    "The session changed, the program was locked, or the wall was left before this was sent. Nothing was sent.";
+// ...and of what acts on a machine where the server does not say 0.4.0 or later.
+base::Error toAnOlderServer()
+{
+    return {olderServer, std::string(olderServerSaid) + " Nothing was sent."};
+}
+
 // What an answer of a session that was left is told with (ServerClient::superseded).
 constexpr const char* supersededSaid =
     "The session changed while this was being asked. Nothing was taken from the answer.";
@@ -154,6 +168,12 @@ constexpr const char* supersededSaid =
 constexpr auto attemptMark = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 2);
 // What marks a word of what answers (askHealth): the visit it was asked in (m_visits), set the same way.
 constexpr auto visitMark = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 3);
+
+// What marks a sign-out: it goes to the server it was asked of, whatever was named or done here since (sendOut).
+constexpr auto leavingMark = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 4);
+// What holds a question to a certificate the server showed before (pollHandoff), as its SHA-256: looked at before
+// anything is sent (watchCertificate). Set the same way.
+constexpr auto certificateMark = static_cast<QNetworkRequest::Attribute>(QNetworkRequest::User + 5);
 
 // Whether Qt starts this question a turn after it was made (boundAtOnce): one that sends a body. (Qt starts a GET, a
 // HEAD and a DELETE from inside the call that makes it.)
@@ -188,7 +208,8 @@ bool startsATurnLater(const QNetworkReply& reply)
 QNetworkReply* boundAtOnce(QNetworkReply* reply, qsizetype largest)
 {
     reply->setReadBufferSize(largest + 1);
-    if (startsATurnLater(*reply)) {
+    // (One on a line of this program's own holds no more than that from the first, and nothing is queued to it.)
+    if (startsATurnLater(*reply) && qobject_cast<OwnLineReply*>(reply) == nullptr) {
         QCoreApplication::sendPostedEvents(reply, QEvent::MetaCall);
         reply->setReadBufferSize(largest + 1);
     }
@@ -223,7 +244,8 @@ QNetworkRequest asJson(QNetworkRequest asked)
 // importBody): held through this one by every copy of the call that sends it, and written over by whoever lets go of
 // it last (wipeInPlace passes by what another still holds). Qt holds what it was handed until the reply goes, and lets
 // go of it as the reply goes, after the reply's own children; the line it went on goes a turn after that
-// (onALineOfItsOwn), and keeps this until then (sentKept). So the last copy is written over, as a driver's sign-in is
+// (onALineOfItsOwn), and keeps this until then (sent). (Over plain HTTP the question is written whole, once, and its
+// reply writes that over: OwnLineReply.) So the last copy is written over, as a driver's sign-in is
 // (DeviceAsker's SentBody): it went in JSON that Qt's documents made, and nothing wrote that over (the second security
 // review of 0.3.0, 1-C4).
 class SecretBody final {
@@ -240,24 +262,15 @@ public:
 private:
     QByteArray m_bytes;
 };
-using HeldBody = std::shared_ptr<const SecretBody>;
 
 // What keeps a secret body for as long as the line its question went on is.
 class KeptByItsLine final : public QObject {
 public:
-    KeptByItsLine(HeldBody body, QObject* line) : QObject(line), m_body(std::move(body)) {}
+    KeptByItsLine(std::shared_ptr<const void> body, QObject* line) : QObject(line), m_body(std::move(body)) {}
 
 private:
-    HeldBody m_body;
+    std::shared_ptr<const void> m_body;
 };
-
-// Sent on a line of its own (onALineOfItsOwn), and kept by that line.
-QNetworkReply* sentKept(QNetworkAccessManager& line, const QNetworkRequest& asked, const HeldBody& body)
-{
-    QNetworkReply* reply = line.post(asked, body->bytes());
-    new KeptByItsLine(body, &line); // NOLINT(cppcoreguidelines-owning-memory): the line's child
-    return reply;
-}
 
 // What is said of a QKVM that does not speak this program's version of the API: with the versions
 // it does speak, so that whoever reads it sees which of the two is behind.
@@ -274,8 +287,9 @@ base::Error speaksOtherVersions(const QStringList& apis)
 }
 
 // What of these has not left this PC yet is taken back (ServerClient::lostContact), and so is what
-// has left, has no answer begun, and is of what Qt sends again by itself where its line falls (all
-// but a POST): a question that only asks, to be asked anew, anything else to be given up.
+// has left, has no answer begun, and is of what is sent again by itself where its line falls (by Qt all
+// but a POST; on a line of this program's own, plain HTTP, what only asks): a question that only asks, to be asked
+// anew, anything else to be given up.
 void takeBack(const QList<QPointer<QNetworkReply>>& out)
 {
     for (const QPointer<QNetworkReply>& reply : out) {
@@ -283,9 +297,11 @@ void takeBack(const QList<QPointer<QNetworkReply>>& out)
             continue;
         }
         const QNetworkAccessManager::Operation operation = reply->operation();
-        const bool sentAgainByQt =
-            operation != QNetworkAccessManager::PostOperation && operation != QNetworkAccessManager::CustomOperation;
-        if (reply->property("wentOut").toBool() && (!sentAgainByQt || reply->property("answerBegun").toBool())) {
+        const bool sentAgain = qobject_cast<OwnLineReply*>(reply.data()) != nullptr
+                                   ? operation == QNetworkAccessManager::GetOperation
+                                   : operation != QNetworkAccessManager::PostOperation &&
+                                         operation != QNetworkAccessManager::CustomOperation;
+        if (reply->property("wentOut").toBool() && (!sentAgain || reply->property("answerBegun").toBool())) {
             continue;
         }
         // (One that has failed by itself already, and only has not said so yet, is left to
@@ -351,6 +367,27 @@ bool actsByItsMarks(const QString& version)
     return read && read->third && (read->numbers > first || (read->numbers == first && !read->preRelease));
 }
 
+// What is told of a call that is not sent since no qKVM answers there, with what was found instead.
+base::Error notThere(const std::string& found)
+{
+    return {ServerClient::notSent, "qKVM is not there to be asked. Nothing was sent. (" + found + ")"};
+}
+
+// What a line's first answer, its server's word of what it is, comes to (ServerLines): whether what carries the
+// session, a password or an action may go on that very line. What says that it is no qKVM, or one this program does
+// not speak to, is contact lost, as where it is asked by itself (askHealth).
+ServerLines::Judged judgedByItsWord(const base::Result<QByteArray>& answer)
+{
+    const base::Result<Health> health = answer ? healthFrom(answer.value()) : base::Result<Health>(answer.error());
+    if (!health) {
+        return {OwnLineReply::Unsent{notThere(health.error().message), true}, false};
+    }
+    if (!health.value().apis.contains(spokenApi)) {
+        return {OwnLineReply::Unsent{speaksOtherVersions(health.value().apis), true}, false};
+    }
+    return {std::nullopt, actsByItsMarks(health.value().version)};
+}
+
 // Whether a machine's `target`, as a wall or a row of how the machines are gives it, names a machine: one in the shape
 // a server makes it in. One in another shape (unknownMark) is no word that the server names its machines (the fifth
 // re-check of the outside review of 0.2.1, v3.2: it lifted the refusals of a server put back before 0.4.0, for every
@@ -408,6 +445,50 @@ ServerClient::~ServerClient()
     for (QNetworkAccessManager* line : findChildren<QNetworkAccessManager*>(Qt::FindDirectChildrenOnly)) {
         endOffThisThread(line);
     }
+    // And those over plain HTTP, of a server named before as well: here, while all that their questions look at is
+    // there.
+    m_lines = nullptr;
+    for (ServerLines* const lines : findChildren<ServerLines*>(Qt::FindDirectChildrenOnly)) {
+        delete lines; // NOLINT(cppcoreguidelines-owning-memory): this client's child
+    }
+}
+
+ServerLines& ServerClient::lines()
+{
+    if (m_lines == nullptr) {
+        m_lines = new ServerLines(m_address, judgedByItsWord, this); // NOLINT(cppcoreguidelines-owning-memory): ours
+    }
+    return *m_lines;
+}
+
+QNetworkReply* ServerClient::asked(const QNetworkRequest& request)
+{
+    return isEncrypted() ? m_network->get(request) : lines().get(request);
+}
+
+QNetworkReply* ServerClient::sent(const QByteArray& method, const QNetworkRequest& request, const QByteArray& body,
+                                  const std::shared_ptr<const void>& keeper)
+{
+    if (!isEncrypted()) {
+        return lines().send(method, request, body);
+    }
+    return onALineOfItsOwn([&](QNetworkAccessManager& line) {
+        QNetworkReply* const reply = method == "PUT"_ba ? line.put(request, body) : line.post(request, body);
+        if (keeper != nullptr) {
+            new KeptByItsLine(keeper, &line); // NOLINT(cppcoreguidelines-owning-memory): the line's child
+        }
+        return reply;
+    });
+}
+
+QNetworkReply* ServerClient::sentFrom(QNetworkRequest request, QIODevice& file, qint64 size)
+{
+    if (!isEncrypted()) {
+        return lines().sendFrom(request, file, size);
+    }
+    request.setHeader(QNetworkRequest::ContentLengthHeader, size);
+    request.setAttribute(QNetworkRequest::DoNotBufferUploadDataAttribute, true);
+    return onALineOfItsOwn([&](QNetworkAccessManager& line) { return line.post(request, &file); });
 }
 
 QNetworkReply* ServerClient::onALineOfItsOwn(const std::function<QNetworkReply*(QNetworkAccessManager&)>& send)
@@ -442,6 +523,13 @@ void ServerClient::endItsLines()
     QList<QPointer<QNetworkReply>> out;
     for (QNetworkReply* reply : old->findChildren<QNetworkReply*>()) {
         out.append(reply);
+    }
+    // And those over plain HTTP: what only asks is ended with Qt's, what sends something goes on, or is held back as it
+    // would go (sendOut), and they go with the last of it.
+    if (ServerLines* const left = std::exchange(m_lines, nullptr); left != nullptr) {
+        for (OwnLineReply* const reply : left->leave()) {
+            out.append(reply);
+        }
     }
     QMetaObject::invokeMethod(
         this,
@@ -530,9 +618,7 @@ base::Result<void> ServerClient::setAddress(const QString& typed)
         forgetTheTurns(m_historyReads);
         const auto waiting = std::exchange(m_waiting, {});
         for (const auto& told : waiting) {
-            QTimer::singleShot(0, this, [told] {
-                told(base::Error{notSent, "Another qKVM was named before this was sent. Nothing was sent."});
-            });
+            QTimer::singleShot(0, this, [told] { told(base::Error{notSent, anotherNamedSaid}); });
         }
     }
     m_address = url.value();
@@ -638,6 +724,10 @@ QNetworkRequest ServerClient::request(const QString& path, int limitMs, bool wit
         QSslConfiguration line = QSslConfiguration::defaultConfiguration();
         line.setCaCertificates({});
         request.setSslConfiguration(line);
+    } else if (const QString nobodys = kvm::nobodysName(m_address.host()); isEncrypted() && !nobodys.isEmpty()) {
+        // By Windows' word at an IPv6 address: whether it is made out to that is looked at in watchCertificate, for
+        // every line as well.
+        request.setPeerVerifyName(nobodys);
     }
     return request;
 }
@@ -700,9 +790,14 @@ void ServerClient::watchCertificate(QNetworkReply* reply)
             reply->ignoreSslErrors(errors);
             return;
         }
-        // (Known by Windows' word, and the chain as sent stops short: told with its own words, kvm::objectedTo's rule.)
-        const bool chainNotSent = m_knownCertificate.isEmpty() &&
-                                  kvm::objectedTo(certificate, errors, false, {}) == kvm::Objected::ChainNotSent;
+        // (Known by Windows' word, by kvm::objectedTo's rule: at an IPv6 address it may be made out to that; and where
+        // the chain as sent stops short, that is told with its own words.)
+        const kvm::Objected byWord = kvm::objectedTo(certificate, errors, false, {}, m_address.host());
+        if (m_knownCertificate.isEmpty() && byWord == kvm::Objected::PassedOver) {
+            reply->ignoreSslErrors(errors);
+            return;
+        }
+        const bool chainNotSent = m_knownCertificate.isEmpty() && byWord == kvm::Objected::ChainNotSent;
         if (ofThisVisit()) {
             m_shownCertificate = shown;
             m_shownChainNotSent = chainNotSent;
@@ -720,8 +815,18 @@ void ServerClient::watchCertificate(QNetworkReply* reply)
     // that is known by a certificate has to have shown exactly that one, whoever else vouches for
     // the one it showed.
     connect(reply, &QNetworkReply::encrypted, this, [this, reply, shownBy, current, ofThisVisit] {
-        if (!current(reply) || m_knownCertificate.isEmpty()) {
-            return; // (ended, or one that Windows trusts for its name)
+        if (!current(reply)) {
+            return;
+        }
+        // (Held to the one it showed before, whoever vouches for this one; of a server known by its certificate, the
+        // look below says so. Nobody is asked whether to trust it: Windows does.)
+        const QByteArray held = reply->request().attribute(certificateMark).toByteArray();
+        if (m_knownCertificate.isEmpty()) {
+            if (!held.isEmpty() && shownBy(reply) != held) {
+                reply->setProperty("certificate", QByteArray(anotherCertificate));
+                reply->abort();
+            }
+            return; // (one that Windows trusts for its name)
         }
         const QByteArray sha256 = shownBy(reply);
         if (sha256 != m_knownCertificate) {
@@ -756,6 +861,33 @@ void ServerClient::sendOut(const std::function<QNetworkReply*()>& send, qsizetyp
             done(base::Error{uploadStopped, "The upload was stopped before all of it had gone."}, nullptr);
         });
         return;
+    }
+    // Over plain HTTP it waits for a line on which a qKVM has said that it is one, which may take as long as a call
+    // may: what is looked at here and in ask is looked at once more right before a byte of it goes, and with it what
+    // that very line's server said (8-F2). Held back then, it is told so (finish), and nothing went.
+    if (auto* const own = qobject_cast<OwnLineReply*>(made);
+        own != nullptr && !own->request().attribute(leavingMark).toBool()) {
+        lines().askFirst(own,
+                         [this, does, bound, tile, seen = m_tileIs.value(tile), of = m_serverTurn, turn = m_sessionTurn,
+                          had = m_sessionsHad,
+                          stopped = m_actsStopped](bool acts) -> std::optional<OwnLineReply::Unsent> {
+                             if (of != m_serverTurn) {
+                                 return OwnLineReply::Unsent{base::Error{notSent, anotherNamedSaid}};
+                             }
+                             if (turn != m_sessionTurn) {
+                                 return OwnLineReply::Unsent{base::Error{notSent, signedOutSaid}};
+                             }
+                             if ((does || bound) && (leftSince(had) || stopped != m_actsStopped)) {
+                                 return OwnLineReply::Unsent{base::Error{notSent, changedSaid}};
+                             }
+                             if (!seen.picture.isEmpty() && m_tileIs.value(tile) != seen) {
+                                 return OwnLineReply::Unsent{base::Error{notWhereItWas, notWhereItWasSaid}};
+                             }
+                             if (does && !acts) {
+                                 return OwnLineReply::Unsent{toAnOlderServer()};
+                             }
+                             return std::nullopt;
+                         });
     }
     // (Its bound first of all: boundAtOnce.)
     QNetworkReply* reply = boundAtOnce(made, largest);
@@ -804,6 +936,10 @@ void ServerClient::lostContact(quint64 of)
     // fifth re-check of the outside review of 0.2.1, v3.1, where a word that found something else there, asked after
     // the QKVM's and answered before it, counted for nothing, and the QKVM's let go what waited.)
     ++m_lost;
+    // (Nor does any line that is open to it now carry another question.)
+    if (m_lines != nullptr) {
+        m_lines->letGoOfWhatIsKept();
+    }
     if (std::exchange(m_unsure, true)) {
         return;
     }
@@ -893,16 +1029,13 @@ void ServerClient::ask(std::function<QNetworkReply*()> send, qsizetype largest, 
         if (why) {
             done(*why, nullptr);
         } else if (turn != m_sessionTurn) {
-            done(base::Error{notSent, "You were signed out before this was sent. Nothing was sent."}, nullptr);
+            done(base::Error{notSent, signedOutSaid}, nullptr);
         } else if ((does || bound) && (leftSince(had) || stopped != m_actsStopped)) {
             // (Something done to a machine goes with the session it was asked with, and while it may be done: not where
             // the session was set, taken or let go of since (a visit as another account), nor where what waits to act
             // was stopped (the program locked, the wall left); the sixth re-check of the outside review of 0.2.1,
             // w3.2. So too a pass, a wall's order, a file of the wall: the seventh re-check, x3.6 to x3.8.)
-            done(base::Error{notSent,
-                             "The session changed, the program was locked, or the wall was left before this was "
-                             "sent. Nothing was sent."},
-                 nullptr);
+            done(base::Error{notSent, changedSaid}, nullptr);
         } else if (!elsewhere && ((wordAfterIt && (does ? m_actsAsOf : m_versionAsOf) <= after) ||
                                   (aimed != Aim::none && m_versionDoubted))) {
             // (A word asked before it, an asking under way as it was made: the one asked after it is waited for, t3.1.
@@ -933,7 +1066,7 @@ bool ServerClient::notForWhatAnswers(bool unnamed, Aim aimed) const
 std::optional<base::Error> ServerClient::refusedToAct(bool unnamed) const
 {
     if (!m_saysItActs) {
-        return base::Error{olderServer, std::string(olderServerSaid) + " Nothing was sent."};
+        return toAnOlderServer();
     }
     // (A server 0.4.0 takes what names no machine as an older program's, and does it to whatever machine is at the
     // tile: the outside review of 0.2.1, 3.1. Its wall names each machine, and is asked for again.)
@@ -966,9 +1099,7 @@ void ServerClient::askWhatAnswersNow()
             const std::string& code = health.error().code;
             const bool toldAsItIs = code == certificateUnknown || code == certificateChanged ||
                                     code == certificateSignerUnknown || code == otherVersion;
-            why = toldAsItIs ? health.error()
-                             : base::Error{notSent, "qKVM is not there to be asked. Nothing was sent. (" +
-                                                        health.error().message + ")"};
+            why = toldAsItIs ? health.error() : notThere(health.error().message);
         } else if (m_unsure) {
             // A QKVM answered, to a question that somebody else's answer has overtaken: contact
             // was there again by that one, and was lost once more since this was asked. Asked
@@ -1056,6 +1187,16 @@ void ServerClient::finish(QNetworkReply* reply, qsizetype largest, bool signInCa
         reply->deleteLater();
         // (A copy: whoever hears it may end the reply, and what it keeps with it, there and then.)
         const Answer done = *hears;
+        if (const auto* const own = qobject_cast<const OwnLineReply*>(reply); own != nullptr && own->unsent()) {
+            // Held back as it was to go (sendOut), or what answers on its line is no qKVM to send it to
+            // (judgedByItsWord): nothing went, and it is told as any call that is not sent.
+            const OwnLineReply::Unsent unsent = *own->unsent();
+            if (unsent.contactLost) {
+                lose();
+            }
+            done(unsent.why, nullptr);
+            return;
+        }
         const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
         const bool saidYes = status >= 200 && status < 300;
         // A picture of a machine's screen may be larger than is taken, and the server fetches
@@ -1072,11 +1213,19 @@ void ServerClient::finish(QNetworkReply* reply, qsizetype largest, bool signInCa
             const char* sentence = "This qKVM shows a certificate that Windows does not know.";
             if (certificate == certificateChanged) {
                 sentence = "This qKVM shows another certificate than the one it is known by.";
+            } else if (certificate == anotherCertificate) {
+                sentence = "This qKVM shows another certificate than when this sign-in was begun. Begin again.";
             } else if (certificate == certificateUnknown && reply->property("chainNotSent").toBool()) {
                 sentence = chainNotSentSentence;
             } else if (certificate == certificateSignerUnknown) {
-                sentence = "This qKVM's certificate was signed by a maker of certificates that Windows does not "
-                           "know. Have Windows trust that maker, and this qKVM is let in by that.";
+                // (As of a device: kvm::bySignerSentence.)
+                sentence = kvm::nobodysName(m_address.host()).isEmpty()
+                               ? "This qKVM's certificate was signed by a maker of certificates that Windows does not "
+                                 "know. Have Windows trust that maker, and this qKVM is let in by that."
+                               : "This qKVM's certificate was signed by a maker of certificates, so it cannot be "
+                                 "trusted by itself: Windows has to trust that maker, and the certificate has to have "
+                                 "this IPv6 address in it. If it has not, use the server's name as the address, or "
+                                 "give the server a certificate with the address in it.";
             }
             done(base::Error{certificate.toStdString(), sentence}, reply);
         } else if (reply->property("stopped").toBool()) {
@@ -1166,9 +1315,12 @@ void ServerClient::askHealth(std::function<void(base::Result<Health>)> done)
 {
     // (Its 401 would not be the news that a session is gone: none went with the question. Marked with its visit, whose
     // end since takes no contact by what it finds: finish, and below.)
-    QNetworkRequest asked = request(u"healthz"_s, answerWithinMs, false);
-    asked.setAttribute(visitMark, QVariant::fromValue(m_visits));
-    finish(boundAtOnce(m_network->get(asked), largestHealthBytes), largestHealthBytes, true,
+    // (Always on a line made for it, over plain HTTP: what answers at the address now. Its answer is that line's own
+    // proof, and what waits for it goes on that line: ServerLines.)
+    QNetworkRequest question = request(u"healthz"_s, answerWithinMs, false);
+    question.setAttribute(visitMark, QVariant::fromValue(m_visits));
+    QNetworkReply* const reply = isEncrypted() ? asked(question) : lines().whatItIsNow(question);
+    finish(boundAtOnce(reply, largestHealthBytes), largestHealthBytes, true,
            [this, of = m_serverTurn, lost = m_lost, word = ++m_wordsAsked, visit = m_visits,
             done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
                if (!answer && isOwnFinding(answer.error())) {
@@ -1232,8 +1384,7 @@ void ServerClient::askHealth(std::function<void(base::Result<Health>)> done)
 void ServerClient::askSession(std::function<void(base::Result<Session>)> done)
 {
     // (Where a proxy in front of the server vouches for somebody, this answer signs them in.)
-    ask([this,
-         had = m_sessionsHad] { return m_network->get(marked(request(u"api/v1/session"_s, answerWithinMs), had)); },
+    ask([this, had = m_sessionsHad] { return asked(marked(request(u"api/v1/session"_s, answerWithinMs), had)); },
         largestAnswerBytes, true,
         [this, had = m_sessionsHad, of = m_serverTurn, done = std::move(done)](base::Result<QByteArray> answer,
                                                                                QNetworkReply* reply) {
@@ -1271,14 +1422,20 @@ void ServerClient::askSession(std::function<void(base::Result<Session>)> done)
         });
 }
 
+std::optional<base::Error> ServerClient::signInHeld() const
+{
+    const qint64 left = m_signInHeldUntilMs - m_clock.elapsed();
+    return left > 0 ? std::optional(base::Error{"rate_limited", "Too many attempts. Try again in " +
+                                                                    std::to_string((left + 999) / 1000) + " s."})
+                    : std::nullopt;
+}
+
 void ServerClient::signIn(const QString& name, const QString& password, const QString& code, bool keepSignedIn,
                           std::function<void(base::Result<Account>)> done)
 {
     // Locked out for as long as the server said: nothing goes to it before that time.
-    if (const qint64 left = m_signInHeldUntilMs - m_clock.elapsed(); left > 0) {
-        base::Error held{"rate_limited",
-                         "Too many attempts. Try again in " + std::to_string((left + 999) / 1000) + " s."};
-        QTimer::singleShot(0, this, [done = std::move(done), held = std::move(held)] { done(held); });
+    if (std::optional<base::Error> held = signInHeld()) {
+        QTimer::singleShot(0, this, [done = std::move(done), held = std::move(*held)] { done(held); });
         return;
     }
     // (Made once, the password as it is, and written over once nothing holds it: SecretBody.)
@@ -1289,9 +1446,8 @@ void ServerClient::signIn(const QString& name, const QString& password, const QS
     const quint64 had = ++m_sessionsHad;
     ask(
         [this, had, said] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return sentKept(line, asJson(marked(request(u"api/v1/login"_s, answerWithinMs), had)), said);
-            });
+            return sent("POST"_ba, asJson(marked(request(u"api/v1/login"_s, answerWithinMs), had)), said->bytes(),
+                        said);
         },
         largestAnswerBytes, true,
         [this, had, of = m_serverTurn, done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply* reply) {
@@ -1329,16 +1485,117 @@ void ServerClient::signIn(const QString& name, const QString& password, const QS
         });
 }
 
+void ServerClient::beginHandoff(const QString& challenge, std::function<void(base::Result<Handoff>)> done)
+{
+    // One count of the server's with the passwords typed: held back as a sign-in is (signIn).
+    if (std::optional<base::Error> held = signInHeld()) {
+        QTimer::singleShot(0, this, [done = std::move(done), held = std::move(*held)] { done(held); });
+        return;
+    }
+    if (browserOrigin(m_address).isEmpty()) {
+        QTimer::singleShot(0, this, [done = std::move(done)] {
+            done(base::Error{noBrowserOpens, "No browser opens this address, which is one network adapter's (%). "
+                                             "Connect to this qKVM at another address to sign in in your browser."});
+        });
+        return;
+    }
+    // (An attempt of its own, and with no session, whatever this PC had for the server: openDisplay.)
+    const quint64 had = ++m_sessionsHad;
+    // Where the question went, taken from the question as it is made: what the server is told of it, and what the code
+    // is made of here, is this one address.
+    const auto went = std::make_shared<QUrl>();
+    ask(
+        [this, had, challenge, went] {
+            const QNetworkRequest question =
+                asJson(marked(request(u"api/v1/handoff/begin"_s, answerWithinMs, false), had));
+            *went = question.url();
+            const QByteArray said =
+                QJsonDocument(QJsonObject{{u"challenge"_s, challenge}, {u"wall"_s, browserOrigin(*went)}})
+                    .toJson(QJsonDocument::Compact);
+            return sent("POST"_ba, question, said);
+        },
+        largestAnswerBytes, true,
+        [this, had, went, of = m_serverTurn, done = std::move(done)](const base::Result<QByteArray>& answer,
+                                                                     QNetworkReply* reply) {
+            if (!answer) {
+                // (Its other 429, too many begun and not finished, is no word of the passwords' count.)
+                if (const int wait = waitSaidMs(reply, longestSignInWaitMs);
+                    wait > 0 && of == m_serverTurn && answer.error().code == "rate_limited") {
+                    m_signInHeldUntilMs = m_clock.elapsed() + wait;
+                }
+                done(answer.error());
+                return;
+            }
+            if (leftSince(had)) {
+                done(base::Error{superseded, supersededSaid});
+                return;
+            }
+            base::Result<Handoff> begun = handoffFrom(answer.value(), *went);
+            if (begun) {
+                const QSslCertificate shown = reply->sslConfiguration().peerCertificate();
+                begun.value().certificate = shown.isNull() ? QByteArray() : shown.digest(QCryptographicHash::Sha256);
+            }
+            if (!begun || (isEncrypted() && begun.value().certificate.isEmpty())) {
+                lostContact(of);
+                begun = base::Error{"bad_answer", "The server answered in a way this program does not understand."};
+            }
+            done(std::move(begun));
+        });
+}
+
+void ServerClient::pollHandoff(const Handoff& begun, const HandoffVerifier& verifier,
+                               std::function<void(base::Result<HandoffWord>)> done)
+{
+    // (The verifier, which lets in whoever holds it with the id, made into the question once and written over once
+    // nothing holds it: SecretBody. An attempt of its own, with no session: openDisplay.)
+    const auto said = std::make_shared<const SecretBody>(secretJson({{"id", begun.id}, {"verifier", verifier.text()}}));
+    const quint64 had = ++m_sessionsHad;
+    ask(
+        [this, had, said, held = begun.certificate] {
+            QNetworkRequest question = asJson(marked(request(u"api/v1/handoff/poll"_s, answerWithinMs, false), had));
+            question.setAttribute(certificateMark, held);
+            return sent("POST"_ba, question, said->bytes(), said);
+        },
+        largestAnswerBytes, true,
+        [this, had, of = m_serverTurn, done = std::move(done)](const base::Result<QByteArray>& answer,
+                                                               QNetworkReply* reply) {
+            if (!answer) {
+                // Asked sooner than it takes: nothing of the sign-in, nor of the passwords' count.
+                if (answer.error().code == "rate_limited") {
+                    done(HandoffWord{std::nullopt, waitSaidMs(reply, longestHandoffPauseSeconds * 1000)});
+                } else {
+                    done(answer.error());
+                }
+                return;
+            }
+            if (leftSince(had)) {
+                done(base::Error{superseded, supersededSaid});
+                return;
+            }
+            base::Result<HandoffWord> word = handoffWordFrom(answer.value());
+            const bool signsIn = word && word.value().account;
+            const SessionGiven given = signsIn ? sessionGiven(*reply) : SessionGiven{};
+            if (!word || (signsIn && (given.unclear || given.value.isEmpty()))) {
+                // (As a sign-in's yes that is not whole: no QKVM's answer, and nothing of it is taken.)
+                lostContact(of);
+                done(base::Error{"bad_answer", "The server answered in a way this program does not understand."});
+                return;
+            }
+            if (signsIn) {
+                takeSession(given.value, had);
+            }
+            done(std::move(word));
+        });
+}
+
 void ServerClient::signOut(std::function<void(base::Result<void>)> done)
 {
     // The question carries the session that is to be ended. Here it is let go of before the answer:
     // a sign-out that never reaches the server leaves nothing behind to come back in with.
-    QNetworkRequest asked = request(u"api/v1/logout"_s, answerWithinMs);
-    asked.setHeader(QNetworkRequest::ContentTypeHeader, u"application/json"_s);
+    QNetworkRequest leaving = asJson(request(u"api/v1/logout"_s, answerWithinMs));
+    leaving.setAttribute(leavingMark, true);
     letGoOfTheSession();
-    ask([this,
-         asked] { return onALineOfItsOwn([&](QNetworkAccessManager& line) { return line.post(asked, "{}"_ba); }); },
-        largestAnswerBytes, true,
+    ask([this, leaving] { return sent("POST"_ba, leaving, "{}"_ba); }, largestAnswerBytes, true,
         [done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
             done(answer ? base::Result<void>() : base::Result<void>(answer.error()));
         });
@@ -1360,9 +1617,8 @@ void ServerClient::openDisplay(const QByteArray& key, std::function<void(base::R
     const quint64 had = ++m_sessionsHad;
     ask(
         [this, had, said] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return sentKept(line, asJson(marked(request(u"api/v1/display"_s, answerWithinMs, false), had)), said);
-            });
+            return sent("POST"_ba, asJson(marked(request(u"api/v1/display"_s, answerWithinMs, false), had)),
+                        said->bytes(), said);
         },
         largestAnswerBytes, true,
         [this, of = m_serverTurn, had, done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply* reply) {
@@ -1430,7 +1686,7 @@ QByteArray ServerClient::displayKeyIn(const QString& typed)
 
 void ServerClient::askWall(std::function<void(base::Result<Wall>)> done)
 {
-    ask([this] { return m_network->get(request(u"api/v1/wall"_s, answerWithinMs)); }, largestAnswerBytes, false,
+    ask([this] { return asked(request(u"api/v1/wall"_s, answerWithinMs)); }, largestAnswerBytes, false,
         [this, of = m_serverTurn, asked = ++m_wallsAsked, word = ++m_wordsAsked,
          done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply*) {
             if (!answer) {
@@ -1492,7 +1748,7 @@ void ServerClient::askHistory(const QString& machine, std::function<void(base::R
     readInTurn(
         m_historyReads,
         [this, machine, done = std::move(done)](const std::function<void(QNetworkReply*)>& over) {
-            ask([this, machine] { return m_network->get(request(ofMachine(machine, u"history"_s), answerWithinMs)); },
+            ask([this, machine] { return asked(request(ofMachine(machine, u"history"_s), answerWithinMs)); },
                 largestAnswerBytes, false,
                 [over, done](const base::Result<QByteArray>& answer, QNetworkReply* reply) {
                     over(reply);
@@ -1510,7 +1766,7 @@ void ServerClient::askHistorySamples(const QString& machine, std::function<void(
         [this, machine, done = std::move(done)](const std::function<void(QNetworkReply*)>& over) {
             ask(
                 [this, machine] {
-                    return m_network->get(
+                    return asked(
                         request(ofMachine(machine, u"history?what=samples&every=900&limit=5000"_s), answerWithinMs));
                 },
                 largestAnswerBytes, false,
@@ -1564,9 +1820,7 @@ void ServerClient::forgetTheTurns(InTurn& reads)
     reads.later.stop();
     const auto waiting = std::exchange(reads.waiting, {});
     for (const InTurn::Waiting& one : waiting) {
-        QTimer::singleShot(0, this, [told = one.unsent] {
-            told(base::Error{notSent, "Another qKVM was named before this was sent. Nothing was sent."});
-        });
+        QTimer::singleShot(0, this, [told = one.unsent] { told(base::Error{notSent, anotherNamedSaid}); });
     }
 }
 
@@ -1574,9 +1828,9 @@ void ServerClient::askDeviceActivity(const QString& machine, std::function<void(
 {
     ask(
         [this, machine] {
-            return m_network->get(request(u"api/v1/audit?device="_s +
-                                              QString::fromLatin1(QUrl::toPercentEncoding(machine)) + u"&limit=100"_s,
-                                          answerWithinMs));
+            return asked(request(u"api/v1/audit?device="_s + QString::fromLatin1(QUrl::toPercentEncoding(machine)) +
+                                     u"&limit=100"_s,
+                                 answerWithinMs));
         },
         largestAnswerBytes, false,
         [done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
@@ -1586,7 +1840,7 @@ void ServerClient::askDeviceActivity(const QString& machine, std::function<void(
 
 void ServerClient::askStatus(std::function<void(base::Result<QHash<QString, Status>>)> done)
 {
-    ask([this] { return m_network->get(request(u"api/v1/status"_s, answerWithinMs)); }, largestAnswerBytes, false,
+    ask([this] { return asked(request(u"api/v1/status"_s, answerWithinMs)); }, largestAnswerBytes, false,
         [this, of = m_serverTurn, word = ++m_wordsAsked, done = std::move(done)](base::Result<QByteArray> answer,
                                                                                  QNetworkReply*) {
             if (!answer) {
@@ -1650,8 +1904,7 @@ void ServerClient::askLive(const QString& machine, const QString& target,
                 *heldBy = m_liveHeld;
                 return nullptr;
             }
-            return onALineOfItsOwn(
-                [&](QNetworkAccessManager& line) { return line.post(asJson(request(path, answerWithinMs)), "{}"_ba); });
+            return sent("POST"_ba, asJson(request(path, answerWithinMs)), "{}"_ba);
         },
         largestAnswerBytes, false,
         [this, of = m_serverTurn, heldBy, done = std::move(done)](const base::Result<QByteArray>& answer,
@@ -1751,9 +2004,7 @@ void ServerClient::exportWall(const QString& password, const QString& passphrase
     // (The password and the passphrase as a sign-in's: SecretBody.)
     ask(
         [this, said = std::make_shared<const SecretBody>(exportBody(password, passphrase, parts))] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return sentKept(line, asJson(request(u"api/v1/export"_s, fileWithinMs)), said);
-            });
+            return sent("POST"_ba, asJson(request(u"api/v1/export"_s, fileWithinMs)), said->bytes(), said);
         },
         largestFileBytes, true,
         [done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply* reply) {
@@ -1768,9 +2019,7 @@ void ServerClient::readFile(const QByteArray& file, const QString& passphrase,
 {
     ask(
         [this, said = std::make_shared<const SecretBody>(importBody(file, passphrase, nullptr))] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return sentKept(line, asJson(request(u"api/v1/import/read"_s, fileWithinMs)), said);
-            });
+            return sent("POST"_ba, asJson(request(u"api/v1/import/read"_s, fileWithinMs)), said->bytes(), said);
         },
         largestFileBytes, false,
         [done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
@@ -1784,9 +2033,7 @@ void ServerClient::takeFile(const QByteArray& file, const QString& passphrase, c
 {
     ask(
         [this, said = std::make_shared<const SecretBody>(importBody(file, passphrase, &parts))] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return sentKept(line, asJson(request(u"api/v1/import"_s, takeWithinMs)), said);
-            });
+            return sent("POST"_ba, asJson(request(u"api/v1/import"_s, takeWithinMs)), said->bytes(), said);
         },
         largestAnswerBytes, false,
         [done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
@@ -1800,9 +2047,7 @@ void ServerClient::arrange(const QStringList& machines, std::function<void(base:
     const QJsonObject body{{u"ids"_s, QJsonArray::fromStringList(machines)}};
     ask(
         [this, said = QJsonDocument(body).toJson(QJsonDocument::Compact)] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return line.put(asJson(request(u"api/v1/wall/order"_s, answerWithinMs)), said);
-            });
+            return sent("PUT"_ba, asJson(request(u"api/v1/wall/order"_s, answerWithinMs)), said);
         },
         largestAnswerBytes, false,
         [done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
@@ -1820,9 +2065,7 @@ void ServerClient::act(const QString& machine, const Action& what, std::function
     // The second security review of 0.3.0, follow-up of 1-C4.)
     std::function<QNetworkReply*()> send = [this, machine, said = std::make_shared<const SecretBody>(bodyOf(what)),
                                             within = what.kind == "bios_setup"_L1 ? setupWithinMs : doneWithinMs] {
-        return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-            return sentKept(line, asJson(request(ofMachine(machine, u"actions"_s), within)), said);
-        });
+        return sent("POST"_ba, asJson(request(ofMachine(machine, u"actions"_s), within)), said->bytes(), said);
     };
     Answer answered = [this, of = m_serverTurn, done](base::Result<QByteArray> answer, QNetworkReply* reply) {
         // Only the server's own no is a no to something that was to be done. Whatever else
@@ -1897,7 +2140,7 @@ void ServerClient::startIntoSetup(const QString& machine, const Action& what, st
     ask(
         [this, readFrom] {
             *readFrom = m_clock.elapsed();
-            return m_network->get(request(u"api/v1/status"_s, answerWithinMs));
+            return asked(request(u"api/v1/status"_s, answerWithinMs));
         },
         largestAnswerBytes, false,
         [this, machine, on = *what.askedOn, target = what.target, unnamed, aimed, send = std::move(send),
@@ -1983,12 +2226,8 @@ void ServerClient::askConsole(const QString& machine, const QString& target,
     if (refusesTheMark(this, target, done)) {
         return;
     }
-    ask(
-        [this, path = ofMachineAt(machine, u"console"_s, target)] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return line.post(asJson(request(path, consoleWithinMs)), "{}"_ba);
-            });
-        },
+    ask([this, path = ofMachineAt(machine, u"console"_s,
+                                  target)] { return sent("POST"_ba, asJson(request(path, consoleWithinMs)), "{}"_ba); },
         largestAnswerBytes, false,
         [this, done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply*) {
             if (!answer) {
@@ -2003,7 +2242,7 @@ void ServerClient::askConsole(const QString& machine, const QString& target,
 
 void ServerClient::askSavedActions(std::function<void(base::Result<QList<SavedAction>>)> done)
 {
-    ask([this] { return m_network->get(request(u"api/v1/actions"_s, answerWithinMs)); }, largestAnswerBytes, false,
+    ask([this] { return asked(request(u"api/v1/actions"_s, answerWithinMs)); }, largestAnswerBytes, false,
         [done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply*) {
             done(answer ? savedActionsFrom(answer.value()) : base::Result<QList<SavedAction>>(answer.error()));
         });
@@ -2016,7 +2255,7 @@ void ServerClient::askWakeTargets(const QString& machine, const QString& target,
         return;
     }
     const QString path = ofMachineAt(machine, u"wol"_s, target);
-    ask([this, path] { return m_network->get(request(path, answerWithinMs)); }, largestAnswerBytes, false,
+    ask([this, path] { return asked(request(path, answerWithinMs)); }, largestAnswerBytes, false,
         [this, done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply*) {
             if (!answer) {
                 heardOfAChange(answer.error());
@@ -2080,9 +2319,7 @@ void ServerClient::setView(const QString& machine, const QString& view, const QS
     const QJsonObject body{{u"view"_s, view}, {u"target"_s, target}};
     ask(
         [this, machine, said = QJsonDocument(body).toJson(QJsonDocument::Compact)] {
-            return onALineOfItsOwn([&](QNetworkAccessManager& line) {
-                return line.put(asJson(request(ofMachine(machine, u"view"_s), answerWithinMs)), said);
-            });
+            return sent("PUT"_ba, asJson(request(ofMachine(machine, u"view"_s), answerWithinMs)), said);
         },
         largestAnswerBytes, false,
         [this, done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
@@ -2106,11 +2343,11 @@ void ServerClient::askAlertPicture(const QString& machine, const QString& stamp,
         return;
     }
     ask(
-        [this, asked = ofMachine(machine, u"alert-picture/"_s + stamp)] {
+        [this, path = ofMachine(machine, u"alert-picture/"_s + stamp)] {
             // (What is too large or too slow of this one says nothing of who answers, as of a snapshot: pictureMark.)
-            QNetworkRequest picture = request(asked, m_pictureWithinMs);
+            QNetworkRequest picture = request(path, m_pictureWithinMs);
             picture.setAttribute(pictureMark, true);
-            return m_network->get(picture);
+            return asked(picture);
         },
         largestPictureBytes, false,
         [this, of = m_serverTurn, done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply* reply) {
@@ -2147,11 +2384,11 @@ void ServerClient::askSnapshot(const QString& machine, int width, double mayBeOl
     }
     path.setQuery(query);
     ask(
-        [this, asked = path.toString(QUrl::FullyEncoded)] {
+        [this, written = path.toString(QUrl::FullyEncoded)] {
             // (What is too large or too slow of this one says nothing of who answers: finish, by pictureMark.)
-            QNetworkRequest picture = request(asked, m_pictureWithinMs);
+            QNetworkRequest picture = request(written, m_pictureWithinMs);
             picture.setAttribute(pictureMark, true);
-            return m_network->get(picture);
+            return asked(picture);
         },
         largestPictureBytes, false,
         [this, of = m_serverTurn, done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply* reply) {
@@ -2213,7 +2450,7 @@ void ServerClient::askMedia(const QString& machine, const QString& target,
         return;
     }
     const QString path = ofMachineAt(machine, u"media"_s, target);
-    ask([this, path] { return m_network->get(request(path, mediaListWithinMs)); }, largestAnswerBytes, false,
+    ask([this, path] { return asked(request(path, mediaListWithinMs)); }, largestAnswerBytes, false,
         [this, named = !target.isEmpty(), done = std::move(done)](const base::Result<QByteArray>& answer,
                                                                   QNetworkReply*) {
             if (!answer) {
@@ -2239,7 +2476,7 @@ void ServerClient::askMedia(const QString& machine, const QString& target,
 void ServerClient::askUpload(const QString& machine,
                              std::function<void(base::Result<std::optional<MediaUploading>>)> done)
 {
-    ask([this, machine] { return m_network->get(request(ofMachine(machine, u"media/upload"_s), answerWithinMs)); },
+    ask([this, machine] { return asked(request(ofMachine(machine, u"media/upload"_s), answerWithinMs)); },
         largestAnswerBytes, false,
         [done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
             done(answer ? uploadingFrom(answer.value()) : base::Result<std::optional<MediaUploading>>(answer.error()));
@@ -2249,12 +2486,8 @@ void ServerClient::askUpload(const QString& machine,
 void ServerClient::changeMedia(const QString& machine, const QString& path, const QByteArray& body, bool unnamed,
                                std::function<void(base::Result<MediaDone>)> done)
 {
-    ask(
-        [this, path, body] {
-            return onALineOfItsOwn(
-                [&](QNetworkAccessManager& line) { return line.post(asJson(request(path, mediaWithinMs)), body); });
-        },
-        largestAnswerBytes, false,
+    ask([this, path, body] { return sent("POST"_ba, asJson(request(path, mediaWithinMs)), body); }, largestAnswerBytes,
+        false,
         [this, of = m_serverTurn, done = std::move(done)](base::Result<QByteArray> answer, QNetworkReply* reply) {
             const base::Result<QByteArray> said =
                 doneOrNot(std::move(answer), reply, of, [](const QByteArray& yes) { return mediaDoneFrom(yes).ok(); });
@@ -2349,12 +2582,9 @@ std::function<void()> ServerClient::uploadMedia(const QString& machine, const QS
             if (carrying->stopped) {
                 return nullptr;
             }
-            QNetworkRequest asked = request(path, m_uploadQuietMs);
-            asked.setHeader(QNetworkRequest::ContentTypeHeader, u"application/octet-stream"_s);
-            asked.setHeader(QNetworkRequest::ContentLengthHeader, size);
-            asked.setAttribute(QNetworkRequest::DoNotBufferUploadDataAttribute, true);
-            QNetworkReply* reply =
-                onALineOfItsOwn([&](QNetworkAccessManager& line) { return line.post(asked, file.get()); });
+            QNetworkRequest question = request(path, m_uploadQuietMs);
+            question.setHeader(QNetworkRequest::ContentTypeHeader, u"application/octet-stream"_s);
+            QNetworkReply* reply = sentFrom(question, *file, size);
             // (The file is the reply's for as long as it is out, and ends with it on its thread: kept_with.h.)
             keptWith(*reply, file);
             reply->setProperty("wholeWithinMs", uploadWholeWithinMs);

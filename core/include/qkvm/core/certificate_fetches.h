@@ -30,7 +30,12 @@
 //   revoked since is let in on Windows' word unless Windows has the answer kept from before.
 // One kind of address alone goes on to Windows' own fetcher, with signing on forbidden there
 // (CRYPT_NO_AUTH_RETRIEVAL): Windows' list of roots at Microsoft's fixed address (isWindowsRootList), from where
-// Windows takes a root that it trusts and does not have yet.
+// Windows takes a root that it trusts and does not have yet. And only where that place answers, which is asked first on
+// a thread of its own and waited for rootListWithinMs at most. Windows asks there while the thread that speaks a line's
+// TLS waits, where its own record of the list is some days old, and its fetcher keeps to no time while it looks up the
+// name: on a network without the internet, whose gateway takes everything and answers nothing, it was about it for 5 to
+// 12 s (measured, 2026-12-22; given two seconds, for 5 to 7 still), and a KVM (4.5 s, kvm_times.h) or a server (ten,
+// ServerLines) right there was said not to be reached. Without the list Windows goes by what it has.
 //
 // Once for the process, at its first call, from any thread: at the program's start, before any line is made (main),
 // and in useWindowsOwnTls, which whatever speaks TLS calls first. False where the fetcher could not be put before
@@ -38,6 +43,10 @@
 namespace qkvm::core {
 
 bool refuseCertificateFetches();
+
+// How long a line waits at most to learn whether the place of Windows' list of roots answers: less than the shortest
+// time a line is given for the whole of its beginning, a search's (1.5 s, Discovery::searchPace).
+inline constexpr int rootListWithinMs = 1'000;
 
 // Whether an address is one of the files Windows asks for in its list of roots at Microsoft's fixed address
 // (http://ctldl.windowsupdate.com/msdownload/update/v3/static/trustedr/en/, its letters in either case): its three
@@ -57,8 +66,10 @@ namespace fetches {
 void whileRefusing(std::function<void(const QString& address)> hook);
 // For a test: stands in for Windows' own fetcher where an address of Windows' list of roots goes on, and is handed
 // what Windows' own would be: the address, the flags (CRYPT_NO_AUTH_RETRIEVAL among them) and the sign-on handed
-// along (none). Nothing is fetched then, and the asking is refused. Set none to take it away.
-void insteadOfWindows(std::function<void(const QString& address, unsigned long flags, const void* credentials)> hook);
+// along (none). It says whether the place answers: called first for that, on a thread of its own, and where it does,
+// again for what Windows asked (false there: it failed after all). Nothing is fetched then, and the asking is refused.
+// What is known of the place is forgotten as one is set. Set none to take it away.
+void insteadOfWindows(std::function<bool(const QString& address, unsigned long flags, const void* credentials)> hook);
 
 } // namespace fetches
 

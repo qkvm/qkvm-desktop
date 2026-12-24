@@ -1,7 +1,9 @@
 #include "settings_view.h"
 
 #include <QCoreApplication>
+#include <QLocale>
 #include <QStringList>
+#include <QTime>
 #include <QVariantMap>
 
 using namespace Qt::StringLiterals;
@@ -58,6 +60,79 @@ void SettingsView::setStaysInTray(bool stays)
 void SettingsView::setTellsNews(bool tells)
 {
     choose(&core::Remembered::tellsNews, tells);
+}
+
+void SettingsView::chooseQuiet(const core::QuietHours& hours)
+{
+    core::Remembered remembered = m_settings.remembered();
+    if (remembered.quietHours != hours) {
+        remembered.quietHours = hours;
+        static_cast<void>(m_settings.remember(remembered));
+    }
+    emit changed();
+}
+
+void SettingsView::setQuietHours(bool on)
+{
+    core::QuietHours hours = m_settings.remembered().quietHours;
+    if (on != hours.areSet()) {
+        hours.from = on ? quietFrom() : -1;
+        hours.to = on ? quietTo() : -1;
+    }
+    chooseQuiet(hours);
+}
+
+void SettingsView::setQuietFrom(int minute)
+{
+    core::QuietHours hours = m_settings.remembered().quietHours;
+    if (hours.areSet() && minute >= 0 && minute < 24 * 60 && minute != hours.to) {
+        hours.from = minute;
+    }
+    chooseQuiet(hours);
+}
+
+void SettingsView::setQuietTo(int minute)
+{
+    core::QuietHours hours = m_settings.remembered().quietHours;
+    if (hours.areSet() && minute >= 0 && minute < 24 * 60 && minute != hours.from) {
+        hours.to = minute;
+    }
+    chooseQuiet(hours);
+}
+
+void SettingsView::setQuietDay(const QString& day, bool ticked)
+{
+    chooseQuiet(m_settings.remembered().quietHours.withDay(day, ticked));
+}
+
+core::Incidents::Telling SettingsView::alertsAreToldAt(const QDateTime& local) const
+{
+    const core::Remembered& chosen = m_settings.remembered();
+    return {.quiet = chosen.quietHours.areOnAt(local), .remindAfter = chosen.remindAfter};
+}
+
+QVariantList SettingsView::quietTimes(int now, int other)
+{
+    QVariantList times;
+    const QLocale locale;
+    for (int minute = 0; minute < 24 * 60; ++minute) {
+        if (minute != other && (minute % 30 == 0 || minute == now)) {
+            times.append(
+                QVariantMap{{u"value"_s, minute},
+                            {u"label"_s, locale.toString(QTime(minute / 60, minute % 60), QLocale::ShortFormat)}});
+        }
+    }
+    return times;
+}
+
+void SettingsView::setRemindAfter(int minutes)
+{
+    core::Remembered remembered = m_settings.remembered();
+    if (remembered.remindAfter != minutes && core::reminderFrom(minutes) == minutes) {
+        remembered.remindAfter = minutes;
+        static_cast<void>(m_settings.remember(remembered));
+    }
+    emit changed();
 }
 
 void SettingsView::setReleaseKey(const QString& key)

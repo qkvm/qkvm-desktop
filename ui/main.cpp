@@ -293,6 +293,7 @@ int main(int argc, char* argv[])
     qkvm::core::Incidents incidents(qkvm::core::profile::incidentsFile(qkvm::core::Settings::usualFile()));
     qkvm::ui::AlertsView alerts(incidents, security);
     ownSettings.useAlerts(alerts);
+    alerts.tellAs([&ownSettings] { return ownSettings.alertsAreToldAt(QDateTime::currentDateTime()); });
     // This PC's own screen watches (c7): their pictures kept beside the settings, and their alerts told as the changes
     // of state are.
     own.wall().screens().shrinkWith(&qkvm::ui::shrunkScreen);
@@ -323,8 +324,8 @@ int main(int argc, char* argv[])
     });
     QObject::connect(&server, &qkvm::ui::ServerSession::wallWasLeft, tray.get(),
                      &qkvm::ui::TrayIcon::clearWaitingNotifications);
-    // A machine's own console opens in the browser Windows has for web addresses. Only such an
-    // address gets this far (core::webAddress).
+    // A machine's own console opens in the browser Windows has for web addresses, and so does the page a sign-in in
+    // the browser is finished on. Only such an address gets this far (core::webAddress, core::handoffPage).
     server.openPagesWith([](const QUrl& address) { return QDesktopServices::openUrl(address); });
 
     // The windows, last of all: they end first, each taken from the session before its screens and

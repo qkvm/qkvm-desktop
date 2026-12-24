@@ -39,9 +39,14 @@ add_library(qkvm_engine STATIC
     src/decode_pool.h
     src/decoder.cpp
     src/decoder.h
+    src/endings.cpp
+    src/endings.h
     src/ffmpeg.h
     src/gpu_core.cpp
     src/gpu_core.h
+    src/gpu_door.cpp
+    src/host_line.cpp
+    src/host_line.h
     src/scene_core.cpp
     src/stills_gate.cpp
     src/stills_gate.h
@@ -67,6 +72,11 @@ target_include_directories(test_engine_shrink PRIVATE src)
 # test_engine_scene, where the gate's other refusals are tried, needs the build box's graphics card.
 qkvm_add_test(test_engine_units SOURCES tests/test_units.cpp LIBRARIES qkvm_engine qkvm_ffmpeg)
 target_include_directories(test_engine_units PRIVATE src)
+# A window's engine ends without waiting for a picture that is still being decoded (9-C1): judged by a decoding the test
+# holds, never by the clock.
+qkvm_add_test(test_engine_endings SOURCES tests/test_endings.cpp tests/held_decoding.h
+    LIBRARIES qkvm_engine qkvm_clips)
+target_compile_definitions(test_engine_endings PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # What a still is held to before FFmpeg is handed it (base/still_shape.h, 9-C1): each crafted still refused, unread, and
 # the stills of every producer decoded as before (Qt's own writers, and the made pictures of tools/make_testdata.ps1).
 qkvm_add_test(test_engine_stills SOURCES tests/test_stills.cpp tests/crafted_stills.h

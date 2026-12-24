@@ -273,7 +273,8 @@ void AlertsView::observeFor(const QString& scope, const QHash<QString, core::Sta
         }
     }
     const QString sourceName = channel.name;
-    const auto changes = m_incidents.observe(scope, observations);
+    const auto telling = how();
+    const auto changes = m_incidents.observe(scope, observations, telling);
     if (!changes.isEmpty() && !m_lock.restricted()) {
         QStringList names;
         bool warning = false;
@@ -288,6 +289,45 @@ void AlertsView::observeFor(const QString& scope, const QHash<QString, core::Sta
             sourceName.left(80) + u" - "_s + (changes.size() == 1 ? tr("Click to open in qKVM.") : names.join(u"; "_s)),
             warning, scope, changes.size() == 1 ? changes.front().key : QString());
     }
+    if (!m_lock.restricted()) {
+        remind(scope, sourceName, telling);
+    }
+}
+
+void AlertsView::remind(const QString& scope, const QString& sourceName, const core::Incidents::Telling& how)
+{
+    // (A screen watch's end the quiet hours or a pause kept back, as it would have been told.)
+    const auto ends = m_incidents.endsToTell(scope, how);
+    for (const auto& end : ends) {
+        emit notification(tr("%1: %2").arg(end.name.left(40), watchText(end.state.mid(7), true, 0)),
+                          sourceName.left(80) + u" - "_s + tr("Click to open in qKVM."), false, scope, end.key);
+    }
+    // (A screen watch's start the quiet hours or a pause kept back, while it is dark still: told now as it would have
+    // been.)
+    const auto starts = m_incidents.startsToTell(scope, how);
+    for (const auto& start : starts) {
+        emit notification(tr("%1: %2").arg(start.name.left(40), watchText(start.state.mid(7), false, start.minutes)),
+                          sourceName.left(80) + u" - "_s + tr("Click to open in qKVM."), true, scope, start.key);
+    }
+    const auto due = m_incidents.remindersDue(scope, how);
+    if (due.isEmpty()) {
+        return;
+    }
+    if (due.size() == 1) {
+        const auto& one = due.front();
+        emit notification(
+            tr("Still: %1").arg(tr("%1: %2").arg(one.name.left(40), stateText(one.state, one.minutes))),
+            sourceName.left(80) + u" - "_s +
+                tr("For %1 now. Click to open in qKVM.").arg(lasted(one.opened.secsTo(m_incidents.now()))),
+            true, scope, one.key);
+        return;
+    }
+    QStringList names;
+    for (const auto& one : due.first(std::min(due.size(), qsizetype{3}))) {
+        names.append(one.name.left(60) + u": "_s + stateText(one.state, one.minutes));
+    }
+    emit notification(tr("Still: %1 machines need attention").arg(due.size()),
+                      sourceName.left(80) + u" - "_s + names.join(u"; "_s), true, scope, QString());
 }
 
 void AlertsView::screenAlertFor(const QString& scope, const core::ScreenWatch::Event& event)
@@ -301,7 +341,7 @@ void AlertsView::screenAlertFor(const QString& scope, const core::ScreenWatch::E
         return;
     }
     const bool tell =
-        m_incidents.screenAlert(scope, event.machine, machine->name, event.watch, event.back, event.minutes);
+        m_incidents.screenAlert(scope, event.machine, machine->name, event.watch, event.back, event.minutes, how());
     if (tell && !m_lock.restricted()) {
         emit notification(tr("%1: %2").arg(machine->name.left(40), watchText(event.watch, event.back, event.minutes)),
                           channel.name.left(80) + u" - "_s + tr("Click to open in qKVM."), !event.back, scope,
@@ -320,6 +360,24 @@ QString AlertsView::watchText(const QString& watch, bool back, int minutes)
     return back          ? tr("Back to normal: the screen changes again")
            : minutes > 0 ? tr("Screen unchanged for %1").arg(lasting)
                          : tr("Screen unchanged");
+}
+
+QString AlertsView::stateText(const QString& state, int minutes)
+{
+    return core::Incidents::isScreenState(state) ? watchText(state.mid(7), false, minutes) : label(state);
+}
+
+QString AlertsView::lasted(qint64 seconds)
+{
+    const qint64 whole = std::max<qint64>(1, (seconds + 30) / 60);
+    if (whole < 60) {
+        return tr("%1 min").arg(whole);
+    }
+    if (whole < qint64{24} * 60) {
+        return whole % 60 > 0 ? tr("%1 h %2 min").arg(whole / 60).arg(whole % 60) : tr("%1 h").arg(whole / 60);
+    }
+    const qint64 hours = whole / 60;
+    return hours % 24 > 0 ? tr("%1 d %2 h").arg(hours / 24).arg(hours % 24) : tr("%1 d").arg(hours / 24);
 }
 
 QString AlertsView::label(const QString& state)
@@ -361,7 +419,7 @@ QVariantList AlertsView::entries() const
         result.append(QVariantMap{
             {u"id"_s, entry.id},
             {u"name"_s, entry.name},
-            {u"state"_s, screen ? watchText(entry.state.mid(7), false, entry.minutes) : label(entry.state)},
+            {u"state"_s, stateText(entry.state, entry.minutes)},
             {u"opened"_s, when(entry.opened)},
             {u"changed"_s, when(entry.changed)},
             {u"closed"_s, when(entry.closed)},

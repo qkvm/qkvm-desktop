@@ -1,9 +1,12 @@
-ui/words.json is a copy, byte for byte, of the web app's app/qkvm/static/words.json as qKVM 0.4.0 was released with it
-(web-040 95056b25, the public tag v0.4.0, 2026-11-27). The file did not change in 0.4.0's last round: it is the same as
-the web's branch had it when frozen at 8a42d8a1 on 2026-11-24 (the rehearsed 0.4.0, commit ea9e3c14). SHA-256:
-eea87dbba2aaf1610adf2683d922e8dba29a4e61b3906a13868aa44bafeb5a36
+ui/words.json is a copy, byte for byte, of the web app's app/qkvm/static/words.json as it is being built for qKVM 0.5.0
+(web branch w050-handoff, b38999887, 2026-12-22; to be copied again from the released 0.5.0). SHA-256:
+2fc04cfa171d278a2638ffdc607f4642195ea255ffc3f6a6731d19646bd88c1e
 
-Against 0.3.2's copy it adds the code `no_video` (shown as a problem) and 16 refusals: `machine_changed` and
+Against 0.4.0's copy (web-040 95056b25, the public tag v0.4.0, 2026-11-27) it adds the refusals of a sign-in in the
+browser: `denied` (somebody said no to it on the page), and two that the page alone is told, `not_yet` (the program has
+not asked yet) and `other_address` (it is connected to another address than the page's, which nobody said they know).
+
+Against 0.3.2's copy, 0.4.0's added the code `no_video` (shown as a problem) and 16 refusals: `machine_changed` and
 `input_changed` (an action, a live pass or a PC's view asked for a machine its tile is no longer at, or keys for a
 computer no longer on screen: nothing was sent), `no_video`, `elsewhere`, `method_not_allowed`, and those of backups,
 alert destinations and sign-in through an identity provider (`no_backup`, `no_chain`, `no_folder`, `no_key`,

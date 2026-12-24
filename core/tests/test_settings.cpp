@@ -335,6 +335,66 @@ private slots:
         QVERIFY(!saved.secretsLeft.contains(u"display link at https://host194.test/"_s));
     }
 
+    // From 0.5.0: which account each server was last used as, as a SHA-256 under the server's address as its client
+    // writes one, read back as written, at most 200; and none written where there is none, so that a profile without
+    // them is written as before.
+    void theAccountsServersWereUsedAsAreBoundedAndPersisted()
+    {
+        QTemporaryDir dir;
+        const auto path = dir.filePath(u"settings.json"_s);
+        const QByteArray one = QCryptographicHash::hash("one"_ba, QCryptographicHash::Sha256);
+        const QByteArray two = QCryptographicHash::hash("two"_ba, QCryptographicHash::Sha256);
+        const QHash<QString, QByteArray> used{{u"https://example.test/"_s, one}, {u"http://127.0.0.1:8788/"_s, two}};
+        const auto remember = [&path](const QHash<QString, QByteArray>& accounts) {
+            core::Settings settings(path);
+            auto saved = settings.remembered();
+            saved.serverAccounts = accounts;
+            return settings.remember(saved).ok();
+        };
+        const auto writtenKeys = [&path] {
+            QFile written(path);
+            return written.open(QIODevice::ReadOnly) ? QJsonDocument::fromJson(written.readAll()).object().keys()
+                                                     : QStringList();
+        };
+        QVERIFY(remember(used));
+        QCOMPARE(core::Settings(path).remembered().serverAccounts, used);
+        QVERIFY(writtenKeys().contains(u"server_accounts"_s));
+        QVERIFY(remember({}));
+        QVERIFY(!writtenKeys().contains(u"server_accounts"_s) && writtenKeys().contains(u"server"_s));
+
+        const QString sha256 = QString::fromLatin1(one.toHex());
+        const auto readWith = [&path](const QJsonValue& accounts) {
+            QFile file(path);
+            if (!file.open(QIODevice::WriteOnly)) {
+                return QHash<QString, QByteArray>{{u"not written"_s, {}}};
+            }
+            file.write(QJsonDocument(QJsonObject{{u"server_accounts"_s, accounts}}).toJson());
+            file.close();
+            return core::Settings(path).remembered().serverAccounts;
+        };
+        QCOMPARE(readWith(QJsonObject{{u"https://example.test/"_s, sha256},
+                                      {u"https://EXAMPLE.test"_s, sha256}, // (not as a client writes it)
+                                      {u"file:///private"_s, sha256},
+                                      {u"https://short.test/"_s, sha256.first(62)},
+                                      {u"https://long.test/"_s, sha256 + u"00"_s},
+                                      {u"https://name.test/"_s, u"anna"_s},
+                                      {u"https://number.test/"_s, 42}}),
+                 (QHash<QString, QByteArray>{{u"https://example.test/"_s, one}}));
+        QCOMPARE(readWith(QJsonArray{sha256}), (QHash<QString, QByteArray>{}));
+        QJsonObject many;
+        QHash<QString, QByteArray> manyUsed;
+        for (int i = 0; i < 210; ++i) {
+            many.insert(u"https://host%1.test/"_s.arg(i), sha256);
+            manyUsed.insert(u"https://host%1.test/"_s.arg(i), one);
+        }
+        QCOMPARE(readWith(many).size(), core::Remembered::mostServerAccounts);
+        QVERIFY(remember(manyUsed));
+        QFile written(path);
+        QVERIFY(written.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(written.readAll()).object()["server_accounts"_L1].toObject().size(),
+                 core::Remembered::mostServerAccounts);
+    }
+
     void releaseKeyValuesAreBoundedAndSurviveRestart()
     {
         QTemporaryDir folder;
@@ -425,6 +485,8 @@ private slots:
         what.theme = u"light"_s;
         what.staysInTray = true;
         what.tellsNews = false;
+        what.quietHours = {1320, 425, {u"mon"_s, u"fri"_s}};
+        what.remindAfter = 480;
         what.settingsSection = u"files"_s;
         what.certificates.insert(u"qkvm.example:8443"_s, QByteArray(32, '\x5a'));
         what.certificates.insert(u"192.168.1.10:8443"_s, QByteArray::fromHex(QByteArray(64, 'f')));
@@ -1065,6 +1127,9 @@ private slots:
             kvm.knownByCertificate = true;
             kvm.certificate = longest.sha256;
             kvm.askedWhatItIs = number % 2 == 0;
+            kvm.openIn.meshCentral = u"https://mesh.example.org/"_s + QString(487, u'a');
+            kvm.openIn.rustDesk = QString(32, u'1');
+            kvm.openIn.rdp = u"%1.%1.%1.%2.example:65535"_s.arg(QString(62, u'a'), QString(55, u'a'));
             what.kvms.append(kvm);
             what.kvmCertificates.insert(kvm.id, longest.pem);
         }
@@ -1160,6 +1225,18 @@ private slots:
         }
         write(file, QJsonDocument(QJsonObject{{u"tell_news"_s, false}}).toJson());
         QVERIFY(!core::Settings(file).remembered().tellsNews);
+        // The quiet hours and the reminders of the alerts: none where the file says no such ones. (What is none of the
+        // hours: test_core_quiet_hours.)
+        for (const QJsonValue& hours :
+             {QJsonValue(true), QJsonValue(1320), QJsonValue(QJsonObject{{u"from"_s, 1320}, {u"to"_s, 420}})}) {
+            write(file, QJsonDocument(QJsonObject{{u"quiet_hours"_s, hours}}).toJson());
+            QCOMPARE(core::Settings(file).remembered().quietHours, core::QuietHours{});
+        }
+        for (const QJsonValue& minutes : {QJsonValue(45), QJsonValue(-30), QJsonValue(u"30"_s), QJsonValue(true),
+                                          QJsonValue(30.5), QJsonValue(4294967326.0), QJsonValue()}) {
+            write(file, QJsonDocument(QJsonObject{{u"remind_minutes"_s, minutes}}).toJson());
+            QCOMPARE(core::Settings(file).remembered().remindAfter, 0);
+        }
         for (const QJsonValue& every : {QJsonValue(0), QJsonValue(-500), QJsonValue(99), QJsonValue(600001),
                                         QJsonValue(u"1000"_s), QJsonValue(true), QJsonValue()}) {
             write(file, QJsonDocument(QJsonObject{{u"picture_every_ms"_s, every}}).toJson());

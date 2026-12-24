@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include <QSet>
 #include <QTimer>
 #include <QVariantList>
@@ -30,6 +32,9 @@ class AlertsView final : public QObject {
     Q_PROPERTY(QString sourceStatus READ sourceStatus NOTIFY changed)
 public:
     AlertsView(core::Incidents& incidents, AppLock& lock, QObject* parent = nullptr);
+    // How the alerts are told at this moment, asked at each look (the settings' quiet hours and reminders); without it,
+    // each as it comes, and none again.
+    void tellAs(std::function<core::Incidents::Telling()> how) { m_how = std::move(how); }
     // Each scope is a local wall or a server/account identity, never a transient session token.
     void context(const QString& scope, bool local);
     void inventory(const QList<core::Machine>& machines);
@@ -45,6 +50,8 @@ public:
     // A screen watch's alert in the page's words (app.js, watchText): "Screen unchanged for 30 minutes", "Back to
     // normal: a picture again".
     static QString watchText(const QString& watch, bool back, int minutes);
+    // How long something has lasted, in the web's words: "45 min", "2 h 10 min", "3 d 4 h".
+    static QString lasted(qint64 seconds);
     QVariantList sources() const;
     QVariantMap treeSource(const QString& scope) const;
     QList<MachineChoice> availableMachines() const;
@@ -77,6 +84,9 @@ signals:
 
 private:
     bool visible(const core::Incidents::Entry& entry) const;
+    core::Incidents::Telling how() const { return m_how ? m_how() : core::Incidents::Telling(); }
+    static QString stateText(const QString& state, int minutes);
+    void remind(const QString& scope, const QString& sourceName, const core::Incidents::Telling& how);
     core::Incidents& m_incidents;
     AppLock& m_lock;
     QString m_scope;
@@ -91,6 +101,7 @@ private:
         QHash<QString, QString> states;
     };
     QHash<QString, Channel> m_channels;
+    std::function<core::Incidents::Telling()> m_how;
     QTimer m_expiry;
     QSet<QString> m_lastMuted;
 };

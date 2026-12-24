@@ -1,13 +1,18 @@
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QFile>
 #include <QHostAddress>
 #include <QHostInfo>
@@ -19,6 +24,12 @@
 #include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
+
+// (Windows' own word on what touches memory that was freed: PlaceOfAPartThatGoes.)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
 
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/server_client.h>
@@ -192,6 +203,101 @@ std::function<std::optional<QUrl>(const QUrl&)> twoWays(const QUrl& one, const Q
         return std::nullopt;
     };
 }
+
+// Where a case puts a part that it frees while something may still point at it: memory of its own. From then on
+// Windows itself says when anything reads or writes there (PAGE_GUARD: said once for each page, and what touched it
+// goes on), so that a case sees it in every build, with no address sanitizer and no crash. What is read there is 0xDD
+// in every byte, as the debug heap leaves what was freed. One at a time.
+class PlaceOfAPartThatGoes;
+PlaceOfAPartThatGoes* watchedPlace = nullptr;
+
+class PlaceOfAPartThatGoes {
+public:
+    explicit PlaceOfAPartThatGoes(std::size_t bytes)
+        : m_bytes(bytes), m_at(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE)),
+          m_hears(AddVectoredExceptionHandler(1, touchedSomewhere))
+    {
+        watchedPlace = this;
+    }
+    ~PlaceOfAPartThatGoes()
+    {
+        watchedPlace = nullptr;
+        RemoveVectoredExceptionHandler(m_hears);
+        VirtualFree(m_at, 0, MEM_RELEASE);
+    }
+    PlaceOfAPartThatGoes(const PlaceOfAPartThatGoes&) = delete;
+    PlaceOfAPartThatGoes& operator=(const PlaceOfAPartThatGoes&) = delete;
+    PlaceOfAPartThatGoes(PlaceOfAPartThatGoes&&) = delete;
+    PlaceOfAPartThatGoes& operator=(PlaceOfAPartThatGoes&&) = delete;
+
+    void* at() const { return m_at; }
+    // The part that stood here is gone (destroyed already): watched from here on. False: Windows does not watch it.
+    bool isFree()
+    {
+        std::fill_n(static_cast<std::uint8_t*>(m_at), m_bytes, std::uint8_t{0xDD});
+        DWORD before = 0;
+        m_watched = VirtualProtect(m_at, m_bytes, PAGE_READWRITE | PAGE_GUARD, &before) != 0;
+        return m_watched;
+    }
+    bool isWatched() const { return m_watched; }
+    // How many of its pages something read or wrote after that.
+    int touched() const { return m_touched; }
+
+private:
+    static LONG CALLBACK touchedSomewhere(EXCEPTION_POINTERS* what)
+    {
+        const EXCEPTION_RECORD& said = *what->ExceptionRecord;
+        if (watchedPlace == nullptr || said.ExceptionCode != STATUS_GUARD_PAGE_VIOLATION || said.NumberParameters < 2) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        // (By its page: a guard is said for the page touched, and the part ends inside its last one.)
+        constexpr std::uintptr_t page = 4096;
+        const auto begins = std::bit_cast<std::uintptr_t>(watchedPlace->m_at);
+        const auto ends = begins + (watchedPlace->m_bytes + page - 1) / page * page;
+        const std::uintptr_t at = said.ExceptionInformation[1];
+        if (at < begins || at >= ends) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        ++watchedPlace->m_touched;
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    std::size_t m_bytes;
+    void* m_at;
+    void* m_hears;
+    bool m_watched = false;
+    int m_touched = 0;
+};
+
+// Does one thing right before a word that waits in the loop's queue is told: one that a part of the program posted to
+// itself (an answer on its way to whoever asked: DeviceAsker::later), which an object of the class named tells, and of
+// those the `which`th once it `mayBegin`. Whatever is posted from there comes behind that word. So a click and the
+// closing of a window come before an answer that is there already: Qt hands on every key and click it has in the one
+// pass, and what was posted meanwhile in the next, in the order it was posted.
+class RightBeforeItIsTold : public QObject {
+public:
+    RightBeforeItIsTold(QByteArray by, int which, std::function<void()> what)
+        : m_by(std::move(by)), m_before(which), m_what(std::move(what))
+    {
+        QCoreApplication::instance()->installEventFilter(this);
+    }
+    void mayBegin() { m_mayBegin = true; }
+
+    bool eventFilter(QObject* watched, QEvent* event) override
+    {
+        if (m_mayBegin && m_what && event->type() == QEvent::MetaCall && watched->inherits(m_by.constData()) &&
+            --m_before == 0) {
+            std::exchange(m_what, nullptr)();
+        }
+        return false;
+    }
+
+private:
+    QByteArray m_by;
+    int m_before;
+    std::function<void()> m_what;
+    bool m_mayBegin = false;
+};
 
 } // namespace
 
@@ -3897,6 +4003,95 @@ private slots:
         QCOMPARE(told.constLast().error().code, std::string("invalid"));
         QTest::qWait(200);
         QCOMPARE(told.size(), 3);
+    }
+
+    void aChangeGivenUpAndGoneWithItsLastAnswerOnItsWayIsNotToldOfIt_data()
+    {
+        // Where it is signed in to; whether that comes to a yes; the last question it is asked there; and the word that
+        // tells what it came to, of those told once that question has come: whose, and which of them. (A kvmd's: the
+        // first, of the line asked, or the one right behind it, posted with it. A JetKVM's driver tells of its line
+        // first, and then of the end of it all.)
+        QTest::addColumn<QString>("where");
+        QTest::addColumn<bool>("taken");
+        QTest::addColumn<QByteArray>("last");
+        QTest::addColumn<QByteArray>("toldBy");
+        QTest::addColumn<int>("which");
+        const QByteArray asker = "qkvm::core::DeviceAsker"_ba;
+        const QByteArray signIn = signInQuestion;
+        const QByteArray name = namesQuestion;
+        QTest::newRow("where it is, its password refused") << u"here"_s << false << signIn << asker << 1;
+        QTest::newRow("where it is, signed in to") << u"here"_s << true << name << asker << 1;
+        QTest::newRow("at another address, its password refused") << u"there"_s << false << signIn << asker << 1;
+        QTest::newRow("at another address, signed in to") << u"there"_s << true << name << asker << 1;
+        QTest::newRow("a JetKVM at its own HTTPS, its password refused")
+            << u"its https"_s << false << "/auth/login-local"_ba << "qkvm::core::JetKvmDevice"_ba << 2;
+    }
+    void aChangeGivenUpAndGoneWithItsLastAnswerOnItsWayIsNotToldOfIt()
+    {
+        // "Cancel" in a box, and its window closed right after, both while the answer that ends the sign-in waits in
+        // the loop's queue: the change is given up, which lets go of its driver a turn of the loop later, and is gone
+        // itself at once (OwnWall::endChangingFor), before that turn. The driver is there still when its answer is
+        // told, and tells it on: to nobody, and nothing of the change that is gone is read (finding b-1 of the review
+        // of 0.6.0, area a: `turn == m_turn` was looked at in what was freed).
+        QFETCH(const QString, where);
+        QFETCH(const bool, taken);
+        QFETCH(const QByteArray, last);
+        QFETCH(const QByteArray, toldBy);
+        QFETCH(const int, which);
+        const bool aJetKvm = where == "its https"_L1;
+        OwnWall own;
+        const MadeUpKvm here;
+        const MadeUpKvm there;
+        const JetKvmByHand plain;
+        JetKvmByHand secure(tls("first"));
+        secure.password = u"another one than that"_s;
+        OwnKvm known = at(aJetKvm ? plain.address().toString() : here.stand->address(), u"Build server"_s);
+        known.kind = aJetKvm ? u"jetkvm"_s : known.kind;
+        const QString id = put(own, known);
+        QVERIFY(!id.isEmpty());
+        const OwnKvm before = kvmOf(own.wall, id);
+        const QByteArray keptBefore = own.secrets.all.value(LocalWall::secretOf(id));
+        const QSignalSpy changed(&own.wall, &LocalWall::changed);
+        KvmEditing::Pace pace = roomForTls();
+        pace.otherWay = twoWays(plain.address(), secure.address());
+
+        PlaceOfAPartThatGoes place(sizeof(KvmEditing));
+        QVERIFY(place.at() != nullptr);
+        const std::function<void(KvmEditing*)> freed = [&place](KvmEditing* one) {
+            std::destroy_at(one);
+            static_cast<void>(place.isFree());
+        };
+        std::unique_ptr<KvmEditing, std::function<void(KvmEditing*)>> editing(
+            std::construct_at(static_cast<KvmEditing*>(place.at()), own.wall, pace), freed);
+        RightBeforeItIsTold order(toldBy, which, [&editing] {
+            editing->giveUp();
+            editing.reset();
+        });
+        StandIn& asked = aJetKvm ? *secure.stand : where == "here"_L1 ? *here.stand : *there.stand;
+        asked.beforeAnswer = [&asked, &order, last] {
+            if (asked.asked.constLast().path == last) {
+                order.mayBegin();
+            }
+        };
+
+        KvmEditing::Typed typed = asItIs(own.wall, id);
+        typed.name = u"Another name"_s;
+        typed.password = taken || aJetKvm ? u"secret"_s : u"another one"_s;
+        if (where == "there"_L1) {
+            typed.address = there.stand->address();
+        }
+        int told = 0;
+        editing->change(id, typed, [&told](const KvmEditing::Outcome&) { ++told; });
+        QTRY_VERIFY2_WITH_TIMEOUT(editing == nullptr, "its last answer never came", 20000);
+        QVERIFY2(place.isWatched(), "Windows does not say who touches what was freed: this case shows nothing");
+        // (That word, which was held up by this alone, its driver's going, and whatever either would have begun.)
+        QTest::qWait(300);
+        QVERIFY2(place.touched() == 0, "a change that is gone was read when its driver told what its last answer was");
+        QCOMPARE(told, 0);
+        QVERIFY(changed.isEmpty());
+        QCOMPARE(kvmOf(own.wall, id), before);
+        QCOMPARE(own.secrets.all.value(LocalWall::secretOf(id)), keptBefore);
+        QCOMPARE(asked.count(last), 1);
     }
 
     void aFingerprintIsWrittenAsThePageShowsIt()

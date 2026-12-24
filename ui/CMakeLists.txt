@@ -52,6 +52,7 @@ qt_add_qml_module(qkvm_ui
         pc_source.h pc_source.cpp
         server_session.h server_session.cpp
         server_source.h server_source.cpp
+        browser_sign_in.h browser_sign_in.cpp
         session_view.h session_view.cpp
         settings_view.h settings_view.cpp
         updates_view.h updates_view.cpp
@@ -146,6 +147,7 @@ qt_add_qml_module(qkvm_ui
         qml/screens/MachineMenu.qml
         qml/screens/MediaBox.qml
         qml/screens/NoticeList.qml
+        qml/screens/OpenInBox.qml
         qml/screens/OwnExportBox.qml
         qml/screens/OwnImportBox.qml
         qml/screens/Question.qml
@@ -311,6 +313,7 @@ qkvm_add_test(test_ui_live_picture SOURCES tests/test_live_picture.cpp LIBRARIES
 qkvm_add_test(test_ui_look SOURCES tests/test_look.cpp LIBRARIES qkvm_ui)
 qkvm_add_test(test_ui_video_host SOURCES tests/test_video_host.cpp LIBRARIES qkvm_ui)
 target_compile_definitions(test_ui_video_host PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+target_include_directories(test_ui_video_host PRIVATE "${CMAKE_SOURCE_DIR}/engine/tests")
 # Its limit is measured, as the gate's time margins ask (it took 104.1 s of the two minutes, 87%, under the address
 # sanitizer in gate int1202p): under the address sanitizer too, the slowest of its presets, on a builder VM of 24 cores at
 # 155 cases: 98.2 s alone, 91.5 to 133.4 s four at once, 96.5 to 97.8 s eight at once beside 24 busy processes, and 119.7
@@ -339,6 +342,10 @@ target_compile_definitions(test_ui_own_wall_proxmox PRIVATE QKVM_TESTDATA="${CMA
 qkvm_add_test(test_ui_notices SOURCES tests/test_notices.cpp LIBRARIES qkvm_ui)
 qkvm_add_test(test_ui_pc_source SOURCES tests/test_pc_source.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
 qkvm_add_test(test_ui_server_source SOURCES tests/test_server_source.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
+# A sign-in in the browser (0.5.0) from the press to the wall, against a stand-in that answers as 0.5.0 does; no browser is
+# ever opened.
+qkvm_add_test(test_ui_browser_sign_in SOURCES tests/test_browser_sign_in.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
+target_compile_definitions(test_ui_browser_sign_in PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 qkvm_add_test(test_ui_single_instance SOURCES tests/test_single_instance.cpp LIBRARIES qkvm_ui)
 # What a start finds of an update that did not finish, in a folder of the test's own (the setup's staged install).
 qkvm_add_test(test_ui_unfinished_update SOURCES tests/test_unfinished_update.cpp LIBRARIES qkvm_ui)
@@ -359,6 +366,7 @@ qkvm_add_test(test_ui_wall_key SOURCES tests/test_wall_key.cpp LIBRARIES qkvm_ui
 qkvm_add_test(test_ui_wall_windows SOURCES tests/test_wall_windows.cpp tests/place_that_does_not_answer.h
     LIBRARIES qkvm_ui qkvm_ui_pretend qkvm_core_stand_in)
 target_compile_definitions(test_ui_wall_windows PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+target_include_directories(test_ui_wall_windows PRIVATE "${CMAKE_SOURCE_DIR}/engine/tests")
 qkvm_add_test(test_ui_window_keeper SOURCES tests/test_window_keeper.cpp LIBRARIES qkvm_ui)
 qkvm_add_test(test_ui_settings_view SOURCES tests/test_settings_view.cpp LIBRARIES qkvm_ui qkvm_ui_pretend)
 qkvm_add_test(test_ui_updates_view SOURCES tests/test_updates_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in bcrypt)
@@ -380,9 +388,11 @@ qkvm_add_test(test_ui_own_kvms_view SOURCES tests/test_own_kvms_view.cpp LIBRARI
 # And the settings box itself, in its sections, by the buttons and keys a person presses, over the same
 # kind of wall. (Measured whole on the slow cores of a loaded PC, 2026-11-16, with the VNC servers by hand, 84
 # cases: 394.05 and 441.11 s in the debug preset, and 315.16 s under the address sanitizer, the asan preset's
-# one run. The larger, Debug's, is under half of 900: 900 in every preset. 600 was 72% of Debug's then.)
+# one run. The larger, Debug's, is under half of 900: 900 in every preset. 600 was 72% of Debug's then. Since then
+# Debug took 792 s on a PC with Windows on Arm, and the start page's cases came to it, 28 to 42 s in Debug on a
+# builder VM: 1200, in every preset.)
 qkvm_add_test(test_ui_settings_screens SOURCES tests/test_settings_screens.cpp
-    LIBRARIES qkvm_ui qkvm_uiplugin qkvm_ui_pretend qkvm_core_stand_in bcrypt TIMEOUT 900)
+    LIBRARIES qkvm_ui qkvm_uiplugin qkvm_ui_pretend qkvm_core_stand_in bcrypt TIMEOUT 1200)
 # (And VNC servers by hand, over TLS with the tests' own certificates.)
 target_include_directories(test_ui_settings_screens PRIVATE ../core/tests ../rfb/tests)
 target_compile_definitions(test_ui_settings_screens PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
@@ -400,7 +410,7 @@ target_compile_definitions(test_ui_amt_screens PRIVATE
 # (It speaks to stand-in servers through whole sessions, eighty times over: four minutes now, 238.52 to
 # 243.93 s in all three presets of 2026-10-26, which was 80% of the 300 it had: 420.)
 qkvm_add_test(test_ui_server_session SOURCES tests/test_server_session.cpp
-    LIBRARIES qkvm_ui qkvm_core_stand_in TIMEOUT 420)
+    LIBRARIES qkvm_ui qkvm_core_stand_in TIMEOUT 500)
 target_compile_definitions(test_ui_server_session PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # (Five thousand lines and the made-up kvmd beside them, whose drive's read-backs a later case set: more sections than
 # an object file holds by default in Debug, C1128.)
@@ -421,16 +431,17 @@ endforeach()
 # 840; the bar's room at every width, the most of it one test of 99 rows of widths and walls, 664.89 and
 # 530.33 s: 1050. The address sanitizer's are not measured yet: the one program they were took about as long
 # there as in Debug (684.85 and 693.09 s, gate 21), so each has its Debug limit there until a gate has
-# measured it. Release: 600, as the one program had (198.45 s for all).
+# measured it. Release: 600, as the one program had (198.45 s for all). (The boxes' and the console's anew by the gates
+# of 0.5.0 on the VM, 593.42 and 679.74 s in Debug: 950 and 1100.)
 # (tools/test_review_guards.ps1 holds each preset to these, as CTest applies them.)
 set_tests_properties(test_ui_wall_screens PROPERTIES
     TIMEOUT "$<IF:$<CONFIG:Debug>,840,$<IF:$<CONFIG:RelWithDebInfo>,840,600>>")
 set_tests_properties(test_ui_bar_screens PROPERTIES
     TIMEOUT "$<IF:$<CONFIG:Debug>,1050,$<IF:$<CONFIG:RelWithDebInfo>,1050,600>>")
 set_tests_properties(test_ui_console_screens PROPERTIES
-    TIMEOUT "$<IF:$<CONFIG:Debug>,1020,$<IF:$<CONFIG:RelWithDebInfo>,1020,600>>")
+    TIMEOUT "$<IF:$<CONFIG:Debug>,1100,$<IF:$<CONFIG:RelWithDebInfo>,1100,600>>")
 set_tests_properties(test_ui_box_screens PROPERTIES
-    TIMEOUT "$<IF:$<CONFIG:Debug>,700,$<IF:$<CONFIG:RelWithDebInfo>,700,600>>")
+    TIMEOUT "$<IF:$<CONFIG:Debug>,950,$<IF:$<CONFIG:RelWithDebInfo>,950,600>>")
 
 qkvm_add_test(test_ui_alerts_view SOURCES tests/test_alerts_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
 # This PC's own screen watches in the alerts, in Details and in the Change box (c7).

@@ -168,6 +168,9 @@ private slots:
             pve.guests.insert(vmid, ProxmoxByHand::Guest{u"vm%1"_s.arg(vmid)});
         }
         ProxmoxDevice::Pace pace = quickProxmox();
+        // (Twelve lines let in at once, with the program's own time for it: built to look after its memory, as the gate
+        // builds it, they often take longer than the short one, and nothing here is about that time.)
+        pace.connectWithinMs = ProxmoxDevice::Pace().connectWithinMs;
         std::vector<std::unique_ptr<ProxmoxDevice>> devices;
         std::vector<std::unique_ptr<QSignalSpy>> over;
         for (qint64 vmid = 100; vmid < 112; ++vmid) {
@@ -180,8 +183,9 @@ private slots:
         QVERIFY(QTest::qWaitFor(
             [&over] { return std::ranges::all_of(over, [](const auto& spy) { return !spy->isEmpty(); }); }, 20000));
         for (const auto& device : devices) {
-            QCOMPARE(device->status().state, u"online"_s);
-            QCOMPARE(device->status().version, u"Proxmox VE 9.2.21"_s);
+            const Status how = device->status();
+            QVERIFY2(how.state == u"online"_s, qPrintable(how.state + u": "_s + how.errorMessage));
+            QCOMPARE(how.version, u"Proxmox VE 9.2.21"_s);
         }
         QCOMPARE(pve.asked(u"GET /version"_s), 1);
         // (Each asked on its own line first what answers there: outside review of 0.2.0, 3.2.)

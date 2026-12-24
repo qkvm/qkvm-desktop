@@ -9,8 +9,9 @@
 
 namespace qkvm::engine {
 
-// What the engine asks of whoever hosts it. Both may be called from any thread, and must come back
-// at once: they are for noting that something is to be done, not for doing it.
+// What the engine asks of whoever hosts it. Each may be called from any thread, and must come back
+// at once: they are for noting that something is to be done, not for doing it. None is called once the
+// scene has ended: its end waits for a call under way, and for nothing else.
 struct Host {
     std::function<void()> somethingNew; // a newer picture is ready: draw soon
     std::function<void(Fault)> fault;
@@ -59,6 +60,8 @@ struct Screenshot {
 // What one window shows: its streams and where each is drawn.
 class Scene {
 public:
+    // Waits for no picture that is still being decoded: such a stream ends by itself once that is over, and tells
+    // nobody of it.
     virtual ~Scene() = default;
 
     // Any thread; a draw that is under way on another is waited for. A stream is the scene's: what

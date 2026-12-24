@@ -1,6 +1,49 @@
 # Changes
 
-## 0.4.0 (beta)
+## 0.5.0
+
+- Security: at an IPv6 address over HTTPS or TLS, qKVM could trust a certificate made out to somebody else, of a KVM,
+  another device or a qKVM server. Earlier versions have this fault too, so update if you use IPv6 addresses. The
+  certificate now has to contain that very address. If one does not, qKVM says that it is not trusted: a server's it
+  shows you and asks about, and a device's you look at with "Review certificate" in the device's Edit box. Where
+  trusting it is not enough, use the name as the address, or a certificate with the address in it. Names and IPv4
+  addresses are checked as before.
+- Sign in to a qKVM server 0.5.0 or later in your browser, with an account of an identity provider too. qKVM opens the
+  server's own sign-in page and shows a code to type there. Type the code only on the page qKVM opened. Where that page
+  is at another address than the server's, or another account than last time signed in, qKVM says so and asks first.
+- Find devices lists Tailscale and NetBird beside this PC's networks where their client is installed. Tick one, and
+  the search also looks for KVMs, servers and PCs with Intel AMT among the other machines of your tailnet, each shown
+  with its name there. Nothing is asked of a tailnet you did not tick, and where one could not be asked, the box says
+  why. A Comet or PiKVM that answers at two addresses is listed once, and you choose which one to use.
+- Open in for the KVMs of this PC's own wall too: Open in... in a KVM's menu takes its MeshCentral page, its RustDesk
+  ID and its Remote Desktop host, and the menu then opens it there. An exported wall file carries them, and Import takes
+  them from one that the web app wrote.
+- Quiet hours for the notifications of alerts, by this PC's clock and on the days you tick (Settings, Alerts and
+  incidents): what is still wrong when they end, or when a pause ends, is told then. And a reminder of a machine that
+  is still in trouble, every 30 minutes up to once a day, if you choose one. Both are off until you set them, and are
+  for this PC alone.
+- Going back to 0.4.0 loses the Open in links of this PC's own wall, the quiet hours and the reminder. The copy of the
+  settings kept at that start (settings.json.0.5.0.bak) still has them.
+- Over plain HTTP, a qKVM server's password and session now go only on a connection on which a qKVM server has just
+  said that it is one. Whatever else answers at its address is given neither. Use HTTPS all the same: only its
+  certificate says which server answers.
+- Intel AMT: where a card over TLS could not read its PC's number, Add and Edit look at the certificate a PC's TLS port
+  shows before they use its plain HTTP port. Where it is that card's, it may be the same PC: qKVM says so and does not
+  sign in.
+- Server boards: where the controller lists a button's choices on a page of their own, qKVM asks again after it which
+  server answers and whether it is on, and sends nothing if the server cannot be read again. An answer of the
+  controller that comes late no longer makes a start into BIOS setup clear another tool's boot override, or restart
+  the server over it.
+- Closing a window no longer waits while a picture of a machine in it is still being decoded.
+- On the start page, "Sources..." stands beside "Lock qKVM". In earlier versions it lay under that button.
+- On a network without the internet, a KVM or qKVM server over HTTPS could be said not to be reached at first, while
+  Windows looked for its list of trusted roots at Microsoft. A connection now waits a second at most to learn whether
+  Microsoft answers.
+- Known limits, as in 0.4.0: a certificate taken on Windows' word is not looked up for revocation. On a PiKVM or GL.iNet
+  KVM, a restart asked with a mount is refused, with nothing pressed, where the KVM's board cannot be read within half
+  a second of its switch, as over a slow far line.
+
+## 0.4.0
 
 - A qKVM server before 0.4.0 is only looked at: nothing that acts on a machine (power, keys, text, mouse, media, BIOS
   setup, a console's pass, a PC's view) is sent to it, and its machines' menus say to update it to 0.4.0 or later. Take

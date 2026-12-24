@@ -1795,7 +1795,8 @@ private slots:
         // The first makes whoever sits here an operator (said at the next asking of who is signed
         // in): the first's order is no longer theirs to make. The second's goes on, and is saved.
         desk.firstQkvm.role = u"operator"_s;
-        QTRY_VERIFY_WITH_TIMEOUT(!one.wall.arranging(), 5000);
+        // (That asking waits on the status rounds: with the status 300 ms slow it took 6.35 s on 2026-12-22.)
+        QTRY_VERIFY_WITH_TIMEOUT(!one.wall.arranging(), 15'000);
         QVERIFY(two.wall.arranging());
         two.wall.placeAt(key(desk.second, u"d"_s), 0);
         two.wall.saveOrder();
@@ -2225,6 +2226,9 @@ private slots:
         const QString kvm = key(desk.pc, build);
         const QString firstA = key(desk.first, u"a"_s);
         QTRY_COMPARE(stateOnTheCardOf(menu.wall, kvm), u"online"_s);
+        // (And the first server's machine: what it can be asked comes with its status, after its wall. Chosen before
+        // that, no box opened, on a busy machine on 2026-12-22.)
+        QTRY_COMPARE(stateOnTheCardOf(box.wall, firstA), u"online"_s);
         // A menu is open, a box for keys, a run that was refused and can be sent once more, a
         // pick, and this PC's order is being made.
         menu.actions.open(kvm);
@@ -2634,7 +2638,9 @@ private slots:
         QTRY_VERIFY(desk.firstServer.live.isConnected());
         QCOMPARE(desk.firstQkvm.passes,
                  (QList<QByteArray>{"/api/v1/devices/a/live?target=9f86d081884c7d659a2feaa0c55ad015"}));
-        // (Its Ctrl+Alt+Del is asked about, as an action for the machine in its picture.)
+        // (Its Ctrl+Alt+Del is asked about, as an action for the machine in its picture: from when its status has come,
+        // which says what it can be asked.)
+        QTRY_COMPARE(stateOnTheCardOf(one.wall, a), u"online"_s);
         QVERIFY(one.actions.askViewKeys(a, u"ctrlAltDel"_s, {}));
         QCOMPARE(one.actions.question().value(u"text"_s).toString(), u"Ctrl+Alt+Del on a at first?"_s);
         one.actions.answer(false);

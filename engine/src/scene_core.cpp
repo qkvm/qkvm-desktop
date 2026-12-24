@@ -1,6 +1,5 @@
 #include <algorithm>
 #include <cmath>
-#include <condition_variable>
 #include <cstring>
 #include <map>
 #include <memory>
@@ -10,6 +9,7 @@
 #include <qkvm/base/clock.h>
 
 #include "gpu_core.h"
+#include "host_line.h"
 #include "stream_core.h"
 
 // The shaders, compiled when the engine is built (engine/shaders).
@@ -38,25 +38,27 @@ struct TileConstants {
 
 class SceneCore final : public Scene, private DeviceDependent {
 public:
-    SceneCore(GpuCore& gpu, Host host) : m_gpu(gpu), m_host(std::move(host))
+    SceneCore(GpuCore& gpu, Host host) : m_gpu(gpu), m_host(std::make_shared<HostLine>(std::move(host)))
     {
         m_gpu.attach(static_cast<DeviceDependent*>(this));
-        m_gpu.attach(&m_host);
+        m_gpu.attach(m_host.get());
         const std::lock_guard guard(m_gpu.lock());
         makeDeviceObjects();
     }
 
+    // NOLINTNEXTLINE(bugprone-exception-escape): (out of memory as a stream is handed on: nothing of ours throws)
     ~SceneCore() override
     {
-        // What it took away and the pool still decodes may tell its host until it ends: waited for.
-        {
-            std::unique_lock guard(m_retiring->lock);
-            m_retiring->none.wait(guard, [this] { return m_retiring->count == 0; });
-        }
-        // After this no recovery calls into the scene, and its streams are nobody's but its own. They
-        // end with the scene's other members, without the device's lock: each waits for its decoding.
-        m_gpu.detach(&m_host);
+        // The interface thread ends a window's scene, and waits for no picture here (the second security review of
+        // 0.3.0, 9-C1: a decoder's call cannot be stopped, and a still may take it a second). First its host is told
+        // nothing more, whoever of its streams still decodes; then no recovery calls into the scene, and its streams
+        // are nobody's but its own; and each of them goes as one taken away does.
+        m_host->cut();
+        m_gpu.detach(m_host.get());
         m_gpu.detach(static_cast<DeviceDependent*>(this));
+        for (auto& [id, stream] : m_streams) {
+            retire(std::move(stream));
+        }
     }
 
     Stream& add(StreamId id, Codec codec) override
@@ -124,9 +126,7 @@ public:
             // It was asked for before the device was lost and made anew, here or in another window's
             // draw: it is gone. The host asks for the target again and draws again.
             m_changed = true;
-            if (m_host.somethingNew) {
-                m_host.somethingNew();
-            }
+            m_host->somethingNew();
             return false;
         }
 
@@ -269,10 +269,10 @@ private:
                 // Left for the next draw; the host is asked for one, at once where the stream's
                 // pictures are wanted so.
                 m_changed = true;
-                if (stream.urgent() && m_host.somethingUrgent) {
-                    m_host.somethingUrgent();
-                } else if (m_host.somethingNew) {
-                    m_host.somethingNew();
+                if (stream.urgent()) {
+                    m_host->somethingUrgent();
+                } else {
+                    m_host->somethingNew();
                 }
             }
             // A picture larger than the view it is shown in is drawn only inside that (b10): what of
@@ -424,39 +424,22 @@ private:
         m_changed = true;
     }
 
-    // A stream taken away while its decoding may be under way is ended by the pool once that is over
-    // (2c's reading, L4: taking it away waited for it, up to 45 ms of the interface thread); the scene
-    // waits for those it took away as it ends itself, since until then they may still tell its host.
-    struct Retiring {
-        std::mutex lock;
-        std::condition_variable none;
-        int count = 0;
-    };
+    // A stream taken away while its decoding may be under way, or whose scene ends then, is ended by the pool once that
+    // is over (2c's reading, L4: taking it away waited for it, up to 45 ms of the interface thread): here and now where
+    // nothing runs it. It has nothing of the scene's but the line to its host, which it shares.
     void retire(std::unique_ptr<StreamCore> stream)
     {
         if (stream == nullptr) {
             return;
         }
-        {
-            const std::lock_guard guard(m_retiring->lock);
-            ++m_retiring->count;
-        }
         stream->retire();
         StreamCore* const work = stream.get();
         m_gpu.decodePool().retire(
-            work, [going = std::shared_ptr<StreamCore>(std::move(stream)), retiring = m_retiring]() mutable {
-                going.reset();
-                {
-                    const std::lock_guard guard(retiring->lock);
-                    --retiring->count;
-                }
-                retiring->none.notify_all();
-            });
+            work, [going = std::shared_ptr<StreamCore>(std::move(stream))]() mutable { going.reset(); });
     }
 
     GpuCore& m_gpu;
-    const Host m_host;
-    const std::shared_ptr<Retiring> m_retiring = std::make_shared<Retiring>();
+    const std::shared_ptr<HostLine> m_host;
 
     // All of this with the device's lock held.
     std::map<StreamId, std::unique_ptr<StreamCore>> m_streams;

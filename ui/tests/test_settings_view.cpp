@@ -1,8 +1,12 @@
+#include <algorithm>
+
+#include <QDateTime>
 #include <QFile>
 #include <QSignalSpy>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTime>
 #include <QVariant>
 #include <QVariantMap>
 
@@ -241,6 +245,75 @@ private slots:
         QVERIFY(!view.staysInTray());
         QCOMPARE(changed.count(), 2);
         QVERIFY(!core::Settings(desk.file).remembered().staysInTray);
+    }
+
+    // The quiet hours and the reminders of the alerts: chosen, remembered, and what the alerts are told by.
+    void quietHoursAndRemindersAreChosenAndRemembered()
+    {
+        Desk desk;
+        ui::SettingsView view(desk.windows, desk.settings);
+        const QDateTime night(QDate(2026, 12, 21), QTime(23, 0)); // a Monday
+        QVERIFY(!view.quietHours());
+        QCOMPARE(view.remindAfter(), 0);
+        QVERIFY(!view.alertsAreToldAt(night).quiet);
+        QCOMPARE(view.alertsAreToldAt(night).remindAfter, 0);
+        // (Neither time can be chosen before there are any: nothing is written.)
+        view.setQuietFrom(60);
+        QVERIFY(!desk.settings.remembered().quietHours.areSet());
+
+        view.setQuietHours(true);
+        QCOMPARE(view.quietFrom(), 22 * 60);
+        QCOMPARE(view.quietTo(), 7 * 60);
+        QVERIFY(view.alertsAreToldAt(night).quiet);
+        QVERIFY(!view.alertsAreToldAt(night.addSecs(qint64{8} * 3600)).quiet);
+        view.setQuietFrom(23 * 60 + 30);
+        view.setQuietTo(6 * 60);
+        QVERIFY(!view.alertsAreToldAt(night).quiet);
+        // The two are never one minute, nor no minute of the day.
+        for (const int none : {23 * 60 + 30, -1, 24 * 60}) {
+            view.setQuietTo(none);
+            QCOMPARE(view.quietTo(), 6 * 60);
+        }
+        view.setQuietFrom(6 * 60);
+        QCOMPARE(view.quietFrom(), 23 * 60 + 30);
+        view.setQuietDay(u"tue"_s, true);
+        view.setQuietDay(u"mon"_s, true);
+        view.setQuietDay(u"tue"_s, false);
+        QCOMPARE(view.quietDays(), QStringList{u"mon"_s});
+        QVERIFY(view.alertsAreToldAt(night.addSecs(3600)).quiet);
+        QVERIFY(!view.alertsAreToldAt(night.addDays(1).addSecs(3600)).quiet);
+        view.setRemindAfter(240);
+        view.setRemindAfter(45);
+        QCOMPARE(view.remindAfter(), 240);
+
+        const core::Settings again(desk.file);
+        QCOMPARE(again.remembered().quietHours, (core::QuietHours{23 * 60 + 30, 6 * 60, {u"mon"_s}}));
+        QCOMPARE(again.remembered().remindAfter, 240);
+        // Off again: none, and the days stay as they were ticked.
+        view.setQuietHours(false);
+        QVERIFY(!view.quietHours());
+        QCOMPARE(core::Settings(desk.file).remembered().quietHours, (core::QuietHours{-1, -1, {u"mon"_s}}));
+    }
+
+    void theTimesOfTheQuietHoursAreHalfHoursAndTheOneThatIsSet()
+    {
+        const auto minutes = [](const QVariantList& times) {
+            QList<int> all;
+            for (const QVariant& one : times) {
+                all.append(one.toMap().value(u"value"_s).toInt());
+            }
+            return all;
+        };
+        const QList<int> plain = minutes(ui::SettingsView::quietTimes(22 * 60, 7 * 60));
+        QCOMPARE(plain.size(), 47);
+        QVERIFY(plain.contains(22 * 60) && !plain.contains(7 * 60));
+        // (Another minute, as the file may have it, is there to be seen.)
+        const QList<int> odd = minutes(ui::SettingsView::quietTimes(22 * 60 + 5, 7 * 60 + 5));
+        QCOMPARE(odd.size(), 49);
+        QVERIFY(odd.contains(22 * 60 + 5) && std::ranges::is_sorted(odd));
+        for (const QVariant& one : ui::SettingsView::quietTimes(0, 1)) {
+            QVERIFY(!one.toMap().value(u"label"_s).toString().isEmpty());
+        }
     }
 
     void whetherWindowsShowsMessagesOfTheWallIsRememberedOnThisPc()

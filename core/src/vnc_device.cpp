@@ -167,10 +167,11 @@ void askThere(QObject* home, const Place& place, int withinMs, const std::shared
         home->deleteLater();
         home->thread()->quit();
     };
-    QObject::connect(socket, &QSslSocket::sslErrors, socket, [objected, socket](const QList<QSslError>& errors) {
+    QObject::connect(socket, &QSslSocket::sslErrors, socket, [objected, socket, place](const QList<QSslError>& errors) {
         // What Windows objects to is noted, and the handshake is let finish so that the certificate can be read:
         // nothing is written on this line, whatever is shown.
-        *objected = true;
+        *objected |=
+            kvm::objectedTo(socket->peerCertificate(), errors, false, {}, place.host) != kvm::Objected::PassedOver;
         socket->ignoreSslErrors(errors);
     });
     QObject::connect(socket, &QSslSocket::encrypted, socket, [objected, socket, tell] {
@@ -184,7 +185,10 @@ void askThere(QObject* home, const Place& place, int withinMs, const std::shared
     QObject::connect(socket, &QSslSocket::errorOccurred, socket,
                      [tell] { tell(base::Error{"unreachable", "Device is unreachable"}); });
     QTimer::singleShot(withinMs, socket, [tell] { tell(base::Error{"unreachable", "Device is unreachable"}); });
-    socket->connectToHostEncrypted(place.host, static_cast<quint16>(place.port));
+    // (At an IPv6 address Qt objects to every certificate, and whether it is made out to that is looked at above.)
+    const QString nobodys = kvm::nobodysName(place.host);
+    socket->connectToHostEncrypted(place.host, static_cast<quint16>(place.port),
+                                   nobodys.isEmpty() ? place.host : nobodys);
 }
 
 } // namespace
@@ -278,13 +282,16 @@ QString wholeLeft(QString text, qsizetype most)
 
 // What a line that ended for its certificate says, as every line of the program's says it (the web's _connect_error);
 // nothing for any other end.
-std::optional<base::Error> certificateEnd(DeviceLine::End why)
+std::optional<base::Error> certificateEnd(DeviceLine::End why, const QString& host)
 {
     if (why == DeviceLine::End::CertificateChanged) {
         return base::Error{"cert_mismatch", "Certificate does not match the one saved for this device"};
     }
-    if (why == DeviceLine::End::CertificateUntrusted || why == DeviceLine::End::CertificateOfUnknownSigner) {
+    if (why == DeviceLine::End::CertificateUntrusted) {
         return base::Error{"cert_invalid", "The device's certificate is not trusted"};
+    }
+    if (why == DeviceLine::End::CertificateOfUnknownSigner) {
+        return base::Error{"cert_invalid", kvm::bySignerSentence(host)};
     }
     if (why == DeviceLine::End::CertificateChainNotSent) {
         return base::Error{"cert_invalid", kvm::chainNotSentSentence};
@@ -803,7 +810,7 @@ void VncDevice::greetingCame(bool there, std::optional<DeviceLine::End> why)
     m_greetingWait.stop();
     // A line that ended for its certificate: something answers there, and shows another than the server is known by
     // (or one Windows does not trust). Said as the screen says it, and not as gone (outside review c9a-2, L1).
-    m_greetingRefused = why ? certificateEnd(*why) : std::nullopt;
+    m_greetingRefused = why ? certificateEnd(*why, m_greeting->host()) : std::nullopt;
     m_gone = !there && !m_greetingRefused;
     // (Let go of later, never from inside what it says: closed with a goodbye where it greeted, and kept until it has
     // gone; cut where it said nothing that counts.)

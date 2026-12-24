@@ -171,6 +171,16 @@ void knowByWhatItShowed(OwnKvm& kvm, const QUrl& address, const KvmProbe::Found&
 // other way, over TLS beside over plain HTTP, is "same_device" whatever was kept beside: never
 // kept both (LocalWall::notBothWays, 3-V1).
 std::optional<base::Error> inTheWay(const QList<OwnKvm>& there, const OwnKvm& kvm, const QByteArray& shown = {});
+// The TLS port to look at, with no password, before a PC with Intel AMT is signed in to over plain HTTP at `plain`: a
+// card of these over TLS that knows no number of its PC (its account may not read it) is known by its engine's
+// certificate alone, so that no number the plain way tells says that both are one PC, and only what the engine shows
+// over TLS does (3-C2 of the first security review of 0.3.0, and the rest of 3-V1). Nothing: there is no such card,
+// and a card that knows its number is told by it; or `plain` is not at an engine's own plain port (`ports`): behind a
+// gateway that sends each port on, 16993 may be another PC's.
+std::optional<QUrl> tlsToLookAtBeside(const QUrl& plain, const QList<OwnKvm>& there, const EnginePorts& ports);
+// ...and why that PC is not signed in to the plain way, where that port showed the certificate such a card is known by
+// ("same_device"; its sentence says "may be": one certificate may be on several engines, T26).
+std::optional<base::Error> mayBeOverTlsAlready(const QList<OwnKvm>& there, const QByteArray& shown);
 
 } // namespace kvm
 
@@ -197,7 +207,8 @@ std::optional<base::Error> inTheWay(const QList<OwnKvm>& there, const OwnKvm& kv
 //    where one was and no KVM answered there (whatever did, T37): added at the engine's TLS port, or at its plain
 //    port only where "http://" was typed, and there by the web's rule (kvm::engineWayOf, "plain_only"; P1), and never
 //    the plain way where a card of the wall is at that host over TLS at the engine's TLS port ("not_in_the_clear",
-//    T27).
+//    T27), or where that TLS port shows the certificate a card that knows no number of its PC is known by
+//    ("same_device", kvm::mayBeOverTlsAlready).
 //    At a name, each question is asked at each of the name's addresses, the next beside one that lets no line in
 //    within a moment, and the first address where something answers is the one (KvmProbe::askAtEachAddress,
 //    Found::at; Y3). A name at no address a line can be held to is asked by the name, and signed in to so.
@@ -384,6 +395,9 @@ private:
     QList<QUrl> m_enginePlaces;
     QList<KvmProbe::Found> m_atEngines;
     bool m_portTyped = false;
+    // What the TLS port beside an engine's plain port that was typed showed (kvm::tlsToLookAtBeside); empty: nothing,
+    // or not asked. (Where no port was typed, both were asked, and judged with every HTTPS.)
+    QByteArray m_shownOverTls;
     // The engine's TLS port has been asked once more in this adding (Pace::tlsRefusedWithinMs).
     bool m_tlsAskedAgain = false;
     kvm::SchemeTyped m_schemeTyped = kvm::SchemeTyped::Neither;

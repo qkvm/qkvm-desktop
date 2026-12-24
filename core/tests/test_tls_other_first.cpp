@@ -80,11 +80,12 @@ KvmdDevice::Pace quick()
 
 // Asks, lets the program's loop run until the answer is there, and gives it.
 template <typename Answer>
-base::Result<Answer> answerTo(const std::function<void(std::function<void(base::Result<Answer>)>)>& ask)
+base::Result<Answer> answerTo(const std::function<void(std::function<void(base::Result<Answer>)>)>& ask,
+                              int withinMs = 20'000)
 {
     QList<base::Result<Answer>> answers;
     ask([&](base::Result<Answer> answer) { answers.append(std::move(answer)); });
-    if (!QTest::qWaitFor([&] { return !answers.isEmpty(); }, 20000)) {
+    if (!QTest::qWaitFor([&] { return !answers.isEmpty(); }, withinMs)) {
         return base::Error{"never", "The call was never answered."};
     }
     return answers.takeFirst();
@@ -200,14 +201,16 @@ private slots:
     void theDriverOfAKvmSpeaksPlainHttpAsEver()
     {
         MadeUpKvm kvm;
-        // (Its sign-in waits as a real KVM's does: the short times are for the refusals above, where nothing goes
-        // out at all, and 1.5 s to be let in was too short for a loaded test run.)
+        // (Its sign-in waits long: the short times are for the refusals above, where nothing goes out at all. This is
+        // about whether plain HTTP is spoken, not how soon, and on a VM that is held up for a while 1.5 s to be let in
+        // was too short, and ten too: a gate of 2026-12-22, where every program beside this one took two to ten times
+        // as long as ever.)
         KvmdDevice::Pace patient = quick();
-        patient.connectWithinMs = 10'000;
-        patient.quietMs = 10'000;
-        patient.transferMs = 10'000;
+        patient.connectWithinMs = 30'000;
+        patient.quietMs = 30'000;
+        patient.transferMs = 30'000;
         KvmdDevice device(kvm.where(), u"secret"_s, patient);
-        const auto who = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); });
+        const auto who = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); }, 90'000);
         QVERIFY2(who.ok(), who.ok() ? "" : who.error().code.c_str());
         QCOMPARE(kvm.signIns, 1);
     }

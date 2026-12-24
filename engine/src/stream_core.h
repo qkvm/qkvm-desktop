@@ -13,6 +13,7 @@
 #include "decode_pool.h"
 #include "decoder.h"
 #include "gpu_core.h"
+#include "host_line.h"
 
 namespace qkvm::engine {
 
@@ -50,7 +51,10 @@ struct Drawable {
     ColourRows colours{};
 };
 
-// A stream, inside. Four kinds of state, each with its own lock and none held while another is
+// A stream, inside. It is its scene's until it is taken away or the scene ends, and from then on the pool's, which ends
+// it once nothing of it runs (DecodePool::retire): so it may outlive its scene, but never the GpuCore.
+//
+// Four kinds of state, each with its own lock and none held while another is
 // asked for, except as GpuCore says:
 //
 //   the inbox      packets waiting to be decoded                    its own lock
@@ -59,7 +63,7 @@ struct Drawable {
 //   the drawing    what is on the card for this stream              the device's lock
 class StreamCore final : public Stream, public DecodePool::Work, public CardDecoderHolder {
 public:
-    StreamCore(GpuCore& gpu, const Host& host, Codec codec);
+    StreamCore(GpuCore& gpu, std::shared_ptr<HostLine> host, Codec codec);
     ~StreamCore() override;
 
     void push(const Packet& packet) override;
@@ -180,8 +184,14 @@ private:
     bool makePlanes(const AVFrame& frame, int count, int shiftX, int shiftY);
     bool drawFromTheCard(Picture& picture);
 
+    // A picture is there to be drawn: the host is told, as to be drawn at once where this is urgent.
+    void tellOfAPicture();
+
+    // (First, and so gone last: GpuCore::streams counts this until all of it is gone.)
+    const GpuCore::CountedStream m_counted;
     GpuCore& m_gpu;
-    const Host& m_host;
+    // Its scene's, which this may outlive.
+    const std::shared_ptr<HostLine> m_host;
     const Codec m_codec;
 
     std::mutex m_inboxLock;

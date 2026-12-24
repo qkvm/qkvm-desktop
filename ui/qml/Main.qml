@@ -31,7 +31,7 @@ Window {
     readonly property bool screenshotHoldsWindow: (enlargedLoader.item as Enlarged)?.screenshotHoldsWindow ?? false
     // The title of a box of this window with changes that are not saved; empty: none. The program does not close for an
     // update while one is (WallWindows::whatHoldsAnUpdate).
-    readonly property string unsavedEdit: addKvmBox.unsaved ? addKvmBox.title : editKvmBox.unsaved ? editKvmBox.title : textBox.unsaved ? textBox.title : settingsBox.unsavedEdit
+    readonly property string unsavedEdit: addKvmBox.unsaved ? addKvmBox.title : editKvmBox.unsaved ? editKvmBox.title : textBox.unsaved ? textBox.title : openInBox.unsaved ? openInBox.title : settingsBox.unsavedEdit
     property bool consoleOnTop: false
     readonly property bool consolePinAllowed: enlarged && !displaying && visibility !== Window.FullScreen && (security === null || !security.locked)
     flags: Qt.Window | (consolePinAllowed && consoleOnTop ? Qt.WindowStaysOnTopHint : 0)
@@ -49,7 +49,7 @@ Window {
     // The wall is only shown, for a monitor on the wall: no bar, as the page's display mode.
     readonly property bool displaying: walled && wall.displaying
     // A box lies over the wall.
-    readonly property bool boxOpen: sourcesBox.opened || workspacesBox.opened || appLockBox.opened || aboutBox.opened || exportBox.opened || importBox.opened || ownExportBox.opened || ownImportBox.opened || settingsBox.opened || machineMenu.opened || keysBox.opened || textBox.opened || runBox.opened || questionBox.opened || addKvmBox.opened || editKvmBox.opened || mediaBox.opened
+    readonly property bool boxOpen: sourcesBox.opened || workspacesBox.opened || appLockBox.opened || aboutBox.opened || exportBox.opened || importBox.opened || ownExportBox.opened || ownImportBox.opened || settingsBox.opened || machineMenu.opened || keysBox.opened || textBox.opened || openInBox.opened || runBox.opened || questionBox.opened || addKvmBox.opened || editKvmBox.opened || mediaBox.opened
 
     // The wall's own order is being made by hand: the cards are moved, and nothing else is done.
     readonly property bool arranging: walled && wall.arranging
@@ -332,11 +332,16 @@ Window {
         enabled: window.session !== null && window.session.canChooseSource && !window.control.on
         onActivated: sourcesBox.open()
     }
+    // Where the lock's button has the corner: beside it and on its line, or above it in a narrow window, where the
+    // start page's card would be under it.
     Button {
+        readonly property bool above: appLockButton.visible && window.width < 760
+
         objectName: "startSources"
-        anchors.right: parent.right
-        anchors.bottom: parent.bottom
-        anchors.margins: 16
+        anchors.right: appLockButton.visible && !above ? appLockButton.left : parent.right
+        anchors.rightMargin: above ? appLockButton.anchors.margins : appLockButton.visible ? 8 : 16
+        anchors.bottom: above ? appLockButton.top : parent.bottom
+        anchors.bottomMargin: above ? 8 : appLockButton.visible ? appLockButton.anchors.margins : 16
         visible: !window.walled && window.session !== null && window.session.canChooseSource
         text: qsTr("Sources…")
         onClicked: sourcesBox.open()
@@ -349,8 +354,10 @@ Window {
     Button {
         objectName: "startWorkspaces"
         anchors.left: parent.left
+        // (In a narrow window clear of the start page's card.)
+        anchors.leftMargin: window.width < 760 ? 8 : 16
         anchors.bottom: parent.bottom
-        anchors.margins: 16
+        anchors.bottomMargin: 16
         visible: !window.walled && window.workspaces !== null && window.workspaces.allowed
         text: qsTr("Saved workspaces…")
         onClicked: workspacesBox.open()
@@ -463,6 +470,7 @@ Window {
         security: window.security
     }
     Button {
+        id: appLockButton
         objectName: "appLockButton"
         anchors.right: parent.right
         anchors.bottom: parent.bottom
@@ -652,7 +660,7 @@ Window {
         objectName: "machineMenu"
         actions: window.actions
     }
-    // The two boxes a menu leads to: keys of one's own choosing, and a text to type.
+    // The boxes a menu leads to: keys of one's own choosing, and a text to type.
     SendKeys {
         id: keysBox
 
@@ -663,6 +671,13 @@ Window {
         id: textBox
 
         objectName: "typeText"
+        actions: window.actions
+    }
+    // And where else a KVM of this PC's own wall is opened.
+    OpenInBox {
+        id: openInBox
+
+        objectName: "openInBox"
         actions: window.actions
     }
     // How one thing done to several machines is going.

@@ -17,7 +17,8 @@ class SessionView : public QObject {
     QML_ELEMENT
     QML_UNCREATABLE("The screens are handed this by the program.")
     // Where the program is: "address" (which server is still asked), "trust" (the server showed a
-    // certificate that has to be looked at first), "signIn", or "wall".
+    // certificate that has to be looked at first), "signIn", "browser" (somebody signs in on the QKVM's page in the
+    // browser), or "wall".
     Q_PROPERTY(QString stage READ stage NOTIFY changed)
     // Something was asked of the server and has not been answered yet.
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
@@ -56,6 +57,28 @@ class SessionView : public QObject {
     // The QKVM said that it was restarted locked and that nobody has signed in since: it reaches no
     // machine until somebody does. For the stage "signIn".
     Q_PROPERTY(bool locked READ locked NOTIFY changed)
+    // (0.5.0) Whether the QKVM takes a sign-in in the browser now, for the stage "signIn"; whether it does and no
+    // browser opens the address it is spoken to at, so that none is offered; and whether it does not say, as one before
+    // 0.5.0, which takes none.
+    Q_PROPERTY(bool browserOffered READ browserOffered NOTIFY changed)
+    Q_PROPERTY(bool browserNotHere READ browserNotHere NOTIFY changed)
+    Q_PROPERTY(bool browserUnknown READ browserUnknown NOTIFY changed)
+    // For the stage "browser", such a sign-in under way. The code to type on the QKVM's page (empty while it is asked
+    // whether to open one at another address); where this program is connected to, as the page names it too; where that
+    // page is, as a scheme, a host and a port in their own signs,
+    // and whether that is another address than the QKVM is spoken to at, which is opened only by a press
+    // (openBrowserPage); whether it was opened, and whether no browser could be; until when the code can be typed.
+    Q_PROPERTY(QString browserCode READ browserCode NOTIFY changed)
+    Q_PROPERTY(QString browserConnectedTo READ browserConnectedTo NOTIFY changed)
+    Q_PROPERTY(QString browserPlace READ browserPlace NOTIFY changed)
+    Q_PROPERTY(bool browserElsewhere READ browserElsewhere NOTIFY changed)
+    Q_PROPERTY(bool browserOpened READ browserOpened NOTIFY changed)
+    Q_PROPERTY(bool browserFailed READ browserFailed NOTIFY changed)
+    Q_PROPERTY(QString browserUntil READ browserUntil NOTIFY changed)
+    // And once somebody said yes as another account than this PC used that QKVM as before: who, and what they may do,
+    // while it is asked whether they are meant (answerBrowserAccount); empty otherwise.
+    Q_PROPERTY(QString browserAccount READ browserAccount NOTIFY changed)
+    Q_PROPERTY(QString browserRole READ browserRole NOTIFY changed)
     // The server that is named did not answer as a QKVM, and is being asked again by itself: a
     // screen that opens by its display link, which nobody sits at to name its server again. For
     // the stage "address", where it is not busy meanwhile: another address can be typed.
@@ -86,6 +109,18 @@ public:
         bool ownWall = false;
         bool locked = false;
         bool tryingAgain = false;
+        bool browserOffered = false;
+        bool browserNotHere = false;
+        bool browserUnknown = false;
+        QString browserCode;
+        QString browserConnectedTo;
+        QString browserPlace;
+        bool browserElsewhere = false;
+        bool browserOpened = false;
+        bool browserFailed = false;
+        QString browserUntil;
+        QString browserAccount;
+        QString browserRole;
 
         bool operator==(const Shown&) const = default;
     };
@@ -122,11 +157,29 @@ public:
     bool ownWall() const { return m_shown.ownWall; }
     bool locked() const { return m_shown.locked; }
     bool tryingAgain() const { return m_shown.tryingAgain; }
+    bool browserOffered() const { return m_shown.browserOffered; }
+    bool browserNotHere() const { return m_shown.browserNotHere; }
+    bool browserUnknown() const { return m_shown.browserUnknown; }
+    QString browserCode() const { return m_shown.browserCode; }
+    QString browserConnectedTo() const { return m_shown.browserConnectedTo; }
+    QString browserPlace() const { return m_shown.browserPlace; }
+    bool browserElsewhere() const { return m_shown.browserElsewhere; }
+    bool browserOpened() const { return m_shown.browserOpened; }
+    bool browserFailed() const { return m_shown.browserFailed; }
+    QString browserUntil() const { return m_shown.browserUntil; }
+    QString browserAccount() const { return m_shown.browserAccount; }
+    QString browserRole() const { return m_shown.browserRole; }
 
     // What the screens ask for. Each only passes the wish on.
     Q_INVOKABLE void connectTo(const QString& address);
     // `keepSignedIn`: for thirty days, and over the program's end.
     Q_INVOKABLE void signIn(const QString& name, const QString& password, const QString& code, bool keepSignedIn);
+    // In the browser, on the QKVM's own page (`browserOffered`); its page, opened by a press; left again; and whether
+    // the account that said yes there is meant (`browserAccount`).
+    Q_INVOKABLE void signInInBrowser(bool keepSignedIn);
+    Q_INVOKABLE void openBrowserPage();
+    Q_INVOKABLE void cancelBrowserSignIn();
+    Q_INVOKABLE void answerBrowserAccount(bool meant);
     // Yes to the certificate that is shown: this server is known by it from now on.
     Q_INVOKABLE void trustCertificate();
     Q_INVOKABLE void signOut();
@@ -148,6 +201,10 @@ signals:
     void sourceAsked(const QString& source);
     void connectAsked(const QString& address);
     void signInAsked(const QString& name, const QString& password, const QString& code, bool keepSignedIn);
+    void browserSignInAsked(bool keepSignedIn);
+    void browserPageAsked();
+    void browserSignInCancelled();
+    void browserAccountAnswered(bool meant);
     void trustAsked();
     void signOutAsked();
     void anotherServerAsked();

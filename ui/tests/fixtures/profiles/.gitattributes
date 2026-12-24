@@ -3,6 +3,7 @@
 *.sign-ins -text
 *.incidents -text
 *.setup-overrides -text
+*.several-inputs -text
 *.locked -text
 *.jpg binary
 *.version -text

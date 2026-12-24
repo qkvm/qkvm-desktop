@@ -658,6 +658,9 @@ struct AQkvm {
                 "application/json",
                 {"Set-Cookie: qkvm_session=shown1; Path=/; HttpOnly"}};
         }
+        if (asked.path == "/api/v1/handoff/poll") {
+            return core::testing::Answered{200, R"({"state": "waiting", "left": 280})"};
+        }
         if (asked.path == "/api/v1/export") {
             return core::testing::Answered{200, R"({"format": "qkvm-export", "sealed": {}})"};
         }
@@ -1183,6 +1186,17 @@ private slots:
                      answerTo<core::Account>([&](auto done) { client.openDisplay(key, std::move(done)); }).ok();
                  core::wipeInPlace(key);
                  return came;
+             });
+        // (And the verifier of a sign-in in the browser, which lets in whoever holds it once somebody said yes.)
+        road(u"the verifier of a sign-in in the browser"_s, "qkvmEight1Qd6tVerifierOfABrowsersSignIn_-01",
+             [](core::ServerClient& client, const QString& typed) {
+                 QString letters(typed.constData(), typed.size());
+                 const core::HandoffVerifier verifier = core::HandoffVerifier::takenFrom(letters);
+                 core::Handoff begun;
+                 begun.id = u"IdOfASignInBegunInTheBrowser_0123456789-abc"_s;
+                 return answerTo<core::HandoffWord>(
+                            [&](auto done) { client.pollHandoff(begun, verifier, std::move(done)); })
+                     .ok();
              });
         // (And a text typed on a machine through the server, which may be a password: the second security review of
         // 0.3.0, as 1-C4 was checked.)

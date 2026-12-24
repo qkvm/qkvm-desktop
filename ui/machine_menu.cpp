@@ -697,13 +697,19 @@ Menu menuFor(const MenuOf& of)
         enlarge.label = words("Enlarge");
         ways.rows.append(enlarge);
     }
-    // A KVM of this PC's own wall is changed, and taken off the wall, in a box of this program's.
+    // A KVM of this PC's own wall is changed, and taken off the wall, in a box of this program's; and where else it is
+    // opened is set in another, as the page's menu has the two one after the other for an admin.
     if (machine.own) {
         MenuRow edit;
         edit.id = u"edit"_s;
         edit.icon = u"sliders"_s;
         edit.label = words("Edit…");
         ways.rows.append(edit);
+        MenuRow links;
+        links.id = u"openInSet"_s;
+        links.icon = u"external"_s;
+        links.label = words("Open in…");
+        ways.rows.append(links);
     }
     // Its virtual media, in a box of their own (MediaView), as the page's "Media...": for whoever may have them (an
     // admin of its qKVM, in person, or anybody at this PC's own wall: MenuOf::media), where the server, or this PC's

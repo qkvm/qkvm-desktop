@@ -112,6 +112,11 @@ void ActionsView::typeText(const QString& text, bool enter)
     emit textAsked(text, enter);
 }
 
+void ActionsView::saveOpenIn(const QString& meshCentral, const QString& rustDesk, const QString& rdp)
+{
+    emit openInAsked(meshCentral, rustDesk, rdp);
+}
+
 void ActionsView::loadClipboard()
 {
     if (!m_allowed || m_busy || m_form.value(QStringLiteral("kind")).toString() != QStringLiteral("text") ||

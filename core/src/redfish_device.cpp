@@ -752,7 +752,14 @@ struct RedfishDevice::Pressing {
     bool sent = false;         // the command went (or may have gone) out
     QString place;             // the computer's, where it is confirmed
     QString sentKind;          // the kind of reset sent
-    qint64 listedFrom = -1;    // as it began, its controller's list read anew (Ask::listedFrom)
+    // As it began, or as its choices were read on a page of their own: its controller's list read anew since
+    // (Ask::listedFrom).
+    qint64 listedFrom = -1;
+    // The kinds of reset its controller describes on a page of their own, once read; and what was wanted of them as
+    // they were (offer, 6-F3).
+    std::optional<QStringList> described;
+    QStringList wantedThen;
+    std::optional<QJsonObject> controller; // its controller's own page, once read (its restart)
     std::function<void(base::Result<Done>)> done;
 };
 
@@ -1445,6 +1452,7 @@ void RedfishDevice::request(const Ask& question, std::function<void(base::Result
             if (tries.held) {
                 tries.held->out = true;
             }
+            tries.askedAs = ++m_asks;
             m_asker.send(sent, used, [this, question, tries, used, done = std::move(done)](base::Result<Reply> reply) {
                 if (tries.held) {
                     tries.held->out = false;
@@ -1458,6 +1466,7 @@ void RedfishDevice::request(const Ask& question, std::function<void(base::Result
                 if (status != 401) {
                     // (Read by whoever is handed this, before anything else runs: checkedRead, controllerUnder.)
                     m_answeredToken = used;
+                    m_lastAnswer = ReadAt{tries.askedAs, ++m_asks};
                     done(std::move(reply));
                     return;
                 }
@@ -1565,7 +1574,7 @@ void RedfishDevice::askAgainBefore(const Ask& question, std::function<void(base:
                         // of the question: one answered as too late meanwhile among them, whose press's clearing may
                         // not have decided yet, and another tool's choice it shows is not cleared for want of a word of
                         // it; the eighth re-check of the outside review of 0.2.1, of t1.2.)
-                        keepInMind(found, judged.value());
+                        keepInMind(found, judged.value(), under.at);
                         if (tries.held && tries.held->over()) {
                             // (Answered as too late meanwhile, after its grace: nothing of it is sent, and what the
                             // read comes to decides nothing more. The seventh re-check, x1.2.)
@@ -1874,7 +1883,7 @@ void RedfishDevice::nextComputer(const std::shared_ptr<ComputerSearch>& search)
         }
         // (What it shows of its override is kept in mind by a press that has this place: the seventh re-check of the
         // outside review of 0.2.1, t1.2.)
-        keepInMind(place, computer.value());
+        keepInMind(place, computer.value(), m_lastAnswer);
         if (redfish::serverNumber(computer.value()) == search->number) {
             // Read on past the first that gives its number: where another of them gives it too (boards whose maker
             // gave them one number for all, a placeholder that passes for one), which is the card's cannot be told,
@@ -1902,7 +1911,7 @@ void RedfishDevice::placesOf(const QJsonObject& rootSaid, const QString& system,
              }
              // (What it shows of its override is kept in mind by a press that has this place: the seventh re-check of
              // the outside review of 0.2.1, t1.2: a discovery after a 401 read it, and let it go.)
-             keepInMind(system, computer.value());
+             keepInMind(system, computer.value(), m_lastAnswer);
              // The chassis and the controller the computer names as its own, taken first (an iDRAC lists every disk
              // enclosure as a chassis too); the first the root lists only where it names none of its own, and none
              // where that cannot be read.
@@ -2014,7 +2023,7 @@ void RedfishDevice::checkedRead(const QString& place, bool vital, qint64 by,
         // (The session of this very answer: nothing ran since it came. The judge may sign in anew before it is
         // over, to ask the controller's number: what is handed on is the session it judged.)
         const Checked checked{m_answeredToken,
-                              redfish::markOf(reply.value().headersAsSent.value("etag"), system.value())};
+                              redfish::markOf(reply.value().headersAsSent.value("etag"), system.value()), m_lastAnswer};
         judge(
             redfish::serverNumber(system.value()), checked.token, place,
             [this, done, checked, said = system.value()](const base::Result<void>& judged) {
@@ -2909,71 +2918,79 @@ void RedfishDevice::act(const Action& what, std::function<void(base::Result<Done
             pressed(pressing, places.error());
             return;
         }
-        // Which server answers, asked before anything is sent to it (the controller's restart included): what
-        // decides the command is this read, and the command goes under the session it was answered under.
-        checkedRead(
-            places.value().system, true,
-            [this, pressing, places = places.value()](const base::Result<QJsonObject>& system, const Checked& checked) {
-                if (!system) {
-                    pressed(pressing, system.error());
+        decide(pressing, places.value());
+    });
+}
+
+void RedfishDevice::decide(const std::shared_ptr<Pressing>& pressing, const Places& places)
+{
+    // Which server answers, asked before anything is sent to it (the controller's restart included): what
+    // decides the command is this read, and the command goes under the session it was answered under. (Once more after
+    // the page of its own that a controller describes the command's choices on was read: offer, 6-F3.)
+    checkedRead(
+        places.system, true, [this, pressing, places](const base::Result<QJsonObject>& system, const Checked& checked) {
+            if (!system) {
+                pressed(pressing, system.error());
+                return;
+            }
+            pressing->place = places.system;
+            if (pressing->kind == "locate_on"_L1 || pressing->kind == "locate_off"_L1) {
+                const std::optional<redfish::Light> lights = redfish::locator(system.value());
+                if (!lights) {
+                    pressed(pressing, base::Error{"action_failed", "This controller has no locator light to switch"});
                     return;
                 }
-                pressing->place = places.system;
-                if (pressing->kind == "locate_on"_L1 || pressing->kind == "locate_off"_L1) {
-                    const std::optional<redfish::Light> lights = redfish::locator(system.value());
-                    if (!lights) {
-                        pressed(pressing,
-                                base::Error{"action_failed", "This controller has no locator light to switch"});
+                light(pressing, places.system, pressing->kind == "locate_on"_L1 ? lights->lightUp : lights->putOut,
+                      checked.mark, false);
+                return;
+            }
+            if (!pressing->ofTheComputer) {
+                if (places.manager.isEmpty()) {
+                    pressed(pressing, base::Error{"action_failed", "This controller does not say how to restart it"});
+                    return;
+                }
+                if (pressing->controller) {
+                    // (Read before the page its choices are on: nothing is read after the server was asked for again.)
+                    offer(pressing, *pressing->controller, "#Manager.Reset"_L1, places.manager,
+                          redfish::wanted(pressing->kind, true), places);
+                    return;
+                }
+                read(places.manager, true, [this, pressing, places](const base::Result<QJsonObject>& itself) {
+                    if (!itself) {
+                        pressed(pressing, itself.error());
                         return;
                     }
-                    light(pressing, places.system, pressing->kind == "locate_on"_L1 ? lights->lightUp : lights->putOut,
-                          checked.mark, false);
-                    return;
-                }
-                if (!pressing->ofTheComputer) {
-                    if (places.manager.isEmpty()) {
-                        pressed(pressing,
-                                base::Error{"action_failed", "This controller does not say how to restart it"});
-                        return;
-                    }
-                    read(places.manager, true,
-                         [this, pressing, manager = places.manager](const base::Result<QJsonObject>& itself) {
-                             if (!itself) {
-                                 pressed(pressing, itself.error());
-                                 return;
-                             }
-                             offer(pressing, itself.value(), "#Manager.Reset"_L1, manager,
-                                   redfish::wanted(pressing->kind, true));
-                         });
-                    return;
-                }
-                // What depends on whether it is on is not decided on a state it does not say (counted as on, a
-                // power button would shut it down): stricter than the web, and said why.
-                static const QStringList states{u"On"_s, u"Off"_s, u"PoweringOn"_s, u"PoweringOff"_s};
-                const QString power = kvmd::plain(system.value().value("PowerState"_L1), 20);
-                if (!states.contains(power) && (pressing->kind == "power_on"_L1 || pressing->kind == "power_off"_L1 ||
-                                                pressing->kind == "atx_power"_L1)) {
-                    pressed(
-                        pressing,
+                    pressing->controller = itself.value();
+                    offer(pressing, itself.value(), "#Manager.Reset"_L1, places.manager,
+                          redfish::wanted(pressing->kind, true), places);
+                });
+                return;
+            }
+            // What depends on whether it is on is not decided on a state it does not say (counted as on, a
+            // power button would shut it down): stricter than the web, and said why.
+            static const QStringList states{u"On"_s, u"Off"_s, u"PoweringOn"_s, u"PoweringOff"_s};
+            const QString power = kvmd::plain(system.value().value("PowerState"_L1), 20);
+            if (!states.contains(power) && (pressing->kind == "power_on"_L1 || pressing->kind == "power_off"_L1 ||
+                                            pressing->kind == "atx_power"_L1)) {
+                pressed(pressing,
                         base::Error{"action_failed",
                                     (power.isEmpty() ? u"The controller does not say whether the server is on or off: "
                                                        u"nothing was sent"_s
                                                      : u"The controller says the server is \"%1\", neither on nor off: "
                                                        u"nothing was sent"_s.arg(power))
                                         .toStdString()});
-                    return;
-                }
-                const bool running = redfish::runs(system.value());
-                if ((pressing->kind == "power_on"_L1 && running) || (pressing->kind == "power_off"_L1 && !running)) {
-                    // Asked for by what is wanted, not by which button: forty servers ticked after a power
-                    // cut, of which some came back by themselves, are not sorted into two piles by hand first.
-                    pressed(pressing, Done{running ? u"already on"_s : u"already off"_s});
-                    return;
-                }
-                offer(pressing, system.value(), "#ComputerSystem.Reset"_L1, places.system,
-                      redfish::wanted(pressing->kind, running));
-            });
-    });
+                return;
+            }
+            const bool running = redfish::runs(system.value());
+            if ((pressing->kind == "power_on"_L1 && running) || (pressing->kind == "power_off"_L1 && !running)) {
+                // Asked for by what is wanted, not by which button: forty servers ticked after a power
+                // cut, of which some came back by themselves, are not sorted into two piles by hand first.
+                pressed(pressing, Done{running ? u"already on"_s : u"already off"_s});
+                return;
+            }
+            offer(pressing, system.value(), "#ComputerSystem.Reset"_L1, places.system,
+                  redfish::wanted(pressing->kind, running), places);
+        });
 }
 
 void RedfishDevice::takeItsNumber(const std::shared_ptr<Pressing>& pressing, const QString& answeredOf)
@@ -3060,8 +3077,17 @@ void RedfishDevice::notItsServer(const std::shared_ptr<Pressing>& pressing, cons
 }
 
 void RedfishDevice::offer(const std::shared_ptr<Pressing>& pressing, const QJsonObject& resource,
-                          QLatin1StringView action, const QString& place, const QStringList& wanted)
+                          QLatin1StringView action, const QString& place, const QStringList& wanted,
+                          const Places& places)
 {
+    if (pressing->described && pressing->wantedThen != wanted) {
+        // (Switched on or off while its choices were read: what this button does is another thing now, and nobody
+        // asked for that. 6-F3.)
+        pressed(pressing, base::Error{"action_failed", "Nothing was sent: the server was switched on or off while its "
+                                                       "controller was asked what it offers. Look at the card, and "
+                                                       "press again."});
+        return;
+    }
     const redfish::Offered offered = redfish::offeredKinds(resource, action);
     if (offered.targetUnreadable) {
         // A place it gave that is none of its own: nothing goes, there or anywhere (F3 of the outside code review of
@@ -3106,9 +3132,20 @@ void RedfishDevice::offer(const std::shared_ptr<Pressing>& pressing, const QJson
         choose({});
         return;
     }
-    // (Its description of the action: where that cannot be read, the usual kind is asked for, as ever.)
-    read(offered.described, false, [choose](const base::Result<QJsonObject>& info) {
-        choose(info ? redfish::kindsIn(info.value()) : QStringList());
+    if (pressing->described) {
+        choose(*pressing->described);
+        return;
+    }
+    // Its description of the action, on a page of its own: where that cannot be read, the usual kind is asked for, as
+    // ever. That read stands between the answer of which server this is and the command, and another may stand there
+    // by its end: so that is asked once more, and the command decided on that answer, with nothing read after it
+    // (6-F3 of the outside security review of 0.3.0).
+    read(offered.described, false, [this, pressing, places, wanted](const base::Result<QJsonObject>& info) {
+        pressing->described = info ? redfish::kindsIn(info.value()) : QStringList();
+        pressing->wantedThen = wanted;
+        // (A server that gives no number is told by its controller's list alone: that is read anew after it too.)
+        pressing->listedFrom = now();
+        decide(pressing, places);
     });
 }
 

@@ -115,7 +115,7 @@ bool meansAway(const std::string& code)
 }
 
 // Why its signalling line ended before it said what it is, in the drivers' words.
-base::Error whyTheLineEnded(DeviceLine::End why)
+base::Error whyTheLineEnded(DeviceLine::End why, const QString& host)
 {
     switch (why) {
     case DeviceLine::End::NotAsked:
@@ -133,7 +133,7 @@ base::Error whyTheLineEnded(DeviceLine::End why)
     case DeviceLine::End::CertificateChainNotSent:
         return DeviceAsker::certificateChainNotSent();
     case DeviceLine::End::CertificateOfUnknownSigner:
-        return DeviceAsker::certificateOfAnUnknownSigner();
+        return DeviceAsker::certificateOfAnUnknownSigner(host);
     case DeviceLine::End::Silent:
     case DeviceLine::End::Late:
         return DeviceAsker::tookTooLong();
@@ -1027,7 +1027,7 @@ void JetKvmDevice::openTheLine(const std::shared_ptr<Road>& road, const QByteArr
         disconnect(road->end);
         line->deleteLater();
         if (why != DeviceLine::End::SignedOut) {
-            const base::Error error = whyTheLineEnded(why);
+            const base::Error error = whyTheLineEnded(why, m_where.address.host());
             arrive(road, meansAway(error.code) ? failed(error) : error);
             return;
         }

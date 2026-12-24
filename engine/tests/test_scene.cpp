@@ -3302,8 +3302,8 @@ private slots:
     // 2d's reading (L4): a stream taken away decodes nothing more of what waited for it, and is urgent no more:
     // a machine shown large with eight 2160p key frames waiting is taken away while its decoding is held
     // in its host's telling of the first of them (as to be drawn at once), which only this test lets go
-    // (Hold); the scene ends once that one is over, and the host is told nothing as to be drawn at once
-    // after it was taken away. And a server's screen shown large is taken away while a change of it is
+    // (Hold); the scene ends, the stream goes once that one is over, and the host is told nothing as to be drawn at
+    // once after it was taken away. And a server's screen shown large is taken away while a change of it is
     // being applied, held there by the device's own slowApplying until this test lets go
     // (Gpu::applyingHeld), with three more waiting: that one ends after it was taken away, and is told of
     // as to be drawn at once no more; nothing more is. (Before: the count read as one 2160p key frame
@@ -3335,6 +3335,7 @@ private slots:
             const std::uint64_t takenBefore = gpu->packetsTaken();
             scene->remove(1);
             hold.letGo();
+            QTRY_COMPARE(gpu->streams(), 0);
             scene.reset();
             QCOMPARE(hold.tellings(), before);
             QCOMPARE(gpu->packetsTaken(), takenBefore);
@@ -3357,6 +3358,7 @@ private slots:
         const std::uint64_t takenBefore = gpu->packetsTaken();
         scene->remove(1);
         gpu->slowApplying(0);
+        QTRY_COMPARE(gpu->streams(), 0);
         scene.reset();
         QCOMPARE(hold.tellings(), 1);
         QCOMPARE(gpu->packetsTaken(), takenBefore);
@@ -3397,9 +3399,10 @@ private slots:
         qInfo() << "the first draw of sixty-four cards after a lost device took" << drawing.elapsed() << "ms";
     }
 
-    // ... and a scene that ends while a card it took away still decodes waits for that one: nothing of
-    // the card reaches the scene's host after the scene is gone (an address sanitizer run says the rest).
-    void aSceneThatEndsWaitsForTheCardsItTookAway()
+    // ... and where a scene ends while a card it took away still decodes, nothing of the card reaches the scene's host
+    // after the scene is gone (an address sanitizer run says the rest; test_engine_endings holds the decoding, and
+    // shows that the scene's end does not wait for it).
+    void aSceneThatEndedIsToldNothingOfTheCardsItTookAway()
     {
         const std::unique_ptr<engine::Gpu> gpu = softwareGpu();
         QVERIFY(gpu != nullptr);

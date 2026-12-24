@@ -225,7 +225,7 @@ private slots:
         QVERIFY(!file.isEmpty());
         // (As api_v1-from.txt names it: a copy changed by hand is no longer what the server promises.)
         QCOMPARE(QCryptographicHash::hash(file, QCryptographicHash::Sha256).toHex(),
-                 QByteArray("19c135e4ceec16ed9d6404d80d3f6a7f5660832459a67799dbb2c6aa09d734ae"));
+                 QByteArray("316b43a0de3d9c5a105e2a2feb056cbd8e50ba7a3e22df40e93b26abefacaf15"));
         QCOMPARE(theApi()["api"_L1].toString(), u"v1"_s);
         QVERIFY(theApi()["requests"_L1].toArray().size() > 30);
     }
@@ -308,6 +308,13 @@ private slots:
         client.signIn(u"anna"_s, u"correct horse"_s, u"123456"_s, true, noted());
         QVERIFY(came());
         client.openDisplay("qkvm_" + QByteArray(43, 'k'), noted());
+        QVERIFY(came());
+        const core::HandoffVerifier verifier = std::move(core::HandoffVerifier::made()).value();
+        client.beginHandoff(verifier.challenge(), noted());
+        QVERIFY(came());
+        core::Handoff begun;
+        begun.id = QString(43, u'i');
+        client.pollHandoff(begun, verifier, noted());
         QVERIFY(came());
         QVERIFY(answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok());
         client.askStatus(noted());
@@ -581,11 +588,13 @@ private slots:
             {u"changed"_s, u"MachineActions::told"_s},
             {u"timeout"_s, u"ServerClient::mayHaveBeenDone"_s},
             {u"dropped"_s, u"ServerClient::mayHaveBeenDone"_s},
-            {u"internal"_s, u"ServerClient::mayHaveBeenDone and saidNothing"_s},
+            {u"internal"_s, u"ServerClient::mayHaveBeenDone and saidNothing, BrowserSignIn"_s},
+            {u"busy"_s, u"BrowserSignIn"_s},
+            {u"rate_limited"_s, u"ServerClient::beginHandoff and pollHandoff"_s},
             {u"no_stream"_s, u"WallFeed (a stream being woken)"_s},
             {u"no_live"_s, u"LivePicture (isANo), MergedWall"_s},
             {u"in_use"_s, u"LivePicture (isANo), MergedWall"_s},
-            {u"not_found"_s, u"LivePicture (isANo), DetailsView"_s},
+            {u"not_found"_s, u"LivePicture (isANo), DetailsView, BrowserSignIn"_s},
             {u"not_allowed"_s, u"LivePicture (isANo), DetailsView"_s},
             {u"forbidden"_s, u"LivePicture (isANo), DetailsView"_s},
             {u"no_picture"_s, u"DetailsView (the picture of an alert)"_s},
@@ -620,7 +629,7 @@ private slots:
              {u"core/src/server_client.cpp"_s, u"core/src/server_types.cpp"_s, u"core/src/wall_feed.cpp"_s,
               u"ui/media_view.cpp"_s, u"ui/machine_actions.cpp"_s, u"ui/bulk_run.cpp"_s, u"ui/merged_wall.cpp"_s,
               u"ui/live_picture.cpp"_s, u"ui/details_view.cpp"_s, u"ui/server_source.cpp"_s, u"ui/server_session.cpp"_s,
-              u"ui/files_view.cpp"_s, u"ui/control.cpp"_s, u"ui/wall_cards.cpp"_s}) {
+              u"ui/browser_sign_in.cpp"_s, u"ui/files_view.cpp"_s, u"ui/control.cpp"_s, u"ui/wall_cards.cpp"_s}) {
             const QString source = sourceOf(path);
             QVERIFY2(!source.isEmpty(), qPrintable(path));
             for (const QRegularExpressionMatch& found : compared.globalMatch(source)) {

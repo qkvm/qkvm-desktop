@@ -87,6 +87,10 @@ MachineActions::MachineActions(ActionsView& view, WallView& wall, WallMachines& 
     connect(&m_view, &ActionsView::cardActionAsked, this, &MachineActions::cardAction);
     connect(&m_view, &ActionsView::keysAsked, this, &MachineActions::sendKeys);
     connect(&m_view, &ActionsView::textAsked, this, &MachineActions::typeText);
+    connect(&m_view, &ActionsView::openInAsked, this,
+            [this](const QString& meshCentral, const QString& rustDesk, const QString& rdp) {
+                saveTheLinks({meshCentral, rustDesk, rdp});
+            });
     connect(&m_view, &ActionsView::formCloseAsked, this, [this] { closeForm(); });
     connect(&m_view, &ActionsView::textFormAsked, this, [this](const QString& key) {
         const auto* machine = machineOf(key);
@@ -555,6 +559,9 @@ void MachineActions::choose(const QString& row)
             if (at) {
                 emit m_view.editAsked(at.machine, false);
             }
+        } else if (chosen->id == "openInSet"_L1) {
+            const core::Machine whom = *machine;
+            openTheLinks(whom);
         } else if (chosen->id == "media"_L1) {
             // (The menu goes: the box opens in its place, as the page's does.)
             openMedia(m_open);
@@ -884,6 +891,61 @@ void MachineActions::openForm(const core::Machine& machine, const QString& kind)
     m_formKind = kind;
     m_formSeen = seen;
     m_view.showForm({{u"kind"_s, kind}, {u"machine"_s, machine.name}, {u"problem"_s, QString()}});
+}
+
+void MachineActions::openTheLinks(const core::Machine& machine)
+{
+    close();
+    m_formFor = machine;
+    m_formOf = sourceOf(machine.id);
+    m_formKind = u"openIn"_s;
+    m_formSeen.reset();
+    showTheLinks(machine, QString());
+}
+
+void MachineActions::showTheLinks(const core::Machine& machine, const QString& amiss)
+{
+    m_view.showForm({{u"kind"_s, u"openIn"_s},
+                     {u"machine"_s, machine.name},
+                     {u"problem"_s, amiss},
+                     {u"meshCentral"_s, machine.openIn.meshCentral},
+                     {u"rustDesk"_s, machine.openIn.rustDesk},
+                     {u"rdp"_s, machine.openIn.rdp}});
+}
+
+void MachineActions::saveTheLinks(const core::OpenIn& typed)
+{
+    if (!m_formFor || m_formKind != "openIn"_L1) {
+        return;
+    }
+    const core::Machine machine = *m_formFor;
+    const Reached at = m_machines.reach(machine.id);
+    if (!at || !mayActAt(at.source)) {
+        return;
+    }
+    at.place->setOpenIn(
+        at.machine, typed, machine.ownMark,
+        [guard = QPointer<MachineActions>(this), machine](const base::Result<core::OpenIn>& kept) {
+            if (guard == nullptr) {
+                return;
+            }
+            // (Answered a turn later: the box may be gone by then, or be open for another.)
+            const bool stillOpen =
+                guard->m_formFor && guard->m_formKind == "openIn"_L1 && guard->m_formFor->id == machine.id;
+            if (kept) {
+                if (stillOpen) {
+                    guard->closeForm();
+                }
+                guard->m_view.notices()->tell(Notices::Kind::Done, words("%1: Open in links saved").arg(machine.name));
+                return;
+            }
+            const QString why = QString::fromStdString(kept.error().message);
+            if (stillOpen) {
+                guard->showTheLinks(machine, why);
+            } else {
+                guard->m_view.notices()->tell(Notices::Kind::Failed, words("%1: %2").arg(machine.name, why));
+            }
+        });
 }
 
 void MachineActions::closeForm(bool continuing)

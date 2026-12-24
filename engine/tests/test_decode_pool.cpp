@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <QElapsedTimer>
+#include <QScopeGuard>
 #include <QTest>
 
 #include <qkvm/base/clock.h>
@@ -349,6 +350,67 @@ private slots:
         QTest::qWait(100);
         QCOMPARE(works[2].ran(), 0);
         QCOMPARE(ended.load(), 1);
+    }
+
+    // A pool that is closed says whether anything still runs, for whoever may not wait for it (9-C1), and takes nothing
+    // more up: what waited is never run. What ends retired work is still running too, while its work is not.
+    void aClosedPoolSaysWhetherAnythingRunsAndTakesNothingUp()
+    {
+        {
+            DecodePool idle(2);
+            QVERIFY(idle.close());
+            QVERIFY(idle.close()); // (asked again)
+            Works works(idle, 1);
+            works[0].release(); // (taken up all the same, it would run through, and be counted)
+            idle.wake(&works[0], true);
+            idle.join();
+            QCOMPARE(works[0].ran(), 0);
+        }
+        DecodePool pool(2);
+        Works works(pool, 2);
+        // (One word of the test's for the end of retired work: let go of as the test ends, also where it failed.)
+        struct Ending {
+            std::atomic<bool> began{false};
+            std::atomic<bool> letGo{false};
+        };
+        const auto ending = std::make_shared<Ending>();
+        const auto letGoAtTheEnd = qScopeGuard([&ending] { ending->letGo = true; });
+        pool.wake(&works[0], true);
+        QTRY_VERIFY(works[0].isRunning());
+        QVERIFY2(!pool.close(), "a pool whose thread runs work said that nothing runs");
+        works[1].release();
+        pool.wake(&works[1], true);
+        pool.retire(&works[0], [ending] {
+            ending->began = true;
+            while (!ending->letGo) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+        });
+        works[0].release();
+        QTRY_VERIFY(ending->began.load());
+        QVERIFY2(!pool.close(), "a pool whose thread ends retired work said that nothing runs");
+        ending->letGo = true;
+        QTRY_VERIFY(pool.close());
+        pool.join();
+        pool.join(); // (nothing is left to wait for)
+        QCOMPARE(works[1].ran(), 0);
+    }
+
+    // ... and is joined only once the end of what was retired is over: whatever that end uses may go right after.
+    void joiningWaitsForTheEndOfWhatWasRetired()
+    {
+        DecodePool pool(2);
+        Works works(pool, 1);
+        std::atomic<bool> ended{false};
+        pool.wake(&works[0], true);
+        QTRY_VERIFY(works[0].isRunning());
+        pool.retire(&works[0], [&ended] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            ended = true;
+        });
+        works[0].release();
+        pool.join();
+        QVERIFY(ended.load());
     }
 
     // (The outside review of 2026-11-05, F4.) Work that is to be woken later is woken at its time and

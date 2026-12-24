@@ -140,12 +140,11 @@ try {
     # What the person who unpacks it reads first. Plain ASCII, short; the version from the program itself.
     $windows = if ($Arch -eq 'arm64') { 'Windows 11 on ARM (ARM64)' } else { 'Windows 10 and 11 (x64)' }
     @"
-qKVM Desktop $version beta, for $windows
+qKVM Desktop $version, for $windows
 
 qKVM Desktop shows the screens of the machines behind your KVMs and server
 boards, and gives you their keyboard and mouse: on its own, or with a qKVM
-server. This is a beta: try it where a mistake costs little, and tell us what
-you find at https://github.com/qkvm/qkvm-desktop/issues
+server. Tell us what you find at https://github.com/qkvm/qkvm-desktop/issues
 
 To start: extract the whole ZIP, then open qkvm-desktop.exe in that folder.
 Keep the DLLs and the plugins and qml folders beside it. Nothing is installed;

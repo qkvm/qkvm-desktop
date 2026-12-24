@@ -5,7 +5,8 @@ import Qkvm
 // Then, where the server shows a certificate Windows does not know, that certificate, to be compared
 // with what QKVM printed when it started. Then what the server asks for, with the page's words: the
 // name where it has more than one account, the password, and the code where the account has a
-// second step.
+// second step. Or, where the server takes it, the browser: its own page is opened there, and the
+// code to type on it stands here until somebody has.
 Item {
     id: screen
 
@@ -13,7 +14,12 @@ Item {
 
     readonly property bool trusting: session.stage === "trust"
     readonly property bool signingIn: session.stage === "signIn"
-    readonly property bool naming: !trusting && !signingIn
+    readonly property bool inBrowser: session.stage === "browser"
+    readonly property bool naming: !trusting && !signingIn && !inBrowser
+    // Of the browser: whether another account than before is asked about, or another address; or its code stands here.
+    readonly property bool askingWho: inBrowser && session.browserAccount !== ""
+    readonly property bool askingWhere: inBrowser && !askingWho && session.browserElsewhere && !session.browserOpened
+    readonly property bool showingCode: inBrowser && !askingWho && !askingWhere
 
     // The keyboard is where the next thing is typed. A certificate is not said yes to with a key
     // that was meant for something else: while one is shown, the keyboard is nowhere.
@@ -21,8 +27,8 @@ Item {
         if (!visible)
             return;
         // (To the screen itself while a certificate is shown, and not to the button that says yes:
-        // a key pressed for something else would press it.)
-        if (trusting)
+        // a key pressed for something else would press it. So too beside the browser.)
+        if (trusting || inBrowser)
             screen.forceActiveFocus();
         else if (naming)
             address.takeFocus();
@@ -38,7 +44,7 @@ Item {
     function submit() {
         // (What is sent is on show no longer, as on the page.)
         password.conceal();
-        if (session.busy || trusting)
+        if (session.busy || trusting || inBrowser)
             return;
         if (naming) {
             if (address.text.trim() !== "") {
@@ -172,7 +178,7 @@ Item {
             Text {
                 textFormat: Text.PlainText
                 width: parent.width
-                visible: screen.signingIn
+                visible: screen.signingIn || screen.inBrowser
                 text: Words.signInTo.arg(screen.session.address)
                 color: Theme.text
                 font.pixelSize: Theme.titleSize
@@ -183,7 +189,7 @@ Item {
                 textFormat: Text.PlainText
                 objectName: "notEncrypted"
                 width: parent.width
-                visible: screen.signingIn && !screen.session.encrypted
+                visible: (screen.signingIn || screen.inBrowser) && !screen.session.encrypted
                 text: Words.notEncrypted
                 color: Theme.warn
                 font.pixelSize: Theme.smallSize
@@ -199,6 +205,66 @@ Item {
                 color: Theme.muted
                 font.pixelSize: Theme.smallSize
                 wrapMode: Text.WordWrap
+            }
+            // In the browser, above the password, as the page has its identity provider's; or why not at this address.
+            Text {
+                objectName: "browserNotHere"
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.signingIn && screen.session.browserNotHere
+                text: Words.signInInBrowserNotHere
+                color: Theme.muted
+                font.pixelSize: Theme.smallSize
+                wrapMode: Text.WordWrap
+            }
+            Button {
+                objectName: "signInInBrowser"
+                width: parent.width
+                visible: screen.signingIn && screen.session.browserOffered
+                text: Words.signInInBrowser
+                hint: Words.signInInBrowserHint
+                enabled: !screen.session.busy
+                onClicked: screen.session.signInInBrowser(keep.checked)
+            }
+            Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.signingIn && screen.session.browserOffered
+                text: Words.signInInBrowserHint
+                color: Theme.muted
+                font.pixelSize: Theme.smallSize
+                wrapMode: Text.WordWrap
+            }
+            Item {
+                width: parent.width
+                height: or.implicitHeight
+                visible: screen.signingIn && screen.session.browserOffered
+
+                Rectangle {
+                    anchors.left: parent.left
+                    anchors.right: or.left
+                    anchors.rightMargin: 10
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 1
+                    color: Theme.line
+                }
+                Text {
+                    id: or
+
+                    textFormat: Text.PlainText
+                    anchors.centerIn: parent
+                    text: Words.orWithAPassword
+                    color: Theme.muted
+                    font.pixelSize: Theme.smallSize
+                }
+                Rectangle {
+                    anchors.left: or.right
+                    anchors.leftMargin: 10
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    height: 1
+                    color: Theme.line
+                }
             }
             Field {
                 id: name
@@ -236,14 +302,146 @@ Item {
                 checked: true
                 text: Words.keepSignedIn
             }
-            // (0.4.0) Who signs in through the qKVM's identity provider has no password there, and the wall answers such a
-            // name as it does a wrong password, counting the try: said before anybody tries, with what to ask for.
+            // Who signs in through the qKVM's identity provider has no password there, and the wall answers such a name
+            // as it does a wrong password, counting the try: said before anybody tries, where the browser is not offered,
+            // with what can be done.
             Text {
                 textFormat: Text.PlainText
                 objectName: "providerAccounts"
                 width: parent.width
-                visible: screen.signingIn
-                text: Words.providerAccounts
+                visible: screen.signingIn && !screen.session.browserOffered && !screen.session.browserNotHere
+                text: screen.session.browserUnknown ? Words.providerAccountsOlder : Words.providerAccountsLocked
+                color: Theme.muted
+                font.pixelSize: Theme.smallSize
+                wrapMode: Text.WordWrap
+            }
+
+            // In the browser: another address than this qKVM's first, before any browser opens there.
+            Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.askingWhere
+                text: Words.signInElsewhere.arg(screen.session.address)
+                color: Theme.warn
+                font.pixelSize: Theme.textSize
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                objectName: "browserPlace"
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.askingWhere
+                text: screen.session.browserPlace
+                color: Theme.text
+                font.pixelSize: Theme.textSize
+                font.weight: Font.DemiBold
+                wrapMode: Text.WrapAnywhere
+            }
+            Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.askingWhere
+                text: Words.signInElsewhereOnlyIfKnown
+                color: Theme.muted
+                font.pixelSize: Theme.smallSize
+                wrapMode: Text.WordWrap
+            }
+            // Then the code. It is read here and typed there: that is what a link sent by somebody else cannot do, and
+            // so nothing here copies it.
+            Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.showingCode
+                text: Words.typeTheCode
+                color: Theme.text
+                font.pixelSize: Theme.textSize
+                wrapMode: Text.WordWrap
+            }
+            Rectangle {
+                width: parent.width
+                height: browserCode.implicitHeight + 24
+                visible: screen.showingCode
+                radius: Theme.radius
+                color: Theme.inset
+                border.width: 1
+                border.color: Theme.lineStrong
+
+                Text {
+                    id: browserCode
+
+                    objectName: "browserCode"
+                    textFormat: Text.PlainText
+                    anchors.centerIn: parent
+                    text: screen.session.browserCode
+                    color: Theme.text
+                    font.family: "Consolas"
+                    font.pixelSize: 28
+                    font.letterSpacing: 2
+                    Accessible.name: Words.signInCode + ": " + text
+                }
+            }
+            // Where this program is connected to, to be compared with what the page says of it: a machine that plays the
+            // qKVM is another address there.
+            Text {
+                objectName: "browserConnectedTo"
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.showingCode
+                text: Words.programConnectedTo.arg(screen.session.browserConnectedTo)
+                color: Theme.text
+                font.pixelSize: Theme.textSize
+                font.weight: Font.DemiBold
+                wrapMode: Text.WrapAnywhere
+            }
+            Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.showingCode
+                text: Words.typeItOnlyWhereAlike
+                color: Theme.text
+                font.pixelSize: Theme.textSize
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                objectName: "browserUntil"
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.showingCode
+                text: Words.codeWorksUntil.arg(screen.session.browserUntil)
+                color: Theme.muted
+                font.pixelSize: Theme.smallSize
+                wrapMode: Text.WordWrap
+            }
+            Text {
+                objectName: "browserFailed"
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.showingCode && screen.session.browserFailed
+                text: Words.noBrowserForSignIn
+                color: Theme.bad
+                font.pixelSize: Theme.textSize
+                wrapMode: Text.WordWrap
+            }
+            // And whoever said yes there, where this PC used the qKVM as somebody else before.
+            Text {
+                objectName: "browserAccount"
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.askingWho
+                // (The name last: it is the server's, and what is in it is not filled in again.)
+                text: Words.signedInAsAnother.arg(({
+                        "admin": Words.admin,
+                        "operator": Words.operator
+                    })[screen.session.browserRole] ?? Words.viewer).arg(screen.session.browserAccount)
+                color: Theme.text
+                font.pixelSize: Theme.textSize
+                wrapMode: Text.Wrap
+            }
+            Text {
+                textFormat: Text.PlainText
+                width: parent.width
+                visible: screen.askingWho
+                text: Words.signedInAsAnotherOnlyIfMeant
                 color: Theme.muted
                 font.pixelSize: Theme.smallSize
                 wrapMode: Text.WordWrap
@@ -285,7 +483,7 @@ Item {
                 }
                 Button {
                     anchors.left: parent.left
-                    visible: !screen.naming
+                    visible: screen.trusting || screen.signingIn
                     ghost: true
                     text: Words.anotherQkvm
                     enabled: !screen.session.busy
@@ -309,6 +507,28 @@ Item {
                     primary: screen.session.certificateBefore === ""
                     text: screen.session.certificateBefore === "" ? Words.trustThisCertificate : Words.trustTheNewCertificate
                     onClicked: screen.session.trustCertificate()
+                }
+                Button {
+                    objectName: "cancelBrowser"
+                    anchors.left: parent.left
+                    visible: screen.inBrowser
+                    ghost: true
+                    text: Words.cancel
+                    onClicked: screen.askingWho ? screen.session.answerBrowserAccount(false) : screen.session.cancelBrowserSignIn()
+                }
+                Button {
+                    objectName: "openBrowserPage"
+                    anchors.right: parent.right
+                    visible: screen.inBrowser && !screen.askingWho
+                    text: screen.askingWhere ? Words.openThatPage : Words.openThePageAgain
+                    onClicked: screen.session.openBrowserPage()
+                }
+                Button {
+                    objectName: "browserAccountMeant"
+                    anchors.right: parent.right
+                    visible: screen.askingWho
+                    text: Words.goOn
+                    onClicked: screen.session.answerBrowserAccount(true)
                 }
                 Button {
                     anchors.right: parent.right

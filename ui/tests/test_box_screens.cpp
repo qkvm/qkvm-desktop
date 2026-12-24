@@ -688,6 +688,146 @@ private slots:
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 
+    // Where else a KVM of this PC's own wall is opened, in its box: the web's three lines and their words, with the
+    // links the KVM has, handed over as they are typed; what is amiss is said under them and leaves them as they are.
+    // It holds still meanwhile, its buttons in the window, in the smallest there is too, where its lines scroll and the
+    // one the keyboard goes to is in sight.
+    void theBoxForOpenInHandsOverWhatWasTyped_data()
+    {
+        QTest::addColumn<bool>("smallest");
+        QTest::newRow("as it opens") << false;
+        QTest::newRow("in the smallest window") << true;
+    }
+
+    void theBoxForOpenInHandsOverWhatWasTyped()
+    {
+        QFETCH(bool, smallest);
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        wall.machines()->setTiles(qkvm::ui::pretendWall());
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        qkvm::ui::ActionsView actions;
+        actions.setAllowed(true);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall, &actions);
+        QVERIFY(window != nullptr);
+        if (smallest) {
+            window->resize(window->minimumWidth(), window->minimumHeight());
+        }
+        QVERIFY(bringUp(window));
+        QObject* box = window->findChild<QObject*>(u"openInBox"_s);
+        QVERIFY(box != nullptr);
+        const QSignalSpy saveAsked(&actions, &qkvm::ui::ActionsView::openInAsked);
+        const QSignalSpy closeAsked(&actions, &qkvm::ui::ActionsView::formCloseAsked);
+        const QVariantMap form{{u"kind"_s, u"openIn"_s},        {u"machine"_s, u"NAS"_s},
+                               {u"problem"_s, QString()},       {u"meshCentral"_s, QString()},
+                               {u"rustDesk"_s, u"123456789"_s}, {u"rdp"_s, QString()}};
+        actions.showForm(form);
+        QTRY_VERIFY(box->property("opened").toBool());
+        QVERIFY(window->property("boxOpen").toBool());
+        for (const QString& text :
+             {u"Open in: NAS"_s,
+              u"Links in this machine's menu, to open it in another tool. No password is kept for them or put in "
+              u"them: each tool asks for its own."_s,
+              u"MeshCentral"_s,
+              u"The https address of the machine's page on your MeshCentral, as its browser shows it."_s, u"RustDesk"_s,
+              u"The machine's RustDesk ID, as the RustDesk app shows it. The link opens the app at that ID."_s,
+              u"Remote Desktop"_s,
+              u"Its host name or address, with :port where it is not 3389. The menu gives a small .rdp file holding "
+              u"only that."_s,
+              u"Cancel"_s, u"Save"_s}) {
+            QVERIFY2(saying(window->contentItem(), text) != nullptr, qPrintable(text));
+        }
+        const QQuickItem* mesh = theOne(window, u"openInMeshCentral"_s);
+        const QQuickItem* rustDesk = theOne(window, u"openInRustDesk"_s);
+        const QQuickItem* rdp = theOne(window, u"openInRdp"_s);
+        QVERIFY(mesh != nullptr && rustDesk != nullptr && rdp != nullptr);
+        QCOMPARE(mesh->property("text").toString(), QString());
+        QCOMPARE(rustDesk->property("text").toString(), u"123456789"_s);
+        QCOMPARE(mesh->property("placeholder").toString(), u"https://mesh.example.org/?gotonode=..."_s);
+        QCOMPARE(rustDesk->property("placeholder").toString(), u"123 456 789"_s);
+        QCOMPARE(rdp->property("placeholder").toString(), u"pc-7.example.org"_s);
+        QCOMPARE(window->property("unsavedEdit").toString(), QString());
+        const QString of = smallest ? u"-smallest"_s : QString();
+        keepPictureOf(window, u"open-in"_s + of);
+        const auto standing = [window, box] {
+            QList<QRectF> places{QRectF(box->property("x").toReal(), box->property("y").toReal(),
+                                        box->property("width").toReal(), box->property("height").toReal())};
+            for (const QString& name : {u"openInCancel"_s, u"openInSave"_s}) {
+                const auto* one = window->findChild<QQuickItem*>(name);
+                places.append(one->mapRectToScene(QRectF(0, 0, one->width(), one->height())));
+            }
+            return places;
+        };
+        letTheWallComeToRest(window);
+        const QList<QRectF> before = standing();
+        for (const QRectF& place : before) {
+            QVERIFY(QRectF(0, 0, window->width(), window->height()).contains(place));
+        }
+        const auto* lines = window->findChild<QQuickItem*>(u"openInLines"_s);
+        QVERIFY(lines != nullptr);
+        const auto inSight = [lines](const QQuickItem* one) {
+            const QRectF where = one->mapRectToItem(lines, QRectF(0, 0, one->width(), one->height()));
+            return where.top() >= 0 && where.bottom() <= lines->height();
+        };
+        // The keyboard is in the first of them from the start, and Tab goes to the next.
+        QTRY_VERIFY(mesh->property("hasKeyboard").toBool());
+        type(window, u"https://mesh"_s);
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(rustDesk->property("hasKeyboard").toBool());
+        QTest::keyClick(window, Qt::Key_Tab);
+        QTRY_VERIFY(rdp->property("hasKeyboard").toBool());
+        QTRY_VERIFY(inSight(rdp));
+        type(window, u"pc-7"_s);
+        // Changed and not saved: an update that would close the program waits for it, and names the box.
+        QCOMPARE(window->property("unsavedEdit").toString(), u"Open in: NAS"_s);
+        clickOn(window, theOne(window, u"openInSave"_s));
+        QTRY_COMPARE(saveAsked.count(), 1);
+        QCOMPARE(saveAsked[0], (QVariantList{u"https://mesh"_s, u"123456789"_s, u"pc-7"_s}));
+        // What is amiss is said, the longest of it too, the lines stay as they were typed, and the buttons where they
+        // were.
+        QVariantMap amiss = form;
+        amiss[u"problem"_s] =
+            u"A RustDesk ID has 6 to 32 letters, digits, hyphens and underscores (the ID the RustDesk "
+            u"app shows), and no password."_s;
+        actions.showForm(amiss);
+        const auto* problem = window->findChild<QQuickItem*>(u"openInProblem"_s);
+        QVERIFY(problem != nullptr);
+        QTRY_VERIFY(problem->isVisible());
+        QCOMPARE(problem->property("text").toString(), amiss[u"problem"_s].toString());
+        QVERIFY(!problem->property("truncated").toBool());
+        letTheWallComeToRest(window);
+        QCOMPARE(standing(), before);
+        QCOMPARE(mesh->property("text").toString(), u"https://mesh"_s);
+        QCOMPARE(rdp->property("text").toString(), u"pc-7"_s);
+        keepPictureOf(window, u"open-in-amiss"_s + of);
+        // Enter in a line saves, as in the web's form. (The keyboard is on Save since it was pressed.)
+        clickOn(window, rdp->findChild<QQuickItem*>(u"line"_s));
+        QTRY_VERIFY(rdp->property("hasKeyboard").toBool());
+        QTest::keyClick(window, Qt::Key_Return);
+        QTRY_COMPARE(saveAsked.count(), 2);
+        // Closed, and opened for another: that one's, and nothing of what was typed.
+        clickOn(window, theOne(window, u"openInCancel"_s));
+        QTRY_COMPARE(closeAsked.count(), 1);
+        actions.showForm({});
+        QTRY_VERIFY(!box->property("opened").toBool());
+        QVariantMap another = form;
+        another[u"machine"_s] = u"Build"_s;
+        another[u"rustDesk"_s] = QString();
+        another[u"rdp"_s] = u"build:3390"_s;
+        actions.showForm(another);
+        QTRY_VERIFY(box->property("opened").toBool());
+        QCOMPARE(mesh->property("text").toString(), QString());
+        QCOMPARE(rustDesk->property("text").toString(), QString());
+        QCOMPARE(rdp->property("text").toString(), u"build:3390"_s);
+        // Esc closes it, and asks for nothing to be kept.
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTRY_COMPARE(closeAsked.count(), 2);
+        QCOMPARE(saveAsked.count(), 2);
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
     void theBoxForATextHandsOverWhatWasTyped()
     {
         qkvm::ui::AboutModel about;
@@ -2505,6 +2645,30 @@ private slots:
         QCOMPARE(use->property("text").toString(), u"Use https://192.168.1.20:8443"_s);
         QCOMPARE(standing(), before);
         const QSignalSpy asked(&m_adding, &qkvm::ui::AddKvmView::addAsked);
+        // (Not with the next KVM typed meanwhile, whose password would go to this one: the offer is of the address it
+        // was made for, and is back with that. The same for "Keep both".)
+        auto* address = window->findChild<QQuickItem*>(u"kvmAddress"_s);
+        QVERIFY(address != nullptr && address->setProperty("text", u"192.168.1.30"_s));
+        QVERIFY(!use->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(box, "useInstead"));
+        QCOMPARE(address->property("text").toString(), u"192.168.1.30"_s);
+        QVERIFY(address->setProperty("text", QString()));
+        QVERIFY(use->isVisible());
+        const auto* keep = window->findChild<QQuickItem*>(u"kvmKeepBoth"_s);
+        QVERIFY(keep != nullptr);
+        m_adding.began();
+        m_adding.refused(u"It says by its number that it is \"Rack\", which is on this wall"_s, true);
+        QVERIFY(keep->isVisible());
+        QVERIFY(address->setProperty("text", u"192.168.1.30"_s));
+        QVERIFY(!keep->isVisible());
+        QVERIFY(QMetaObject::invokeMethod(box, "keepBoth"));
+        QVERIFY(address->setProperty("text", QString()));
+        QVERIFY(keep->isVisible());
+        QCOMPARE(asked.count(), 0);
+        m_adding.began();
+        m_adding.refused(u"This KVM answers on HTTPS"_s, false, u"https://192.168.1.20:8443"_s);
+        letTheWallComeToRest(window);
+        QVERIFY(use->isVisible());
         // (Its click, as the button says it: the outcome's lines scroll, and it may lie below what is in sight.)
         QVERIFY(QMetaObject::invokeMethod(use, "clicked"));
         QTRY_COMPARE(asked.count(), 1);
@@ -6083,11 +6247,10 @@ private slots:
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 
-    // (0.4.0, B4) Somebody whom the qKVM signs in through its identity provider has no password there, and the wall
-    // answers such a name as a wrong password, counting the try. Where somebody signs in, that is said before anybody
-    // tries, with what to ask for, beside the lines that are typed into; nothing is asked of the server for it, and a
-    // sign-in is sent only when asked, once, as before. Not where a server is named, nor on the wall.
-    void whereSomebodySignsInItIsSaidThatAnAccountOfTheIdentityProviderCannot()
+    // (0.4.0, B4; 0.5.0) Somebody whom the qKVM signs in through its identity provider has no password there, and the
+    // wall counts such a try as a wrong one: where the browser is not offered, what can be done is said under the
+    // password before anybody tries, of a qKVM before 0.5.0 and of one that is locked. The password goes on as ever.
+    void whereTheBrowserIsNotOfferedItIsSaidWhatAnAccountOfTheIdentityProviderCanDo()
     {
         qkvm::ui::AboutModel about;
         qkvm::ui::WallView wall;
@@ -6101,20 +6264,37 @@ private slots:
         QVERIFY(window != nullptr);
         QVERIFY(bringUp(window));
         const QSignalSpy signInAsked(&session, &qkvm::ui::SessionView::signInAsked);
-        const QString sentence = u"An account that signs in through an identity provider cannot sign in here: "
-                                 u"qKVM Desktop does not sign in through one. Ask an admin of this qKVM for an account "
-                                 u"with a password."_s;
+        const QString older = u"An account that signs in through an identity provider cannot sign in here yet: this "
+                              u"qKVM is older than 0.5.0. Update it, or ask an admin of it for an account with a "
+                              u"password."_s;
+        const QString locked = u"An account that signs in through an identity provider can sign in here once somebody "
+                               u"has signed in with a password."_s;
         const auto* note = window->findChild<QQuickItem*>(u"providerAccounts"_s);
         const auto* password = window->findChild<QQuickItem*>(u"password"_s);
-        QVERIFY(note != nullptr && password != nullptr);
+        const auto* browser = window->findChild<QQuickItem*>(u"signInInBrowser"_s);
+        QVERIFY(note != nullptr && password != nullptr && browser != nullptr);
         QVERIFY(!note->isVisible());
-        QVERIFY(!says(window->contentItem(), sentence));
 
         shown.stage = u"signIn"_s;
         shown.encrypted = true;
+        shown.locked = true;
         session.show(shown);
-        QTRY_VERIFY(says(window->contentItem(), sentence));
-        QVERIFY(note->isVisible());
+        QTRY_VERIFY(says(window->contentItem(), locked));
+        QVERIFY(!browser->isVisible());
+        shown.locked = false;
+        // At an address no browser opens: why it is not offered, where it would be, and nothing else of it.
+        shown.browserNotHere = true;
+        session.show(shown);
+        QTRY_VERIFY(says(window->contentItem(),
+                         u"Signing in in your browser is not offered at this address: no browser opens one that names "
+                         u"a network adapter (%)."_s));
+        QVERIFY(!note->isVisible() && !browser->isVisible());
+        shown.browserNotHere = false;
+        shown.browserUnknown = true;
+        session.show(shown);
+        QTRY_VERIFY(says(window->contentItem(), older));
+        QVERIFY(!says(window->contentItem(), locked));
+        QVERIFY(note->isVisible() && !browser->isVisible());
         // (Under the password once the column has put what it shows now in place, at its next polish: at once, the
         // note was still where it was hidden, in one run.)
         QTRY_VERIFY(note->mapToScene(QPointF(0, 0)).y() >= password->mapToScene(QPointF(0, password->height())).y());
@@ -6128,13 +6308,199 @@ private slots:
         shown.problem = u"Wrong user name or password"_s;
         session.show(shown);
         QTRY_VERIFY(says(window->contentItem(), u"Wrong user name or password"_s));
-        QVERIFY(says(window->contentItem(), sentence));
+        QVERIFY(says(window->contentItem(), older));
         QTest::qWait(100);
         QCOMPARE(signInAsked.count(), 1);
 
         session.show(signedIn());
         QTRY_VERIFY(says(window->contentItem(), u"Nothing to show"_s));
-        QVERIFY(!says(window->contentItem(), sentence));
+        QVERIFY(!says(window->contentItem(), older));
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // (0.5.0) Where the qKVM takes a sign-in in the browser, it stands above the password, as the page has its identity
+    // provider's; a password is typed and sent as before, and nothing is begun without a press.
+    void theBrowserIsOfferedAboveThePassword()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        qkvm::ui::SessionView session;
+        qkvm::ui::SessionView::Shown shown;
+        shown.stage = u"signIn"_s;
+        shown.address = u"192.168.1.10:8787"_s;
+        shown.encrypted = true;
+        shown.browserOffered = true;
+        session.show(shown);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        const QSignalSpy signInAsked(&session, &qkvm::ui::SessionView::signInAsked);
+        const QSignalSpy browserAsked(&session, &qkvm::ui::SessionView::browserSignInAsked);
+        auto* browser = window->findChild<QQuickItem*>(u"signInInBrowser"_s);
+        const auto* password = window->findChild<QQuickItem*>(u"password"_s);
+        const auto* note = window->findChild<QQuickItem*>(u"providerAccounts"_s);
+        QVERIFY(browser != nullptr && password != nullptr && note != nullptr);
+        QTRY_VERIFY(browser->isVisible());
+        QCOMPARE(browser->property("text").toString(), u"Sign in in your browser"_s);
+        QVERIFY(says(window->contentItem(), u"or with a password of this wall"_s));
+        QVERIFY(!note->isVisible());
+        QTRY_VERIFY(password->mapToScene(QPointF(0, 0)).y() >= browser->mapToScene(QPointF(0, browser->height())).y());
+        keepPictureOf(window, u"connect-sign-in-browser"_s);
+
+        // The keyboard is at the password, as ever.
+        type(window, u"a password"_s);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(signInAsked.count(), 1);
+        QCOMPARE(browserAsked.count(), 0);
+        clickOn(window, browser);
+        QCOMPARE(browserAsked.count(), 1);
+        QCOMPARE(browserAsked[0][0].toBool(), true);
+        auto* keep = window->findChild<QQuickItem*>(u"keep"_s);
+        QVERIFY(keep != nullptr && keep->setProperty("checked", false));
+        clickOn(window, browser);
+        QCOMPARE(browserAsked.count(), 2);
+        QCOMPARE(browserAsked[1][0].toBool(), false);
+        shown.busy = true;
+        session.show(shown);
+        QTRY_VERIFY(!browser->isEnabled());
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // The code stands here to be read and typed on the page, with the words that go with it, and is put nowhere else,
+    // the clipboard least of all; a key pressed for something else does nothing.
+    void theCodeToTypeInTheBrowserStandsHereUntilSomebodyHas()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        qkvm::ui::SessionView session;
+        qkvm::ui::SessionView::Shown shown;
+        shown.stage = u"browser"_s;
+        shown.busy = true;
+        shown.address = u"192.168.1.10:8787"_s;
+        shown.browserPlace = u"http://192.168.1.10:8787"_s;
+        shown.browserConnectedTo = u"http://192.168.1.10:8787"_s;
+        shown.browserCode = u"WDJB-MJHT"_s;
+        shown.browserUntil = u"14:35"_s;
+        shown.browserOpened = true;
+        session.show(shown);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        const QSignalSpy pageAsked(&session, &qkvm::ui::SessionView::browserPageAsked);
+        const QSignalSpy cancelled(&session, &qkvm::ui::SessionView::browserSignInCancelled);
+        const QSignalSpy signInAsked(&session, &qkvm::ui::SessionView::signInAsked);
+        const QSignalSpy beganAgain(&session, &qkvm::ui::SessionView::browserSignInAsked);
+        QGuiApplication::clipboard()->setText(u"what was there"_s);
+        const auto* code = window->findChild<QQuickItem*>(u"browserCode"_s);
+        auto* again = window->findChild<QQuickItem*>(u"openBrowserPage"_s);
+        auto* cancel = window->findChild<QQuickItem*>(u"cancelBrowser"_s);
+        const auto* failed = window->findChild<QQuickItem*>(u"browserFailed"_s);
+        const auto* password = window->findChild<QQuickItem*>(u"password"_s);
+        QVERIFY(code != nullptr && again != nullptr && cancel != nullptr && failed != nullptr && password != nullptr);
+        QTRY_VERIFY(code->isVisible());
+        QCOMPARE(code->property("text").toString(), u"WDJB-MJHT"_s);
+        QVERIFY(says(window->contentItem(), u"Sign in to 192.168.1.10:8787"_s));
+        QVERIFY(
+            says(window->contentItem(),
+                 u"Sign in on the page that opened in your browser, and type this code there. Type this code only on "
+                 u"the page this program opened."_s));
+        // Where the program is connected to, beside the code and in the page's own words, to be compared.
+        QVERIFY(says(window->contentItem(), u"The program is connected to http://192.168.1.10:8787."_s));
+        QVERIFY(says(window->contentItem(),
+                     u"The page says so too. Type the code only if both name the same address and "
+                     u"you know it as this qKVM's."_s));
+        QVERIFY(says(window->contentItem(), u"The code works until 14:35."_s));
+        // (Unencrypted: said here as beside the password.)
+        const auto* warning = window->findChild<QQuickItem*>(u"notEncrypted"_s);
+        QVERIFY(warning != nullptr && warning->isVisible());
+        QVERIFY(!password->isVisible() && !failed->isVisible());
+        QVERIFY(!says(window->contentItem(), u"Address of your qKVM"_s));
+        keepPictureOf(window, u"connect-browser-code"_s);
+        for (const int key : {int{Qt::Key_Return}, int{Qt::Key_Space}, int{Qt::Key_W}}) {
+            QTest::keyClick(window, Qt::Key(key));
+        }
+        QCOMPARE(signInAsked.count() + beganAgain.count() + pageAsked.count() + cancelled.count(), 0);
+        QCOMPARE(again->property("text").toString(), u"Open the page again"_s);
+        clickOn(window, again);
+        QCOMPARE(pageAsked.count(), 1);
+        shown.browserFailed = true;
+        session.show(shown);
+        QTRY_VERIFY(failed->isVisible());
+        QCOMPARE(failed->property("text").toString(), u"No browser could be opened for this qKVM's sign-in page."_s);
+        keepPictureOf(window, u"connect-browser-failed"_s);
+        clickOn(window, cancel);
+        QCOMPARE(cancelled.count(), 1);
+        QCOMPARE(QGuiApplication::clipboard()->text(), u"what was there"_s);
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    void anotherAddressAndAnotherAccountAreSaidFirst()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        qkvm::ui::SessionView session;
+        qkvm::ui::SessionView::Shown shown;
+        shown.stage = u"browser"_s;
+        shown.busy = true;
+        shown.encrypted = true;
+        shown.address = u"192.168.1.10:8787"_s;
+        shown.browserPlace = u"https://kvm.example.org"_s;
+        shown.browserElsewhere = true;
+        session.show(shown);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        const QSignalSpy pageAsked(&session, &qkvm::ui::SessionView::browserPageAsked);
+        const QSignalSpy cancelled(&session, &qkvm::ui::SessionView::browserSignInCancelled);
+        const QSignalSpy answered(&session, &qkvm::ui::SessionView::browserAccountAnswered);
+        const auto* code = window->findChild<QQuickItem*>(u"browserCode"_s);
+        const auto* place = window->findChild<QQuickItem*>(u"browserPlace"_s);
+        const auto* who = window->findChild<QQuickItem*>(u"browserAccount"_s);
+        auto* open = window->findChild<QQuickItem*>(u"openBrowserPage"_s);
+        auto* cancel = window->findChild<QQuickItem*>(u"cancelBrowser"_s);
+        auto* meant = window->findChild<QQuickItem*>(u"browserAccountMeant"_s);
+        QVERIFY(code != nullptr && place != nullptr && who != nullptr && open != nullptr && cancel != nullptr &&
+                meant != nullptr);
+        QTRY_VERIFY(place->isVisible());
+        QCOMPARE(place->property("text").toString(), u"https://kvm.example.org"_s);
+        QVERIFY(
+            says(window->contentItem(), u"This qKVM has people sign in at another address than 192.168.1.10:8787:"_s));
+        QVERIFY(!code->isVisible() && !who->isVisible() && !meant->isVisible());
+        QCOMPARE(open->property("text").toString(), u"Open that page"_s);
+        keepPictureOf(window, u"connect-browser-elsewhere"_s);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(pageAsked.count(), 0);
+        clickOn(window, open);
+        QCOMPARE(pageAsked.count(), 1);
+
+        // Somebody said yes there, and is another than was signed in here before. (The name as it is: what looks like a
+        // place to fill in is none.)
+        shown = {};
+        shown.stage = u"browser"_s;
+        shown.busy = true;
+        shown.encrypted = true;
+        shown.address = u"192.168.1.10:8787"_s;
+        shown.browserAccount = u"berta %1 %2"_s;
+        shown.browserRole = u"operator"_s;
+        session.show(shown);
+        QTRY_VERIFY(who->isVisible());
+        QCOMPARE(
+            who->property("text").toString(),
+            u"berta %1 %2 (Operator) signed in in the browser. This PC used this qKVM as another account before."_s);
+        QVERIFY(!place->isVisible() && !code->isVisible() && !open->isVisible());
+        keepPictureOf(window, u"connect-browser-account"_s);
+        QTest::keyClick(window, Qt::Key_Return);
+        QCOMPARE(answered.count(), 0);
+        clickOn(window, meant);
+        QCOMPARE(answered.count(), 1);
+        QCOMPARE(answered[0][0].toBool(), true);
+        clickOn(window, cancel);
+        QCOMPARE(answered.count(), 2);
+        QCOMPARE(answered[1][0].toBool(), false);
+        QCOMPARE(cancelled.count(), 0);
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 

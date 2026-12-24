@@ -55,6 +55,16 @@
 #include <qkvm/core/several_inputs_seen.h>
 #define QKVM_PROFILE_KEEPS_SEVERAL_INPUTS 1
 #endif
+// (Where else a KVM is opened, from 0.5.0 on: a version before keeps none.)
+#if __has_include(<qkvm/core/open_in.h>)
+#include <qkvm/core/open_in.h>
+#define QKVM_PROFILE_KEEPS_OPEN_IN 1
+#endif
+// (The quiet hours and reminders of the alerts, from 0.5.0 on.)
+#if __has_include(<qkvm/core/quiet_hours.h>)
+#include <qkvm/core/quiet_hours.h>
+#define QKVM_PROFILE_KEEPS_QUIET_HOURS 1
+#endif
 
 #include "app_lock.h"
 #include "memory_secrets.h"
@@ -560,6 +570,10 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
         chosen.theme = u"light"_s;
         chosen.staysInTray = true;
         chosen.tellsNews = false;
+#ifdef QKVM_PROFILE_KEEPS_QUIET_HOURS
+        chosen.quietHours = {1350, 405, {u"mon"_s, u"sat"_s}};
+        chosen.remindAfter = 240;
+#endif
         chosen.releaseKey = u"scroll-lock"_s;
         chosen.hardwareDecoding = u"off"_s;
         chosen.graphicsCard = u"power-saving"_s;
@@ -595,6 +609,18 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
             check(kept != chosen.kvms.end(), u"the server is not on the wall"_s);
             kept->serverPlace = controller.kvm.serverPlace;
         }
+        // Where else the build server is opened (from 0.5.0 on), as its box keeps it.
+#ifdef QKVM_PROFILE_KEEPS_OPEN_IN
+        {
+            Kvm& build = kvms[0];
+            build.kvm.openIn = core::OpenIn{u"https://mesh.example.org/?gotonode=made-up"_s, u"123456789"_s,
+                                            u"build.example.org:3390"_s};
+            const auto kept =
+                std::ranges::find_if(chosen.kvms, [&build](const core::OwnKvm& one) { return one.id == build.kvm.id; });
+            check(kept != chosen.kvms.end(), u"the build server is not on the wall"_s);
+            kept->openIn = build.kvm.openIn;
+        }
+#endif
         core::WallWindow first;
         first.source = u"pc"_s;
         first.place = core::WindowPlace{40, 40, 960, 640, false, false};
@@ -786,6 +812,14 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
     QJsonArray madeKvms;
     for (const Kvm& one : std::as_const(kvms)) {
         const std::optional<core::BootOrderWas>& was = one.kvm.bootOrderWas;
+        QJsonValue openIn;
+#ifdef QKVM_PROFILE_KEEPS_OPEN_IN
+        if (!one.kvm.openIn.isEmpty()) {
+            openIn = QJsonObject{{u"meshcentral"_s, one.kvm.openIn.meshCentral},
+                                 {u"rustdesk"_s, one.kvm.openIn.rustDesk},
+                                 {u"rdp"_s, one.kvm.openIn.rdp}};
+        }
+#endif
         madeKvms.append(QJsonObject{
             {u"id"_s, one.kvm.id},
             {u"name"_s, one.kvm.name},
@@ -811,7 +845,8 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
                                                                {u"machine"_s, was->machine}})
                                       : QJsonValue()},
             {u"no_signal_minutes"_s, one.kvm.noSignalMinutes},
-            {u"unchanged_minutes"_s, one.kvm.unchangedMinutes}});
+            {u"unchanged_minutes"_s, one.kvm.unchangedMinutes},
+            {u"open_in"_s, openIn}});
     }
     QJsonArray madeActions;
     for (const Typed& one : std::as_const(actions)) {

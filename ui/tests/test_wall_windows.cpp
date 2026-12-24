@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <functional>
 #include <memory>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -11,21 +12,25 @@
 #include <QJsonObject>
 #include <QPointer>
 #include <QQuickWindow>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QSignalSpy>
 #include <QTemporaryDir>
 #include <QTest>
 #include <QTimeZone>
 
+#include <qkvm/base/clock.h>
 #include <qkvm/core/exchange.h>
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/settings.h>
 #include <qkvm/core/setup_overrides.h>
 #include <qkvm/engine/gpu.h>
+#include <qkvm/engine/scene.h>
 #include <qkvm/engine/types.h>
 
 #include "alerts_view.h"
 #include "files_view.h"
+#include "held_decoding.h"
 #include "keys_by_hand.h"
 #include "made_up_kvm.h"
 #include "media_view.h"
@@ -40,6 +45,7 @@
 #include "session_view.h"
 #include "stand_in.h"
 #include "tray_keeper.h"
+#include "video_host.h"
 #include "wall_pace.h"
 #include "wall_view.h"
 #include "wall_windows.h"
@@ -243,7 +249,10 @@ struct Desk {
             if (!makesGpus) {
                 return nullptr;
             }
-            base::Result<std::unique_ptr<engine::Gpu>> made = engine::Gpu::create({.software = true});
+            engine::Gpu::Options options;
+            options.software = true;
+            options.packetTaken = packetTaken;
+            base::Result<std::unique_ptr<engine::Gpu>> made = engine::Gpu::create(options);
             return made ? std::move(made).value() : nullptr;
         };
         // Where a file would be chosen from a window: over which window it was asked is noted.
@@ -300,6 +309,8 @@ struct Desk {
     // Whether a window can be made at all.
     bool makes = true;
     bool makesGpus = false;
+    // What those are to call as a picture is taken up to be decoded (Gpu::Options::packetTaken).
+    std::function<void()> packetTaken;
     // Each time the display was to be kept awake, or let go of.
     QList<bool> keptAwake;
     // The boxes that add a KVM, as whoever adds KVMs was handed them: one for each window.
@@ -932,6 +943,49 @@ private slots:
         for (qsizetype index = 0; index < 3; ++index) {
             QCOMPARE(desk.windows.gpu(index)->decoding(), engine::DecodingChoice::GraphicsCard);
         }
+    }
+
+    // The windows keeper closes a window, and ends all of them as the program quits, on the interface thread: neither
+    // waits for a picture that is still being decoded (9-C1).
+    void aWindowThatGoesWaitsForNoPicture_data()
+    {
+        QTest::addColumn<bool>("quits");
+        QTest::newRow("one of two is closed") << false;
+        QTest::newRow("all of them go") << true;
+    }
+    void aWindowThatGoesWaitsForNoPicture()
+    {
+        QFETCH(const bool, quits);
+        QFile file(QStringLiteral(QKVM_TESTDATA "/desktop-preview-480/001.jpg"));
+        QVERIFY2(file.open(QIODevice::ReadOnly), "tools\\make_testdata.ps1 makes the pictures this test needs");
+        const QByteArray jpeg = file.readAll();
+        const QTemporaryDir folder;
+        engine_tests::HeldDecoding held;
+        const auto letGoAtTheEnd = qScopeGuard([&held] { held.letGo(); });
+        auto desk = std::make_unique<Desk>(fileWith(folder, {}));
+        desk->makesGpus = true;
+        desk->packetTaken = held.hook();
+        QVERIFY(desk->windows.openAll());
+        QVERIFY(desk->windows.openOne());
+        ui::VideoHost* const video = ui::VideoHost::of(desk->windows.window(1));
+        QVERIFY(video != nullptr);
+        held.arm(1);
+        video->scene()
+            .add(77, engine::Codec::Still)
+            .push({std::as_bytes(std::span(jpeg.constData(), static_cast<std::size_t>(jpeg.size()))),
+                   base::steadyNowUs(), true});
+        QVERIFY2(held.waitUntilHeld(1), "hung: no decoding began in 20 s");
+        if (quits) {
+            desk.reset();
+        } else {
+            QVERIFY(desk->windows.window(1)->close());
+            QTRY_COMPARE_WITH_TIMEOUT(desk->windows.count(), 1, 30'000);
+        }
+        QVERIFY2(held.stillHolds(1),
+                 "hung: the window's end came back only once the decoding was let go of by the clock");
+        QCOMPARE(engine::Gpu::endingsUnderWay(), 1);
+        held.letGo();
+        QTRY_COMPARE_WITH_TIMEOUT(engine::Gpu::endingsUnderWay(), 0, 20'000);
     }
 
     void aPcThatNeverRanTheProgramHasOneWindow()

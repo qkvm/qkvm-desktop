@@ -320,12 +320,12 @@ Check (@($puts | Where-Object { $_.Contains('"qkvm-downloads/desktop/stable-arm6
 Check (@($puts | Where-Object { $_.Contains("`"qkvm-downloads/desktop/0.1.0/$armZipName`"") -and $_.Contains('--content-type "application/zip"') }).Count -eq 1) 'the ARM64 ZIP goes up as a ZIP'
 $checked = [Array]::FindIndex([string[]] $result.Lines, [Predicate[string]] { param($l) $l -like '# Checked here: *' })
 Check ($checked -ge 0 -and $checked -lt [Array]::IndexOf([string[]] $result.Lines, $puts[0])) 'what was checked is said before the first upload'
-$release = @($result.Lines | Where-Object { $_ -match '^gh release create v0\.1\.0 --repo qkvm/qkvm-desktop --verify-tag --draft --title "qKVM Desktop for Windows 0\.1\.0 beta" ' })
-Check ($release.Count -eq 1) "the GitHub release is a draft of v0.1.0, of the tag that is there, titled ""qKVM Desktop for Windows 0.1.0 beta"" ($($result.Lines -join ' | '))"
+$release = @($result.Lines | Where-Object { $_ -match '^gh release create v0\.1\.0 --repo qkvm/qkvm-desktop --verify-tag --draft --title "qKVM Desktop for Windows 0\.1\.0" ' })
+Check ($release.Count -eq 1) "the GitHub release is a draft of v0.1.0, of the tag that is there, titled ""qKVM Desktop for Windows 0.1.0"" ($($result.Lines -join ' | '))"
 # (Not a pre-release, and Latest once published: the owner's choice since 0.1.2, which the draft's line and its
 # publication's were changed for by hand at 0.1.2 and 0.2.0.)
 Check (-not ($result.Lines -match '--prerelease')) "no release is said as a pre-release ($(@($result.Lines -match '--prerelease') -join ' | '))"
-Check (@($release | Where-Object { $_.Contains(' --notes "qKVM Desktop for Windows 0.1.0 beta" ') }).Count -eq 1) 'without a notes file the release says its title as its notes'
+Check (@($release | Where-Object { $_.Contains(' --notes "qKVM Desktop for Windows 0.1.0" ') }).Count -eq 1) 'without a notes file the release says its title as its notes'
 Check ($result.Lines -ccontains '$env:GH_TOKEN = gh auth token --user pypv') 'it is made as pypv'
 Check (@($result.Lines | Where-Object { $_ -match '^pwsh -File tools\\verify_release\.ps1 .*-Feed https://download\.qkvm\.com/desktop/stable\.json -SetupFeed https://download\.qkvm\.com/desktop/stable-setup\.json -Arm64Feed https://download\.qkvm\.com/desktop/stable-arm64\.json -Arm64SetupFeed https://download\.qkvm\.com/desktop/stable-arm64-setup\.json -RequireSignature$' }).Count -eq 1) 'what is published is checked afterwards, the four feeds with it'
 # The order (the dress rehearsal of 2026-11-09): the files, then the draft; the draft as GitHub holds it, downloaded

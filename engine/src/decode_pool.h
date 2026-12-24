@@ -65,6 +65,12 @@ public:
     // without the caller waiting (2c's reading, L4: a card taken away while its key frame decodes held
     // the interface thread up to 45 ms). What of it waits is taken out of line; it is run no more.
     void retire(Work* work, std::function<void()> end);
+    // Takes nothing up any more, and comes back at once: each thread goes as soon as what it runs is over (with the end
+    // of what was retired meanwhile). Says whether no thread runs anything: join() then waits for nothing but the
+    // threads' own going. Any thread; asking again is asking for the word anew.
+    bool close();
+    // Closed where it was not, and waits for the threads to be gone: for all they still run. Not on one of its own.
+    void join();
     // How often a piece of work ended by throwing, which nothing of ours does. Any thread.
     std::uint64_t thrown() const noexcept { return m_thrown.load(std::memory_order_relaxed); }
 
@@ -96,8 +102,10 @@ private:
     unsigned m_urgentRunning = 0;
     // All threads but one where there are three or more: previews keep one, while one waits.
     unsigned m_urgentAtMost = 1;
+    // How many threads are ending retired work, out of m_running by then (serve).
+    unsigned m_ending = 0;
     std::vector<std::thread> m_threads;
-    bool m_stopping = false;
+    bool m_closed = false;
     std::atomic<std::uint64_t> m_thrown{0};
 };
 

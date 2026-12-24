@@ -2844,8 +2844,9 @@ private slots:
         where.certificate = StandIn::certificateIn(tls("first").certificateFile).digest(QCryptographicHash::Sha256);
         // (Let in within 5 s: what is looked at is what is said of the question once the line is let in, not how soon
         // it is; on vm17 beside other jobs a TLS let-in took longer than 300 ms, and the row never answered was told
-        // "unreachable". The quiet is as it was: an answer after 700 ms is waited for, and none is a timeout.)
-        DeviceAsker asker(where, DeviceAsker::Times{5000, 1200, 300}, inAHeader());
+        // "unreachable". The quiet is 4 s: an answer after 700 ms is waited for, also on a PC that stands still
+        // for a second or two meanwhile, and none is a timeout.)
+        DeviceAsker asker(where, DeviceAsker::Times{5000, 4000, 300}, inAHeader());
         DeviceAsker::Ask login = asking("POST"_ba, u"/redfish/v1/SessionService/Sessions"_s);
         login.body = R"({"UserName":"admin","Password":"secret"})"_ba;
         login.bodyIs = "application/json"_ba;
@@ -2854,7 +2855,7 @@ private slots:
         UnreportedSend unreported;
         out.value()->installEventFilter(&unreported);
         QSignalSpy over(out.value(), &QNetworkReply::finished);
-        QVERIFY(over.wait(10000));
+        QVERIFY(over.wait(20000));
         const std::optional<base::Error> why = DeviceAsker::whyNoAnswer(out.value());
         QCOMPARE(why ? QByteArray::fromStdString(why->code) : "ok"_ba, code);
         out.value()->deleteLater();

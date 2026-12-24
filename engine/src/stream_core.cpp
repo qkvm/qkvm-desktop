@@ -215,9 +215,10 @@ ColourRows colourRowsFor(const AVFrame& frame) noexcept
     };
 }
 
-StreamCore::StreamCore(GpuCore& gpu, const Host& host, Codec codec)
-    : m_gpu(gpu), m_host(host), m_codec(codec), m_waitingForKeyFrame(codec == Codec::H264 || codec == Codec::Rgb),
-      m_decodingSeen(gpu.decodingChanges()), m_recoveredSeen(gpu.timesRecovered())
+StreamCore::StreamCore(GpuCore& gpu, std::shared_ptr<HostLine> host, Codec codec)
+    : m_counted(gpu), m_gpu(gpu), m_host(std::move(host)), m_codec(codec),
+      m_waitingForKeyFrame(codec == Codec::H264 || codec == Codec::Rgb), m_decodingSeen(gpu.decodingChanges()),
+      m_recoveredSeen(gpu.timesRecovered())
 {
     m_gpu.attach(static_cast<CardDecoderHolder*>(this));
 }
@@ -234,6 +235,15 @@ StreamCore::~StreamCore()
         m_gpu.stillsGate().forget(m_member);
     }
     m_gpu.decodePool().forget(this);
+}
+
+void StreamCore::tellOfAPicture()
+{
+    if (urgent()) {
+        m_host->somethingUrgent();
+    } else {
+        m_host->somethingNew();
+    }
 }
 
 void StreamCore::handIn(bool fresh)
@@ -390,11 +400,7 @@ void StreamCore::run()
     // of the host for it. Where a packet's run comes first, it asks a moment sooner, as the packet asks itself. (Before
     // the decoding is tried for: whoever holds that does not ask. Taken away, it is drawn no more.)
     if (m_drawForACopy.exchange(false, std::memory_order_acq_rel) && !m_retired.load(std::memory_order_acquire)) {
-        if (urgent() && m_host.somethingUrgent) {
-            m_host.somethingUrgent();
-        } else if (m_host.somethingNew) {
-            m_host.somethingNew();
-        }
+        tellOfAPicture();
     }
     std::unique_lock decoding(m_decodingLock, std::try_to_lock);
     if (!decoding.owns_lock()) {
@@ -743,8 +749,8 @@ void StreamCore::startAgain(bool tellTheHost)
         m_stats.droppedBehind += dropped;
     }
     m_keyFrameWish.store(true, std::memory_order_release);
-    if (tellTheHost && m_host.fault) {
-        m_host.fault(Fault::StreamFailed);
+    if (tellTheHost) {
+        m_host->fault(Fault::StreamFailed);
     }
 }
 
@@ -768,11 +774,7 @@ void StreamCore::publish(Picture picture, double decodeMs, Decoding how, SizePx 
     }
     // A machine somebody looks at closely, or controls, is drawn as soon as can be; a tile of a wall
     // at the host's own pace, with whatever else came meanwhile.
-    if (urgent() && m_host.somethingUrgent) {
-        m_host.somethingUrgent();
-    } else if (m_host.somethingNew) {
-        m_host.somethingNew();
-    }
+    tellOfAPicture();
 }
 
 void StreamCore::dropCardDecoder()
@@ -929,11 +931,7 @@ void StreamCore::applyChanges(const Waiting& packet)
         m_stats.decoding = Decoding::InSoftware;
         m_stats.picture = size;
     }
-    if (urgent() && m_host.somethingUrgent) {
-        m_host.somethingUrgent();
-    } else if (m_host.somethingNew) {
-        m_host.somethingNew();
-    }
+    tellOfAPicture();
 }
 
 bool StreamCore::takeChanges(std::int64_t untilUs)
@@ -1324,9 +1322,7 @@ void StreamCore::dropDrawObjects()
             m_changesBeganUs = 0;
             m_changesDecodedUs = 0;
         }
-        if (m_host.somethingNew) {
-            m_host.somethingNew();
-        }
+        m_host->somethingNew();
     } else {
         bool again = false;
         {

@@ -623,6 +623,36 @@ private slots:
         QCOMPARE(other.settings.remembered().kvmCertificates.value(taken.at(1).id), pem);
     }
 
+    // Where else a KVM of the wall is opened (its menu's "Open in") goes into its file, sealed and plain (nothing in it
+    // is a secret), and comes back with the KVM into another wall.
+    void whereElseAKvmIsOpenedGoesIntoAFileAndComesBack()
+    {
+        const core::OpenIn links{u"https://mesh.example.org/?gotonode=a"_s, u"123456789"_s, u"pc-7:3390"_s};
+        OwnWall own;
+        OwnKvm linked;
+        linked.name = u"Build"_s;
+        linked.address = u"https://192.0.2.11"_s;
+        linked.openIn = links;
+        OwnKvm none;
+        none.name = u"Lab"_s;
+        none.address = u"https://192.0.2.12"_s;
+        QVERIFY(own.wall.add(linked, u"secret"_s).ok() && own.wall.add(none, u"secret"_s).ok());
+        WallExchange exchange(own.wall, quickly());
+        for (const bool sealed : {true, false}) {
+            const base::Result<Written> written = writtenBy(exchange, sealed ? thePassphrase() : QString());
+            QVERIFY2(written.ok(), written.ok() ? "" : written.error().message.c_str());
+            OwnWall other;
+            WallExchange into(other.wall, quickly());
+            const base::Result<WallExchange::LaidOut> laidOut =
+                laidOutBy(into, textOf(written.value()), sealed ? thePassphrase() : QString());
+            QVERIFY2(laidOut.ok(), laidOut.ok() ? "" : laidOut.error().message.c_str());
+            QCOMPARE(into.take(laidOut.value().number(), placesOf(rowsOf(laidOut))).size(), 2);
+            QCOMPARE(other.wall.kvms().size(), 2);
+            QCOMPARE(other.wall.kvms().at(0).openIn, links);
+            QVERIFY(other.wall.kvms().at(1).openIn.isEmpty());
+        }
+    }
+
     // L9: the wall's PCs with Intel AMT go into its file as the web's export writes them (exchange.py's gather): the PC
     // each card is held to (machine, and as what it gives for itself), its view (amt_view), its user, the certificate
     // its engine is known by, and in a sealed file its password; nothing is said of them beside the file. Read back by

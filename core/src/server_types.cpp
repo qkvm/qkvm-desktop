@@ -1,6 +1,7 @@
 #include <qkvm/core/server_types.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -14,7 +15,6 @@
 #include <QJsonValue>
 #include <QRegularExpression>
 #include <QSet>
-#include <QUrlQuery>
 
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/wiped.h>
@@ -54,6 +54,14 @@ int whole(const QJsonValue& value, int least, int most)
     }
     const double is = value.toDouble();
     return is >= least && is <= most ? static_cast<int>(is) : 0;
+}
+
+// The same, of what has to be written as a whole number: nought where it is not (half a second is no pause a server's
+// answer may name).
+int wholeNumber(const QJsonValue& value, int least, int most)
+{
+    const int is = whole(value, least, most);
+    return value.toDouble() == is ? is : 0;
 }
 
 base::Result<QJsonObject> objectFrom(const QByteArray& answer, qsizetype largest = largestAnswerBytes)
@@ -396,6 +404,7 @@ base::Result<Session> sessionFrom(const QByteArray& answer)
     Session session;
     session.setUp = is["initialized"_L1].toBool();
     session.asksName = is["ask_name"_L1].toBool();
+    session.handoff = flag(is["handoff"_L1]);
     if (is["authenticated"_L1].toBool()) {
         session.account = accountFrom(is["user"_L1]);
         if (!session.account) {
@@ -664,184 +673,6 @@ QUrl webAddress(const QString& written)
     return isOne ? address : QUrl();
 }
 
-namespace {
-
-// A host as the web's open_in._host takes it: a host name of labels of letters, digits, hyphens and the underscore a
-// home network's names have (not all digits at its end: 127.1 is no address as written), an IPv4 address as four
-// numbers without leading zeros, or an IPv6 address in brackets, with no zone. In small letters; empty: none of those.
-// (Nor a name whose last label is a number in hexadecimal, 0x and its digits: a browser reads every host that ends in
-// a number as an IPv4 address, in decimal, octal or hexadecimal parts, so that 0xc0a8010a is 192.168.1.10 there, and
-// would be another host here than there; the outside security review of 0.4.0's Open in, F1.)
-QString openInHost(const QString& said)
-{
-    if (said.contains(u'%')) {
-        return {};
-    }
-    QString name = said.toLower();
-    while (name.endsWith(u'.')) {
-        name.chop(1);
-    }
-    if (name.startsWith(u'[') && name.endsWith(u']')) {
-        QHostAddress address;
-        return address.setAddress(name.mid(1, name.size() - 2)) && address.protocol() == QAbstractSocket::IPv6Protocol
-                   ? u"[%1]"_s.arg(address.toString())
-                   : QString();
-    }
-    static const QRegularExpression ipv4(u"\\A(0|[1-9][0-9]{0,2})(\\.(0|[1-9][0-9]{0,2})){3}\\z"_s);
-    if (ipv4.match(name).hasMatch()) {
-        const QStringList parts = name.split(u'.');
-        return std::ranges::all_of(parts, [](const QString& part) { return part.toInt() <= 255; }) ? name : QString();
-    }
-    static const QRegularExpression label(u"\\A[a-z0-9_](?:[a-z0-9_-]{0,61}[a-z0-9_])?\\z"_s);
-    const QStringList labels = name.split(u'.');
-    const bool named = !name.isEmpty() && name.size() <= 253 &&
-                       std::ranges::all_of(labels, [](const QString& one) { return label.match(one).hasMatch(); });
-    const QString& last = labels.last();
-    static const QRegularExpression hexadecimal(u"\\A0x[0-9a-f]*\\z"_s);
-    const bool aNumber =
-        std::ranges::all_of(last, [](QChar sign) { return sign.isDigit(); }) || hexadecimal.match(last).hasMatch();
-    return named && !aNumber ? name : QString();
-}
-
-// What an https:// address names its host by, as it is written in it: between its "//" and the first "/", "?" or "#",
-// which begins its path, query or fragment.
-QString writtenAuthority(const QString& said)
-{
-    constexpr qsizetype afterScheme = 8; // "https://"
-    static const QRegularExpression pathOrQuery(u"[/?#]"_s);
-    QString authority = said.mid(afterScheme);
-    if (const qsizetype at = authority.indexOf(pathOrQuery); at >= 0) {
-        authority.truncate(at);
-    }
-    return authority;
-}
-
-// The host of an https:// address as it is written in it, without its port; empty where it has none to be read so.
-QString writtenHost(const QString& said)
-{
-    const QString authority = writtenAuthority(said);
-    if (authority.startsWith(u'[')) {
-        const qsizetype closed = authority.indexOf(u']');
-        return closed < 0 ? QString() : authority.left(closed + 1);
-    }
-    return authority.count(u':') > 1 ? QString() : authority.section(u':', 0, 0);
-}
-
-// One line of printable ASCII and no blank, of `most` characters at the most, as the web's _PRINTABLE.
-bool printableLine(const QString& said, qsizetype most)
-{
-    return !said.isEmpty() && said.size() <= most &&
-           std::ranges::all_of(said, [](QChar sign) { return sign.unicode() >= u'!' && sign.unicode() <= u'~'; });
-}
-
-// A MeshCentral page as the web's _meshcentral keeps it: https, a host, no user or password, a port that is one, and
-// no parameter of those a sign-in or its secret goes in.
-QString meshCentralFrom(const QString& said)
-{
-    if (!printableLine(said, 512)) {
-        return {};
-    }
-    const QUrl address(said, QUrl::StrictMode);
-    // (A user is looked for where one is written, before the host, and nowhere else: an "@" in a query or a fragment
-    // with no "/" before it is none; the outside review of 0.4.0, F13.)
-    if (!address.isValid() || address.scheme() != "https"_L1 || !address.userInfo().isEmpty() ||
-        writtenAuthority(said).contains(u'@') || address.port() == 0) {
-        return {};
-    }
-    // (Its host read once, the one way: as written, and as Qt reads it, which must be the same host. Where they are
-    // not, a browser may read a third: refused; the outside security review of 0.4.0's Open in, F1.)
-    const QString qtHost = address.host(QUrl::FullyEncoded);
-    const QString host = openInHost(writtenHost(said));
-    if (host.isEmpty() || host != openInHost(qtHost.contains(u':') ? u"[%1]"_s.arg(qtHost) : qtHost)) {
-        return {};
-    }
-    static const QSet<QString> signingIn{u"login"_s,  u"token"_s, u"key"_s,  u"auth"_s,     u"pass"_s,   u"password"_s,
-                                         u"passwd"_s, u"pwd"_s,   u"user"_s, u"username"_s, u"secret"_s, u"session"_s};
-    const QList<std::pair<QString, QString>> items = QUrlQuery(address).queryItems(QUrl::FullyDecoded);
-    if (std::ranges::any_of(items, [](const auto& item) { return signingIn.contains(item.first.toLower()); })) {
-        return {};
-    }
-    return said;
-}
-
-// A Remote Desktop host as the web's _rdp keeps it: a host, or [an IPv6 address], with a port from 1 to 65535.
-QString rdpFrom(const QString& said)
-{
-    if (!printableLine(said, 260)) {
-        return {};
-    }
-    QString host = said;
-    QString port;
-    if (said.startsWith(u'[')) {
-        const qsizetype end = said.indexOf(u']');
-        if (end < 0) {
-            return {};
-        }
-        host = said.left(end + 1);
-        const QString rest = said.mid(end + 1);
-        if (!rest.isEmpty() && !rest.startsWith(u':')) {
-            return {};
-        }
-        port = rest.mid(1);
-        if (!rest.isEmpty() && port.isEmpty()) {
-            return {};
-        }
-    } else if (said.count(u':') == 1) {
-        host = said.section(u':', 0, 0);
-        port = said.section(u':', 1);
-        // (A colon is followed by a port: pc-7: is not pc-7, as [fd00::7]: is not [fd00::7]; the outside review of
-        // 0.4.0's Open in, F12.)
-        if (port.isEmpty()) {
-            return {};
-        }
-    } else if (said.contains(u':')) {
-        return {};
-    }
-    static const QRegularExpression digits(u"\\A[0-9]{1,5}\\z"_s);
-    if (!port.isEmpty() && (!digits.match(port).hasMatch() || port.toInt() < 1 || port.toInt() > 65535)) {
-        return {};
-    }
-    const QString found = openInHost(host);
-    if (found.isEmpty()) {
-        return {};
-    }
-    return port.isEmpty() || port.toInt() == 3389 ? found : u"%1:%2"_s.arg(found).arg(port.toInt());
-}
-
-} // namespace
-
-OpenIn openInFrom(const QJsonValue& said)
-{
-    OpenIn links;
-    if (!said.isObject()) {
-        return links;
-    }
-    const QJsonObject is = said.toObject();
-    const auto textOf = [&](QLatin1StringView kind) {
-        const QJsonValue value = is[kind];
-        return value.isString() ? value.toString().trimmed() : QString();
-    };
-    links.meshCentral = meshCentralFrom(textOf("meshcentral"_L1));
-    static const QRegularExpression rustDesk(u"\\A[A-Za-z0-9][A-Za-z0-9_-]{5,31}\\z"_s);
-    // (An ID as the RustDesk app shows it, 123 456 789: its blanks are no part of it.)
-    QString id = textOf("rustdesk"_L1);
-    id.remove(QRegularExpression(u"\\s"_s));
-    links.rustDesk = rustDesk.match(id).hasMatch() ? id : QString();
-    links.rdp = rdpFrom(textOf("rdp"_L1));
-    return links;
-}
-
-QUrl rustDeskLink(const QString& id)
-{
-    static const QRegularExpression rustDesk(u"\\A[A-Za-z0-9][A-Za-z0-9_-]{5,31}\\z"_s);
-    return rustDesk.match(id).hasMatch() ? QUrl(u"rustdesk://connection/new/"_s + id, QUrl::StrictMode) : QUrl();
-}
-
-QByteArray rdpFileOf(const QString& host)
-{
-    return !host.isEmpty() && rdpFrom(host) == host ? "full address:s:" + host.toLatin1() + "\r\n" : QByteArray();
-}
-
 bool sharesHostName(const QUrl& link, const QUrl& address)
 {
     const auto bare = [](const QUrl& url) {
@@ -856,27 +687,169 @@ bool sharesHostName(const QUrl& link, const QUrl& address)
     return !host.isEmpty() && host == bare(address);
 }
 
-QString rdpFileName(const QString& machineName)
-{
-    QString name = machineName;
-    name.replace(QRegularExpression(u"[^A-Za-z0-9._-]+"_s), u"-"_s);
-    name.remove(QRegularExpression(u"\\A[-.]+|[-.]+\\z"_s));
-    name = name.left(60);
-    name.remove(QRegularExpression(u"[-.]+\\z"_s));
-    // (Not a name Windows keeps for a device, whatever follows it: CON.rdp is no file.)
-    static const QRegularExpression device(u"\\A(con|prn|aux|nul|com[0-9]|lpt[0-9])(\\.|\\z)"_s,
-                                           QRegularExpression::CaseInsensitiveOption);
-    if (name.isEmpty() || device.match(name).hasMatch()) {
-        name = u"machine"_s;
-    }
-    return name + u".rdp"_s;
-}
-
 bool sameSite(const QUrl& one, const QUrl& other)
 {
     const auto portOf = [](const QUrl& address) { return address.port(address.scheme() == "https"_L1 ? 443 : 80); };
     return !one.isEmpty() && one.scheme() == other.scheme() &&
            one.host().compare(other.host(), Qt::CaseInsensitive) == 0 && portOf(one) == portOf(other);
+}
+
+namespace {
+
+// An id of a sign-in begun in the browser, as a qKVM makes one.
+bool isHandoffId(const QString& said)
+{
+    static const QRegularExpression id(u"\\A[A-Za-z0-9_-]{43}\\z"_s);
+    return id.match(said).hasMatch();
+}
+
+// Where a server says its people sign in: https:// (or http://, where `httpToo`), a host and maybe a port, as written
+// and nothing else, with not so much as a "/" behind it. Made anew of the three as they were read, and only where Qt
+// reads the same host in what was made. Empty: none of those.
+QUrl handoffPlace(const QString& said, bool httpToo)
+{
+    static const QRegularExpression written(
+        u"\\A(https?)://([A-Za-z0-9._-]+|\\[[0-9A-Fa-f:.]+\\])(?::([0-9]{1,5}))?\\z"_s);
+    if (said.size() > longestText) {
+        return {};
+    }
+    const QRegularExpressionMatch found = written.match(said);
+    if (!found.hasMatch() || (found.captured(1) == "http"_L1 && !httpToo)) {
+        return {};
+    }
+    const QString host = openInHost(found.captured(2));
+    const bool saysPort = found.hasCaptured(3);
+    const int port = saysPort ? found.captured(3).toInt() : 0;
+    if (host.isEmpty() || (saysPort && (port < 1 || port > 65535))) {
+        return {};
+    }
+    const QUrl place(found.captured(1) + u"://"_s + host + (saysPort ? u":%1"_s.arg(port) : QString()),
+                     QUrl::StrictMode);
+    const QString read = place.host(QUrl::FullyEncoded);
+    return place.isValid() && (read.contains(u':') ? u"[%1]"_s.arg(read) : read) == host ? place : QUrl();
+}
+
+// An IPv6 address as a browser writes one: eight pieces in small hex with no noughts before them, the first longest run
+// of two or more that are nought left out. (Qt writes the last two of ::ffff:192.0.2.7 as numbers with points, which no
+// browser does.)
+QString inPieces(const Q_IPV6ADDR& numbers)
+{
+    std::array<int, 8> pieces{};
+    for (std::size_t at = 0; at < pieces.size(); ++at) {
+        pieces[at] = numbers.c[2 * at] * 256 + numbers.c[2 * at + 1];
+    }
+    std::size_t leftOut = pieces.size();
+    std::size_t length = 1;
+    for (std::size_t at = 0; at < pieces.size(); ++at) {
+        std::size_t end = at;
+        while (end < pieces.size() && pieces[end] == 0) {
+            ++end;
+        }
+        if (end - at > length) {
+            leftOut = at;
+            length = end - at;
+        }
+    }
+    QString written;
+    for (std::size_t at = 0; at < pieces.size(); ++at) {
+        if (at == leftOut) {
+            written += u"::"_s;
+            at += length - 1;
+            continue;
+        }
+        if (!written.isEmpty() && !written.endsWith(u':')) {
+            written += u':';
+        }
+        written += QString::number(pieces[at], 16);
+    }
+    return written;
+}
+
+} // namespace
+
+QString browserOrigin(const QUrl& address)
+{
+    // (As long as the server takes one.)
+    constexpr qsizetype longest = 300;
+    const QString scheme = address.scheme();
+    QString host = address.host(QUrl::FullyEncoded).toLower();
+    if ((scheme != "http"_L1 && scheme != "https"_L1) || host.isEmpty() || host.contains(u'%')) {
+        return {};
+    }
+    if (host.contains(u':')) {
+        const QHostAddress numbers(host);
+        if (numbers.protocol() != QAbstractSocket::IPv6Protocol || !numbers.scopeId().isEmpty()) {
+            return {};
+        }
+        host = u'[' + inPieces(numbers.toIPv6Address()) + u']';
+    }
+    const int port = address.port();
+    const bool ofTheScheme = port == -1 || port == (scheme == "https"_L1 ? 443 : 80);
+    const QString origin = scheme + u"://"_s + host + (ofTheScheme ? QString() : u':' + QString::number(port));
+    return origin.size() <= longest ? origin : QString();
+}
+
+base::Result<Handoff> handoffFrom(const QByteArray& answer, const QUrl& address)
+{
+    const base::Result<QJsonObject> said = objectFrom(answer);
+    if (!said) {
+        return said.error();
+    }
+    const QJsonObject& is = said.value();
+    Handoff begun;
+    begun.id = is["id"_L1].toString();
+    begun.wall = browserOrigin(address);
+    begun.expiresInSeconds = wholeNumber(is["expires_in"_L1], 1, longestHandoffSeconds);
+    begun.everySeconds = wholeNumber(is["interval"_L1], 1, longestHandoffPauseSeconds);
+    const QJsonValue at = is["at"_L1];
+    if (at.isNull()) {
+        // Where the server is spoken to: as the person named it, without what else an address may have.
+        begun.at = address.adjusted(QUrl::RemoveUserInfo | QUrl::RemovePath | QUrl::RemoveQuery | QUrl::RemoveFragment);
+    } else {
+        begun.at = handoffPlace(at.toString(), address.scheme() == "http"_L1);
+        begun.elsewhere = !sameSite(begun.at, address);
+    }
+    if (!isHandoffId(begun.id) || begun.expiresInSeconds == 0 || begun.everySeconds == 0 || begun.at.isEmpty() ||
+        begun.wall.isEmpty()) {
+        return notUnderstood();
+    }
+    return begun;
+}
+
+base::Result<HandoffWord> handoffWordFrom(const QByteArray& answer)
+{
+    const base::Result<QJsonObject> said = objectFrom(answer);
+    if (!said) {
+        return said.error();
+    }
+    const QJsonValue state = said.value()["state"_L1];
+    if (!state.isString() || state.toString().isEmpty()) {
+        return notUnderstood();
+    }
+    HandoffWord word;
+    if (state.toString() == "signed_in"_L1) {
+        word.account = accountFrom(said.value()["user"_L1]);
+        // (A wall screen's link cannot say yes, and no session it would give is a person's.)
+        if (!word.account || word.account->isDisplay) {
+            return notUnderstood();
+        }
+    }
+    return word;
+}
+
+QUrl handoffPage(const Handoff& begun)
+{
+    const QUrl& at = begun.at;
+    const bool isPlace = at.isValid() && (at.scheme() == "http"_L1 || at.scheme() == "https"_L1) &&
+                         !at.host().isEmpty() && at.userInfo().isEmpty() &&
+                         (at.path().isEmpty() || at.path() == "/"_L1) && !at.hasQuery() && !at.hasFragment();
+    if (!isPlace || !isHandoffId(begun.id)) {
+        return {};
+    }
+    QUrl page = at;
+    page.setPath(u"/"_s);
+    page.setFragment(u"handoff="_s + begun.id, QUrl::StrictMode);
+    return page;
 }
 
 base::Result<QUrl> consoleFrom(const QByteArray& answer)

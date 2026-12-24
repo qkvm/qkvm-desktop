@@ -435,6 +435,9 @@ private:
             // objects to every certificate, the KVM's own included, so that the look below is made
             // for every line that is made (as the KVM's driver has it).
             request.setSslConfiguration(kvm::knownByItsCertificateAlone(QSslConfiguration::defaultConfiguration()));
+        } else if (const QString nobodys = kvm::nobodysName(m_address.host()); encrypted && !nobodys.isEmpty()) {
+            // By Windows' word at an IPv6 address: whether it is made out to that is looked at below.
+            request.setPeerVerifyName(nobodys);
         }
         QNetworkReply* reply = m_network->get(request);
 
@@ -480,7 +483,12 @@ private:
         // what was objected to.
         connect(reply, &QNetworkReply::sslErrors, this, [this, which, reply](const QList<QSslError>& errors) {
             letIn();
-            m_objected = true;
+            const bool byCertificate = m_heldTo && m_heldTo->byCertificate;
+            const kvm::Objected objected =
+                kvm::objectedTo(reply->sslConfiguration().peerCertificate(), errors, byCertificate,
+                                byCertificate ? m_heldTo->certificate : QByteArray(), m_address.host());
+            // (At an IPv6 address Qt objects to every certificate: no objection, where it is made out to that.)
+            m_objected |= byCertificate || objected != kvm::Objected::PassedOver;
             note(which, reply);
             if (!m_heldTo) {
                 reply->ignoreSslErrors(errors);
@@ -489,8 +497,6 @@ private:
             // Held to what a KVM is known by: passed over only for the certificate it is known
             // by, and only where every objection names that certificate itself. Anything else is
             // not the KVM: Qt is told nothing, lets the line fall, and no question goes out on it.
-            const kvm::Objected objected = kvm::objectedTo(reply->sslConfiguration().peerCertificate(), errors,
-                                                           m_heldTo->byCertificate, m_heldTo->certificate);
             if (objected == kvm::Objected::PassedOver) {
                 reply->ignoreSslErrors(errors);
                 return;

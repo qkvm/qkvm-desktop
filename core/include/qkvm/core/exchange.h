@@ -12,6 +12,7 @@
 #include <QStringList>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/open_in.h>
 #include <qkvm/core/scrypt.h>
 #include <qkvm/core/wiped.h>
 
@@ -286,6 +287,10 @@ struct Device {
     // "health" or "live"; "stills" where the file says none. A file that says another word leaves the device out,
     // whatever its kind (the web's rule). Of anything else, "stills", and not written.
     QString amtView = QStringLiteral("stills");
+    // Where else it is opened ("Open in", open_in.h; the web's `open_in`, from its 0.4.0), written only where it has
+    // any. A link that is none, or a kind this version does not know, leaves the device out, as the web's reader has
+    // it.
+    OpenIn openIn;
     // Where it stood in the file it was read from (PlaceInAFile, above): nothing a file holds.
     PlaceInAFile place;
 

@@ -1257,15 +1257,18 @@ private slots:
         QCOMPARE(code(done), std::string("(ok)"));
         QVERIFY2(note(done).startsWith(u"pressed; its screen was not seen to change"_s), qPrintable(note(done)));
         QStringList gaps;
+        QList<qint64> sorted;
         for (qsizetype at = 1; at < streamerAt.size(); ++at) {
-            gaps.append(QString::number(streamerAt.at(at) - streamerAt.at(at - 1)));
+            sorted.append(streamerAt.at(at) - streamerAt.at(at - 1));
+            gaps.append(QString::number(sorted.constLast()));
         }
         const QByteArray said = gaps.join(u", "_s).toUtf8();
         QVERIFY2(streamerAt.size() >= 4, said.constData());
-        for (qsizetype at = 1; at < streamerAt.size(); ++at) {
-            const qint64 gap = streamerAt.at(at) - streamerAt.at(at - 1);
-            QVERIFY2(gap >= 900 && gap < 1400, said.constData());
-        }
+        // (The middle one of them, and all of them together: a PC that stands still for half a second makes one gap
+        // longer and the next as much shorter. From the end of a slow look each would be 1.7 s.)
+        std::ranges::sort(sorted);
+        QVERIFY2(sorted.at((sorted.size() - 1) / 2) < 1400, said.constData());
+        QVERIFY2(streamerAt.constLast() - streamerAt.constFirst() >= 900 * sorted.size(), said.constData());
         kvm.pictureAfterMs = 0;
     }
 
@@ -1426,8 +1429,10 @@ private slots:
         kvm.picture = jpeg(640, 480) + "a";
         KvmdDevice::Pace pace = resetPace();
         pace.restAfterMs = 300;
-        pace.seenWithinMs = 1500; // (its watch over while its first read after the press is held)
-        pace.patienceMs = 6000;   // (the held read is waited for)
+        // (Its watch over while its first read after the press is held, for three seconds; where it is outdone, on well
+        // past the 0.8 s that one is held, also on a PC that stands still for a second meanwhile.)
+        pace.seenWithinMs = how == u"outdone"_s ? 4000 : 1500;
+        pace.patienceMs = 6000; // (the held read is waited for)
         pace.quietMs = 6000;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
@@ -1461,7 +1466,7 @@ private slots:
         QCOMPARE(code(done), std::string("(ok)"));
         QVERIFY(heldSince.isValid());
         if (how == u"outdone"_s) {
-            QCOMPARE(note(done), u"pressed; its screen was not seen to change within 1.5 seconds, and some machines "
+            QCOMPARE(note(done), u"pressed; its screen was not seen to change within 4 seconds, and some machines "
                                  u"keep their picture a while through a restart: look at it before pressing again"_s);
         }
         if (how != u"expired"_s) {

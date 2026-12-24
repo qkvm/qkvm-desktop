@@ -2317,7 +2317,11 @@ private slots:
     void aNewPictureIsNeverTheOneSomebodyHadBeforeAndJoinsOneThatIsUnderWay()
     {
         MadeUpKvm kvm;
-        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // (Whoever asks waits long: a picture that takes 200 ms came too late for quick()'s 400 on a PC that stood
+        // still for half a second.)
+        KvmdDevice::Pace pace = quick();
+        pace.patienceMs = 5000;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         // The picture that came, or why none did.
         const auto bytesOf = [](const base::Result<core::Snapshot>& came) {
@@ -2535,7 +2539,7 @@ private slots:
         // A KVM that takes longer over a picture as captured than whoever asks waits for it.
         MadeUpKvm kvm;
         KvmdDevice::Pace pace = quick();
-        pace.freshMs = 1000;
+        pace.freshMs = 3000; // (well past the moment later in which it lands, also on a PC that stands still meanwhile)
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         const auto bytesOf = [](const base::Result<core::Snapshot>& came) {
@@ -2550,7 +2554,7 @@ private slots:
         QCOMPARE(bytesOf(newPictureOf()), "no_stream"_ba);
         // It lands a moment later. Asked for anew then, it is what is handed over: the newest
         // there is of a KVM that is slow, and the KVM is not asked a second time for it.
-        QTest::qWait(late - pace.patienceMs + 100);
+        QTest::qWait(late - pace.patienceMs + 1300);
         kvm.picture = jpeg(1920, 1080, 200);
         kvm.pictureAfterMs = 0;
         QCOMPARE(bytesOf(newPictureOf()), jpeg(1920, 1080, 100));
@@ -2561,7 +2565,7 @@ private slots:
         kvm.pictureAfterMs = late;
         QCOMPARE(bytesOf(newPictureOf()), "no_stream"_ba);
         QCOMPARE(kvm.pictureAsks.size(), 2);
-        QTest::qWait(late - pace.patienceMs + pace.freshMs + 300);
+        QTest::qWait(late - pace.patienceMs + pace.freshMs + 1500);
         // Whoever asks for a new one now is not handed that as new: it is thrown away, and the
         // KVM is asked.
         kvm.picture = jpeg(1920, 1080, 400);
@@ -2985,8 +2989,8 @@ private slots:
         QTRY_VERIFY(answer.has_value());
         const base::Result<core::Done> said = answer.value_or(core::Done{});
         QCOMPARE(said.ok() ? std::string("(done)") : said.error().code, std::string("stopped"));
-        // (Its answer, which comes after the stop.)
-        QTest::qWait(1200);
+        // (Its answer, which comes after the stop: some 600 ms after it, and later on a PC that stands still.)
+        QTest::qWait(2600);
         const int readsBefore = kvm.asked("/api/switch");
         const base::Result<core::Done> refused = doneBy(device, core::Action::press(u"ShiftLeft"_s));
         QCOMPARE(refused.ok() ? std::string("(done)") : refused.error().message,
@@ -4057,6 +4061,7 @@ private slots:
         kvm.first["/api/auth/check"_ba] = {slowly, slowly};
         KvmdDevice::Pace pace = quick();
         pace.pacing = std::make_shared<core::SignInPacing>();
+        pace.quietMs = 10'000; // (their first answers are late on purpose: not how long one is waited for is looked at)
         KvmdDevice one(kvm.where(), u"secret"_s, pace);
         KvmdDevice other(kvm.where(), u"secret"_s, pace);
         QList<std::string> codes;

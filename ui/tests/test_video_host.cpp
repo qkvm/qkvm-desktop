@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -14,6 +15,7 @@
 #include <QQuickWindow>
 #include <QRect>
 #include <QSGRendererInterface>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QTest>
 #include <QThread>
@@ -22,6 +24,7 @@
 #include <qkvm/engine/gpu.h>
 #include <qkvm/engine/scene.h>
 
+#include "held_decoding.h"
 #include "video_host.h"
 #include "video_tile.h"
 
@@ -33,10 +36,11 @@ class TestVideoHost : public QObject {
     Q_OBJECT
 
 private:
-    static std::unique_ptr<engine::Gpu> softwareGpu()
+    static std::unique_ptr<engine::Gpu> softwareGpu(std::function<void()> packetTaken = {})
     {
         engine::Gpu::Options options;
         options.software = true;
+        options.packetTaken = std::move(packetTaken);
         base::Result<std::unique_ptr<engine::Gpu>> made = engine::Gpu::create(options);
         return made ? std::move(made).value() : nullptr;
     }
@@ -183,6 +187,68 @@ private slots:
             QTest::qWait(100);
             window.close();
         }
+    }
+
+    // A window that is shown is closed, and all of it ended on the interface thread, while the next picture of a
+    // machine shown large in it is being decoded: it is gone while that still is (9-C1: closing it waited), and its
+    // device goes once that is over. Another window opened meanwhile, with an engine of its own, shows its pictures.
+    void aShownWindowGoesWhileAPictureOfItIsStillDecoded()
+    {
+        if (QGuiApplication::primaryScreen() == nullptr) {
+            QSKIP("No screen to show a window on.");
+        }
+        const std::vector<std::byte> jpeg = picture();
+        const std::vector<std::byte> next = picture("desktop-preview-480/002.jpg");
+        QVERIFY2(!jpeg.empty() && !next.empty(), "tools\\make_testdata.ps1 makes the pictures this test needs");
+        engine_tests::HeldDecoding held;
+        const auto letGoAtTheEnd = qScopeGuard([&held] { held.letGo(); });
+        // A window with the engine in it, as the program's: what is in it ends in the order the program ends it in.
+        struct Shown {
+            explicit Shown(std::unique_ptr<engine::Gpu> with) : gpu(std::move(with))
+            {
+                window = std::make_unique<QQuickWindow>();
+                window->setFlags(Qt::Tool | Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
+                const QRect screen = QGuiApplication::primaryScreen()->availableGeometry();
+                window->setGeometry(screen.right() - 160, screen.bottom() - 90, 160, 90);
+                video = std::make_unique<ui::VideoHost>(*gpu, window.get());
+                tile = std::make_unique<ui::VideoTile>();
+                tile->setParentItem(window->contentItem());
+                tile->setSize({160, 90});
+                tile->setStream(3);
+                stream = &video->scene().add(3, engine::Codec::Still);
+                stream->shownAt({160, 90}, engine::Importance::ShownLarge);
+                window->show();
+            }
+            std::unique_ptr<engine::Gpu> gpu;
+            std::unique_ptr<QQuickWindow> window;
+            std::unique_ptr<ui::VideoHost> video;
+            std::unique_ptr<ui::VideoTile> tile;
+            engine::Stream* stream = nullptr;
+        };
+        auto one = std::make_unique<Shown>(softwareGpu(held.hook()));
+        if (!QTest::qWaitForWindowExposed(one->window.get())) {
+            QSKIP("No window can be shown here (no desktop to show it on).");
+        }
+        one->stream->push({jpeg, base::steadyNowUs(), true});
+        QTRY_COMPARE(one->stream->stats().shown, std::uint64_t{1});
+        held.arm(1);
+        one->stream->push({next, base::steadyNowUs(), true});
+        QVERIFY2(held.waitUntilHeld(1), "hung: no decoding began in 20 s");
+        QVERIFY(one->window->close());
+        one.reset();
+        QVERIFY2(held.stillHolds(1),
+                 "hung: the window's end came back only once the decoding was let go of by the clock");
+        QCOMPARE(engine::Gpu::endingsUnderWay(), 1);
+
+        Shown other(softwareGpu());
+        QVERIFY(QTest::qWaitForWindowExposed(other.window.get()));
+        other.stream->push({jpeg, base::steadyNowUs(), true});
+        QTRY_COMPARE(other.stream->stats().shown, std::uint64_t{1});
+        QVERIFY(held.stillHolds(1));
+        held.letGo();
+        QTRY_COMPARE_WITH_TIMEOUT(engine::Gpu::endingsUnderWay(), 0, 20'000);
+        other.stream->push({next, base::steadyNowUs(), true});
+        QTRY_COMPARE(other.stream->stats().shown, std::uint64_t{2});
     }
 };
 

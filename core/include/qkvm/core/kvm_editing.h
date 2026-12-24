@@ -52,7 +52,10 @@ QString fingerprint(const QByteArray& sha256);
 //    "not_in_the_clear" (LocalWall::intoTheClear), with its password typed or without, and
 //    nothing is asked there either. The other direction goes on as a new address does. A PC with Intel AMT moved to
 //    plain HTTP at a host where another card of the wall is over TLS at its engine's TLS port: "not_in_the_clear" in
-//    Add's words (T27), its password typed or kept, the plain-HTTP yes said or not, and nothing is asked there.
+//    Add's words (T27), its password typed or kept, the plain-HTTP yes said or not, and nothing is asked there. One
+//    moved to an engine's own plain port has the TLS port there looked at first, with no password, where another card
+//    over TLS knows no number of its PC: "same_device" where it shows the certificate that card is known by
+//    (kvm::mayBeOverTlsAlready).
 // 4. What is asked of the KVM before anything is saved, by what was changed:
 //    * The name or the group, and nothing else: nothing.
 //    * A JetKVM spoken to over plain HTTP that is to be signed in to anew (as the web has it: with
@@ -356,6 +359,9 @@ signals:
     void signInWaits();
 
 private:
+    // Asks the KVM who it is, with the sign-in this change made for itself (m_device): identified() hears it, and
+    // nobody where this was given up or is gone by then.
+    void askWhoItIs();
     // Hears what the sign-in of this change says while it is out (signInWaits).
     void heedItsSignIn();
     void probed(const KvmProbe::Found& found);

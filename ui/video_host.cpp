@@ -73,7 +73,8 @@ VideoHost::~VideoHost()
     for (const QMetaObject::Connection& connection : std::as_const(m_connections)) {
         disconnect(connection);
     }
-    // The streams end first, each waiting for its decoding: after this nothing asks for a frame.
+    // The scene ends first: after this nothing asks for a frame. A picture that is still being decoded is not waited
+    // for: its stream ends by itself once that is over.
     m_scene.reset();
     for (VideoTile* tile : std::as_const(m_tiles)) {
         tile->hostGone();

@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -26,11 +27,13 @@
 #include <QSslConfiguration>
 #include <QSslKey>
 #include <QSslServer>
+#include <QSslSocket>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTest>
 #include <QThread>
 
+#include <qkvm/core/device_line.h>
 #include <qkvm/core/server_client.h>
 
 #include "heard_of_threads.h"
@@ -140,11 +143,12 @@ private:
 // as the line takes them, in a thread of its own: the test's thread is then the only thing that is slow. It says
 // nothing of its answer, once asked, until it is let go of (letGo), unless it is made `answeringAtOnce`. Anything else
 // it is asked, it has none of but its word of what it is (a qKVM 0.4.0). It counts what it has handed to Windows to
-// send.
+// send. Over TLS where it is given a certificate to show.
 class Gusher : public QThread {
 public:
-    explicit Gusher(qint64 bytes, QByteArray asking = "GET /api/v1/wall "_ba, bool answeringAtOnce = false)
-        : m_bytes(bytes), m_asking(std::move(asking)), m_held(!answeringAtOnce)
+    explicit Gusher(qint64 bytes, QByteArray asking = "GET /api/v1/wall "_ba, bool answeringAtOnce = false,
+                    std::optional<core::testing::Tls> tls = {})
+        : m_bytes(bytes), m_asking(std::move(asking)), m_tls(std::move(tls)), m_held(!answeringAtOnce)
     {
         start();
         m_listening.acquire();
@@ -159,7 +163,10 @@ public:
     Gusher(Gusher&&) = delete;
     Gusher& operator=(Gusher&&) = delete;
 
-    QString address() const { return u"http://127.0.0.1:%1"_s.arg(m_port.load()); }
+    QString address() const
+    {
+        return u"%1://127.0.0.1:%2"_s.arg(m_tls ? u"https"_s : u"http"_s, QString::number(m_port.load()));
+    }
     quint16 port() const { return m_port.load(); }
     // The port of whoever asked it, at the other end of its line (0 until it asked).
     quint16 askedFrom() const { return m_askedFrom.load(); }
@@ -173,7 +180,7 @@ public:
 protected:
     void run() override
     {
-        QTcpServer server;
+        Door server(m_tls);
         server.listen(QHostAddress::LocalHost, 0);
         m_port.store(server.serverPort());
         m_listening.release();
@@ -183,7 +190,13 @@ protected:
                 continue;
             }
             QTcpSocket* line = server.nextPendingConnection();
-            QByteArray asked;
+            if (auto* const secure = qobject_cast<QSslSocket*>(line);
+                secure != nullptr && !secure->waitForEncrypted(5000)) {
+                continue;
+            }
+            // (Over TLS the question may have come with the last of the greeting: read already, and no news to wait
+            // for.)
+            QByteArray asked = line->readAll();
             while (!asked.contains("\r\n\r\n") && line->waitForReadyRead(2000)) {
                 asked += line->readAll();
             }
@@ -196,6 +209,9 @@ protected:
                                        QByteArray::number(itself.size()) + "\r\n\r\n" + itself
                                  : "HTTP/1.1 404 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"_ba);
                 line->disconnectFromHost();
+                if (line->state() != QAbstractSocket::UnconnectedState) {
+                    line->waitForDisconnected(1000); // (over TLS its goodbye is still to go)
+                }
                 continue;
             }
             m_askedFrom.store(line->peerPort());
@@ -214,12 +230,49 @@ protected:
     }
 
 private:
+    // Lets lines in, each over TLS where there is a certificate to show. (QSslServer hands a line over only once TLS is
+    // agreed on, which takes a loop that turns: here none does.)
+    class Door : public QTcpServer {
+    public:
+        explicit Door(const std::optional<core::testing::Tls>& tls)
+        {
+            if (!tls) {
+                return;
+            }
+            m_configuration = QSslConfiguration::defaultConfiguration();
+            m_configuration->setLocalCertificateChain(QSslCertificate::fromPath(tls->certificateFile, QSsl::Pem));
+            QFile key(tls->keyFile);
+            if (key.open(QIODevice::ReadOnly)) {
+                m_configuration->setPrivateKey(QSslKey(key.readAll(), QSsl::Rsa, QSsl::Pem));
+            }
+        }
+
+    protected:
+        void incomingConnection(qintptr socket) override
+        {
+            if (!m_configuration) {
+                QTcpServer::incomingConnection(socket);
+                return;
+            }
+            auto* const line = new QSslSocket(this); // NOLINT(cppcoreguidelines-owning-memory): this server's child
+            line->setSslConfiguration(*m_configuration);
+            if (line->setSocketDescriptor(socket)) {
+                line->startServerEncryption();
+                addPendingConnection(line);
+            }
+        }
+
+    private:
+        std::optional<QSslConfiguration> m_configuration;
+    };
+
     // Hands the bytes to Windows, waiting for as long as its line takes none; false: the line is gone, or the test is
     // over.
     bool pushed(QTcpSocket* line, const QByteArray& bytes) const
     {
         line->write(bytes);
-        while (line->bytesToWrite() > 0) {
+        const auto* const secure = qobject_cast<const QSslSocket*>(line);
+        while (line->bytesToWrite() > 0 || (secure != nullptr && secure->encryptedBytesToWrite() > 0)) {
             if (isInterruptionRequested() || line->state() != QAbstractSocket::ConnectedState) {
                 return false;
             }
@@ -230,6 +283,7 @@ private:
 
     qint64 m_bytes;
     QByteArray m_asking;
+    std::optional<core::testing::Tls> m_tls;
     std::atomic<bool> m_held;
     QSemaphore m_listening;
     std::atomic<quint16> m_port{0};
@@ -2217,21 +2271,25 @@ private slots:
 
     // The LOW of beta 2's review: every manager of Qt's for HTTP speaks on a thread of its own, and its end waits up to
     // five seconds for that thread, which Windows may hold (below). A line made for one question ends a turn after its
-    // answer, and not on the interface thread (network_end.h).
+    // answer, and not on the interface thread (network_end.h). (Over HTTPS. In the clear the line is the program's own,
+    // and is held to the same: test_core_server_hold's aLineEndsOffTheInterfaceThread.)
     void aLineMadeForOneQuestionEndsOffTheInterfaceThread()
     {
         // (Its answer held until its line is found: an action goes once the server's word of what it is came, asked
         // right before it, and its line is made then.)
         const auto held = std::make_shared<std::atomic<bool>>(true);
         const auto letGo = qScopeGuard([held] { held->store(false); });
-        StandIn server([held](const Asked& /*asked*/) {
-            Answered done{200, R"({"ok": true, "note": null})"};
-            done.held = held;
-            return done;
-        });
+        StandIn server(
+            [held](const Asked& /*asked*/) {
+                Answered done{200, R"({"ok": true, "note": null})"};
+                done.held = held;
+                return done;
+            },
+            tls("first"));
         server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
+        client.setKnownCertificate(sha256Of("first"));
         client.setSession("s1");
         QList<base::Result<core::Done>> told;
         client.act(u"pc"_s, atItsTile(core::Action::plain(u"atx_power"_s)),
@@ -3186,6 +3244,8 @@ private slots:
             // for the second fell together once, and the second went out twice.)
             comes.start(150);
         });
+        // (Its line is called for a turn after it is asked, ServerLines::serveSoon: before this thread is busy.)
+        QTest::qWait(20);
         // (Busy for longer than Windows tries: what became of the first is not heard meanwhile.)
         QThread::msleep(triedFor + 500);
         int secondTold = 0;
@@ -3250,10 +3310,14 @@ private slots:
     void whatQtAsksAgainByItselfWhereItsLineFellBeforeAnAnswer_data()
     {
         QTest::addColumn<QByteArray>("method");
+        QTest::addColumn<bool>("overTls");
         QTest::addColumn<bool>("again");
-        QTest::newRow("a question that only asks") << "GET"_ba << true;
-        QTest::newRow("the wall's order") << "PUT"_ba << true;
-        QTest::newRow("something to be done to a machine") << "POST"_ba << false;
+        QTest::newRow("a question that only asks") << "GET"_ba << true << true;
+        QTest::newRow("the wall's order") << "PUT"_ba << true << true;
+        QTest::newRow("something to be done to a machine") << "POST"_ba << true << false;
+        QTest::newRow("in the clear, a question that only asks") << "GET"_ba << false << true;
+        QTest::newRow("in the clear, the wall's order") << "PUT"_ba << false << false;
+        QTest::newRow("in the clear, something to be done to a machine") << "POST"_ba << false << false;
     }
 
     void whatQtAsksAgainByItselfWhereItsLineFellBeforeAnAnswer()
@@ -3263,17 +3327,27 @@ private slots:
         // puts something where it belongs (PUT), again by itself, session and all, to whatever
         // listens at the address by then; this program hears of the last failure only. What
         // is not the same done twice (POST) it sends once. Qt's QNetworkRequest and
-        // QNetworkAccessManager offer nothing that turns this off (server_client.h).
+        // QNetworkAccessManager offer nothing that turns this off (server_client.h). (Over
+        // HTTPS, where whatever listens there shows its certificate before a byte of it goes.
+        // In the clear the lines are the program's own, ServerLines: what only asks goes once
+        // more there, on a line on which a QKVM has said what it is, and nothing else does.)
         QFETCH(const QByteArray, method);
+        QFETCH(const bool, overTls);
         QFETCH(const bool, again);
-        StandIn server([](const Asked&) {
+        const auto hangsUp = [](const Asked&) {
             Answered none;
             none.hangUp = true;
             return none;
-        });
+        };
+        const auto standsIn =
+            overTls ? std::make_unique<StandIn>(hangsUp, tls("first")) : std::make_unique<StandIn>(hangsUp);
+        StandIn& server = *standsIn;
         server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
+        if (overTls) {
+            client.setKnownCertificate(sha256Of("first"));
+        }
         client.setSession("s1");
         std::string code;
         if (method == "GET") {
@@ -3292,6 +3366,20 @@ private slots:
         QTest::qWait(500);
         QVERIFY2(again ? server.asked.size() > 1 : server.asked.size() == 1,
                  QByteArray::number(server.asked.size()).constData());
+        if (!overTls) {
+            // (Once more at the most, on another line, and each on a line on which a QKVM had said what it is.)
+            QVERIFY2(server.asked.size() <= 2, QByteArray::number(server.asked.size()).constData());
+            QSet<int> proven;
+            for (const Asked& one : server.proofs + server.healthAsked) {
+                proven.insert(one.line);
+            }
+            QSet<int> on;
+            for (const Asked& one : std::as_const(server.asked)) {
+                QVERIFY2(proven.contains(one.line), one.path.constData());
+                on.insert(one.line);
+            }
+            QCOMPARE(on.size(), server.asked.size());
+        }
         for (const Asked& one : std::as_const(server.asked)) {
             QCOMPARE(one.method, method);
             QCOMPARE(one.headers.value("cookie"), QByteArray("qkvm_session=s1"));
@@ -3812,8 +3900,14 @@ private slots:
         // there: held right after the start, nothing of such a question goes (Qt's thread waits for this one for its
         // body: 0 bytes answered in a hold of 1.5 s on vm17, 2026-12-02), so no answer comes then. What is said of
         // each: the code of its end, and of those that do something, its words.
+        // All that is of Qt's lines, which are those over HTTPS now: rows of their own. None of them is held at the
+        // first word to it: the certificate is judged on this thread, and nothing goes before that. And what only asks
+        // shows nothing there by how much is taken: Qt's thread mostly leaves off after some 130 KB until this thread
+        // turns again, told a bound or none (measured on 2026-12-22, 21 rows of each). So that row (2) shows that its
+        // bound was told before the first word to it, and that no more was taken; not what Qt makes of the bound. In
+        // the clear the lines are the program's own (ServerLines), and a thread that is busy takes nothing off them.
         QTest::addColumn<int>("question");
-        QTest::addColumn<int>("hold");        // 0: busy as it comes; 1: at the first word to it
+        QTest::addColumn<int>("hold");        // 0: busy as it comes; 1: at the first word to it; 2: 0, its bound seen
         QTest::addColumn<QByteArray>("code"); // empty: any refusal
         QTest::addColumn<QByteArray>("message");
         const QByteArray cutOff = "qKVM said yes, and its answer was cut off: it is larger than is taken."_ba;
@@ -3830,14 +3924,20 @@ private slots:
         QTest::newRow("an upload, this thread busy as it comes") << 7 << 0 << unreachable << cutOff;
         QTest::newRow("the wall's order (a PUT), this thread busy as it comes")
             << 8 << 0 << "too_large"_ba << QByteArray();
+        QTest::newRow("over TLS, the wall") << 0 << 2 << "too_large"_ba << QByteArray();
+        QTest::newRow("over TLS, a sign-in") << 3 << 0 << "too_large"_ba << QByteArray();
+        QTest::newRow("over TLS, an action") << 4 << 0 << unreachable << cutOff;
+        QTest::newRow("over TLS, an upload") << 7 << 0 << unreachable << cutOff;
+        QTest::newRow("over TLS, the wall's order (a PUT)") << 8 << 0 << "too_large"_ba << QByteArray();
     }
 
     void anAnswerIsNotTakenInBeyondItsLimitWhileThisThreadIsBusy()
     {
         // A server that answers with no length, and goes on as fast as its line takes it, while this thread is busy
         // elsewhere, as the interface may be for a second: what this program takes off its line of that stays within
-        // what the answer may be and a read of what Windows holds at this end (Qt's, over plain HTTP: server_client.cpp
-        // says it), and the rest waits with Windows and the server, which is held back. Then it is cut off, as one too
+        // what the answer may be and a read of what Windows holds at this end (Qt's: server_client.cpp says it; in the
+        // clear, within what a line of this program's own holds, whatever the answer may be), and the rest waits with
+        // Windows and the server, which is held back. Then it is cut off, as one too
         // large. (Without a limit on what a reply gathers, Qt took all of it into this program on its own thread
         // meanwhile.) Two seconds, or a second and a half held, are far longer than the line takes over the 96
         // megabytes here, and only a program that takes more than it may is told so by them; what is counted is what
@@ -3852,9 +3952,14 @@ private slots:
         } else if (question == 2) {
             largest = core::largestPictureBytes;
         }
-        Gusher server(qint64{96} * 1024 * 1024, busyAsking(question), hold != 0);
+        const bool overTls = QByteArrayView(QTest::currentDataTag()).startsWith("over TLS");
+        Gusher server(qint64{96} * 1024 * 1024, busyAsking(question), hold == 1,
+                      overTls ? std::optional(tls("first")) : std::nullopt);
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
+        if (overTls) {
+            client.setKnownCertificate(sha256Of("first"));
+        }
         std::optional<base::Error> said; // of the answer: one of no code for a yes
         const auto told = [&said](const auto& answer) { said = answer ? base::Error{} : base::Error(answer.error()); };
         const auto ask = [&] {
@@ -3910,8 +4015,15 @@ private slots:
             QVERIFY(held.held);
             boundThen = held.boundThen;
         } else {
-            ask();
-            QVERIFY2(QTest::qWaitFor([&server] { return server.askedFrom() != 0; }, 20'000), "it was never asked");
+            {
+                const core::testing::HeldAt seenAt(QEvent::DynamicPropertyChange, u"/api/v1/wall"_s, 0);
+                ask();
+                // (Where the bound is asked for below, both: the server has a thread of its own, and may have the
+                // question before this one hears that it went.)
+                QVERIFY2(QTest::qWaitFor([&] { return server.askedFrom() != 0 && (hold != 2 || seenAt.held); }, 20'000),
+                         "it was never asked, or never said to have gone");
+                boundThen = seenAt.boundThen;
+            }
             const core::testing::Socket end = core::testing::socketOfThisProgram(server.askedFrom(), server.port());
             QVERIFY2(end != core::testing::noSocket, "this program's end of the line was not found");
             // The server answers only now, while this thread is busy, so that nothing of its answer is read here before
@@ -3923,7 +4035,12 @@ private slots:
             sentThen = server.sent();
             QVERIFY(QTest::qWaitFor([&said] { return said.has_value(); }, 20'000));
         }
-        const qint64 most = largest + 1 + qint64{1024} * 1024;
+        // (A line of the program's own holds a frame of 256 KiB with its head on its socket's thread, and as much in
+        // that socket, until this thread takes it: server_lines.cpp, device_line.h.)
+        const qint64 ofTheLine = 2 * (qint64{256} * 1024 + core::DeviceLine::mostFrameHeadBytes);
+        const qint64 bound = overTls ? largest + 1 : ofTheLine;
+        // (And never more than Qt's lines were held to, where an answer may be less than a line holds.)
+        const qint64 most = std::min<qint64>(bound, largest + 1) + qint64{1024} * 1024;
         const QString seen =
             u"taken off the line: %1 (it may be %2), of %3 sent, %4 waiting at this end; the bound at the hold: %5"_s
                 .arg(QString::number(taken), QString::number(most), QString::number(sentThen),
@@ -3933,7 +4050,11 @@ private slots:
         // The server sent beyond the bound meanwhile, held or busy: else the row shows nothing (a hold before the
         // question went, or a server that did not press on, passes with nothing sent; the outside review of 0.2.1,
         // 3.14). And a hold at the first word to the question was where its bound was told it already.
-        QVERIFY2(sentThen > largest + 1, qPrintable(seen));
+        if (hold == 2) {
+            QCOMPARE(boundThen, bound);
+        } else {
+            QVERIFY2(sentThen > bound, qPrintable(seen));
+        }
         // And it was the line that held the server back, not its own pace: of what it sent, some waits at this end,
         // not taken off (a server that sent just over the bound and no more, slow on a loaded PC, would have all of it
         // taken by a program that took what it was sent: nothing waits then). Where the server is held it is by a line

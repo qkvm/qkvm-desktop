@@ -208,6 +208,13 @@ private:
     // several inputs for the computer on screen then (m_formSeen), however long it stays open. Where
     // which computer that is cannot be said, it does not open, and that is said.
     void openForm(const core::Machine& machine, const QString& kind);
+    // (0.5.0) The box for where else a KVM of this PC's own wall is opened, with the links it has now: nothing in it
+    // goes to the KVM, so that which computer is on its screen is nothing to it (keepTheForm). What it hands over is
+    // kept by the KVM's place, for the KVM the box was opened for alone (WallSource::setOpenIn); what is refused is
+    // said in the box, which stays.
+    void openTheLinks(const core::Machine& machine);
+    void showTheLinks(const core::Machine& machine, const QString& amiss);
+    void saveTheLinks(const core::OpenIn& typed);
     void sendKeys(const QString& keys);
     void typeText(const QString& text, bool enter);
     void closeForm(bool continuing = false);

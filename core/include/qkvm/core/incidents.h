@@ -42,6 +42,20 @@ public:
         QString name;
         QString state;
     };
+    // How the alerts are told at this moment (0.5.0, quiet_hours.h): not at all within the quiet hours, and again after
+    // so many minutes of what is still wrong; 0: never.
+    struct Telling {
+        bool quiet = false;
+        int remindAfter = 0;
+    };
+    // Something told before that is still wrong: since when, and of a screen watch, what it waits (Entry).
+    struct Reminder {
+        QString key;
+        QString name;
+        QString state;
+        QDateTime opened;
+        int minutes = 0;
+    };
     static constexpr int mostTracked = 10000;
     static constexpr int mostClosed = 1000;
     static constexpr qint64 mostBytes = 16LL * 1024 * 1024;
@@ -51,7 +65,27 @@ public:
     ~Incidents() override;
     // Restored observations get the web watcher's two-minute startup/reconnect grace.
     void begin(const QString& scope);
-    QList<Change> observe(const QString& scope, const QList<Observation>& observations);
+    // The changes to tell now. One that settles while it is paused, or within quiet hours, is not told: once neither
+    // is so any more, what is not as it was before the first of them is.
+    QList<Change> observe(const QString& scope, const QList<Observation>& observations, const Telling& how);
+    QList<Change> observe(const QString& scope, const QList<Observation>& observations)
+    {
+        return observe(scope, observations, Telling());
+    }
+    // The screen watches' ends that are to be told now: each of one whose start was told, and that was over while it
+    // was paused or within quiet hours, where neither is so any more and it is over still. Each under its KVM's own
+    // key, in the watch's state; once.
+    QList<Change> endsToTell(const QString& scope, const Telling& how);
+    // The screen watches whose start was kept back by a pause or the quiet hours, and that are dark still once neither
+    // is so any more: each is told now as its start would have been, once (noteTold, so a "no signal" is reminded of
+    // after and an "unchanged" is not). Under the KVM's own key, in the watch's state, with the entry's wait and start.
+    // (The device path replays a kept change in observe; this is the screen path's equal.)
+    QList<Reminder> startsToTell(const QString& scope, const Telling& how);
+    // What to remind of now: each trouble (offline, no signal, a rejected login, an error; a screen watch's "no
+    // signal") that was told, or reminded of, so many minutes ago or more and that the last look saw as it is; not
+    // while it is paused or within quiet hours. Each is told by that, and comes again after as long. In memory: a
+    // trouble of before a restart is not reminded of until it is told anew, as on the web.
+    QList<Reminder> remindersDue(const QString& scope, const Telling& how);
     // A fresh authoritative inventory: missing devices cease monitoring, without pretending recovery.
     void reconcile(const QString& scope, const QSet<QString>& keys);
     QList<Entry> entries(const QString& scope) const;
@@ -67,9 +101,15 @@ public:
     // A screen watch of this PC's own wall went off, or is over (`back`; screen_watch.h): an entry of its own, under
     // the KVM's key, a "#" and the watch ("no_signal", "unchanged"), in the state "screen-" and the watch; told at
     // once, with no settling (the watch waited its minutes). Whether it is to be told now: not while it, its KVM or the
-    // scope are paused.
+    // scope are paused, nor within quiet hours. One that goes off then is not told, nor is its end; the end of one told
+    // before is told later (endsToTell), unless it goes off again before that: it is known then.
     bool screenAlert(const QString& scope, const QString& key, const QString& name, const QString& watch, bool back,
-                     int minutes);
+                     int minutes, const Telling& how);
+    bool screenAlert(const QString& scope, const QString& key, const QString& name, const QString& watch, bool back,
+                     int minutes)
+    {
+        return screenAlert(scope, key, name, watch, back, minutes, Telling());
+    }
     // The key of a screen watch's entries, and whether an entry's state is a screen watch's.
     static QString screenKey(const QString& key, const QString& watch) { return key + u'#' + watch; }
     static bool isScreenState(const QString& state);
@@ -88,10 +128,20 @@ private:
         int count = 0;
         bool restored = true;
         QDateTime muted;
+        // (Of this run alone, none of it written down.) The last look saw it.
+        bool looked = false;
+        // Of a screen watch: its start was not told, so that its end is not either; and its end is to be told yet.
+        bool untold = false;
+        bool endOwed = false;
+        // When the trouble it is in was last told, or reminded of; none: it is in none that was.
+        QDateTime told;
     };
     void load();
     void dirty();
     void transition(const Watch& watch);
+    // Whether nothing of it is told at the moment. (A screen watch is paused with its KVM too.)
+    bool isHeld(const Watch& watch, const Telling& how) const;
+    void noteTold(Watch& watch) const;
     void trim();
     QString m_file;
     std::function<QDateTime()> m_clock;

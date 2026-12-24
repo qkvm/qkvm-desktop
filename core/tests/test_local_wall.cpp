@@ -4182,12 +4182,13 @@ private slots:
         // As seen on a real KVM of one maker: it says nothing of its video while that rests, so
         // the first look finds no size, and whether the computer sends a picture is not known.
         // Its pictures came, and its card had no size ten seconds later. Here with the wall's
-        // pace and the driver's own times, each a quarter.
+        // pace and the driver's own times, each a quarter; but an asking waits for a look as long as the driver's own
+        // does: a look of 450 ms, as on a loaded PC, was not over by an answer after a quarter of that: no size told.
         const int wallsPaceMs = 4000 / 4;
         const core::KvmdDevice::Pace usual;
         core::KvmdDevice::Pace pace = quick();
         pace.freshMs = usual.freshMs / 4;
-        pace.lookPatienceMs = usual.lookPatienceMs / 4;
+        pace.lookPatienceMs = usual.lookPatienceMs;
         const QTemporaryDir folder;
         core::Settings settings(folder.filePath(u"settings.json"_s));
         MemorySecrets secrets;
@@ -4322,10 +4323,16 @@ private slots:
     void everyAskingAtTheWallsOwnPaceBeginsALook_data()
     {
         QTest::addColumn<int>("slowAsking");
+        QTest::addColumn<int>("eachLookMs");
+        QTest::addColumn<int>("lateAsking");
         // Every look over within its asking's patience; and the second asking's look longer than that (its KVM's state
         // answered after 500 ms, the patience here 375): as one was, once, 6 minutes into a whole run on a quiet PC.
-        QTest::newRow("every look in time") << -1;
-        QTest::newRow("one look longer than its patience") << 1;
+        QTest::newRow("every look in time") << -1 << 0 << -1;
+        QTest::newRow("one look longer than its patience") << 1 << 0 << -1;
+        // Looks over just within the patience, and an asking begun late: each leaves the asking after it less than the
+        // time by which a KVM is old, as a loaded PC did (the whole run of 2026-12-22, under AddressSanitizer).
+        QTest::newRow("every look about as long as its patience") << -1 << 310 << -1;
+        QTest::newRow("one asking begun late") << -1 << 200 << 2;
     }
 
     void everyAskingAtTheWallsOwnPaceBeginsALook()
@@ -4337,13 +4344,15 @@ private slots:
         // nobody chose others, and the wall's pace: each a quarter here.
         //
         // What is known counts from the look's answer, and the rule leaves room for a look that takes as long as an
-        // asking waits for one (freshMs + lookPatienceMs = the wall's pace): an asking that follows one whose look was
-        // over within its patience begins a look. One whose look took longer may find it fresh, and begins none; so
-        // each KVM says another width for each look, by which every answer shows whether its look was over by then,
-        // and only the askings after such a one are counted on. (Counted on for all four, a look that took longer than
-        // the 375 ms of this quarter scale, once on a quiet PC, made the test say 4 looks against 5: the review of
-        // 2026-11-16's whole run, test_core_local_wall case 171.)
+        // asking waits for one (freshMs + lookPatienceMs = the wall's pace), and for no more: an asking begins a look
+        // where the look before it was over at least the pace less that patience ago. So each KVM says another width
+        // for each look, by which every answer shows whether its look was over by then, and an asking is counted on
+        // where that much time has gone by since such an answer, measured. (Counted on for all four, a look longer
+        // than the 375 ms of this quarter scale made the test say 4 looks against 5, in a whole run of 2026-11-16;
+        // counted on after every answered look, whatever the time, 3 against 4 in the one of 2026-12-22.)
         QFETCH(int, slowAsking);
+        QFETCH(int, eachLookMs);
+        QFETCH(int, lateAsking);
         const int wallsPaceMs = 4000;
         const core::KvmdDevice::Pace usual;
         core::KvmdDevice::Pace pace = quick();
@@ -4365,15 +4374,22 @@ private slots:
         QElapsedTimer watch;
         watch.start();
         const int askings = 4;
-        int countedOn = 1; // the first: old by then
+        // By the wall's own pace, not by what the driver says is fresh: a driver that calls it fresh for longer is what
+        // this test is for. (And a millisecond, for two clocks read in whole ones.)
+        const int oldAfterMs = (wallsPaceMs - usual.lookPatienceMs) / 4 + 1;
+        int countedOn = 0;
+        // When the look of the asking before was over at the latest; -1 where it was not by its answer.
+        qint64 overBy = -1;
         for (int asking = 0; asking < askings; ++asking) {
-            QTest::qWait(static_cast<int>(std::max<qint64>(0, qint64{asking} * wallsPaceMs / 4 - watch.elapsed())));
+            const qint64 due = qint64{asking} * wallsPaceMs / 4 + (asking == lateAsking ? 250 : 0);
+            QTest::qWait(static_cast<int>(std::max<qint64>(0, due - watch.elapsed())));
+            // (The first: old by then.)
+            countedOn += asking == 0 || (overBy >= 0 && watch.elapsed() - overBy > oldAfterMs) ? 1 : 0;
             kvm.width = 1000 + asking;
-            kvm.stateAfterMs = asking == slowAsking ? 500 : 0;
+            kvm.stateAfterMs = asking == slowAsking ? 500 : eachLookMs;
             const core::Status told = statusOf(wall).value(id);
             QCOMPARE(told.state, u"online"_s);
-            // Its look over by the answer: the next asking at the wall's pace finds the KVM old, and looks.
-            countedOn += asking + 1 < askings && told.width == 1000 + asking ? 1 : 0;
+            overBy = told.width == 1000 + asking ? watch.elapsed() : -1;
         }
         kvm.stateAfterMs = 0;
         QTRY_VERIFY2(
@@ -7789,7 +7805,8 @@ private slots:
         // kvmd is known by; and a wall that asks three at a time.
         const QTemporaryDir folder;
         const QString file = folder.filePath(u"settings.json"_s);
-        constexpr int answersAfterMs = 800;
+        // (Two seconds: the look below has a second beside it on either side, for a PC that stands still meanwhile.)
+        constexpr int answersAfterMs = 2000;
         std::vector<std::unique_ptr<MadeUpKvm>> kvms;
         QStringList ids;
         MemorySecrets secrets;
@@ -7815,7 +7832,10 @@ private slots:
         // (No asking gives up its place before it has ended here: what one that does is, and
         // what the wall asks meanwhile, is another test's.)
         own.placeHeldMs = 60'000;
-        LocalWall wall(settings, secrets, quick(), own);
+        // (And each is waited for well past what it takes.)
+        core::KvmdDevice::Pace pace = quick();
+        pace.quietMs = 10'000;
+        LocalWall wall(settings, secrets, pace, own);
         const auto heardSomething = [&kvms] {
             QList<int> which;
             for (std::size_t number = 0; number < kvms.size(); ++number) {
@@ -7831,8 +7851,7 @@ private slots:
         QTest::qWait(answersAfterMs / 2);
         QCOMPARE(heardSomething(), (QList<int>{0, 1, 2}));
         // As each of those ends, the next is asked: without the wall being asked anything again.
-        QTest::qWait(answersAfterMs);
-        QCOMPARE(heardSomething(), (QList<int>{0, 1, 2, 3, 4, 5}));
+        QTRY_COMPARE_WITH_TIMEOUT(heardSomething(), (QList<int>{0, 1, 2, 3, 4, 5}), 20'000);
         // And every one of them is asked and signed in to in the end.
         for (const QString& id : std::as_const(ids)) {
             QCOMPARE(settled(wall, id).state, u"online"_s);

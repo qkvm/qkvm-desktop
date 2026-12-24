@@ -433,7 +433,26 @@ void KvmEditing::goOn(bool moved)
             }
         };
         if (m_before.kind == "amt"_L1) {
-            m_probe.askForAnEngine(m_address, heard);
+            // (To an engine's plain port: its TLS port there is looked at first, where only what that shows could tell
+            // that its PC is on the wall over TLS, and the plain port hears nothing where it is. In Add's words.
+            // 3-C2, 3-V1.)
+            const std::optional<QUrl> overTls =
+                kvm::tlsToLookAtBeside(m_address, besides(m_wall, m_before.id), m_pace.enginePorts);
+            if (!overTls) {
+                m_probe.askForAnEngine(m_address, heard);
+                return;
+            }
+            m_probe.askForAnEngine(*overTls, [this, turn = m_turn, heard](const KvmProbe::Found& found) {
+                if (turn != m_turn) {
+                    return;
+                }
+                if (const std::optional<base::Error> refusal =
+                        kvm::mayBeOverTlsAlready(besides(m_wall, m_before.id), found.shown)) {
+                    finish(*refusal);
+                    return;
+                }
+                m_probe.askForAnEngine(m_address, heard);
+            });
         } else {
             m_probe.ask(m_address, heard);
         }
@@ -561,12 +580,7 @@ void KvmEditing::signInToAVncServer()
         return;
     }
     m_device = std::move(made).value();
-    heedItsSignIn();
-    m_device->identify([this, turn = m_turn](const base::Result<OneSignIn::Said>& who) {
-        if (turn == m_turn) {
-            identified(who);
-        }
-    });
+    askWhoItIs();
 }
 
 std::optional<QUrl> KvmEditing::otherWayOf(const QUrl& address) const
@@ -653,12 +667,7 @@ void KvmEditing::signInWhereItIs(bool moved)
         }
         m_device = std::move(made).value();
     }
-    heedItsSignIn();
-    m_device->identify([this, turn = m_turn](const base::Result<OneSignIn::Said>& who) {
-        if (turn == m_turn) {
-            identified(who);
-        }
-    });
+    askWhoItIs();
 }
 
 std::optional<KvmEditing::Outcome> KvmEditing::refusalAtTheWayChosen(const LocalWall& wall, const OwnKvm& before,
@@ -839,12 +848,7 @@ void KvmEditing::askedOverHttps(const QUrl& at, const KvmProbe::Found& found, bo
         }
         m_device = std::move(made).value();
     }
-    heedItsSignIn();
-    m_device->identify([this, turn = m_turn](const base::Result<OneSignIn::Said>& who) {
-        if (turn == m_turn) {
-            identified(who);
-        }
-    });
+    askWhoItIs();
 }
 
 void KvmEditing::probed(const KvmProbe::Found& found)
@@ -955,12 +959,7 @@ void KvmEditing::probed(const KvmProbe::Found& found)
         return;
     }
     m_device = std::move(made).value();
-    heedItsSignIn();
-    m_device->identify([this, turn = m_turn](const base::Result<OneSignIn::Said>& who) {
-        if (turn == m_turn) {
-            identified(who);
-        }
-    });
+    askWhoItIs();
 }
 
 base::Result<std::unique_ptr<OneSignIn>> KvmEditing::signInWithWhatWasTyped(const OneSignIn::Where& where,
@@ -998,8 +997,22 @@ void KvmEditing::askedAsKnown(const KvmProbe::Found& found)
     // certificate shown there that is not the KVM's, a password that is typed gets over it (it
     // goes there once somebody has seen that certificate beside the one it is known by): said
     // in the server's sentence for that, as where the kept password was tried at a new address.
-    const base::Error why = LocalWall::notTheKvm(found, m_before.kind, kvm::AskedAt::ANewAddress);
+    const base::Error why = LocalWall::notTheKvm(found, m_before.kind, kvm::AskedAt::ANewAddress, m_address.host());
     finish(typingGetsOver(why) ? notCheckedThere(why) : why);
+}
+
+void KvmEditing::askWhoItIs()
+{
+    heedItsSignIn();
+    // The driver that is let go of when this is given up is there for one more pass of the loop (letTheDriverGo), and
+    // an answer that was on its way already is still said in it. By then this may be gone: Windows' events are handed
+    // over back to back, so that a box given up and its window closed right after it end this in the same pass, before
+    // that answer. So it is asked first whether this is there, and only then whose answer it is.
+    m_device->identify([here = QPointer<KvmEditing>(this), turn = m_turn](const base::Result<OneSignIn::Said>& who) {
+        if (here != nullptr && turn == here->m_turn) {
+            here->identified(who);
+        }
+    });
 }
 
 void KvmEditing::heedItsSignIn()

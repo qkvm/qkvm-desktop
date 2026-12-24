@@ -26,13 +26,28 @@ DecodePool::DecodePool(unsigned threads)
 
 DecodePool::~DecodePool()
 {
+    join();
+}
+
+bool DecodePool::close()
+{
+    bool idle = false;
     {
         const std::lock_guard guard(m_lock);
-        m_stopping = true;
+        m_closed = true;
+        idle = m_ending == 0 && std::ranges::all_of(m_running, [](const Work* work) { return work == nullptr; });
     }
     m_something.notify_all();
+    return idle;
+}
+
+void DecodePool::join()
+{
+    static_cast<void>(close());
     for (std::thread& thread : m_threads) {
-        thread.join();
+        if (thread.joinable()) {
+            thread.join();
+        }
     }
 }
 
@@ -170,7 +185,7 @@ void DecodePool::serve(unsigned index)
         // held a due retry back for as long as it was busy). Then until something may be taken, and where something
         // is to be woken later, no longer than until the soonest of that is due.
         std::int64_t notYetUs = wakeWhatIsDue();
-        while (!m_stopping && !somethingToTake()) {
+        while (!m_closed && !somethingToTake()) {
             if (notYetUs == 0) {
                 m_something.wait(guard);
             } else {
@@ -178,7 +193,7 @@ void DecodePool::serve(unsigned index)
             }
             notYetUs = wakeWhatIsDue();
         }
-        if (m_stopping) {
+        if (m_closed) {
             return;
         }
         // Urgent first, while urgent work has fewer than all threads but one (where there are three or more:
@@ -225,9 +240,11 @@ void DecodePool::serve(unsigned index)
             forgetLater(work);
         }
         if (end) {
+            ++m_ending;
             guard.unlock();
             end();
             guard.lock();
+            --m_ending;
         }
         m_finished.notify_all();
     }

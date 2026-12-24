@@ -49,7 +49,9 @@ public:
         QByteArray listed;
         // What answers is asked (GET /healthz: right before each upload, and after contact was lost) and says it is a
         // qKVM this program speaks to, of this version; an upload goes only to one 0.4.0 or later (ServerClient,
-        // olderServer). Otherwise that is answered as any other question it does not know. Not among `asked`.
+        // olderServer). Otherwise that is answered as any other question it does not know. Not among `asked`. (Asked it
+        // first of all on a line, without the X-QKVM of the program's calls, it says so whatever this is, and keeps the
+        // line for what follows: ServerLines' proof, counted in `proofs` alone.)
         bool answersHealth = true;
         QByteArray version = "0.4.0";
     };
@@ -118,6 +120,7 @@ public:
         return m_asked;
     }
     int healthAsked() const { return m_healthAsked; }
+    int proofs() const { return m_proofs; }
     // What it is, asked from now on, is answered only once it is let go of (holdHealth(false)): then each asking held,
     // in the order it came.
     void holdHealth(bool held)
@@ -196,10 +199,9 @@ private:
         return {};
     }
 
-    void answerHealth(QTcpSocket* line)
-    {
-        answer(line, 200, R"({"status": "ok", "version": ")" + m_way.version + R"(", "api": ["v1"]})");
-    }
+    QByteArray whatItIs() const { return R"({"status": "ok", "version": ")" + m_way.version + R"(", "api": ["v1"]})"; }
+
+    void answerHealth(QTcpSocket* line) { answer(line, 200, whatItIs()); }
 
     void answer(QTcpSocket* line, int status, const QByteArray& body)
     {
@@ -228,6 +230,15 @@ private:
             const QByteArray rest = at.head.mid(end + 4);
             at.head.truncate(end);
             const QByteArray first = at.head.left(at.head.indexOf("\r\n"));
+            if (const QByteArray says = at.head.toLower();
+                first.startsWith("GET /healthz") && !says.contains("\r\nx-qkvm:") && !says.contains("\r\ncookie:")) {
+                ++m_proofs;
+                at.head = rest;
+                const QByteArray itself = whatItIs();
+                line->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                            QByteArray::number(itself.size()) + "\r\n\r\n" + itself);
+                return;
+            }
             if (m_way.answersHealth && first.startsWith("GET /healthz")) {
                 ++m_healthAsked;
                 if (m_healthHeld) {
@@ -335,6 +346,7 @@ private:
     std::atomic<qint64> m_length = 0;
     std::atomic<int> m_uploads = 0;
     std::atomic<int> m_healthAsked = 0;
+    std::atomic<int> m_proofs = 0;
     // (Of its own thread alone: holdHealth.)
     bool m_healthHeld = false;
     QList<QPointer<QTcpSocket>> m_heldHealth;

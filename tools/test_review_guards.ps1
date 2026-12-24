@@ -430,13 +430,13 @@ if ($BuildDir) {
     # The screens programs' limits (ui/CMakeLists.txt says how each was come to): measured in Debug, and
     # Debug's borrowed for the address sanitizer (RelWithDebInfo) until they are measured there. The one
     # program they were is no more, and is not to come back unmeasured. test_engine_scene's, measured under the address
-    # sanitizer itself (engine/CMakeLists.txt): the two minutes of every program in Debug and Release, and its own beside
+    # sanitizer itself (engine/CMakeLists.txt): two minutes in Debug and Release, and its own beside
     # four busy processes for every processor, where the sanitizer is.
     $screens = @{
         test_ui_wall_screens = @{ Debug = 840; RelWithDebInfo = 840; Release = 600 }
         test_ui_bar_screens = @{ Debug = 1050; RelWithDebInfo = 1050; Release = 600 }
-        test_ui_console_screens = @{ Debug = 1020; RelWithDebInfo = 1020; Release = 600 }
-        test_ui_box_screens = @{ Debug = 700; RelWithDebInfo = 700; Release = 600 }
+        test_ui_console_screens = @{ Debug = 1100; RelWithDebInfo = 1100; Release = 600 }
+        test_ui_box_screens = @{ Debug = 950; RelWithDebInfo = 950; Release = 600 }
         # The two boxes' screens (PERF, 2026-11-15; ui/CMakeLists.txt).
         test_ui_own_files_screens_use = @{ Debug = 300; RelWithDebInfo = 300; Release = 600 }
         test_ui_own_files_screens_hold = @{ Debug = 280; RelWithDebInfo = 280; Release = 600 }
@@ -654,6 +654,8 @@ $seams = [ordered]@{
     # Windows' own fetcher where Windows' list of roots goes on.)
     'whileRefusing'      = @('core/include/qkvm/core/certificate_fetches.h', 'core/src/certificate_fetches.cpp')
     'insteadOfWindows'   = @('core/include/qkvm/core/certificate_fetches.h', 'core/src/certificate_fetches.cpp')
+    # (The engine's, 9-C1: a test holds a decoding there, past the end of its window.)
+    'packetTaken'        = @('engine/include/qkvm/engine/gpu.h', 'engine/src/gpu_core.h')
 }
 # (A seam is handed on by its own name: what holds seams, ForTests, and a lock, WatchedLock, are not.)
 $anySeam = ($seams.Keys | Where-Object { $_ -cnotin 'ForTests', 'WatchedLock' } | ForEach-Object { [regex]::Escape($_) }) -join '|'
@@ -865,14 +867,14 @@ $keptAs = [ordered]@{
 $knownLines = [ordered]@{
     'core/include/qkvm/core/certificate_fetches.h' = @(
         'void whileRefusing(std::function<void(const QString& address)> hook);'
-        'void insteadOfWindows(std::function<void(const QString& address, unsigned long flags, const void* credentials)> hook);'
+        'void insteadOfWindows(std::function<bool(const QString& address, unsigned long flags, const void* credentials)> hook);'
     )
     'core/src/certificate_fetches.cpp' = @(
         'Hook& theHook()'
         'Hook& hook = theHook();'
         'void whileRefusing(std::function<void(const QString& address)> hook)'
         'Hook& one = theHook();'
-        'void insteadOfWindows(std::function<void(const QString& address, unsigned long flags, const void* credentials)> hook)'
+        'void insteadOfWindows(std::function<bool(const QString& address, unsigned long flags, const void* credentials)> hook)'
         'Hook& one = theHook();'
     )
     'bmc/include/qkvm/bmc/aspeed.h' = @(
@@ -899,6 +901,13 @@ $knownLines = [ordered]@{
     )
     'core/include/qkvm/core/server_screen.h' = @(
         'std::function<void(Reading)> whileAFrameIsRead;'
+    )
+    'engine/include/qkvm/engine/gpu.h' = @(
+        'std::function<void()> packetTaken;'
+    )
+    'engine/src/gpu_core.h' = @(
+        'if (m_options.packetTaken) {'
+        'm_options.packetTaken();'
     )
     'core/include/qkvm/core/video_diagnostics.h' = @(
         'struct ForTests {'

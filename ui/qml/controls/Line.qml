@@ -24,14 +24,18 @@ Item {
     readonly property string shape: "line"
     readonly property bool narrow: Window.width > 0 && Window.width < Theme.narrowWindow
     readonly property bool doesSomething: doing.width > 0
-    // The tick at its right, where it has one; null: none.
+    // The tick at its right, where it has one and no other: of several, what the line says is none's alone. Null: none.
     readonly property T.CheckBox tick: {
+        let found = null;
         for (let at = 0; at < doing.children.length; ++at) {
             const one = doing.children[at];
-            if (one instanceof T.CheckBox)
-                return one as T.CheckBox;
+            if (one instanceof T.CheckBox) {
+                if (found !== null)
+                    return null;
+                found = one;
+            }
         }
-        return null;
+        return found as T.CheckBox;
     }
 
     width: parent ? parent.width : 0

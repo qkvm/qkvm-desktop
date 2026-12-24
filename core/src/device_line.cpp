@@ -39,10 +39,6 @@ namespace qkvm::core {
 
 namespace {
 
-// The room Windows gets for what this line has said and the KVM has not taken yet: some fifty
-// keys' worth. (Windows' own choice is sixty-four kilobytes and more.)
-constexpr int roomWithWindowsBytes = 4096;
-
 // The most that is read of an answer to the asking, and the most messages a second a KVM has
 // reason to send.
 constexpr qsizetype longestHead = 8192;
@@ -223,6 +219,8 @@ struct DeviceLine::Shared {
     bool unaskedFound = false;
     // The line fell with something left in its socket, for which there was no room here.
     bool fellUnread = false;
+    // The line is told that some of what was said has left, and has not looked yet (Limits::saysWhatLeft).
+    bool leftTold = false;
     // What came: taken off the socket by that thread, not by the line yet; what the line took of it and has not read
     // yet; the most the two hold together (more waits in the socket, and with Windows); whether the line is told that
     // something came and has not taken it yet; and whether that thread left something in the socket for want of room
@@ -256,6 +254,9 @@ public:
         qint64 readBuffer = 0;           // what the socket may hold of what came (readBufferFor), on every line
         qint64 mostBytesASecond = 0;     // what is taken off a line thrown away after its goodbye, before it goes
         int lateAfterMs = 0;             // Limits::lateAfterMs
+        int roomWithWindowsBytes = 0;    // Limits::roomWithWindowsBytes
+        bool readsOutItsEnd = false;     // Limits::readsOutItsEnd
+        bool saysWhatLeft = false;       // Limits::saysWhatLeft
     };
 
     Wire(std::shared_ptr<Shared> shared, Setup setup) : m_shared(std::move(shared)), m_setup(std::move(setup)) {}
@@ -292,6 +293,10 @@ private:
     void letGoPending();
     // What came, into what is shared, as far as there is room.
     void take();
+    // ...all of it, as the line falls (Limits::readsOutItsEnd).
+    void takeTheLast();
+    // Has the line look at what has left (Limits::saysWhatLeft): said once until it has.
+    void sayLeft();
     // How the socket stands, into what is shared.
     void look();
     void fell();
@@ -441,7 +446,8 @@ void DeviceLine::Wire::begin()
             return;
         }
         std::optional<End> objection;
-        switch (kvm::objectedTo(m_socket->peerCertificate(), errors, m_setup.knownByCertificate, m_setup.certificate)) {
+        switch (kvm::objectedTo(m_socket->peerCertificate(), errors, m_setup.knownByCertificate, m_setup.certificate,
+                                m_setup.name)) {
         case kvm::Objected::PassedOver:
             m_socket->ignoreSslErrors(errors);
             return;
@@ -482,7 +488,10 @@ void DeviceLine::Wire::begin()
         m_socket->setSocketOption(QAbstractSocket::LowDelayOption, 1);
         // And Windows is given little room to hold what was said: what it holds is out of this
         // program's sight (see say()), and a key that waits there is one that may arrive late.
-        m_socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, roomWithWindowsBytes);
+        // (Not on a line that carries no input: Limits::roomWithWindowsBytes.)
+        if (m_setup.roomWithWindowsBytes > 0) {
+            m_socket->setSocketOption(QAbstractSocket::SendBufferSizeSocketOption, m_setup.roomWithWindowsBytes);
+        }
         look();
         if (!m_setup.encrypted) {
             tell([peer = m_socket->peerAddress()](DeviceLine& line) {
@@ -518,7 +527,9 @@ void DeviceLine::Wire::begin()
         }
     }
     if (m_setup.encrypted) {
-        socket->connectToHostEncrypted(m_setup.host, m_setup.port, m_setup.name);
+        // (By Windows' word at an IPv6 address, whether what is shown is made out to that is looked at above.)
+        const QString nobodys = m_setup.known ? QString() : kvm::nobodysName(m_setup.name);
+        socket->connectToHostEncrypted(m_setup.host, m_setup.port, nobodys.isEmpty() ? m_setup.name : nobodys);
     } else {
         socket->connectToHost(m_setup.host, m_setup.port);
     }
@@ -687,6 +698,7 @@ void DeviceLine::Wire::handOn()
             }
         }
     }
+    sayLeft();
     // A raw line closed from here ends its connection behind all that was said, once all of it was given over: also
     // what was said that this thread has not taken yet (the outside review of 0.2.1, 1.15: said while this thread's
     // write was between two of its takings, it was left behind the end; the write that takes it comes after this).
@@ -1025,9 +1037,39 @@ void DeviceLine::Wire::sayHanded()
     }
 }
 
+void DeviceLine::Wire::sayLeft()
+{
+    if (!m_setup.saysWhatLeft) {
+        return;
+    }
+    const QMutexLocker locked(&m_shared->mutex);
+    if (!m_shared->resetAsked && !std::exchange(m_shared->leftTold, true)) {
+        tellLocked([](DeviceLine& line) { line.wireLeft(); });
+    }
+}
+
+void DeviceLine::Wire::takeTheLast()
+{
+    if (m_socket == nullptr) {
+        return;
+    }
+    const QByteArray last = m_socket->readAll();
+    const QMutexLocker locked(&m_shared->mutex);
+    if (last.isEmpty() || m_shared->resetAsked || m_shared->askingWaits) {
+        return; // (before a question that never went: nobody's, and the line falls)
+    }
+    m_shared->in += last;
+    if (!std::exchange(m_shared->cameTold, true)) {
+        tellLocked([](DeviceLine& line) { line.wireCame(); });
+    }
+}
+
 void DeviceLine::Wire::fell()
 {
     take(); // (what came before the end, as far as there is room for it)
+    if (m_setup.readsOutItsEnd) {
+        takeTheLast(); // (and the rest of it, on a line that is read to its last byte)
+    }
     if (m_socket != nullptr && m_socket->bytesAvailable() > 0) {
         const QMutexLocker locked(&m_shared->mutex);
         m_shared->fellUnread = true;
@@ -1201,6 +1243,9 @@ void DeviceLine::open()
     setup.readBuffer = readBufferFor(m_limits);
     setup.mostBytesASecond = m_limits.mostBytesASecond;
     setup.lateAfterMs = m_limits.lateAfterMs;
+    setup.roomWithWindowsBytes = m_limits.roomWithWindowsBytes;
+    setup.readsOutItsEnd = m_limits.readsOutItsEnd;
+    setup.saysWhatLeft = m_limits.saysWhatLeft;
     auto* const wire = new Wire(m_shared, std::move(setup)); // NOLINT(cppcoreguidelines-owning-memory): ends itself
     wire->moveToThread(thread);
     m_wire = wire;
@@ -1250,6 +1295,17 @@ void DeviceLine::wireUnasked()
     // (As where it is late: wireLate.)
     if (!m_over) {
         end(End::Unasked);
+    }
+}
+
+void DeviceLine::wireLeft()
+{
+    if (m_shared != nullptr) {
+        const QMutexLocker locked(&m_shared->mutex);
+        m_shared->leftTold = false;
+    }
+    if (!m_over) {
+        emit left();
     }
 }
 
@@ -2091,6 +2147,15 @@ void DeviceLine::fell()
         // The KVM has ended the line that was closed from here: all of it has gone.
         sayGone();
         return;
+    }
+    if (m_limits.readsOutItsEnd && m_raw && !m_over) {
+        // (What came before the end, all of it: held back or not. Whoever hears it may end the line there and then.)
+        m_heldBack = false;
+        takeWhatCame();
+        read();
+        if (m_over) {
+            return;
+        }
     }
     m_fellUnread = available() > 0;
     if (m_shared != nullptr) {

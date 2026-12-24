@@ -501,6 +501,8 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
         kvm.keptBesideItsTwin = device.keepBoth;
         // And the machine its card was added for (a server's: which server answers is asked by it first).
         kvm.machine = device.machine;
+        // And where else it is opened.
+        kvm.openIn = device.openIn;
         // A PC with Intel AMT is known by one number, the PC its card is held to, as the wall keeps one (T31): its
         // machine, or where the file names none, the number it gave for itself where that is a PC's; and its view.
         if (device.kind == "amt"_L1) {

@@ -63,7 +63,29 @@ QtObject {
     // for questions of its own: the second security review of 0.3.0, 3-C1.)
     readonly property string notEncryptedHintOwnWall: qsTr("A KVM or VNC server of this wall is spoken to unencrypted: what is seen and typed there can be read on the way, and its password read or worked out from what goes. Anything on the way can make a PC's Intel AMT engine over http:// do whatever its account may, and work out a weak password from what it sees. Its card says which, with http:// or vnc:// before its address.")
     readonly property string restartedLocked: qsTr("This qKVM was restarted locked, and reaches no machine until somebody has signed in.")
-    readonly property string providerAccounts: qsTr("An account that signs in through an identity provider cannot sign in here: qKVM Desktop does not sign in through one. Ask an admin of this qKVM for an account with a password.")
+    // (0.5.0) The sign-in in the browser, for every account and the only one for an identity provider's; and what is said
+    // where the qKVM takes none.
+    readonly property string signInInBrowser: qsTr("Sign in in your browser")
+    readonly property string signInInBrowserHint: qsTr("On this qKVM's own page, as you sign in there: also with an account of an identity provider.")
+    readonly property string signInInBrowserNotHere: qsTr("Signing in in your browser is not offered at this address: no browser opens one that names a network adapter (%).")
+    readonly property string orWithAPassword: qsTr("or with a password of this wall")
+    readonly property string providerAccountsOlder: qsTr("An account that signs in through an identity provider cannot sign in here yet: this qKVM is older than 0.5.0. Update it, or ask an admin of it for an account with a password.")
+    readonly property string providerAccountsLocked: qsTr("An account that signs in through an identity provider can sign in here once somebody has signed in with a password.")
+    readonly property string signInCode: qsTr("Code")
+    readonly property string typeTheCode: qsTr("Sign in on the page that opened in your browser, and type this code there. Type this code only on the page this program opened.")
+    // (The page says the first of the two in the same words, with the address the qKVM was told. Another there: a machine
+    // in between has said something else. The same, and not this qKVM's: this program is connected to that machine.)
+    readonly property string programConnectedTo: qsTr("The program is connected to %1.")
+    readonly property string typeItOnlyWhereAlike: qsTr("The page says so too. Type the code only if both name the same address and you know it as this qKVM's.")
+    readonly property string codeWorksUntil: qsTr("The code works until %1.")
+    readonly property string noBrowserForSignIn: qsTr("No browser could be opened for this qKVM's sign-in page.")
+    readonly property string openThePageAgain: qsTr("Open the page again")
+    readonly property string signInElsewhere: qsTr("This qKVM has people sign in at another address than %1:")
+    readonly property string signInElsewhereOnlyIfKnown: qsTr("Go on only if you know that address as this qKVM's.")
+    readonly property string openThatPage: qsTr("Open that page")
+    readonly property string signedInAsAnother: qsTr("%2 (%1) signed in in the browser. This PC used this qKVM as another account before.")
+    readonly property string signedInAsAnotherOnlyIfMeant: qsTr("Go on only if that is the account you signed in with.")
+    readonly property string goOn: qsTr("Go on")
     readonly property string tryingAgainByItsLink: qsTr("This screen opens by its display link, and asks again by itself until its qKVM answers.")
 
     // The bar.
@@ -118,12 +140,18 @@ QtObject {
     readonly property string discoverKvms: qsTr("Find devices")
     readonly property string discoveryHint: qsTr("Choose networks to search from this PC. No passwords are sent and no devices are added until you choose an address and check it.")
     readonly property string discoveryNetwork: qsTr("%1, %2 (%3 addresses)")
+    // (A tailnet of this PC's, Tailscale's or NetBird's: its other machines, by the client installed here.)
+    readonly property string discoveryTailnet: qsTr("%1, the other machines of your tailnet (at most %2)")
+    readonly property string discoveryAskingTailnet: qsTr("Asking which machines your tailnet has")
     readonly property string discoveryNoNetworks: qsTr("No active private IPv4 networks were found. Enter a reachable private address or range below.")
     readonly property string discoveryScope: qsTr("Additional subnet, range or address")
     readonly property string discoveryScopeHint: qsTr("Examples: 192.168.1.0/24, 192.168.1.10-192.168.1.40, or https://192.168.1.20:8443. Private IPv4 only; at most 4096 addresses per search. Larger adapter networks need a smaller range.")
     readonly property string discoveryConfirm: qsTr("This search will check %1 addresses. Review the selected networks, then start the search below.")
     readonly property string discoveryFound: qsTr("Devices found: %1")
     readonly property string discoveryKvmd: qsTr("PiKVM / Comet (kvmd)")
+    // (Another address the same KVM answered at, and the button that uses that one, in the web's words.)
+    readonly property string discoveryAlso: qsTr("Also at %1")
+    readonly property string discoveryUseThisAddress: qsTr("Use this address")
     readonly property string discoveryJetKvm: qsTr("JetKVM")
     readonly property string discoveryRedfish: qsTr("Server controller (Redfish)")
     readonly property string discoveryAmt: qsTr("PC with Intel AMT")
@@ -335,6 +363,15 @@ QtObject {
     readonly property string text: qsTr("Text")
     readonly property string typedAsOnItsKeyboard: qsTr("Typed on the connected computer as if on its keyboard (US layout; on a JetKVM, the layout set on its own page). It is not saved, and its content is not written to the activity log.")
     readonly property string pressEnterAfterwards: qsTr("Press Enter afterwards")
+    // Where else a KVM of this PC's own wall is opened, in the page's words (app.js, openInDialog).
+    readonly property string openInFor: qsTr("Open in: %1")
+    readonly property string openInWhat: qsTr("Links in this machine's menu, to open it in another tool. No password is kept for them or put in them: each tool asks for its own.")
+    readonly property string openInMeshCentral: qsTr("MeshCentral")
+    readonly property string openInMeshCentralHint: qsTr("The https address of the machine's page on your MeshCentral, as its browser shows it.")
+    readonly property string openInRustDesk: qsTr("RustDesk")
+    readonly property string openInRustDeskHint: qsTr("The machine's RustDesk ID, as the RustDesk app shows it. The link opens the app at that ID.")
+    readonly property string openInRdp: qsTr("Remote Desktop")
+    readonly property string openInRdpHint: qsTr("Its host name or address, with :port where it is not 3389. The menu gives a small .rdp file holding only that.")
     readonly property string actionsFor: qsTr("Actions for %1")
     readonly property string openConsole: qsTr("Open console")
     readonly property string openTheConsoleOf: qsTr("Open the console of %1")
@@ -541,6 +578,7 @@ QtObject {
             "code_required": [401],
             "unauthorized": [401],
             "bad_setup_code": [403],
+            "denied": [403],
             "forbidden": [403],
             "not_allowed": [403],
             "stopped": [403],
@@ -584,6 +622,8 @@ QtObject {
             "not_initialized": [409],
             "not_offered": [409],
             "not_started": [409],
+            "not_yet": [409],
+            "other_address": [409],
             "own_account": [409],
             "own_first": [409],
             "own_role": [409],

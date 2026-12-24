@@ -1021,7 +1021,8 @@ private slots:
         });
         QTRY_VERIFY(told0.has_value());
         QCOMPARE(*told0, std::string("The KVM is slow to answer"));
-        QTest::qWait(200 + 100 + pace.freshMs + 300);
+        // (It came some 200 ms after that, and later on a PC that stood still.)
+        QTest::qWait(200 + 100 + pace.freshMs + 1500);
         QCOMPARE(kvm.pictureAsks.size(), 1);
         // Now it is had live. What stands before it answers for its stream with a page until
         // somebody has woken its video by taking a picture, as a stock KVM's does; from then on

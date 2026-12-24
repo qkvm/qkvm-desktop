@@ -330,6 +330,7 @@ private slots:
         // the conversation by itself.)
         bool signedIn = false;
         bool slowOnce = false;
+        const auto slow = std::make_shared<std::atomic<bool>>(true); // until the wall was come to again
         int displays = 0;
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/api/v1/display") {
@@ -346,7 +347,7 @@ private slots:
             }
             Answered answer = aQkvm(asked, signedIn);
             if (asked.path == "/healthz" && std::exchange(slowOnce, false)) {
-                answer.afterMs = 700;
+                answer.held = slow;
             }
             return answer;
         });
@@ -369,6 +370,9 @@ private slots:
         files.exportWall({u"devices"_s}, u"a passphrase of mine"_s, u"the right one"_s);
         signedIn = false;
         QTRY_COMPARE(displays, 2);
+        const int looks = server.count("/api/v1/status"); // (the next is the wall's that was come to again)
+        QTRY_VERIFY(server.count("/api/v1/status") > looks);
+        slow->store(false);
         QTRY_VERIFY(!files.isBusy());
         QCOMPARE(files.problem(), u"The wall was left before this could be sent. Nothing was sent."_s);
         QTest::qWait(300);

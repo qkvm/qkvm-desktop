@@ -60,7 +60,8 @@ constexpr const char* linkNotGood = "bad_key";
 
 ServerSource::ServerSource(const QString& id, core::Settings& settings, core::SecretStore& secrets, int statusEveryMs,
                            QObject* parent)
-    : Source(parent), m_id(id), m_settings(settings), m_secrets(secrets), m_feed(m_client, statusEveryMs)
+    : Source(parent), m_id(id), m_settings(settings), m_secrets(secrets), m_feed(m_client, statusEveryMs),
+      m_browser(m_client)
 {
     // (Whoever makes it gives it an id a key takes: MergedWall takes no source whose id is none.)
     Q_ASSERT_X(isSourceId(m_id), "ServerSource", "not a source's id");
@@ -219,6 +220,7 @@ void ServerSource::standAside()
     // nobody's question from here on. (Taken for one, it had the kept session sent after it,
     // and the server's wall come up under this PC's own.) Nor to the client: a session it gives is nobody's
     // (the seventh re-check of the outside review of 0.2.1, v3.5).
+    dropTheBrowserSignIn();
     ++m_turn;
     m_client.endTheVisit();
     m_again.stop();
@@ -366,6 +368,24 @@ SessionView::Shown ServerSource::shown() const
     case Connection::SigningIn:
         shown.stage = u"signIn"_s;
         shown.locked = m_locked;
+        shown.browserOffered = browserWay() == BrowserWay::Offered;
+        shown.browserNotHere = browserWay() == BrowserWay::NotAtThisAddress;
+        shown.browserUnknown = !m_handoff;
+        if (const std::optional<core::Handoff>& begun = m_browser.begun()) {
+            shown.stage = u"browser"_s;
+            shown.browserPlace = begun->at.toString(QUrl::FullyEncoded | QUrl::RemovePath);
+            shown.browserElsewhere = begun->elsewhere;
+            shown.browserOpened = m_browserOpened;
+            shown.browserFailed = m_browserFailed;
+            // (Not beside a question whether to open another address at all.)
+            shown.browserCode = m_browserOpened ? m_browser.code() : QString();
+            shown.browserConnectedTo = begun->wall;
+            shown.browserUntil = m_browserUntil;
+        } else if (m_anotherAccount) {
+            shown.stage = u"browser"_s;
+            shown.browserAccount = m_anotherAccount->name;
+            shown.browserRole = m_anotherAccount->role;
+        }
         break;
     case Connection::SignedIn:
     case Connection::Away:
@@ -621,6 +641,7 @@ void ServerSource::connectTo(const QString& address)
         emit changed();
         return;
     }
+    m_handoff.reset(); // (another server, which has not said yet)
     // The certificate this server is known by, where somebody said yes to one: it is spoken to only
     // if it shows that one. Whoever asked to stay signed in on this PC is, as long as the server
     // still knows the session; the session goes out only after the certificate was looked at.
@@ -729,6 +750,7 @@ void ServerSource::askWhoIsSignedIn()
         }
         m_asksName = session.value().asksName;
         m_asksCode = false;
+        m_handoff = session.value().handoff;
         // (Where this PC holds a display link, the person whom a proxy in front of the server vouches for is no
         // screen's account either: the link is taken first, as when it was pasted; the outside review of 0.2.1, 3.3.)
         if (session.value().account && (m_displayKey.isEmpty() || session.value().account->isDisplay)) {
@@ -759,6 +781,7 @@ void ServerSource::askWhoItIsNow()
             if (source == nullptr || turn != m_turn || !session || !session.value().account) {
                 return;
             }
+            m_handoff = session.value().handoff;
             const core::Account& account = *session.value().account;
             if (stopForEnrollment(account))
                 return;
@@ -860,6 +883,123 @@ void ServerSource::sendSignIn(const QString& name, const QString& password, cons
         });
 }
 
+ServerSource::BrowserWay ServerSource::browserWayAt(const QUrl& address, std::optional<bool> takesOne)
+{
+    if (!takesOne.value_or(false)) {
+        return BrowserWay::None;
+    }
+    return core::browserOrigin(address).isEmpty() ? BrowserWay::NotAtThisAddress : BrowserWay::Offered;
+}
+
+void ServerSource::signInInBrowser(bool keepSignedIn)
+{
+    if (browserWay() != BrowserWay::Offered || !means(Event::SignInSent)) {
+        return;
+    }
+    m_browserKeeps = keepSignedIn;
+    m_browserOpened = false;
+    m_browserFailed = false;
+    become(Event::SignInSent);
+    // (Asked what answers there first, as before a password: signIn.)
+    ifAQkvmAnswersThere([this] {
+        m_browser.begin({.begun =
+                             [this](const core::Handoff& begun) {
+                                 m_browserUntil = QLocale::system().toString(
+                                     m_now().addSecs(begun.expiresInSeconds).time(), QLocale::ShortFormat);
+                                 if (begun.elsewhere) {
+                                     emit changed(); // (said first, and opened by a press: openTheBrowserPage)
+                                 } else {
+                                     openTheBrowserPage();
+                                 }
+                             },
+                         .signedIn = [this](const core::Account& account) { cameInByTheBrowser(account); },
+                         .over = [this](const base::Error& why) { browserSignInIsOver(why); }});
+    });
+}
+
+void ServerSource::openTheBrowserPage()
+{
+    if (!m_browser.begun()) {
+        return;
+    }
+    const QUrl page = core::handoffPage(*m_browser.begun());
+    m_browserOpened = true;
+    m_browserFailed = page.isEmpty() || !m_opener || !m_opener(page);
+    emit changed();
+}
+
+void ServerSource::cancelBrowserSignIn()
+{
+    if (m_browser.isUnderWay() || m_anotherAccount) {
+        dropTheBrowserSignIn();
+        become(Event::SignInRefused);
+    }
+}
+
+void ServerSource::cameInByTheBrowser(const core::Account& account)
+{
+    // Whoever knew the code said yes, with an account of their own. Where this PC used the server as another before,
+    // nothing kept for that one is used or shown before somebody here has said that this one is meant.
+    const QByteArray before = m_settings.remembered().serverAccounts.value(m_client.address().toString());
+    if (!account.mustEnroll && !before.isEmpty() && before != markOf(account)) {
+        m_anotherAccount = account;
+        emit changed();
+        return;
+    }
+    takeTheAccount(account);
+}
+
+void ServerSource::useTheAccount(bool meant)
+{
+    if (!m_anotherAccount) {
+        return;
+    }
+    if (!meant) {
+        cancelBrowserSignIn();
+        return;
+    }
+    takeTheAccount(*std::exchange(m_anotherAccount, std::nullopt));
+}
+
+void ServerSource::takeTheAccount(const core::Account& account)
+{
+    // (As a password's sign-in keeps its session, or not: sendSignIn.)
+    if (m_browserKeeps && !account.mustEnroll) {
+        keepFor(sessionName(), m_client.session());
+    } else {
+        letGoOf(sessionName());
+    }
+    enterWall(Event::SignInTaken, account);
+}
+
+void ServerSource::browserSignInIsOver(const base::Error& why)
+{
+    if (stoppedForItsCertificate(why)) {
+        return;
+    }
+    if (why.code == core::ServerClient::otherVersion) {
+        become(Event::Left, sentence(why)); // (said where a server is named: ifAQkvmAnswersThere)
+        return;
+    }
+    become(Event::SignInRefused, why.code == BrowserSignIn::ranOut
+                                     ? words("The code was not typed in time, or this qKVM was restarted. Begin again.")
+                                     : sentence(why));
+}
+
+void ServerSource::dropTheBrowserSignIn()
+{
+    m_browser.stop();
+    if (std::exchange(m_anotherAccount, std::nullopt)) {
+        m_client.signOut([](const base::Result<void>&) {});
+    }
+}
+
+QByteArray ServerSource::markOf(const core::Account& account) const
+{
+    return QCryptographicHash::hash(m_client.address().toEncoded() + '\n' + account.id.toUtf8(),
+                                    QCryptographicHash::Sha256);
+}
+
 bool ServerSource::stopForEnrollment(const core::Account& account)
 {
     if (!account.mustEnroll)
@@ -891,6 +1031,12 @@ void ServerSource::enterWall(Event event, const core::Account& account)
         } else {
             remembered.servers.removeAll(address);
         }
+        // (Whoever comes in by the browser as another is asked first: cameInByTheBrowser.)
+        if (!remembered.serverAccounts.contains(address) &&
+            remembered.serverAccounts.size() >= core::Remembered::mostServerAccounts) {
+            remembered.serverAccounts.erase(remembered.serverAccounts.begin());
+        }
+        remembered.serverAccounts.insert(address, markOf(account));
         if (remembered != m_settings.remembered())
             static_cast<void>(m_settings.remember(remembered));
     }
@@ -920,6 +1066,7 @@ void ServerSource::noteWhoIsThere(const core::Account& account)
 
 void ServerSource::leaveWall(Event event, const QString& problem)
 {
+    dropTheBrowserSignIn();
     ++m_turn;
     // (Nor is what waits at the server to be done to a machine sent once it may: the sixth re-check of the outside
     // review of 0.2.1, w3.2.)

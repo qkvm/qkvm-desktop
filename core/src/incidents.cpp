@@ -47,6 +47,17 @@ bool optionalTime(const QJsonValue& value)
 {
     return value.isString() && (value.toString().isEmpty() || timeOf(value).isValid());
 }
+// The KVM's key, of its own or of one of its screen watches' (screenKey).
+QString machineOf(const QString& key)
+{
+    return key.section(u'#', 0, 0);
+}
+// The states of a machine a reminder is of (the web's TROUBLE), and a screen watch's "no signal".
+bool isTrouble(const QString& state)
+{
+    return state == "offline"_L1 || state == "no_signal"_L1 || state == "auth"_L1 || state == "error"_L1 ||
+           state == "screen-no_signal"_L1;
+}
 } // namespace
 
 Incidents::Incidents(QString file, std::function<QDateTime()> clock, QObject* parent)
@@ -73,8 +84,21 @@ bool Incidents::isScreenState(const QString& state)
     return state == "screen-no_signal"_L1 || state == "screen-unchanged"_L1;
 }
 
+bool Incidents::isHeld(const Watch& watch, const Telling& how) const
+{
+    const QDateTime at = now();
+    return how.quiet || pausedUntil(watch.scope, watch.key) > at ||
+           (isScreenState(u"screen-"_s + watch.key.section(u'#', 1)) &&
+            pausedUntil(watch.scope, machineOf(watch.key)) > at);
+}
+
+void Incidents::noteTold(Watch& watch) const
+{
+    watch.told = isTrouble(watch.stable) ? now() : QDateTime();
+}
+
 bool Incidents::screenAlert(const QString& scope, const QString& key, const QString& name, const QString& watch,
-                            bool back, int minutes)
+                            bool back, int minutes, const Telling& how)
 {
     if (!token(scope) || !token(key) || (watch != "no_signal"_L1 && watch != "unchanged"_L1)) {
         return false;
@@ -85,7 +109,15 @@ bool Incidents::screenAlert(const QString& scope, const QString& key, const QStr
         if (back || m_watches.size() >= mostTracked) {
             return false;
         }
-        m_watches.insert(id, Watch{scope, screen, nameOf(name), u"online"_s, {}, {}, 0, false, {}});
+        m_watches.insert(id, Watch{.scope = scope,
+                                   .key = screen,
+                                   .name = nameOf(name),
+                                   .stable = u"online"_s,
+                                   .pending = {},
+                                   .held = {},
+                                   .restored = false,
+                                   .muted = {},
+                                   .told = {}});
     }
     Watch& one = m_watches[id];
     one.name = nameOf(name);
@@ -103,7 +135,88 @@ bool Incidents::screenAlert(const QString& scope, const QString& key, const QStr
     }
     trim();
     dirty();
-    return pausedUntil(scope, key) <= now() && pausedUntil(scope, screen) <= now();
+    const bool held = isHeld(one, how);
+    if (!back) {
+        // (Off again before its end was told: that it is dark is known, and its end is told when it comes.)
+        one.untold = held && !one.endOwed;
+        one.endOwed = false;
+        if (!held) {
+            noteTold(one);
+        }
+        return !held;
+    }
+    one.told = {};
+    if (one.untold) {
+        one.untold = false;
+        return false;
+    }
+    one.endOwed = held;
+    return !held;
+}
+
+QList<Incidents::Change> Incidents::endsToTell(const QString& scope, const Telling& how)
+{
+    QList<Change> ends;
+    for (Watch& watch : m_watches) {
+        if (watch.scope == scope && watch.endOwed && !isHeld(watch, how)) {
+            watch.endOwed = false;
+            ends.append({machineOf(watch.key), watch.name, u"screen-"_s + watch.key.section(u'#', 1)});
+        }
+    }
+    return ends;
+}
+
+QList<Incidents::Reminder> Incidents::startsToTell(const QString& scope, const Telling& how)
+{
+    QList<Reminder> starts;
+    for (Watch& watch : m_watches) {
+        if (watch.scope != scope || !watch.untold || isHeld(watch, how) || !isScreenState(watch.stable)) {
+            continue;
+        }
+        const auto open = std::ranges::find_if(m_entries, [&watch](const Entry& entry) {
+            return entry.scope == watch.scope && entry.key == watch.key && !entry.closed.isValid();
+        });
+        if (open == m_entries.end()) {
+            continue;
+        }
+        watch.untold = false;
+        noteTold(watch);
+        starts.append({machineOf(watch.key), watch.name, watch.stable, open->opened, open->minutes});
+    }
+    return starts;
+}
+
+QList<Incidents::Reminder> Incidents::remindersDue(const QString& scope, const Telling& how)
+{
+    QList<Reminder> due;
+    if (how.remindAfter <= 0) {
+        return due;
+    }
+    const QDateTime at = now();
+    for (Watch& watch : m_watches) {
+        if (watch.scope != scope || !watch.told.isValid() || !isTrouble(watch.stable) || isHeld(watch, how) ||
+            watch.told.addSecs(qint64{60} * how.remindAfter) > at) {
+            continue;
+        }
+        // (A screen watch's by its KVM's look; and where that KVM is in a trouble of its own, that is reminded of.)
+        const bool ofAScreen = isScreenState(watch.stable);
+        const auto machine =
+            ofAScreen ? m_watches.constFind(joined(scope, machineOf(watch.key))) : m_watches.constEnd();
+        if (ofAScreen ? machine == m_watches.constEnd() || !machine->looked || isTrouble(machine->stable)
+                      : !watch.looked) {
+            continue;
+        }
+        const auto open = std::ranges::find_if(m_entries, [&watch](const Entry& entry) {
+            return entry.scope == watch.scope && entry.key == watch.key && !entry.closed.isValid();
+        });
+        if (open == m_entries.end()) {
+            continue;
+        }
+        watch.told = at;
+        due.append(
+            {ofAScreen ? machineOf(watch.key) : watch.key, watch.name, watch.stable, open->opened, open->minutes});
+    }
+    return due;
 }
 
 void Incidents::begin(const QString& scope)
@@ -135,7 +248,8 @@ void Incidents::dirty()
     emit changed();
 }
 
-QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Observation>& observations)
+QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Observation>& observations,
+                                            const Telling& how)
 {
     QList<Change> changes;
     if (!token(scope)) {
@@ -155,7 +269,15 @@ QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Ob
                 emit changed();
                 continue;
             }
-            m_watches.insert(id, Watch{scope, observation.key, nameOf(observation.name), {}, {}, {}, 0, false, {}});
+            m_watches.insert(id, Watch{.scope = scope,
+                                       .key = observation.key,
+                                       .name = nameOf(observation.name),
+                                       .stable = {},
+                                       .pending = {},
+                                       .held = {},
+                                       .restored = false,
+                                       .muted = {},
+                                       .told = {}});
         }
         Watch& watch = m_watches[id];
         const QString name = nameOf(observation.name);
@@ -168,7 +290,7 @@ QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Ob
             watch.count = 0;
             continue;
         }
-        const bool muted = pausedUntil(scope, watch.key) > now();
+        const bool muted = isHeld(watch, how);
         if (watch.stable == observation.state) {
             watch.pending.clear();
             watch.count = 0;
@@ -196,23 +318,28 @@ QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Ob
                     }
                 } else if (watch.held.isEmpty()) {
                     changes.append({watch.key, watch.name, watch.stable});
+                    noteTold(watch);
                 }
             }
         }
-        // Maintenance retains the net change, including across a restart. Resume only after a
-        // fresh settled observation, never because a timer re-read a cached failed picture.
+        // Maintenance and quiet hours retain the net change, including across a restart. Resume only
+        // after a fresh settled observation, never because a timer re-read a cached failed picture.
         if (!muted && !watch.held.isEmpty()) {
             if (watch.held != watch.stable) {
                 changes.append({watch.key, watch.name, watch.stable});
+                noteTold(watch);
             }
             watch.held.clear();
             altered = true;
         }
     }
     for (Watch& watch : m_watches) {
-        if (watch.scope == scope && !seen.contains(watch.key)) {
-            watch.pending.clear();
-            watch.count = 0;
+        if (watch.scope == scope) {
+            watch.looked = seen.contains(watch.key);
+            if (!watch.looked) {
+                watch.pending.clear();
+                watch.count = 0;
+            }
         }
     }
     if (altered) {
@@ -373,15 +500,14 @@ void Incidents::load()
     }
     for (const auto& value : watches) {
         const QJsonObject obj = value.toObject();
-        Watch watch{obj[u"scope"_s].toString(),
-                    obj[u"key"_s].toString(),
-                    obj[u"name"_s].toString(),
-                    obj[u"state"_s].toString(),
-                    {},
-                    obj[u"held"_s].toString(),
-                    0,
-                    true,
-                    timeOf(obj[u"muted"_s])};
+        Watch watch{.scope = obj[u"scope"_s].toString(),
+                    .key = obj[u"key"_s].toString(),
+                    .name = obj[u"name"_s].toString(),
+                    .stable = obj[u"state"_s].toString(),
+                    .pending = {},
+                    .held = obj[u"held"_s].toString(),
+                    .muted = timeOf(obj[u"muted"_s]),
+                    .told = {}};
         const QString key = joined(watch.scope, watch.key);
         if (!token(watch.scope) || !token(watch.key) || !obj[u"name"_s].isString() || watch.name.size() > 256 ||
             !obj[u"held"_s].isString() || !optionalTime(obj[u"muted"_s]) || !knownState(watch.stable) ||

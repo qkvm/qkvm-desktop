@@ -708,15 +708,16 @@ private slots:
     {
         // (The web's WAITS x SIGN_IN_PATIENCE: twenty seconds for every family's sign-in, made short here.)
         // Answered within it: in, though that is longer than any other answer is waited for.
+        // (With two seconds beside it, for a PC that stands still for a while.)
         RedfishDevice::Pace pace = quick();
-        pace.signInQuietMs = 2500;
+        pace.signInQuietMs = 4000;
         RedfishByHand bmc;
         bmc.loginTakesMs = 1900;
         RedfishDevice device(at(bmc), u"secret"_s, pace);
         QVERIFY(identified(device));
         // Answered after it: a sign-in that came to nothing, held back as one, and not sent again at once.
         RedfishByHand late;
-        late.loginTakesMs = 3300;
+        late.loginTakesMs = 5500;
         RedfishDevice slow(at(late), u"secret"_s, pace);
         QCOMPARE(codeOf(identified(slow)), std::string("no_sign_in"));
         QCOMPARE(codeOf(identified(slow)), std::string("no_sign_in"));

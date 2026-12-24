@@ -293,7 +293,7 @@ private slots:
         core::KvmdDevice driver(kvm.where(), kvm.password);
         core::KvmdLive source(driver);
         auto live = source.open({});
-        auto made = engine::Gpu::create({.software = true});
+        auto made = engine::Gpu::create({.software = true, .packetTaken = {}});
         QVERIFY(made);
         auto gpu = std::move(made).value();
         auto scene = gpu->makeScene({});
@@ -469,7 +469,7 @@ private slots:
         core::KvmdDevice driver(kvm.where(), kvm.password);
         core::KvmdLive source(driver);
         auto live = source.open({});
-        auto made = engine::Gpu::create({.software = true});
+        auto made = engine::Gpu::create({.software = true, .packetTaken = {}});
         QVERIFY(made);
         auto gpu = std::move(made).value();
         auto scene = gpu->makeScene({});

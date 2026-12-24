@@ -57,7 +57,7 @@ Dialog {
                         width: contents.width
                         enabled: !box.discovery.busy
                         checked: modelData.selected
-                        text: Words.discoveryNetwork.arg(modelData.label).arg(modelData.cidr).arg(modelData.hostCount)
+                        text: modelData.tailnet ? Words.discoveryTailnet.arg(modelData.label).arg(modelData.hostCount) : Words.discoveryNetwork.arg(modelData.label).arg(modelData.cidr).arg(modelData.hostCount)
                         onToggled: box.discovery.selectNetwork(index, checked)
                     }
                 }
@@ -110,6 +110,21 @@ Dialog {
                     font.pixelSize: Theme.textSize
                     wrapMode: Text.WordWrap
                 }
+                Repeater {
+                    model: box.discovery.notes
+
+                    delegate: Text {
+                        required property string modelData
+
+                        textFormat: Text.PlainText
+                        objectName: "discoveryNote"
+                        width: contents.width
+                        text: modelData
+                        color: Theme.muted
+                        font.pixelSize: Theme.textSize
+                        wrapMode: Text.WordWrap
+                    }
+                }
                 Text {
                     textFormat: Text.PlainText
                     width: parent.width
@@ -139,11 +154,17 @@ Dialog {
                         required property string family
                         required property bool supported
                         required property bool encrypted
+                        required property string name
+                        required property list<string> also
 
                         width: results.width
                         // (As high as its lines, where what is said of it takes more than one: a PC's Intel AMT
                         // engine over plain HTTP, 3-C1.)
                         height: Math.max(76, lines.implicitHeight + 20)
+                        // How high it is without the other addresses of its KVM, which come later: its button stands
+                        // in the middle of that, and stays there as they come.
+                        readonly property real ownHeight: Math.max(76, lines.implicitHeight + 20 - (others.visible ? others.height + lines.spacing : 0))
+
                         radius: Theme.radius
                         color: Theme.inset
                         border.color: Theme.line
@@ -160,13 +181,15 @@ Dialog {
                                 textFormat: Text.PlainText
                                 objectName: "discoveryAddress"
                                 width: parent.width
-                                text: result.address
+                                // (A machine of a tailnet with what it is called there, as the page writes it.)
+                                text: result.name === "" ? result.address : result.address + " · " + result.name
                                 color: Theme.text
                                 font.pixelSize: Theme.textSize
                                 elide: Text.ElideRight
                             }
                             Text {
                                 textFormat: Text.PlainText
+                                objectName: "discoveryFamily"
                                 width: parent.width
                                 text: result.family === "kvmd" ? Words.discoveryKvmd : result.family === "jetkvm" ? Words.discoveryJetKvm : result.family === "amt" ? Words.discoveryAmt : Words.discoveryRedfish
                                 color: Theme.muted
@@ -186,6 +209,54 @@ Dialog {
                                 maximumLineCount: 4
                                 elide: Text.ElideRight
                             }
+                            // The other addresses its KVM answered at, each with the way to use that one, as the
+                            // web has a choice of them: under all there was, which stays where it is.
+                            Column {
+                                id: others
+
+                                width: parent.width
+                                spacing: 4
+                                visible: result.also.length > 0
+
+                                Repeater {
+                                    model: result.also
+
+                                    delegate: Item {
+                                        id: other
+
+                                        required property int index
+                                        required property string modelData
+
+                                        width: others.width
+                                        height: useOther.height
+
+                                        Text {
+                                            id: where
+
+                                            textFormat: Text.PlainText
+                                            objectName: "discoveryAlso"
+                                            anchors.verticalCenter: parent.verticalCenter
+                                            width: Math.min(implicitWidth, parent.width - useOther.width - 8)
+                                            text: Words.discoveryAlso.arg(other.modelData)
+                                            color: Theme.muted
+                                            font.pixelSize: Theme.smallSize
+                                            elide: Text.ElideRight
+                                        }
+                                        Button {
+                                            id: useOther
+
+                                            objectName: "discoveryUseOther"
+                                            anchors.left: where.right
+                                            anchors.leftMargin: 8
+                                            implicitHeight: 24
+                                            enabled: box.discovery.active
+                                            text: Words.discoveryUseThisAddress
+                                            hint: where.text
+                                            onClicked: box.discovery.chooseOther(result.index, other.index)
+                                        }
+                                    }
+                                }
+                            }
                         }
                         Button {
                             id: choose
@@ -193,7 +264,7 @@ Dialog {
                             objectName: "discoveryChoose"
                             anchors.right: parent.right
                             anchors.rightMargin: 10
-                            anchors.verticalCenter: parent.verticalCenter
+                            y: (result.ownHeight - height) / 2
                             visible: result.supported
                             enabled: box.discovery.active
                             text: Words.discoveryUseAddress
@@ -209,7 +280,7 @@ Dialog {
             textFormat: Text.PlainText
             objectName: "discoveryStatus"
             width: parent.width
-            text: box.discovery.busy ? (box.discovery.count === 1 ? Words.discoveryProgressOne.arg(box.discovery.completed).arg(box.discovery.total) : Words.discoveryProgress.arg(box.discovery.completed).arg(box.discovery.total).arg(box.discovery.count)) : box.discovery.state === "complete" ? (box.discovery.count === 1 ? Words.discoveryCompleteOne : Words.discoveryComplete.arg(box.discovery.count)) : box.discovery.state === "failed" ? Words.discoveryFailed : box.discovery.state === "stopped" ? Words.discoveryStopped.arg(box.discovery.completed).arg(box.discovery.total) : Words.discoveryReady
+            text: box.discovery.busy ? (box.discovery.total === 0 ? Words.discoveryAskingTailnet : box.discovery.count === 1 ? Words.discoveryProgressOne.arg(box.discovery.completed).arg(box.discovery.total) : Words.discoveryProgress.arg(box.discovery.completed).arg(box.discovery.total).arg(box.discovery.count)) : box.discovery.state === "complete" ? (box.discovery.count === 1 ? Words.discoveryCompleteOne : Words.discoveryComplete.arg(box.discovery.count)) : box.discovery.state === "failed" ? Words.discoveryFailed : box.discovery.state === "stopped" ? Words.discoveryStopped.arg(box.discovery.completed).arg(box.discovery.total) : Words.discoveryReady
             color: Theme.muted
             font.pixelSize: Theme.smallSize
             wrapMode: Text.WordWrap

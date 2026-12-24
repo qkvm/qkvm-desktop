@@ -101,7 +101,14 @@ rules above (N3); but once signed in, the PC's number makes the two one PC (`sam
 plain HTTP beside one over TLS: Keep both is not offered for such twins, its sentence says which way the card on the
 wall is over, and a file's `keep_both` does not take one either (3-V1: the plain card's looks would hand a signed
 question to anything on the way every few seconds for good). Two twins over TLS, or two over plain HTTP, may be kept
-both as any.
+both as any. A TLS card that knows no number of its PC (its account may not read it) is told by no number: while the
+wall has one, Add at an engine's own plain port typed, and an edit that moves a card there, ask the TLS port of that
+host first what it shows, with no password, and sign in to nothing where that is the certificate such a card is known
+by (3-C2; "may be the same PC": one certificate may be on several engines, T26). That costs the wait of a TLS port
+that lets no line in, on such a wall alone; a TLS port that shows nothing in that time tells nothing, and the plain way
+is taken. What stays open: a card that knows its number is told only after one sign-in over plain HTTP, as before; a
+file asks nothing, so its plain card beside such a TLS card is taken; and so is a TLS card without a number that comes
+second.
 
 **Power.** Power on asks 2, power off 12, the long press 8, reset 10 (else 5); on, off and the toggle are refused while
 the engine says a state between two, and a graceful off not offered is refused (never turned into 8); "already so" is

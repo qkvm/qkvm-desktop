@@ -729,6 +729,11 @@ public:
     // A PC with Intel AMT put in another of its three views: kept with its card, and its driver told (AmtDevice).
     void setView(const QString& machine, const QString& view, const QString& target,
                  std::function<void(base::Result<QString>)> done) override;
+    // Where else a KVM is opened, kept with its card (OwnKvm::openIn) and changed by nothing else but a file it is
+    // taken from: what is not a link is refused in words ("invalid"), and so is what was typed for a KVM the wall
+    // knows otherwise by now (notWhereItWas), as an action asked for it is.
+    void setOpenIn(const QString& machine, const OpenIn& typed, const QString& ownMark,
+                   std::function<void(base::Result<OpenIn>)> done) override;
     // Why nothing is sent to a KVM that was not asked yet: "not_asked_yet", a code of the
     // program's own, and one sentence. (It speaks of "a password" and not of "its password":
     // a KVM that was taken from a file without one has none.)
@@ -748,7 +753,9 @@ public:
     // asked again as that is), and in a sentence that says who answered and who did not. It is
     // not "something that is no KVM": that would be untrue of a KVM that is away for a moment,
     // and reads as if somebody had added the wrong thing. No password goes anywhere either way.
-    static base::Error notTheKvm(const KvmProbe::Found& found, const QString& family, kvm::AskedAt at);
+    // `host`: that of the address that was asked (kvm::bySignerSentence).
+    static base::Error notTheKvm(const KvmProbe::Found& found, const QString& family, kvm::AskedAt at,
+                                 const QString& host);
     // Why the password that is kept for a KVM of the wall does not go with it to `address`
     // unless it is typed anew; nothing: it goes. The rule signerIn() and change() share, asked
     // by itself, and of a KVM that was not asked yet as well: "not_found"; and "password_needed"

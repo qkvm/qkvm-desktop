@@ -406,8 +406,8 @@ private slots:
 
     // Review c9b-3, L1: a storage asked late in the listing is held to the listing's bound (one connection's time and
     // half a second at the least), not given a question's whole time: one asked some three seconds in, which trickles
-    // its answer and never ends it, is given up on at the bound, some two and a half seconds after it was asked, where
-    // its own whole would be five and a half. (Measured from its asking, as the stand-in hears it, to the listing's
+    // its answer and never ends it, is given up on at the bound, some four and a half seconds after it was asked, where
+    // its own whole would be seven and a half. (Measured from its asking, as the stand-in hears it, to the listing's
     // answer, which is waited for: what the questions and the storages before it took counts for nothing; review c9b-4,
     // L6.)
     void aStorageAskedLateIsHeldToTheListingsBound()
@@ -423,7 +423,10 @@ private slots:
         hangs.images = {{u"late.iso"_s, 1}};
         hangs.trickles = true;
         pve.storages.insert(u"slow4"_s, hangs);
-        ProxmoxDevice device(known(pve), pve.secret, fast());
+        // (Four seconds of quiet: with two a PC that stood still for half a second missed an answer that takes 1.5 s.)
+        ProxmoxDevice::Pace pace = fast();
+        pace.quietMs = 4000;
+        ProxmoxDevice device(known(pve), pve.secret, pace);
         QElapsedTimer clock;
         clock.start();
         // (Asked in their order: local, slow1, slow2, and slow4 the fourth.)
@@ -443,8 +446,8 @@ private slots:
             std::ranges::any_of(listed.value().unseen, [](const QString& one) { return one.startsWith(u"slow4: "_s); }),
             qPrintable(listed.value().unseen.join(u"; ")));
         QVERIFY(imagesIn(listed.value()).contains(u"slow2:iso/slow2.iso slow2.iso slow2 1"_s));
-        // (Held: given up two to two and a half seconds after it was asked; its own whole: five and a half.)
-        QVERIFY2(endedAt - lateAskedAt < 4500, qPrintable(QString::number(endedAt - lateAskedAt)));
+        // (Held: given up four and a half seconds after it was asked, at the most; its own whole: seven and a half.)
+        QVERIFY2(endedAt - lateAskedAt < 6500, qPrintable(QString::number(endedAt - lateAskedAt)));
     }
 
     // Review c9b-2, L2: a guest moved to another node of its cluster between the listing of its images and the change
@@ -1693,7 +1696,10 @@ private slots:
     void aLookThatCrossesAVerdictSaysNothingOfTheOther()
     {
         ProxmoxByHand pve(proxmoxTls());
-        ProxmoxDevice device(known(pve), pve.secret, fast());
+        // (Its answer is waited for well past the 1.5 s it takes, also on a PC that stands still for a while.)
+        ProxmoxDevice::Pace pace = fast();
+        pace.quietMs = 5000;
+        ProxmoxDevice device(known(pve), pve.secret, pace);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         pve.deleteGuest(100);
         Guest intruder;

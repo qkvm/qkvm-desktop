@@ -44,7 +44,8 @@ namespace {
 // KVMs as a wall holds, each with the longest of everything, in letters that take three bytes
 // each, and with the longest certificate a file of the wall holds, kept beside each: a little
 // over two megabytes without the certificates, and some forty-three with them. As many saved
-// actions as are kept, each with the longest name, are a quarter of a megabyte more.)
+// actions as are kept, each with the longest name, are a quarter of a megabyte more, and the
+// longest links of every KVM (OwnKvm::openIn), in single signs of one byte, under two megabytes.)
 constexpr qint64 largestFile = qint64{64} * 1024 * 1024;
 // As many files as this are put aside, and no more: a PC on which every start finds an unreadable
 // file has another trouble, and is not filled with them.
@@ -403,6 +404,8 @@ KvmEntry kvmFrom(const QJsonValue& said)
     // Its screen watches: what is no whole number above 0 is none, a longer one a day.
     kvm.noSignalMinutes = ScreenWatch::minutesFrom(is["no_signal_minutes"_L1].toInteger());
     kvm.unchangedMinutes = ScreenWatch::minutesFrom(is["unchanged_minutes"_L1].toInteger());
+    // Where else it is opened (from 0.5.0): what is no link is left out, and the KVM is there without it.
+    kvm.openIn = openInFrom(is["open_in"_L1]);
     // A Proxmox guest: its node and its number, as the program writes them, at a Proxmox spoken to over HTTPS; one
     // that says otherwise is no guest this build reads, and is kept as it stands.
     if (kvm.kind == "proxmox"_L1) {
@@ -471,6 +474,15 @@ QJsonObject written(const OwnKvm& kvm)
     }
     if (kvm.unchangedMinutes > 0) {
         said.insert(u"unchanged_minutes"_s, kvm.unchangedMinutes);
+    }
+    if (!kvm.openIn.isEmpty()) {
+        QJsonObject links;
+        for (const OpenInKind& kind : openInKinds) {
+            if (const QString& link = kvm.openIn.*kind.link; !link.isEmpty()) {
+                links.insert(kind.name, link);
+            }
+        }
+        said.insert(u"open_in"_s, links);
     }
     if (kvm.kind == "redfish"_L1 && kvm.serverPlace != ServerPlace{}) {
         said.insert(u"server_place"_s, QJsonObject{{u"place"_s, kvm.serverPlace.place},
@@ -634,6 +646,8 @@ std::optional<Remembered> readFrom(const QString& file, Settings::Patience patie
     remembered.staysInTray = said["stay_in_tray"_L1].toBool();
     // Off only where it says so.
     remembered.tellsNews = said["tell_news"_L1].toBool(true);
+    remembered.quietHours = QuietHours::readFrom(said["quiet_hours"_L1]);
+    remembered.remindAfter = reminderFrom(said["remind_minutes"_L1].toInteger());
     if (const QString key = said["release_key"_L1].toString(); Remembered::namesAReleaseKey(key)) {
         remembered.releaseKey = key;
     }
@@ -750,6 +764,21 @@ std::optional<Remembered> readFrom(const QString& file, Settings::Patience patie
             remembered.certificates.insert(known.key(), sha256);
         }
     }
+    // (Each under a server's address as its client writes it, and nothing but a SHA-256, as above.)
+    const QJsonObject accounts = said["server_accounts"_L1].toObject();
+    lookedAt = 0;
+    for (auto used = accounts.begin(); used != accounts.end() && lookedAt < Remembered::mostServerAccounts; ++used) {
+        ++lookedAt;
+        const QByteArray written = used.value().toString().toLatin1();
+        const QByteArray sha256 = QByteArray::fromHex(written);
+        if (used.key().size() > longestAddress || written.size() != 64 || sha256.toHex() != written.toLower()) {
+            continue;
+        }
+        if (const auto address = ServerClient::addressFrom(used.key());
+            address && address.value().toString() == used.key()) {
+            remembered.serverAccounts.insert(used.key(), sha256);
+        }
+    }
     return remembered;
 }
 
@@ -863,11 +892,27 @@ QJsonObject Settings::documentOf(const Remembered& what)
         {u"settings_section"_s,
          Remembered::namesASettingsSection(what.settingsSection) ? what.settingsSection : QString()},
     };
+    // (Only where they are set: a profile without them is written as before 0.5.0.)
+    if (what.quietHours != QuietHours{}) {
+        said.insert(u"quiet_hours"_s, what.quietHours.written());
+    }
+    if (reminderFrom(what.remindAfter) > 0) {
+        said.insert(u"remind_minutes"_s, what.remindAfter);
+    }
     // (Only where there is one, of the feed's shape: a profile with none is written as before 0.4.0. 10-F3.)
     // (Only where there is one: a profile with none is written as before 0.3.0. 1-C3.)
     if (!what.secretsLeft.isEmpty()) {
         said.insert(u"secrets_left"_s, QJsonArray::fromStringList(what.secretsLeft.first(
                                            std::min(what.secretsLeft.size(), Remembered::mostSecretsLeft))));
+    }
+    // (Only where there is one: a profile with none is written as before 0.5.0.)
+    if (!what.serverAccounts.isEmpty()) {
+        QJsonObject accounts;
+        for (auto used = what.serverAccounts.begin();
+             used != what.serverAccounts.end() && accounts.size() < Remembered::mostServerAccounts; ++used) {
+            accounts.insert(used.key(), QString::fromLatin1(used.value().toHex()));
+        }
+        said.insert(u"server_accounts"_s, accounts);
     }
     QJsonArray windows;
     for (const WallWindow& window : what.windows.first(std::min(what.windows.size(), Remembered::mostWindows))) {

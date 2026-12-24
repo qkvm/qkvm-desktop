@@ -30,7 +30,8 @@ using namespace qkvm;
 namespace {
 
 // The published versions whose profile a person left (a wall screen's is never loaded: the VM step loads a person's).
-const QStringList published{u"0.1.0"_s, u"0.1.1"_s, u"0.1.2"_s};
+const QStringList published{u"0.1.0"_s, u"0.1.1"_s, u"0.1.2"_s, u"0.2.0"_s,
+                            u"0.2.1"_s, u"0.3.0"_s, u"0.4.0"_s, u"0.5.0"_s};
 
 // A version after every published one, as the one that upgrades them starts, and after every version that made a
 // fixture here: a release's own fixture is made with its maker before its version is in `published`, and the version

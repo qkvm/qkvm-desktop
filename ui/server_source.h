@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <optional>
+#include <utility>
 
 #include <QByteArray>
 #include <QDateTime>
@@ -20,6 +21,7 @@
 #include <qkvm/core/settings.h>
 #include <qkvm/core/wall_feed.h>
 
+#include "browser_sign_in.h"
 #include "files_view.h"
 #include "session_view.h"
 #include "source.h"
@@ -119,6 +121,27 @@ public:
     // re-check of the outside review of 0.2.1, x3.10).
     void verifyAccount(std::function<void(const QString&)> done, bool mayAskAgain = true);
     void signIn(const QString& name, const QString& password, const QString& code, bool keepSignedIn);
+    // (0.5.0) Signs in in the browser, where the server takes that: it is asked to begin one, its code is shown, and
+    // its page is opened in the browser of Windows, at once where that is the server as it is spoken to, and where it
+    // is another address only once that was said and somebody pressed (openTheBrowserPage). Whoever says yes there is
+    // signed in here (BrowserSignIn), as a password's sign-in signs somebody in; where this PC used the server as
+    // another account before, only once somebody said that this is meant (useTheAccount).
+    void signInInBrowser(bool keepSignedIn);
+    // Whether that is there for the asking at a server spoken to at `address` that says `takesOne` of it (nothing: one
+    // before 0.5.0): offered, or not because no browser opens that address (core::browserOrigin), or none at all.
+    enum class BrowserWay : quint8 { None, NotAtThisAddress, Offered };
+    static BrowserWay browserWayAt(const QUrl& address, std::optional<bool> takesOne);
+    // The page of the sign-in under way, in the browser: the first time where it was not opened by itself, and again.
+    void openTheBrowserPage();
+    // The sign-in in the browser is left: nothing more is asked of it, and nobody is signed in by it.
+    void cancelBrowserSignIn();
+    // Whether the account that said yes is the one meant, asked where another was used before. No: signed out there.
+    void useTheAccount(bool meant);
+    // What opens a page in the browser, and says whether it could (MachineActions has the same). It is handed the pages
+    // of core::handoffPage and nothing else.
+    void openPagesWith(std::function<bool(const QUrl&)> opener) { m_opener = std::move(opener); }
+    // For a test: how long a second of such a sign-in's times is.
+    void setBrowserSecondMs(int ms) { m_browser.setSecondMs(ms); }
     // Yes to the certificate the server showed: it is known by it from now on, and asked again.
     void trust();
     // A person here signs out (while somebody is at its wall): and where this PC is a wall screen
@@ -218,6 +241,21 @@ private:
     void ifAQkvmAnswersThere(std::function<void()> then);
     // Posts what was typed, once what answers there has said that it is a QKVM (signIn asks).
     void sendSignIn(const QString& name, const QString& password, const QString& code, bool keepSignedIn);
+    // What becomes of a sign-in in the browser: somebody said yes, or it is over (BrowserSignIn::Told).
+    void cameInByTheBrowser(const core::Account& account);
+    void browserSignInIsOver(const base::Error& why);
+    // The account that said yes is taken: its session kept where that was asked for, and its wall entered.
+    void takeTheAccount(const core::Account& account);
+    // Nothing of a sign-in in the browser is under way any more, wherever it was: a session nobody said yes to yet
+    // (useTheAccount) is ended here and at the server.
+    void dropTheBrowserSignIn();
+    // (A screen that only looks on is offered none.)
+    BrowserWay browserWay() const
+    {
+        return m_background ? BrowserWay::None : browserWayAt(m_client.address(), m_handoff);
+    }
+    // An account of this server, as the settings remember which one was used last (Remembered::serverAccounts).
+    QByteArray markOf(const core::Account& account) const;
     // Whether the link was handed in a moment ago: less long ago than a server that is away is
     // left alone before it is asked again.
     bool handedTheLinkInJustNow() const;
@@ -261,6 +299,7 @@ private:
     core::SecretStore& m_secrets;
     core::ServerClient m_client;
     core::WallFeed m_feed;
+    BrowserSignIn m_browser;
     core::Connection m_state = core::Connection::None;
     // (turn())
     quint64 m_turn = 0;
@@ -274,6 +313,18 @@ private:
     // The server said of itself that it was restarted locked and that nobody has signed in since:
     // told where somebody signs in, until somebody has.
     bool m_locked = false;
+    // Whether the server takes a sign-in in the browser, as it last said (core::Session::handoff); nothing: it does
+    // not say.
+    std::optional<bool> m_handoff;
+    // Of the one under way: whether whoever pressed asked to stay signed in; whether its page was opened, and whether
+    // that came to nothing; until when its code can be typed; and who said yes, while it is asked whether they are
+    // meant.
+    bool m_browserKeeps = false;
+    bool m_browserOpened = false;
+    bool m_browserFailed = false;
+    QString m_browserUntil;
+    std::optional<core::Account> m_anotherAccount;
+    std::function<bool(const QUrl&)> m_opener;
     // Since when the server does not answer: of the last time it did not.
     QString m_awaySince;
     std::function<QDateTime()> m_now = [] { return QDateTime::currentDateTime(); };

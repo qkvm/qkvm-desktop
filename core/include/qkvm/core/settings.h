@@ -13,6 +13,8 @@
 #include <QStringList>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/open_in.h>
+#include <qkvm/core/quiet_hours.h>
 
 namespace qkvm::core {
 
@@ -186,6 +188,11 @@ struct OwnKvm {
     // stands. Of anything else, "stills" and never written.
     QString amtView = QStringLiteral("stills");
     static bool namesAnAmtView(const QString& view);
+    // Where else it is opened, from its menu ("Open in", open_in.h; the web's `open_in`), as whoever sits here set it
+    // or a file of the wall had it. In the settings' file only where it has any (`open_in`, from 0.5.0), an object of
+    // its links by their kinds; what stands there and is no such link is left out, as the web leaves it out (its
+    // open_in.kept): nothing of a machine is reached or guarded by it.
+    OpenIn openIn;
 
     bool operator==(const OwnKvm&) const = default;
 };
@@ -250,6 +257,12 @@ struct Remembered {
     // `mostSecretsLeft`.
     QStringList secretsLeft;
     static constexpr qsizetype mostSecretsLeft = 200;
+    // From 0.5.0: which account each server was last used as on this PC: the server's address, as ServerClient writes
+    // one, and SHA-256 of that address, a line's end and the account's id. So whoever comes in by the browser with
+    // another account is asked first (ServerSource); neither the id nor the name is kept. No more than
+    // `mostServerAccounts`.
+    QHash<QString, QByteArray> serverAccounts;
+    static constexpr qsizetype mostServerAccounts = 200;
     QList<MachineReference> favorites;
     QList<MachineReference> recentMachines; // most recently opened first
     static constexpr qsizetype mostFavorites = 32;
@@ -283,6 +296,11 @@ struct Remembered {
     // While nobody can see the wall, Windows shows a message when a machine goes away or comes
     // back. Until somebody switches it off.
     bool tellsNews = true;
+    // The hours in which it shows none of the alerts' (`quiet_hours`, from 0.5.0), and after how many minutes it shows
+    // one again of what is still wrong (`remind_minutes`, from 0.5.0; one of reminderMinutes, 0: never). Each is in the
+    // file only where it is set.
+    QuietHours quietHours;
+    int remindAfter = 0;
     // Unknown file values use Right Ctrl, so a damaged setting cannot remove the way out.
     QString releaseKey = QStringLiteral("right-ctrl");
     static bool namesAReleaseKey(const QString& key);

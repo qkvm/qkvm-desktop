@@ -122,6 +122,76 @@ std::optional<qint64> pieceSizeIn(QByteArrayView line)
 
 } // namespace
 
+bool isOneLine(const QByteArray& value)
+{
+    return std::ranges::all_of(value, [](char sign) { return sign >= ' ' && sign <= '~'; });
+}
+
+std::optional<QByteArray> OwnLineReply::askingOf(const QByteArray& method, const QUrl& url,
+                                                 const QNetworkRequest& request, const QByteArray& body, bool keeps,
+                                                 std::optional<qint64> fromBytes)
+{
+    // The question as Qt sends it (its place, the name and port of its address as Qt says them, or as the request says
+    // them where it is held to one address, and the request's own headers), and its body of the length it says. Each
+    // part goes on the line as it is, so each is held to what cannot split it: the place visible ASCII, every value one
+    // line that prints. Otherwise nothing goes. Its line ends with it, or is kept (`keeps`: HTTP/1.1's own way).
+    const auto visible = [](char sign) { return sign > ' ' && sign < '\x7F'; };
+    QByteArray target = url.path(QUrl::FullyEncoded).toLatin1();
+    if (target.isEmpty()) {
+        target = "/"_ba;
+    }
+    if (url.hasQuery()) {
+        target += '?' + url.query(QUrl::FullyEncoded).toLatin1();
+    }
+    QByteArray host = request.rawHeader("Host"_ba);
+    if (host.isEmpty()) {
+        host = url.host(QUrl::FullyEncoded).toLatin1();
+        if (host.contains(':')) {
+            host = '[' + host + ']';
+        }
+        if (const int port = url.port(-1); port != -1 && port != 80) {
+            host += ':' + QByteArray::number(port);
+        }
+    }
+    if (!std::ranges::all_of(target, visible) || host.isEmpty() || !std::ranges::all_of(host, visible)) {
+        return std::nullopt;
+    }
+    QByteArray head = method + ' ' + target + " HTTP/1.1\r\nHost: " + host + "\r\n";
+    QList<std::pair<QByteArray, QByteArray>> headers;
+    qsizetype size = head.size();
+    for (const QByteArray& name : request.rawHeaderList()) {
+        if (name.compare("Host"_ba, Qt::CaseInsensitive) == 0 ||
+            name.compare("Content-Length"_ba, Qt::CaseInsensitive) == 0) {
+            continue; // (said above, and below)
+        }
+        const QByteArray value = request.rawHeader(name);
+        if (name.isEmpty() || !std::ranges::all_of(name, visible) || name.contains(':') || !isOneLine(value)) {
+            return std::nullopt;
+        }
+        headers.append({name, value});
+        size += name.size() + 2 + value.size() + 2;
+    }
+    QByteArray tail;
+    if (method == "POST"_ba || method == "PATCH"_ba || method == "PUT"_ba) {
+        tail = "Content-Length: " + QByteArray::number(fromBytes.value_or(body.size())) + "\r\n";
+    }
+    tail += keeps ? "\r\n"_ba : "Connection: close\r\n\r\n"_ba;
+    // One block, of its whole size from the first, each part appended to it as it is: no part that holds a session or a
+    // password is put together on the way, and the block is never moved as it grows, so no copy of them is left behind
+    // unwritten over; the reply writes that one over once nothing else holds it (OwnLineReply). (The outside review of
+    // 0.2.1, 1.6: the headers put together on the way, and the block moved as it grew, left copies of a session's pass
+    // and of a sign-in's password.)
+    QByteArray asking;
+    asking.reserve(size + tail.size() + body.size());
+    asking.append(head);
+    for (const auto& [name, value] : std::as_const(headers)) {
+        asking.append(name).append(": ").append(value).append("\r\n");
+    }
+    asking.append(tail);
+    asking.append(body);
+    return asking;
+}
+
 OwnLineReply::OwnLineReply(Asked asked, QObject* parent) : OwnLineReply(std::move(asked), Handed{}, parent) {}
 
 OwnLineReply::OwnLineReply(Asked asked, Handed handed, QObject* parent)
@@ -132,14 +202,25 @@ OwnLineReply::OwnLineReply(Asked asked, Handed handed, QObject* parent)
 
 OwnLineReply::OwnLineReply(Asked asked, Waiting /*waiting*/, QObject* parent)
     : QNetworkReply(parent), m_to(asked.to), m_limits(asked.limits), m_quietMs(asked.quietMs),
-      m_againOnce(asked.againOnce), m_onlyOnThisLine(asked.onlyOnThisLine), m_heldTo(asked.at),
+      m_againOnce(asked.againOnce), m_onlyOnThisLine(asked.onlyOnThisLine), m_of(asked.of), m_another(asked.another),
+      m_from(asked.from), m_fromBytes(asked.from == nullptr ? 0 : asked.fromBytes),
+      m_fromAt(asked.from == nullptr ? 0 : asked.from->pos()), m_fromLeft(m_fromBytes), m_heldTo(asked.at),
       m_endless(asked.endless), m_outBy(asked.outBy), m_asking(std::move(asked.asking)), m_keeps(asked.keeps),
       m_piece(asked.limits.largestFrameBytes)
 {
+    connect(&m_quiet, &QTimer::timeout, this, [this] {
+        if (!m_over) {
+            endBy(TimeoutError, u"The device did not answer in time"_s);
+        }
+    });
+    if (m_from != nullptr) {
+        // (Something more of it can be read: the file is read beside this thread, ReadAhead.)
+        connect(m_from, &QIODevice::readyRead, this, [this] { sayMore(); });
+    }
     m_asksNothing = !prepare(asked);
 }
 
-void OwnLineReply::start(std::unique_ptr<DeviceLine> line, quint64 number)
+void OwnLineReply::start(std::unique_ptr<DeviceLine> line, quint64 number, const QHostAddress& at)
 {
     if (m_begun || m_over || m_asksNothing) {
         // (Let go of while it waited, or nothing is asked: whoever asked was told. The line goes, a turn later: this
@@ -150,16 +231,14 @@ void OwnLineReply::start(std::unique_ptr<DeviceLine> line, quint64 number)
         return;
     }
     m_begun = true;
+    if (!at.isNull()) {
+        m_heldTo = at;
+    }
     if (m_quietMs > 0) {
         // Nothing for that long, from the question on and from each piece of the answer: given up (TimeoutError), as
         // Qt gives up a question held to its transfer timeout.
         m_quiet.setSingleShot(true);
         m_quiet.setInterval(m_quietMs);
-        connect(&m_quiet, &QTimer::timeout, this, [this] {
-            if (!m_over) {
-                endBy(TimeoutError, u"The device did not answer in time"_s);
-            }
-        });
         m_quiet.start();
     }
     if (line == nullptr) {
@@ -185,6 +264,16 @@ void OwnLineReply::listen()
 {
     connect(m_line.get(), &DeviceLine::bytesCame, this, [this](const QByteArray& bytes) { came(bytes); });
     connect(m_line.get(), &DeviceLine::ended, this, [this](DeviceLine::End why) { lineEnded(why); });
+    // (Of a line that says so alone: Limits::saysWhatLeft.)
+    connect(m_line.get(), &DeviceLine::left, this, [this] {
+        if (m_over || !m_asking.isEmpty()) {
+            return;
+        }
+        if (m_quiet.isSingleShot()) {
+            m_quiet.start(); // (some of it went: its quiet counted anew)
+        }
+        sayMore();
+    });
 }
 
 void OwnLineReply::onALineMadeForIt()
@@ -216,7 +305,7 @@ void OwnLineReply::refuse()
 bool OwnLineReply::prepare(const Asked& asked)
 {
     setOperation(operationOf(asked.method));
-    QNetworkRequest request(asked.url);
+    QNetworkRequest request = asked.request.value_or(QNetworkRequest(asked.url));
     if (operation() == QNetworkAccessManager::CustomOperation) {
         request.setAttribute(QNetworkRequest::CustomVerbAttribute, asked.method);
     }
@@ -262,6 +351,12 @@ void OwnLineReply::letIn()
         nothingWent(); // (a line handed on that has ended since)
         return;
     }
+    if (m_mayGo) {
+        if (std::optional<Unsent> why = m_mayGo()) {
+            endUnsent(std::move(*why)); // (whoever asks holds it back, at the last moment there is)
+            return;
+        }
+    }
     // The question, once the line is up, and nothing else ever: it is not kept here after that, but for writing it
     // over once nothing else holds it (m_sent). It goes only where nothing came on the line before it
     // (DeviceLine::askBytes): what a device says before it is asked is no answer.
@@ -273,7 +368,62 @@ void OwnLineReply::letIn()
     if (m_quiet.isSingleShot()) {
         m_quiet.start(); // (counted anew once it went)
     }
+    m_fromMayGo = m_from != nullptr;
     emit requestSent();
+    if (!m_over) {
+        sayMore();
+    }
+}
+
+void OwnLineReply::sayMore()
+{
+    while (m_fromMayGo && !m_over && m_fromLeft > 0 && m_from != nullptr) {
+        if (m_line->waitsToLeave() >= mostAheadBytes) {
+            return; // (more as some of it leaves: DeviceLine::left)
+        }
+        QByteArray piece(static_cast<qsizetype>(std::min(pieceOfABody, m_fromLeft)), Qt::Uninitialized);
+        const qint64 read = m_from->read(piece.data(), piece.size());
+        if (read < 0) {
+            // (What it was to carry cannot be read any more: the question never ends as it said it would, and its line
+            // with it. Why, whoever gave it knows: ReadAhead::failure.)
+            endBy(OperationCanceledError, u"What was to be sent could not be read"_s);
+            return;
+        }
+        if (read == 0) {
+            return; // (more as it comes: readyRead)
+        }
+        piece.truncate(static_cast<qsizetype>(read));
+        m_fromLeft -= read;
+        if (!m_line->sayBytes(piece)) {
+            return; // (the line has ended by that, and says why: lineEnded)
+        }
+    }
+}
+
+bool OwnLineReply::bodyFromItsBeginning()
+{
+    // (The question is said anew, and none of it had gone: what was read of its body meanwhile went nowhere either.)
+    m_fromMayGo = false;
+    if (m_from == nullptr || m_fromLeft == m_fromBytes) {
+        return true;
+    }
+    m_fromLeft = m_fromBytes;
+    if (m_from->seek(m_fromAt)) {
+        return true;
+    }
+    endBy(OperationCanceledError, u"What was to be sent could not be read"_s);
+    return false;
+}
+
+void OwnLineReply::endUnsent(Unsent why)
+{
+    if (m_over) {
+        return;
+    }
+    wipeInPlace(m_asking);
+    m_asking = {};
+    m_unsent = std::move(why);
+    endBy(OperationCanceledError, u"The question was not sent"_s);
 }
 
 void OwnLineReply::nothingWent()
@@ -282,7 +432,12 @@ void OwnLineReply::nothingWent()
     // so whatever it asks, it is asked on a line made for it, once, where it may go on any. One that goes only on that
     // line ends as one whose line was gone before it went (DeviceAsker's mark: lineMadeAnew); but one held to the
     // address the answer before it came from (Asked::at) goes on a line made anew there. (Once: a line made for it is
-    // no line handed on.)
+    // no line handed on.) One whose lines are another's to make waits for the next of those (Asked::another), but
+    // where it is held to an address.
+    if (m_another && m_heldTo.isNull()) {
+        waitForAnother(false);
+        return;
+    }
     if (!m_onlyOnThisLine || !m_heldTo.isNull()) {
         askAnew();
         return;
@@ -291,6 +446,30 @@ void OwnLineReply::nothingWent()
     m_asking = {};
     setProperty("gaveUp", "lineMadeAnew"_ba);
     endBy(RemoteHostClosedError, u"The device closed the connection"_s);
+}
+
+void OwnLineReply::waitForAnother(bool went)
+{
+    if (!bodyFromItsBeginning()) {
+        return;
+    }
+    m_quiet.stop();
+    setProperty("saidToItsLine", false);
+    setProperty("wentOut", false);
+    if (m_asking.isEmpty()) {
+        m_asking = std::exchange(m_sent, {});
+    }
+    // (Let go of a turn later: this is said from inside what it says.)
+    DeviceLine* const before = m_line.release();
+    disconnect(before, nullptr, this, nullptr);
+    before->cut();
+    before->deleteLater();
+    m_begun = false;
+    m_handed = false;
+    m_lineNumber = 0;
+    m_heldTo = {};
+    emit askedAnew();
+    m_another(went);
 }
 
 void OwnLineReply::askAnew()
@@ -302,6 +481,9 @@ void OwnLineReply::askAnew()
         m_asking = {};
         setProperty("gaveUp", "tooLate"_ba);
         endBy(TimeoutError, u"The question would have gone out later than it may, so it was not sent"_s);
+        return;
+    }
+    if (!bodyFromItsBeginning()) {
         return;
     }
     // (What was said of it holds of the line before alone. Said anew to whoever holds it to its time: DeviceAsker's
@@ -608,6 +790,11 @@ void OwnLineReply::lineEnded(DeviceLine::End why)
         !m_sent.isEmpty()) {
         // (Once, where nothing of the answer came: as Qt asks a GET again once on a line made anew. One that goes out
         // by a time is asked again only where none of it went: below.)
+        if (m_another) {
+            m_againOnce = false;
+            waitForAnother(true);
+            return;
+        }
         askAnew();
         return;
     }
@@ -702,6 +889,18 @@ void OwnLineReply::endWell()
 }
 
 void OwnLineReply::endBy(NetworkError error, const QString& said)
+{
+    endSaying(error, QString(said).replace(u"device"_s, m_of));
+}
+
+void OwnLineReply::endWithoutALine(NetworkError error, const QString& said)
+{
+    if (!m_over) {
+        endSaying(error, said);
+    }
+}
+
+void OwnLineReply::endSaying(NetworkError error, const QString& said)
 {
     m_over = true;
     m_quiet.stop();

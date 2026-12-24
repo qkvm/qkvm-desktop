@@ -17,6 +17,7 @@
 #include <QUrl>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/handoff.h>
 #include <qkvm/core/live_link.h>
 #include <qkvm/core/media_place.h>
 #include <qkvm/core/network_end.h>
@@ -29,6 +30,8 @@ class QNetworkReply;
 class QNetworkRequest;
 
 namespace qkvm::core {
+
+class ServerLines;
 
 // Every call to a QKVM server, in one place: nothing else in the program builds an address or reads
 // an answer (DESIGN.md section 4). Each call has a limit on its time and on the size of its answer,
@@ -46,6 +49,15 @@ namespace qkvm::core {
 // name, or one that shows exactly the certificate it is known by here (setKnownCertificate). The
 // certificate is looked at when the two have agreed on how to speak and before a byte of a question
 // goes out; a server that is neither hears nothing, and what it showed can be asked for.
+//
+// Over plain HTTP nothing says who answers, so what carries the session, a password, a display link's key, a file or
+// an action goes only on a line on which a qKVM this program speaks to has itself just said so: asked first on that
+// very line, with nothing that says who asks (server_lines.h; the outside security review of 0.3.0, 8-F1, where the
+// password went on another line than the one /healthz was answered on, to whatever had the address by then). What says
+// anything else there is told as a qKVM that is not there (notSent), and is handed nothing. What is left: whoever
+// answers as a qKVM does is taken for one, which only a certificate can tell; the live line, which carries its one-use
+// pass, is made as before; and a server, or a proxy before it, that ends every line with its answer is asked on a line
+// made anew to the very address that has just answered.
 //
 // After contact was lost, the session goes to nothing that has not said what it is. Contact is
 // lost by what says something of who answers, and by nothing else. That is no answer at all:
@@ -75,12 +87,15 @@ namespace qkvm::core {
 // session: it is not given up, and is answered or fails by itself. What has not left this PC
 // yet is taken back (lostContact): Windows goes on trying to reach a place for seconds on behalf
 // of a question, and Qt keeps what it has no line for, and either would hand it to whatever
-// answers there by then. So is what has left and is not answered yet, where it is of what Qt
-// sends again by itself (below): Qt's line for that once more may be one Windows is still trying
+// answers there by then. So is what has left and is not answered yet, where it is of what is
+// sent again by itself (below): the line for that once more may be one Windows is still trying
 // to make when something else begins to listen there. Of all that, what does something is
 // given up, and what only asks is asked anew behind the question for what answers there now,
-// so that whoever asked hears nothing of it. So the rule does not keep back: whatever had been
-// answered or was a POST when contact was lost, the call that found it lost among them; what Qt
+// so that whoever asked hears nothing of it.
+// Over plain HTTP that is all there is to it: nothing goes on a line that was not asked itself, what only asks is
+// asked once more where its line fell before an answer, on a line asked anew, and what sends something is sent once.
+// Over HTTPS the lines are Qt's, and the server's certificate holds each of them. There the rule does not keep back:
+// whatever had been answered or was a POST when contact was lost, the call that found it lost among them; what Qt
 // gets a line for before the taking back has reached it (a turn of the loop, and then the way to
 // Qt's own thread), or sends in the moment before it says that a question left; and what Qt asks
 // again by itself before contact is seen to be lost. Where a line falls before an answer, Qt
@@ -89,10 +104,7 @@ namespace qkvm::core {
 // QNetworkAccessManager's turns that off in the Qt this is built with (6.12: no attribute of a
 // request and no setting of the manager names it; it is the reconnecting of its private
 // channel; nor does Qt say that it begins to make the new line, as it says of the first one), so
-// those questions reach whatever listens at the address by then, with the session, where nothing
-// had said by then that contact is lost. A sender of this program's own, as the line to a KVM has
-// one (device_line.h), would not ask twice: that is not built. Over plain HTTP only that would
-// keep the session from what is not the server; over HTTPS its certificate does.
+// those questions reach whatever shows that certificate at the address by then.
 // One more thing Qt does by itself (seen): where the server hangs up under an answer that had
 // begun, Qt fails with it every question to that server that still waits for a line of its own,
 // each as a line the server hung up on, though none of them had left. That is contact lost here,
@@ -139,6 +151,23 @@ public:
     // refused here, "rate_limited", saying how long is left. (Asking sooner would only be refused again.)
     void signIn(const QString& name, const QString& password, const QString& code, bool keepSignedIn,
                 std::function<void(base::Result<Account>)> done);
+    // (0.5.0) A sign-in in the browser: begun here with the challenge of a verifier only this program has
+    // (HandoffVerifier) and with where this program is connected to, as the question itself goes there (Handoff::wall;
+    // `noBrowserOpens`, with nothing sent, where no browser could be there: browserOrigin), said yes to on the server's
+    // page there, and asked of until it is. Both go as a sign-in does (`sent`: a line of their own, over plain HTTP one
+    // on which a qKVM has just said that it is one; no session with them, the certificate rule, no redirect, no proxy),
+    // and each is an attempt of its own as one is. Begun: held back for as long as a refused sign-in is
+    // ("rate_limited"), whose count the server keeps for both, and holding one back alike; what came with the answer's
+    // certificate is in it.
+    void beginHandoff(const QString& challenge, std::function<void(base::Result<Handoff>)> done);
+    // Asked of, one asking at a time (the caller's to keep): with a session taken from the answer that says who is
+    // signed in, and from no other, and that only where it is whole (a person's account, and the server's one session).
+    // Before anything is sent, the server is held to the certificate it showed as this was begun; another ends it:
+    // anotherCertificate, or, of a server known by its certificate, certificateChanged. Asked too soon (429
+    // rate_limited) is told as nothing yet, with how long to wait. Any refusal is the server's word that it is over but
+    // that one; whatever is no word of the server's (unreachable, notSent) leaves open whether it is.
+    void pollHandoff(const Handoff& begun, const HandoffVerifier& verifier,
+                     std::function<void(base::Result<HandoffWord>)> done);
     // Signed out here at once, whatever comes of it: the question names the session that is to be
     // ended, and nothing asked after it carries that session.
     void signOut(std::function<void(base::Result<void>)> done);
@@ -393,6 +422,11 @@ public:
     static constexpr const char* certificateUnknown = "desktop:certificate_unknown";
     // The server showed another certificate than the one it is known by.
     static constexpr const char* certificateChanged = "desktop:certificate_changed";
+    // A server known by Windows' word showed another certificate than as the sign-in in the browser was begun
+    // (pollHandoff): nothing was sent.
+    static constexpr const char* anotherCertificate = "desktop:another_certificate";
+    // The address the server is spoken to at is one no browser opens (beginHandoff): nothing was sent.
+    static constexpr const char* noBrowserOpens = "desktop:no_browser_opens";
     // What is said with certificateUnknown of a server whose chain, as it sends it, stops short: Windows fetches no
     // part of it from elsewhere (certificate_fetches.h, 2-C1).
     static constexpr const char* chainNotSentSentence =
@@ -443,6 +477,18 @@ private:
     void heardOfAChange(const base::Error& error);
     // `withSession`: false for the one question that is asked before it is known who answers.
     QNetworkRequest request(const QString& path, int limitMs, bool withSession = true) const;
+    // The two ways a question goes to the server, over plain HTTP and HTTPS alike, and there are no others: what only
+    // asks (GET), and what sends something, on a line for it alone, once (`body`; `keeper` holds that body, where it
+    // is a secret, for as long as Qt does; or `size` bytes of `file`, read as they go). Each from inside what `ask` is
+    // handed, which holds it to contact, to its session and to its machine; over plain HTTP the line it goes on says
+    // first what answers there (server_lines.h).
+    QNetworkReply* asked(const QNetworkRequest& request);
+    QNetworkReply* sent(const QByteArray& method, const QNetworkRequest& request, const QByteArray& body,
+                        const std::shared_ptr<const void>& keeper = nullptr);
+    QNetworkReply* sentFrom(QNetworkRequest request, QIODevice& file, qint64 size);
+    // The lines to the server named, over plain HTTP: made as they are first needed.
+    ServerLines& lines();
+    // Over HTTPS:
     // How every line to a server is made, the client's own (m_network) and each one made for a question that changes
     // something (onALineOfItsOwn), from here and nowhere else, so that the two never differ: never through a proxy,
     // never somewhere else by itself. (All the rest is the question's own, the same for both: its session, its
@@ -465,6 +511,7 @@ private:
     // clearConnectionCache had them told, and never sent again), and the old manager ends then, off the interface
     // thread (network_end.h): clearConnectionCache waited up to five seconds there for the thread they were spoken on,
     // which Windows may hold. (The lines for one question each are not the client's to end: each ends with its answer.)
+    // So over plain HTTP as well (ServerLines::leave).
     void endItsLines();
     // Whether the session was set, taken or let go of, or another attempt to have one began (a sign-in, a display
     // link), since `had` (m_sessionsHad) was taken: an answer to the attempt of then is nothing to the session now.
@@ -472,6 +519,8 @@ private:
     // The session a good answer to an attempt brings (`given`: the server's, read once, sessionGiven), where nothing
     // was left since the attempt began (leftSince).
     void takeSession(const QByteArray& given, quint64 had);
+    // Why nothing of a sign-in goes to the server now: locked out for as long as it said (m_signInHeldUntilMs).
+    std::optional<base::Error> signInHeld() const;
     // An attempt's question, marked with its `had` (attemptMark) before it is made: what its answer says of who answers
     // loses no contact where the attempt was left since (finish).
     static QNetworkRequest marked(QNetworkRequest request, quint64 had);
@@ -594,6 +643,8 @@ private:
     // Ended off the interface thread, its questions with it here (network_end.h): its end may wait five seconds. Made
     // anew for another server and another certificate rule (endItsLines).
     OwnNetwork m_network = ownNetwork();
+    // ...and over plain HTTP, of the server named (lines): this client's child.
+    ServerLines* m_lines = nullptr;
     QUrl m_address;
     // The session the calls carry; empty: nobody is signed in here.
     QByteArray m_session;

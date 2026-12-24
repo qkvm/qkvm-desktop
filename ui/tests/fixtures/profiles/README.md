@@ -39,7 +39,9 @@ and a server's management controller, each with its password and a group, and a 
 with its certificate itself (`certificate_pem`); from 0.2.0 on, a guest of a Proxmox VE with its node, its number
 there and its API token's secret (`node`, `vmid`), and the boot order its driver replaced to start it from an image and
 had not put back yet (`boot_order_was`), and a kvmd whose renewed certificate was said yes to, its password's change cut
-off after the settings were written, so that its record is the record of two such a cut leaves (`cut_change`); a KVM of
+off after the settings were written, so that its record is the record of two such a cut leaves (`cut_change`); from
+0.5.0 on, where else the build server is opened (`open_in`), quiet hours and a reminder of what is still wrong
+(`quiet_hours`, `remind_minutes`); a KVM of
 a family that version does not speak to, as a newer build
 would have left it; an action that presses keys, one that types a short text and one whose text is kept in two parts;
 every choice of the settings box away from what a new profile has; favorites, recent machines, a picture's size, two
@@ -68,6 +70,19 @@ of that version's code, as no other way makes them without starting a Setup: the
 | `0.1.0`, `0.1.0-wall-screen` | 0.1.0 | `bbb09328` |
 | `0.1.1`, `0.1.1-wall-screen` | 0.1.1 | `15fcb72a` |
 | `0.1.2`, `0.1.2-wall-screen` | 0.1.2 | `5b6c0956` |
+| `0.2.0`, `0.2.0-wall-screen` | 0.2.0 | `ac185994` |
+| `0.2.1`, `0.2.1-wall-screen` | 0.2.1 | `e1d36917` |
+| `0.3.0`, `0.3.0-wall-screen` | 0.3.0 | `fdb42e40` |
+| `0.4.0`, `0.4.0-wall-screen` | 0.4.0 | `e683e6c1` |
+| `0.5.0`, `0.5.0-wall-screen` | 0.5.0 | `e6d82a01` |
+
+(0.2.0, 0.2.1 and 0.3.0's were made on 2026-12-22 and 0.4.0's on 2026-12-21, after their releases, each by the maker and
+the credential shape of its own tree, on a test machine. `e683e6c1` is 0.4.0's release commit `95e6f9c5` and the
+release's own records after it: nothing the program or these tools are built from differs between the two. Of the
+other three, every file of `core/`, `engine/` and `ui/` at the commit named is the published one's, byte for byte.
+0.5.0's were made on 2026-12-22, before its release; of what the program and these tools are built from, only
+`core/src/server_lines.cpp` differs between the commit named and the release: when a question to a server that is not
+there is given up. It writes nothing into a profile.)
 
 For 0.1.0 and 0.1.1, on 2026-11-14, and for 0.1.2 on 2026-11-17 (the same way, with the maker as it stands here: it gives the program's version to Qt as the program does, records the first start where the
 version has the record, and marks the setup override queued where the version has the mark, each left out at compile

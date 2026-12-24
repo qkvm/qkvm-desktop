@@ -42,7 +42,8 @@ setup made of them by tools/build_setup.ps1, never handed out. Steps 54 and 55 t
 one JSON file into -Out (NN-<step>.json: passed, what was seen, each failure), and the setups' logs beside them;
 summary.json at the end. A step during which the machine's clock moved (stepped by more than 2 s, or its offset from UTC
 changed) fails, is marked clockMoved in its JSON and in summary.json, and the run stops after it (stoppedAfter in
-summary.json): run the suite again once the clock is set. Steps:
+summary.json): run the suite again once the clock is set. What a step cannot go on from (a program that is not there
+to be started, after a step before it failed) is a failed step 99-stopped, and stops the run the same way. Steps:
   00 preflight             Windows, x64 or Arm64 (the PC's kind), a standard user, nothing installed; both setups'
                            versions (older first); on Windows on Arm, Windows 11 and an older setup that installs there
   01 first-install         the older setup, silent: no administrator asked for (no consent prompt seen), exit 0,
@@ -397,6 +398,15 @@ param(
 
 Set-StrictMode -Version 2.0
 $ErrorActionPreference = 'Stop'
+
+# (From the machine's judgement on, whatever a step cannot go on from is recorded and the summary written, Write-Stopped;
+# before it, nothing of a run is there to be summed up, and what is thrown is thrown on.)
+$judged = $false
+trap {
+    if (-not $judged) { break }
+    Write-Stopped $_
+    exit 1
+}
 
 # Where this runs, as Windows says it (GetComputerNameExW, SHGetKnownFolderPath), never as the environment does:
 # COMPUTERNAME, USERPROFILE and LOCALAPPDATA are whoever starts this to set (review 012, N2; as k012's
@@ -764,8 +774,9 @@ function Write-Step([string] $Number, [string] $Name, [DateTime] $Began, [System
 
 function Write-Summary([string] $StoppedAfter = '') {
     <# summary.json: the machine, the setups, the steps not run (notRun), those part of which these setups could not
-    show (notSeen), those during which the clock moved (clockMoved), where the run stopped for that (stoppedAfter, only
-    where it did), whether every step passed, and each step's entry. What it wrote. #>
+    show (notSeen), those during which the clock moved (clockMoved), where the run stopped for that or for what a step
+    could not go on from (stoppedAfter, only where it did), whether every step passed, and each step's entry. What it
+    wrote. #>
     $notRun = @($results | Where-Object { $_.Contains('notRun') } | ForEach-Object { $_.step })
     $notSeen = @($results | Where-Object { $_.Contains('notSeen') } | ForEach-Object { $_.step })
     $clockMoved = @($results | Where-Object { $_.Contains('clockMoved') } | ForEach-Object { $_.step })
@@ -776,6 +787,20 @@ function Write-Summary([string] $StoppedAfter = '') {
     $summary.steps = @($results)
     $summary | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $Out 'summary.json') -Encoding UTF8
     return $summary
+}
+
+function Write-Stopped($Caught) {
+    <# What a step could not go on from (a program or a setup that is not there to be started, after a step before it
+    failed): a failed step of its own, 99-stopped, with what it was, where, and what its step had found wrong before it;
+    and the summary, which says after which step the run stopped. Thrown on, it ended the run with no summary at all
+    (0.4.0's release, 2026-12-19). #>
+    $after = if ($results.Count) { [string] $results[$results.Count - 1].step } else { '' }
+    $found = New-Object System.Collections.ArrayList
+    foreach ($one in @($failures)) { [void] $found.Add($one) }
+    [void] $found.Add("the step after $after could not go on, at line $($Caught.InvocationInfo.ScriptLineNumber): $($Caught.Exception.Message)")
+    Write-Step '99' 'stopped' $began $found ([ordered]@{ after = $after; at = [string] $Caught.InvocationInfo.PositionMessage })
+    [void] (Write-Summary $after)
+    Write-Output "Stopped after $after`: $Out"
 }
 
 function Write-NotRun([string] $Number, [string] $Name, [string] $Why) {
@@ -1072,6 +1097,20 @@ function Test-Copying([string] $Log) {
         -not $said.Contains('Rolling back changes.') -and -not $said.Contains('Deinitializing Setup.'))
 }
 
+$copyBegan = $null
+function Test-CutNow([string] $Log, [string] $File, [double] $Gone) {
+    <# Whether a setup that is to be ended in the middle of its copy is to be ended now, $Gone seconds after it was
+    started: once it has written $File, which its log says by naming the file after it; or 60 s after its copy began,
+    where it has not named that one by then. Never for the time it took to begin: on a loaded Windows 11 VM the setup's
+    own unpacking took 40 s, and the 60 s, counted from its start, ended it before it had copied anything (0.4.0's
+    release, 2026-12-19). One that never begins is ended by Invoke-Setup's own limit. #>
+    $said = Read-Shared $Log
+    if (-not $said.Contains('Dest filename:')) { $script:copyBegan = $null; return $false }
+    if ($null -eq $script:copyBegan) { $script:copyBegan = $Gone }
+    $at = $said.IndexOf($File)
+    return (($at -ge 0 -and $said.IndexOf('Dest filename:', $at) -ge 0) -or $Gone - $script:copyBegan -gt 60)
+}
+
 function Get-LogSeconds([string] $Name, [string] $From, [string] $To) {
     <# The seconds between the first line of a setup's log that says $From and the first after it that says $To, by the
     times the setup put on them itself; $null where either is not there. What the setup did when, never when a look at
@@ -1288,6 +1327,7 @@ foreach ($folder in $DataFolders) {
 }
 $script:credentials = Get-ProgramCredentials
 Write-Step '00' 'preflight' $began $failures $seen00
+$judged = $true
 
 # --- 01 first install, of the older setup
 $began = [DateTime]::UtcNow
@@ -1324,12 +1364,10 @@ $began = [DateTime]::UtcNow
 $failures = New-Object System.Collections.ArrayList
 $log = Get-Log '03-killed-upgrade'
 $earlier = Get-Installed
-# (Killed once Qt6Core.dll is written: the log names the file after it, or after 60 s.)
-$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 120 {
+# (Killed once Qt6Core.dll is written: Test-CutNow.)
+$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 300 {
     param($process, $gone)
-    $said = if (Test-Path -LiteralPath $log) { (Read-Shared $log) } else { '' }
-    $at = $said.IndexOf('\Qt6Core.dll')
-    return ($at -ge 0 -and $said.IndexOf('Dest filename:', $at) -ge 0) -or $gone -gt 60
+    return (Test-CutNow $log '\Qt6Core.dll' $gone)
 }
 if ($run.Exit -ne 'killed') { [void] $failures.Add("the setup was not killed while it installed (it ended with $($run.Exit))") }
 # (What is still running as the kill returns (Kill does not wait for a process to finish ending), from Inno Setup's
@@ -1434,7 +1472,7 @@ $firstId = $started.Process.Id
 $endedAt = $null
 $tookEarly = $false
 $setupSeen = $false
-$run = Invoke-Setup $Setup (& $contract (Get-Log '07-update-mode')) 180 {
+$run = Invoke-Setup $Setup (& $contract (Get-Log '07-update-mode')) 300 {
     param($process, $gone)
     # (As the program does: it starts the setup, then closes and exits within 10 s; here after 3 s.)
     if (-not $script:endedAt -and $gone -gt 3) { Stop-Process -Id $firstId -Force -ErrorAction SilentlyContinue; $script:endedAt = $gone; return $false }
@@ -1478,7 +1516,7 @@ $began = [DateTime]::UtcNow
 $failures = New-Object System.Collections.ArrayList
 $started = Start-Program
 $before = Get-Installed
-$run = Invoke-Setup $Setup (& $contract (Get-Log '08-update-still-running')) 180
+$run = Invoke-Setup $Setup (& $contract (Get-Log '08-update-still-running')) 300
 if ($run.Exit -ne 105) { [void] $failures.Add("the setup ended with $($run.Exit), not 105") }
 if ($run.Seconds -lt 55 -or $run.Seconds -gt 120) { [void] $failures.Add("the setup ended after $($run.Seconds) s, not after its 60 s") }
 $after = Get-Installed
@@ -1500,7 +1538,7 @@ $failures = New-Object System.Collections.ArrayList
 $before = Get-Installed
 $held = [IO.File]::Open((Join-Path $App 'Qt6Core.dll'), [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
 try {
-    $run = Invoke-Setup $Setup (& $contract (Get-Log '09-update-file-in-use')) 180
+    $run = Invoke-Setup $Setup (& $contract (Get-Log '09-update-file-in-use')) 300
 } finally {
     $held.Dispose()
 }
@@ -1878,11 +1916,9 @@ $log = Get-Log '17-killed-then-uninstall'
 # (Killed once its copy has reached licenses: what is being written then, in whatever folder, is left as Inno Setup's
 # temporary file, which the uninstaller must take with the rest. Seen in the review of 2026-11-12: a cut below the
 # top of the folder, and an uninstall with no whole setup between, had never been tried.)
-$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 120 {
+$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 300 {
     param($process, $gone)
-    $said = Read-Shared $log
-    $at = $said.IndexOf('\licenses\')
-    return ($at -ge 0 -and $said.IndexOf('Dest filename:', $at) -ge 0) -or $gone -gt 60
+    return (Test-CutNow $log '\licenses\' $gone)
 }
 if ($run.Exit -ne 'killed') { [void] $failures.Add("the setup was not killed while it installed (it ended with $($run.Exit))") }
 Start-Sleep -Seconds 2
@@ -2951,11 +2987,9 @@ $failures = New-Object System.Collections.ArrayList
 $older = Reset-ToOlder '30' $failures
 [void] (Test-Installed $oldVersion $failures)
 $log = Get-Log '30-power-cut-recovered'
-$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 120 {
+$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 300 {
     param($process, $gone)
-    $said = Read-Shared $log
-    $at = $said.IndexOf('\Qt6Core.dll')
-    return ($at -ge 0 -and $said.IndexOf('Dest filename:', $at) -ge 0) -or $gone -gt 60
+    return (Test-CutNow $log '\Qt6Core.dll' $gone)
 }
 if ($run.Exit -ne 'killed') { [void] $failures.Add("the setup was not ended in the middle of its copy (it ended with $($run.Exit))") }
 Start-Sleep -Seconds 2
@@ -3598,11 +3632,9 @@ $began = [DateTime]::UtcNow
 $failures = New-Object System.Collections.ArrayList
 $older = Reset-ToOlder '41' $failures
 $log = Get-Log '41-cut'
-$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 120 {
+$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 300 {
     param($process, $gone)
-    $said = Read-Shared $log
-    $at = $said.IndexOf('\Qt6Core.dll')
-    return ($at -ge 0 -and $said.IndexOf('Dest filename:', $at) -ge 0) -or $gone -gt 60
+    return (Test-CutNow $log '\Qt6Core.dll' $gone)
 }
 if ($run.Exit -ne 'killed') { [void] $failures.Add("the setup was not ended in the middle of its copy (it ended with $($run.Exit))") }
 Start-Sleep -Seconds 2
@@ -4417,11 +4449,9 @@ $began = [DateTime]::UtcNow
 $failures = New-Object System.Collections.ArrayList
 $planted55 = New-OtherKindInstall '55' $failures
 $log = Get-Log '55-other-kind-cut'
-$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 120 {
+$run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 300 {
     param($process, $gone)
-    $said = Read-Shared $log
-    $at = $said.IndexOf('\Qt6Core.dll')
-    return ($at -ge 0 -and $said.IndexOf('Dest filename:', $at) -ge 0) -or $gone -gt 60
+    return (Test-CutNow $log '\Qt6Core.dll' $gone)
 }
 if ($run.Exit -ne 'killed') { [void] $failures.Add("the setup over the $OtherPcKind install was not ended in the middle of its copy (it ended with $($run.Exit))") }
 [void] (Wait-Until { @(Get-SetupProcessesLeft).Count -eq 0 } 10)

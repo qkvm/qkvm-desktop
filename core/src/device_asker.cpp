@@ -60,12 +60,6 @@ QByteArray headerSentAs(const QByteArray& name)
     return {};
 }
 
-// A header's value as one line that prints: nothing that could end the line, or begin another.
-bool isOneLine(const QByteArray& value)
-{
-    return std::ranges::all_of(value, [](char sign) { return sign >= ' ' && sign <= '~'; });
-}
-
 // What a question sent, held until Qt has let go of it, and then written over (wipeInPlace): of a sign-in, the last
 // of its form or JSON that this program holds, whoever made it having let go of theirs by then (from the merged review,
 // 3). Qt holds what it was handed for as long as the reply is, and lets go of it as the reply goes, after the reply's
@@ -177,10 +171,9 @@ base::Error DeviceAsker::certificateNotTrusted()
 {
     return {"cert_invalid", "The device's certificate is not trusted"};
 }
-base::Error DeviceAsker::certificateOfAnUnknownSigner()
+base::Error DeviceAsker::certificateOfAnUnknownSigner(const QString& host)
 {
-    return {"cert_invalid", "The device's certificate was signed by a maker of certificates that Windows does not "
-                            "know. Have Windows trust that maker, and the device is let in by that."};
+    return {"cert_invalid", kvm::bySignerSentence(host)};
 }
 base::Error DeviceAsker::certificateChainNotSent()
 {
@@ -379,6 +372,9 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
         // certificate, the KVM's own included, so that the look below is made for every line
         // that is made, also for one that comes up when no question is waiting for it.
         request.setSslConfiguration(kvm::knownByItsCertificateAlone(QSslConfiguration::defaultConfiguration()));
+    } else if (const QString nobodys = kvm::nobodysName(m_where.address.host()); encrypted && !nobodys.isEmpty()) {
+        // By Windows' word at an IPv6 address: whether it is made out to that is looked at below, for every line too.
+        request.setPeerVerifyName(nobodys);
     }
     // One way of speaking, the plain one: that a question has gone out is told for it (below),
     // and on that hangs whether something may have been done.
@@ -602,8 +598,8 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
         // the signer, and by that.
         // (The rule itself is kvm::objectedTo, which the lines the program speaks itself keep too.)
         const QSslCertificate certificate = reply->sslConfiguration().peerCertificate();
-        const kvm::Objected objected =
-            kvm::objectedTo(certificate, errors, m_where.knownByCertificate, m_where.certificate);
+        const kvm::Objected objected = kvm::objectedTo(certificate, errors, m_where.knownByCertificate,
+                                                       m_where.certificate, m_where.address.host());
         if (objected == kvm::Objected::PassedOver) {
             reply->ignoreSslErrors(errors);
             return;
@@ -611,6 +607,7 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
         m_shownCertificate = shownBy(reply->sslConfiguration());
         if (objected == kvm::Objected::BySigner) {
             reply->setProperty("certificate", "cert_signer"_ba);
+            reply->setProperty("certificateAt", m_where.address.host()); // (what helps then hangs on it)
         } else if (objected == kvm::Objected::ChainNotSent) {
             reply->setProperty("certificate", "cert_chain"_ba);
         } else {
@@ -685,73 +682,10 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     return reply;
 }
 
-std::optional<QByteArray> DeviceAsker::askingOf(const QByteArray& method, const QUrl& url,
-                                                const QNetworkRequest& request, const QByteArray& body, bool keeps)
-{
-    // The question as Qt sends it (its place, the name and port of its address as Qt says them, or as the request says
-    // them where it is held to one address, and the request's own headers), and its body of the length it says. Each
-    // part goes on the line as it is, so each is held to what cannot split it: the place visible ASCII, every value one
-    // line that prints. Otherwise nothing goes. Its line ends with it, or is kept (`keeps`: HTTP/1.1's own way).
-    const auto visible = [](char sign) { return sign > ' ' && sign < '\x7F'; };
-    QByteArray target = url.path(QUrl::FullyEncoded).toLatin1();
-    if (target.isEmpty()) {
-        target = "/"_ba;
-    }
-    if (url.hasQuery()) {
-        target += '?' + url.query(QUrl::FullyEncoded).toLatin1();
-    }
-    QByteArray host = request.rawHeader("Host"_ba);
-    if (host.isEmpty()) {
-        host = url.host(QUrl::FullyEncoded).toLatin1();
-        if (host.contains(':')) {
-            host = '[' + host + ']';
-        }
-        if (const int port = url.port(-1); port != -1 && port != 80) {
-            host += ':' + QByteArray::number(port);
-        }
-    }
-    if (!std::ranges::all_of(target, visible) || host.isEmpty() || !std::ranges::all_of(host, visible)) {
-        return std::nullopt;
-    }
-    QByteArray head = method + ' ' + target + " HTTP/1.1\r\nHost: " + host + "\r\n";
-    QList<std::pair<QByteArray, QByteArray>> headers;
-    qsizetype size = head.size();
-    for (const QByteArray& name : request.rawHeaderList()) {
-        if (name.compare("Host"_ba, Qt::CaseInsensitive) == 0) {
-            continue;
-        }
-        const QByteArray value = request.rawHeader(name);
-        if (name.isEmpty() || !std::ranges::all_of(name, visible) || name.contains(':') || !isOneLine(value)) {
-            return std::nullopt;
-        }
-        headers.append({name, value});
-        size += name.size() + 2 + value.size() + 2;
-    }
-    QByteArray tail;
-    if (method == "POST"_ba || method == "PATCH"_ba || method == "PUT"_ba) {
-        tail = "Content-Length: " + QByteArray::number(body.size()) + "\r\n";
-    }
-    tail += keeps ? "\r\n"_ba : "Connection: close\r\n\r\n"_ba;
-    // One block, of its whole size from the first, each part appended to it as it is: no part that holds a session or a
-    // password is put together on the way, and the block is never moved as it grows, so no copy of them is left behind
-    // unwritten over; the reply writes that one over once nothing else holds it (OwnLineReply). (The outside review of
-    // 0.2.1, 1.6: the headers put together on the way, and the block moved as it grew, left copies of a session's pass
-    // and of a sign-in's password.)
-    QByteArray asking;
-    asking.reserve(size + tail.size() + body.size());
-    asking.append(head);
-    for (const auto& [name, value] : std::as_const(headers)) {
-        asking.append(name).append(": ").append(value).append("\r\n");
-    }
-    asking.append(tail);
-    asking.append(body);
-    return asking;
-}
-
 base::Result<QNetworkReply*> DeviceAsker::onALineOfItsOwn(const QUrl& url, const QNetworkRequest& request, int quietMs)
 {
     // The question as Qt sends it, but that its line ends with it: the line is its alone.
-    std::optional<QByteArray> asking = askingOf("GET"_ba, url, request, {}, false);
+    std::optional<QByteArray> asking = OwnLineReply::askingOf("GET"_ba, url, request, {}, false);
     if (!asking) {
         return notFitToBeSent();
     }
@@ -781,7 +715,7 @@ base::Result<QNetworkReply*> DeviceAsker::onTheKeptLine(const Ask& question, con
     if (question.streamed != nullptr) {
         return notFitToBeSent();
     }
-    std::optional<QByteArray> asking = askingOf(question.method, url, request, question.body, true);
+    std::optional<QByteArray> asking = OwnLineReply::askingOf(question.method, url, request, question.body, true);
     if (!asking) {
         return notFitToBeSent();
     }
@@ -967,7 +901,7 @@ std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
         return certificateChanged();
     }
     if (certificate == "cert_signer"_ba) {
-        return certificateOfAnUnknownSigner();
+        return certificateOfAnUnknownSigner(reply->property("certificateAt").toString());
     }
     if (certificate == "cert_chain"_ba) {
         return certificateChainNotSent();

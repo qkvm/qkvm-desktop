@@ -344,6 +344,14 @@ base::Error plainBesideTls()
             "weak password from what it sees. To use it that way, remove it from the wall and add it again."};
 }
 
+// A PC with Intel AMT's card over TLS that knows no number of its PC: held to its engine's certificate, and told from
+// another card by that alone.
+bool knownByItsEnginesCertificateAlone(const OwnKvm& kvm)
+{
+    return kvm.kind == "amt"_L1 && kvm.number.isEmpty() && kvm.knownByCertificate && !kvm.certificate.isEmpty() &&
+           QUrl(kvm.address).scheme() == "https"_L1;
+}
+
 } // namespace
 
 namespace kvm {
@@ -381,6 +389,37 @@ std::optional<base::Error> inTheWay(const QList<OwnKvm>& there, const OwnKvm& kv
         return LocalWall::sameDevice(*twin, !LocalWall::sameCertificate(*twin, kvm));
     }
     return std::nullopt;
+}
+
+std::optional<QUrl> tlsToLookAtBeside(const QUrl& plain, const QList<OwnKvm>& there, const EnginePorts& ports)
+{
+    if (plain.scheme() != "http"_L1 || plain.port(80) != ports.plain ||
+        std::ranges::none_of(there, knownByItsEnginesCertificateAlone)) {
+        return std::nullopt;
+    }
+    QUrl overTls = plain;
+    overTls.setScheme(u"https"_s);
+    overTls.setPort(ports.tls);
+    return overTls;
+}
+
+std::optional<base::Error> mayBeOverTlsAlready(const QList<OwnKvm>& there, const QByteArray& shown)
+{
+    const auto twin = std::ranges::find_if(there, [&shown](const OwnKvm& known) {
+        return knownByItsEnginesCertificateAlone(known) && known.certificate == shown;
+    });
+    if (twin == there.end()) {
+        return std::nullopt;
+    }
+    const QString called = LocalWall::calledInASentence(*twin);
+    const QString host = LocalWall::hostOf(*twin);
+    return base::Error{
+        "same_device",
+        u"This may be the same PC as %1, which is on the wall over TLS%2: its TLS port shows the "
+        "certificate that card is known by, and that card knows no number of its PC that would tell. A "
+        "PC with Intel AMT has no card over plain HTTP beside one over TLS. Use that card, or remove "
+        "it first to use this PC over plain HTTP."_s.arg(called, called == host ? QString() : u" ("_s + host + u')')
+            .toStdString()};
 }
 
 base::Result<QString> nameFrom(const QString& typed)
@@ -884,8 +923,20 @@ void KvmAdding::askedOneWay()
             there.kind != KvmProbe::Kind::NotAsked) {
             m_enginePlaces = {chosen.address};
             m_atEngines = QList<KvmProbe::Found>(1);
-            m_waysOut = 1;
+            // (And its TLS port beside it, where only what that shows could tell that this PC is on the wall: one wait
+            // for both. 3-C2.)
+            const std::optional<QUrl> overTls =
+                kvm::tlsToLookAtBeside(chosen.address, m_wall.kvms(), m_pace.enginePorts);
+            m_waysOut = overTls ? 2 : 1;
             askTheEngines();
+            if (overTls) {
+                m_probe.askForAnEngine(*overTls, [this, turn = m_turn](const KvmProbe::Found& found) {
+                    if (turn == m_turn) {
+                        m_shownOverTls = found.shown;
+                        askedOneWay();
+                    }
+                });
+            }
             return;
         }
         // An engine that answers the plain way, beside a TLS port that was not heard within the let-in: that port is
@@ -932,6 +983,14 @@ void KvmAdding::askedOneWay()
         })) {
         finish(plainBesideTls());
         return;
+    }
+    // ...nor where the engine's TLS port, looked at beside the plain one typed, showed the certificate that a card of
+    // the wall is known by that knows no number of its PC: before anything is signed there (3-C2, 3-V1).
+    if (chosen.found.kind == KvmProbe::Kind::Amt) {
+        if (const std::optional<base::Error> refusal = kvm::mayBeOverTlsAlready(m_wall.kvms(), m_shownOverTls)) {
+            finish(*refusal);
+            return;
+        }
     }
     // The way chosen is where it is added, and where it is held to every rule from here on.
     m_address = chosen.address;
@@ -1134,6 +1193,7 @@ void KvmAdding::finish(base::Result<Added> result)
     m_atEngines.clear();
     m_portTyped = false;
     m_schemeTyped = kvm::SchemeTyped::Neither;
+    m_shownOverTls.clear();
     m_shown.clear();
     // Always a turn of the loop later, whichever way it came about, and not at all once this
     // is gone.

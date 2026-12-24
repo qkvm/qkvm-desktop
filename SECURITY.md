@@ -48,10 +48,35 @@ reproduce it helps most.
   without the app password. Sealing the secrets under the app password is planned, not built.
 - The first contact with a KVM is taken on trust, as the qKVM server takes it: the certificate
   it shows then is the one it is known by from then on. On a network you do not trust, compare
-  the fingerprint the program shows with the one on the KVM's own page.
+  the fingerprint the program shows with the one on the KVM's own page. At an IPv6 address,
+  a certificate that Windows trusts counts only if that very address is among its IP addresses;
+  any other is taken as one Windows does not trust, for a KVM and for a qKVM server alike.
 - A qKVM server the program signs in to is trusted with what it shows and what it is asked to
   do. Its accounts, roles and device passwords stay on that server; the program keeps none of
   that server's device passwords.
+- **Signing in in the browser (0.5.0).** Where a qKVM server offers it, the program asks it to
+  begin a sign-in, shows a code, and opens the server's page in your browser, where you sign in
+  and type the code. The program and the server each work the code out, of a secret of the
+  program's, the sign-in's id and the address the program is connected to; neither tells the
+  other. So a machine that plays your server and passes on a sign-in of the real one has the
+  program show a code the real one does not take, or has its own address named on the page: the
+  program shows the address it is connected to beside the code, and the page names it too. Type
+  the code only if the two are the same and you know the address as your server's. A machine
+  that answers at your server's very address, over plain HTTP or with a certificate you
+  accepted, is not held off by this, as with a password. **Type the code only on the page the
+  program opened**: whoever gets you to type a code of theirs on your server's page is signed
+  in as you. That is why it is typed and not clicked, is never put in the address or on the
+  clipboard, and why the page says which address asked. The server never says what is opened:
+  the program puts the address together of the server's own address, or the scheme, host and
+  port the server names where people sign in at another address of it, and an id it has
+  checked. Another place than the one you connected to is shown first and opened only when you
+  say so. What proves that it was this program that asked is kept in memory only, and is of no
+  use without your yes on the page. The session comes to the program on the way a password
+  would go: over HTTPS from the certificate the sign-in was begun with (another one ends it),
+  over plain HTTP on a connection on which a qKVM server has just said that it is one, and
+  readable by anything on the way, as a password is. Where the account is
+  another than this PC used that server as before, the program names it and asks before the
+  wall is shown; for that it keeps a digest of the address and the account's id.
 - From 0.4.0, nothing that acts on a machine (power, keys, text, mouse, media, BIOS setup, a
   console's pass, a PC's view) goes to a qKVM server that does not say it is 0.4.0 or later, or
   whose version cannot be read: one before 0.4.0 acts on whatever machine is at a tile by then,
@@ -79,11 +104,12 @@ reproduce it helps most.
   name, and other connections look the name up anew. Use HTTPS where the KVM offers it.
 - **A qKVM server over plain HTTP.** qKVM speaks plain HTTP to a qKVM server only where you
   typed http://, and its bar then says the connection is not encrypted. Anything on the way can
-  read the password and the session there. Nothing holds them to the server that just answered
-  either: the program asks whether the server is there on one connection and may sign in on
-  another, and the session goes with every later question on whatever connection there is, so
-  whatever answers at that address at the next sign-in is given the password. Use HTTPS: there
-  the server's certificate holds all of them.
+  read the password and the session there. They go only on a connection on which a qKVM server
+  has just said that it is one; whatever else answers at that address is given neither. Over
+  plain HTTP that is all that holds them to the server: whatever answers there as a qKVM server
+  does is taken for it. A machine's live view opens a connection of its own, with a pass that
+  is good once and not the session. Use HTTPS: there the server's certificate holds all of
+  them.
 - **A PC with Intel AMT over plain HTTP.** Its password never goes, only a Digest answer, and that
   signs who asks and where, not what is asked. So anything on the way can hold back one of qKVM's
   questions and send another in its place: whatever the card's account may do, the PC's power, how
@@ -157,11 +183,13 @@ reproduce it helps most.
   for its own restart. Where the controller gives a place that cannot be read as one of its own,
   nothing is sent, there or anywhere, and no boot override is set; Redfish's own place is taken only
   where the controller gives none at all (F3 of the outside code review of 0.4.0).
-- Known limit: a power button or a restart pressed on a server's controller goes once qKVM has
-  asked which server answers at the controller's address. Where the controller describes that
-  button's choices on a page of their own, that page is read in between, and the press goes by the
-  answer from before that read: which server answers is not asked again after it (the outside
-  security review of 0.3.0, 6-F3).
+- A power button, a restart or a start into BIOS setup pressed on a server's controller goes once
+  qKVM has asked which server answers at the controller's address. Where the controller describes
+  that button's choices on a page of their own, which server answers is asked again after that page
+  was read, and the press is decided on that answer: a server switched on or off in between is sent
+  nothing that would now do another thing (the outside security review of 0.3.0, 6-F3).
+- Known limit: where the controller gives the choices of its own restart on its own page, that page
+  is read between that answer and the restart of the controller.
 - Known limit, which remains: memory a device can make qKVM hold for a moment. As a line to a
   device ends, Windows hands the program at once all it still holds for that line, up to the
   line's receive window, whatever qKVM's own bound for that line is. Windows sets that window and
@@ -174,7 +202,9 @@ reproduce it helps most.
   qKVM holds each picture to the shape, size and bytes a KVM or a server sends before the call.
   After it, the time a VNC server's JPEG took is charged to that server's drawing time, which ends
   a server whose pictures keep taking far too long; other pictures are decoded with no time
-  limit. So a picture just inside those bounds takes as long as its decoding takes.
+  limit. So a picture just inside those bounds takes as long as its decoding takes. Closing a
+  window does not wait for it: the decoding ends by itself afterwards, and the program's own end
+  waits for it, about a second at the most for a still.
 - Known limit, which remains: Start into BIOS setup on a machine of a qKVM server. The program
   asks the server for the machine's power again when you say Yes, and sends nothing where it has
   changed since the question. The server answers from its own look, up to four seconds old, and
@@ -230,7 +260,11 @@ reproduce it helps most.
   does not send its whole chain is refused, and says so. Only Windows' own list of trusted roots
   may still come from `ctldl.windowsupdate.com`, with no sign-in.
 - While somebody searches for devices: the addresses of the private or link-local network
-  chosen for the search (at most a /20), on the ports KVMs answer on. Only when asked.
+  chosen for the search (at most a /20), on the ports KVMs answer on. Only when asked. Where
+  Tailscale or NetBird is chosen for the search too (0.5.0), its own command on this PC is run
+  for the list of its machines (`status --json`, nothing else), and at most 256 of them are
+  asked the same, only at addresses of the shared space (100.64.0.0/10). The command is run
+  only where no other account of this PC could have changed it, its folder or a folder above.
 - `download.qkvm.com`, to ask whether a newer release exists, and to fetch one when you ask
   for it (*Settings, Updates, Check automatically* switches the daily check off). Where the
   signed feed names a file of a GitHub release, the file comes from `github.com` and the one
@@ -255,7 +289,10 @@ reproduce it helps most.
   checks it: nothing it sends becomes a command line, a path, a setting of the file or a link of
   another scheme, and what is not such a link is not offered. Nor is *Open console* offered for a
   machine whose own page is on the host name the server is reached under, whatever its port (a
-  tunnel to `localhost` too), as the server's own page offers none there.
+  tunnel to `localhost` too), as the server's own page offers none there. From 0.5.0 you can set
+  the same links for a KVM of this PC's own wall (*Open in...* in its menu): held to the same
+  rule, and kept in `settings.json` and in an exported wall file, in the clear, so no password
+  is taken for them.
 
 Nothing else: no telemetry, no licence check, nothing that reports use. It takes no incoming
 network connection.
@@ -347,9 +384,9 @@ network connection.
 - Each release lists the SHA-256 of its files in `SHA256SUMS`, on its GitHub release page.
   Check the setup before you run it, or the ZIP before you unpack it:
 
-      Get-FileHash .\qKVM-Desktop-0.4.0-windows-setup.exe -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.4.0-windows-x64.zip -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.4.0-windows-arm64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.5.0-windows-setup.exe -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.5.0-windows-x64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.5.0-windows-arm64.zip -Algorithm SHA256
 
   A different value means: do not run it.
 - From 0.4.0 each release also lists what it ships, in `qKVM-Desktop-<version>-sbom.cdx.json` (an

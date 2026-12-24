@@ -31,7 +31,7 @@ current, of its kind's setup platform, and names this version and the setup by s
 uploaded to (build_common.ps1's Get-SetupFeedRefusals). Only then does it say, in this order: the files' uploads to the
 bucket behind download.qkvm.com (owner, D7; Cloudflare R2 by wrangler, at the version the sites are deployed
 with); the GitHub release as a draft of the tag that is there, made as pypv (D4; release plan B11), titled
-"qKVM Desktop for Windows <version> beta" and not a pre-release (the owner's choice since 0.1.2); the draft
+"qKVM Desktop for Windows <version>" and not a pre-release (the owner's choice since 0.4.0); the draft
 downloaded as pypv into a new folder beside the release files (draft-v<version>; a draft's files are not at its
 public address) and checked with the direct host's (tools/verify_release.ps1); the release published as Latest;
 then the four feeds, so that no copy of the program is told of a release whose page is still a draft; and the
@@ -256,8 +256,8 @@ foreach ($name in $names) {
     $upload = "$wrangler r2 object put `"$Bucket/desktop/$version/$name`" --file $(ConvertTo-Literal (Join-Path $Files $name)) --content-type `"$type`" --cache-control `"public, max-age=31536000, immutable`" --remote"
     $lines += "$notOld $absent { $upload } else { throw $(ConvertTo-Literal "$name is at download.qkvm.com already, or could not be seen not to be: a version's file is uploaded once and never replaced, and this line uploaded nothing.") }"
 }
-# (The release's title, as 0.1.2 and 0.2.0 were published: Latest, not a pre-release, the owner's choice since 0.1.2.)
-$title = "qKVM Desktop for Windows $version beta"
+# (The release's title, as 0.4.0 was published: Latest, not a pre-release, and no beta, the owner's choice.)
+$title = "qKVM Desktop for Windows $version"
 $notesArgument = if ($Notes) { '--notes-file ' + (ConvertTo-Literal (Resolve-Path -LiteralPath $Notes).Path) } else { "--notes `"$title`"" }
 $assets = ($names | ForEach-Object { ConvertTo-Literal (Join-Path $Files $_) }) -join ' '
 # Where the draft is downloaded to be checked: a folder of its own beside the release files, which must hold the

@@ -168,6 +168,85 @@ private slots:
         QCOMPARE(view.entries().size(), 1);
     }
 
+    // Quiet hours and reminders as they are told: nothing within the hours, what is still wrong when they end, and
+    // again after as long as was chosen, for how long it is so; none while the program is locked.
+    void quietHoursAndRemindersAreToldInTheWebsWords()
+    {
+        QTemporaryDir dir;
+        core::testing::MemorySecrets secrets;
+        ui::AppLock lock(secrets, fast, [] { return 1000; });
+        unlock(lock);
+        QDateTime now = QDateTime::currentDateTimeUtc();
+        core::Incidents incidents(dir.filePath(u"history"_s), [&now] { return now; });
+        ui::AlertsView view(incidents, lock);
+        core::Incidents::Telling how{.quiet = true, .remindAfter = 120};
+        view.tellAs([&how] { return how; });
+        const QSignalSpy told(&view, &ui::AlertsView::notification);
+        view.watch(u"pc"_s, true, u"This PC"_s);
+        view.inventoryFor(u"pc"_s, {machine(u"a"_s, u"NAS"_s), machine(u"b"_s, u"Rack"_s), machine(u"c"_s, u"Lab"_s),
+                                    machine(u"d"_s, u"Desk"_s)});
+        const auto look = [&view](const QString& a, const QString& others) {
+            for (int looks = 0; looks < 2; ++looks) {
+                view.observeFor(
+                    u"pc"_s,
+                    {{u"a"_s, status(a)}, {u"b"_s, status(others)}, {u"c"_s, status(others)}, {u"d"_s, status(others)}},
+                    true);
+            }
+        };
+        look(u"online"_s, u"online"_s);
+        look(u"offline"_s, u"online"_s);
+        QCOMPARE(told.size(), 0);
+        how.quiet = false;
+        look(u"offline"_s, u"online"_s);
+        QCOMPARE(told.size(), 1);
+        QCOMPARE(told.at(0).at(0).toString(), u"NAS: Offline"_s);
+        now = now.addSecs(7800);
+        look(u"offline"_s, u"online"_s);
+        QCOMPARE(told.size(), 2);
+        QCOMPARE(told.at(1).at(0).toString(), u"Still: NAS: Offline"_s);
+        QCOMPARE(told.at(1).at(1).toString(), u"This PC - For 2 h 10 min now. Click to open in qKVM."_s);
+        QVERIFY(told.at(1).at(2).toBool());
+        QCOMPARE(told.at(1).at(3).toString(), u"pc"_s);
+        QCOMPARE(told.at(1).at(4).toString(), u"a"_s);
+        // Several at one look are one message, which opens the list of incidents.
+        look(u"offline"_s, u"error"_s);
+        QCOMPARE(told.size(), 3);
+        now = now.addSecs(7200);
+        look(u"offline"_s, u"error"_s);
+        QCOMPARE(told.size(), 4);
+        QCOMPARE(told.at(3).at(0).toString(), u"Still: 4 machines need attention"_s);
+        QCOMPARE(told.at(3).at(1).toString().count(u':'), 3);
+        QCOMPARE(told.at(3).at(4).toString(), QString());
+        // Locked: nothing of a machine is said; unlocked, it is.
+        lock.lock();
+        now = now.addSecs(7200);
+        look(u"offline"_s, u"error"_s);
+        QCOMPARE(told.size(), 4);
+        lock.submit(u"example-password"_s, {}, {});
+        QTRY_VERIFY(!lock.restricted());
+        look(u"offline"_s, u"error"_s);
+        QCOMPARE(told.size(), 5);
+    }
+
+    void howLongSomethingLastedIsSaidAsTheWebSaysIt_data()
+    {
+        QTest::addColumn<qint64>("seconds");
+        QTest::addColumn<QString>("said");
+        QTest::newRow("none") << qint64{0} << u"1 min"_s;
+        QTest::newRow("minutes") << qint64{45} * 60 << u"45 min"_s;
+        QTest::newRow("an hour") << qint64{3600} << u"1 h"_s;
+        QTest::newRow("hours and minutes") << qint64{7800} << u"2 h 10 min"_s;
+        QTest::newRow("a day") << qint64{86400} << u"1 d"_s;
+        QTest::newRow("days and hours") << qint64{76} * 3600 << u"3 d 4 h"_s;
+    }
+
+    void howLongSomethingLastedIsSaidAsTheWebSaysIt()
+    {
+        QFETCH(qint64, seconds);
+        QFETCH(QString, said);
+        QCOMPARE(ui::AlertsView::lasted(seconds), said);
+    }
+
     void acknowledgementMaintenanceAndServerHealthAreLocalChoices()
     {
         QTemporaryDir dir;

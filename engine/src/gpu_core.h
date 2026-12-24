@@ -12,6 +12,7 @@
 #include "d3d.h"
 #include "decode_pool.h"
 #include "ffmpeg.h"
+#include "host_line.h"
 #include "stills_gate.h"
 
 namespace qkvm::engine {
@@ -58,6 +59,14 @@ protected:
 // * The stills' line (StillsGate: how many card stills that are key frames are decoded at once) has a lock of its
 //   own, asked for after the device's, a stream's decoding and a stream's inbox where those are held, and the pool's
 //   is asked for while it is held (a stream is woken under it); no other.
+// * A scene's line to its host (HostLine) has a lock of its own, asked for with any of the others held; none is asked
+//   for while it is held, and it is not held while the host is told.
+//
+// What ends when: a scene waits for nothing its streams decode. Each goes to the pool, which ends it once its decoding
+// is over (SceneCore, DecodePool::retire), and tells the scene's host nothing more (HostLine::cut). So a stream
+// outlives its scene, and never this: its end joins the pool's threads before anything else of it goes. The Gpu that a
+// window holds is a door to this (gpu_door.cpp): where a stream is still being decoded as the window lets go of it,
+// this ends on a thread that is there for that (Endings), and nobody else waits for it.
 class GpuCore final : public Gpu {
 public:
     explicit GpuCore(const Options& options);
@@ -90,8 +99,29 @@ public:
     int applyingMs() const noexcept { return m_applyingMs.load(std::memory_order_acquire); }
     int applyingHeld() const override { return m_applyingHeld.load(std::memory_order_acquire); }
     std::uint64_t packetsTaken() const override { return m_packetsTaken.load(std::memory_order_relaxed); }
-    // On the decoding thread, as a stream takes up a packet (packetsTaken).
-    void notePacketTaken() noexcept { m_packetsTaken.fetch_add(1, std::memory_order_relaxed); }
+    // On the decoding thread, as a stream takes up a packet, its decoding in hand (packetsTaken, Options::packetTaken).
+    void notePacketTaken()
+    {
+        m_packetsTaken.fetch_add(1, std::memory_order_relaxed);
+        if (m_options.packetTaken) {
+            m_options.packetTaken();
+        }
+    }
+    // What was let go of on this device is gone after this, a window's chain of buffers above all, though the device
+    // itself still has to stay (gpu_door.cpp). On the drawing thread, or where nothing draws any more.
+    void forgetWhatWasLetGo();
+    int streams() const override { return m_streams.load(std::memory_order_acquire); }
+    // A stream, for as long as it is there with all it holds: its first member (streams).
+    class CountedStream {
+    public:
+        explicit CountedStream(GpuCore& gpu) noexcept : m_gpu(gpu) { ++m_gpu.m_streams; }
+        ~CountedStream() { --m_gpu.m_streams; }
+        CountedStream(const CountedStream&) = delete;
+        CountedStream& operator=(const CountedStream&) = delete;
+
+    private:
+        GpuCore& m_gpu;
+    };
     // On the decoding thread, as a packet is applied (slowApplying: tests only): holds it up to `ms`, or until a test
     // asks for 0 meanwhile. No lock is asked for.
     void holdApplying(int ms);
@@ -121,8 +151,8 @@ public:
     void detach(DeviceDependent* dependent);
     void attach(CardDecoderHolder* holder);
     void detach(CardDecoderHolder* holder);
-    void attach(const Host* host);
-    void detach(const Host* host);
+    void attach(HostLine* host);
+    void detach(HostLine* host);
 
     DecodePool& decodePool() noexcept { return m_pool; }
     // Where a card still that is a key frame is handed in to the pool (Options::stillsAtOnce).
@@ -162,7 +192,7 @@ private:
     std::atomic<bool> m_decodesH264{false};
     bool m_tearingAllowed = false;
     std::vector<DeviceDependent*> m_dependents;
-    std::vector<const Host*> m_hosts;
+    std::vector<HostLine*> m_hosts;
 
     std::mutex m_holdersLock;
     std::vector<CardDecoderHolder*> m_holders;
@@ -176,6 +206,7 @@ private:
     std::atomic<int> m_applyingMs{0};
     std::atomic<int> m_applyingHeld{0};
     std::atomic<std::uint64_t> m_packetsTaken{0};
+    std::atomic<int> m_streams{0};
 };
 
 } // namespace qkvm::engine

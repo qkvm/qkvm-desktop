@@ -750,6 +750,176 @@ private slots:
         QCOMPARE(bmc.bootTarget, u"Pxe"_s);
     }
 
+    // ...and z1.5 of the outside review of 0.3.0, part B: what that read shows when it comes so late is older than what
+    // was read since, and wipes none of it. The read that judges which server answers under the new session shows this
+    // press's own override and is held past its grace; the clearing's own read shows the same, and the read of its
+    // computer before the clearing's first try (of one known by its controller alone) shows another tool's network
+    // boot, set by then. Then the held read comes, and the last read before the clearing goes says nothing of the
+    // override and gives no mark. "Disabled" goes over nothing (before: the held read, the oldest of them, was the last
+    // to come, ended the memory of the network boot, and "Disabled" went over it).
+    void anOlderReadThatComesLateWipesNothingANewerOneShowed()
+    {
+        RedfishByHand bmc;
+        offersSetup(bmc);
+        bmc.beServer(zero, aRoot);
+        const RedfishDevice::Where card = keptAs(bmc, QString(qkvm::core::redfish::saidNone) + digestOf(aRoot),
+                                                 qkvm::core::ServerPlace{bmc.system(), false});
+        RedfishDevice::Pace pace = setupPace();
+        pace.setupWithinMs = 5000;
+        pace.setupPatienceMs = 7000;
+        pace.readGraceMs = 1000;
+        pace.quietMs = 60'000; // (a read held for a gate is no read that went quiet)
+        const auto judgedGate = std::make_shared<std::atomic<bool>>(false);
+        const auto lastGate = std::make_shared<std::atomic<bool>>(false);
+        const auto letGo = qScopeGuard([judgedGate, lastGate] {
+            judgedGate->store(false);
+            lastGate->store(false);
+        });
+        bool refused = false;
+        int reads = 0; // (of its computer, after the restart was refused)
+        bmc.whenAsked = [&](const Asked& asked) {
+            if (!refused) {
+                if (asked.method == "POST" && asked.path.endsWith("ComputerSystem.Reset")) {
+                    refused = true;
+                    bmc.sessions.clear(); // (the session ran out: 401)
+                }
+                return;
+            }
+            if (asked.method != "GET" || asked.path != bmc.system().toLatin1()) {
+                return;
+            }
+            switch (++reads) {
+            case 1: // (the discovery's, as it is: the press's own override)
+                break;
+            case 2: // (the judged read: the same, held past the grace)
+                judgedGate->store(true);
+                bmc.systemHeld = judgedGate;
+                break;
+            case 3: // (the clearing's own read: the same, answered at once)
+                bmc.systemHeld = nullptr;
+                break;
+            case 4: // (the discovery's before the clearing goes: another tool's network boot, by now)
+                bmc.bootEnabled = u"Once"_s;
+                bmc.bootTarget = u"Pxe"_s;
+                break;
+            case 5: // (the last before it goes: no word of the override, no mark; after the held read was heard)
+                bmc.bootSaidAs = QJsonValue(QJsonValue::Undefined);
+                bmc.putsNoMark = true;
+                lastGate->store(true);
+                bmc.systemHeld = lastGate;
+                judgedGate->store(false);
+                QTimer::singleShot(2000, &bmc, [lastGate] { lastGate->store(false); });
+                break;
+            default:
+                break;
+            }
+        };
+        RedfishDevice device(card, bmc.password, pace);
+        const base::Result<qkvm::core::Done> pressed = doneBy(device, "bios_setup", 30'000);
+        bmc.whenAsked = nullptr;
+        const std::string told = saidBy(pressed) + " (" + std::to_string(reads) + " reads)";
+        QVERIFY2(refused && reads >= 5, told.c_str());
+        QCOMPARE(bootChanges(bmc), QStringList{u"Once BiosSetup"_s});
+        QCOMPARE(bmc.bootEnabled, u"Once"_s);
+        QCOMPARE(bmc.bootTarget, u"Pxe"_s);
+        QVERIFY2(!pressed.ok(), told.c_str());
+        QVERIFY2(says(pressed, "was left as it is"), told.c_str());
+        QVERIFY2(bmc.actions.isEmpty(), bmc.actions.join(u", "_s).toStdString().c_str());
+    }
+
+    void aReadOutWhileAnotherToolsOverrideWasShownDecidesNothing_data()
+    {
+        QTest::addColumn<bool>("theClearing");
+        QTest::addColumn<bool>("twice"); // (the read made in its place is out as another tool's is shown, too)
+        QTest::newRow("the read right before the restart") << false << false;
+        QTest::newRow("the clearing's own read") << true << false;
+        QTest::newRow("the clearing's own read, and the one after it") << true << true;
+    }
+
+    // ...and of two reads that were out together none says which of them the board answered as it stands now. The read
+    // a restart, or a clearing, is decided on shows this press's own override and is held; a look's read of the same
+    // computer, asked after it and answered before it, shows another tool's network boot. The restart is not sent (into
+    // that network boot, it would be), and the clearing is decided on a read asked after that: "Disabled" goes over
+    // nothing. Where that one is outdone so too, nothing is sent, and the override is said to be maybe set. (Before:
+    // the read that came last decided, and the server was restarted, or "Disabled" sent, over the network boot.)
+    void aReadOutWhileAnotherToolsOverrideWasShownDecidesNothing()
+    {
+        QFETCH(const bool, theClearing);
+        QFETCH(const bool, twice);
+        RedfishByHand bmc;
+        offersSetup(bmc);
+        if (theClearing) {
+            bmc.resetStatus = 400; // (the restart refused: the clearing goes at once)
+        }
+        RedfishDevice::Pace pace = setupPace();
+        pace.setupWithinMs = 12'000;
+        pace.setupPatienceMs = 14'000;
+        pace.quietMs = 60'000;  // (a read held for a gate is no read that went quiet)
+        pace.placesFreshMs = 0; // (every look finds its computer anew, which is the read kept in mind)
+        const auto gate = std::make_shared<std::atomic<bool>>(false);
+        const auto letGo = qScopeGuard([gate] { gate->store(false); });
+        RedfishDevice device(at(bmc), bmc.password, pace);
+        bool begun = false; // (the read that decides is the next of its computer)
+        int holds = twice ? 2 : 1;
+        int held = 0;
+        bool looking = false;
+        const auto theOtherToolsNow = [&bmc] {
+            bmc.bootEnabled = u"Once"_s;
+            bmc.bootTarget = u"Pxe"_s;
+        };
+        QObject::connect(&device, &RedfishDevice::looked, &bmc, [&] {
+            if (looking) {
+                looking = false;
+                gate->store(false); // (the look's reads were heard: now the one held)
+            }
+        });
+        bmc.whenAsked = [&](const Asked& asked) {
+            const bool restart = asked.method == "POST" && asked.path.endsWith("ComputerSystem.Reset");
+            if (theClearing ? restart : (asked.method == "PATCH" && asked.body.contains("BiosSetup"))) {
+                begun = true;
+                return;
+            }
+            if (!begun || asked.method != "GET" || asked.path != bmc.system().toLatin1()) {
+                return;
+            }
+            if (looking) {
+                theOtherToolsNow();
+                bmc.systemHeld = nullptr;
+                return;
+            }
+            if (held < holds) {
+                ++held;
+                looking = true;
+                bmc.bootEnabled = u"Once"_s;
+                bmc.bootTarget = u"BiosSetup"_s; // (the press's own, as this one shows it)
+                gate->store(true);
+                bmc.systemHeld = gate;
+                QTimer::singleShot(0, &device, [&device] { device.look(); });
+                return;
+            }
+            bmc.systemHeld = nullptr;
+        };
+        const base::Result<qkvm::core::Done> pressed = doneBy(device, "bios_setup", 30'000);
+        bmc.whenAsked = nullptr;
+        const std::string told = saidBy(pressed);
+        QVERIFY2(held == holds && !looking, told.c_str());
+        QCOMPARE(bootChanges(bmc), QStringList{u"Once BiosSetup"_s});
+        QVERIFY2(bmc.actions.isEmpty(), bmc.actions.join(u", "_s).toStdString().c_str());
+        QCOMPARE(bmc.bootEnabled, u"Once"_s);
+        QCOMPARE(bmc.bootTarget, u"Pxe"_s);
+        QVERIFY2(!pressed.ok(), told.c_str());
+        if (!theClearing) {
+            QVERIFY2(says(pressed, "Nothing was restarted: the server showed another boot override"), told.c_str());
+        }
+        if (twice) {
+            QVERIFY2(says(pressed, "may be set and could not be cleared"), told.c_str());
+            QVERIFY(pace.overrides->standing(bmc.address(), device.machine()).has_value());
+        } else {
+            QVERIFY2(says(pressed, "the boot override is another tool's now"), told.c_str());
+            QVERIFY2(says(pressed, "was left as it is"), told.c_str());
+        }
+    }
+
     // ...and x1.6: a restart goes out by its time on a connection made for it as on one kept. Over TLS the connection
     // made for it (the line before was closed with its answer) is let in only after the time, and the restart is then
     // not sent: stopped at its time, before a byte of it went (before: the time was looked at just before the question

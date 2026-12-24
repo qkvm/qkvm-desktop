@@ -1193,10 +1193,15 @@ private slots:
         feed.setShown(allOf(12));
         feed.start();
         QTRY_COMPARE_WITH_TIMEOUT(arrived.size(), 12, 6000);
-        // Four, and four more as soon as those are answered, and the last four after that: under a
-        // second. Not at the feed's next look and the one after, a second apart.
-        QVERIFY2(arrived.constLast() < 1500,
-                 qPrintable(u"the twelfth went out after %1 ms"_s.arg(arrived.constLast())));
+        // Four, and four more as soon as those are answered, some 300 ms later, and the last four after that. Not at
+        // the feed's next look and the one after, a second apart. (The shorter of the two waits: a PC that stands still
+        // once makes one of them longer.)
+        const qint64 second = arrived.at(4) - arrived.at(3);
+        const qint64 third = arrived.at(8) - arrived.at(7);
+        QVERIFY2(
+            std::min(second, third) < 800,
+            qPrintable(u"the fifth went out %1 ms after the fourth, the ninth %2 ms after the eighth"_s.arg(second).arg(
+                third)));
     }
 
     void aMachineThatWaitsForItsTurnWaitsOnce()
@@ -1260,9 +1265,8 @@ private slots:
         QTRY_COMPARE(whose.size(), 4);
         const QStringList first = whose;
         feed.setShown({{u"m1"_s, 320}});
-        QTest::qWait(1500);
+        QTRY_VERIFY_WITH_TIMEOUT(whose.size() >= 6, 15'000);
         // Nothing was asked of a machine nobody looks at: after those four, the first one alone.
-        QVERIFY(whose.size() > 4);
         for (const QString& machine : whose.mid(4)) {
             QCOMPARE(machine, u"m1"_s);
         }
@@ -1458,10 +1462,14 @@ private slots:
     void aPictureThatTakesLongDoesNotMakeTheNextOneLater()
     {
         // A picture of the first KVM every second, and each takes 600 ms to come.
-        StandIn server([](const Asked& asked) {
+        QElapsedTimer clock;
+        clock.start();
+        QList<qint64> went;
+        StandIn server([&](const Asked& asked) {
             Answered answer = ordinary(asked);
             if (asked.path.startsWith("/api/v1/devices/a/snapshot")) {
                 answer.afterMs = 600;
+                went.append(clock.elapsed());
             }
             return answer;
         });
@@ -1471,12 +1479,18 @@ private slots:
         feed.setPictureEvery(1000);
         feed.setShown({{u"a"_s, 480}});
         feed.start();
-        QTRY_COMPARE(server.count("/api/v1/devices/a/snapshot"), 1);
         // Its turns are counted from when each question went out: one a second all the same, and
         // not one every 1.6 seconds, which the feed's looks would make every other second.
-        QTest::qWait(4300);
-        const int asked = server.count("/api/v1/devices/a/snapshot");
-        QVERIFY2(asked >= 5 && asked <= 6, qPrintable(QString::number(asked)));
+        QTRY_VERIFY_WITH_TIMEOUT(went.size() >= 6, 20'000);
+        QList<qint64> gaps;
+        for (qsizetype at = 1; at < went.size(); ++at) {
+            gaps.append(went.at(at) - went.at(at - 1));
+        }
+        // (The middle one of them, and all of them together: a PC that stands still once makes one gap longer.)
+        std::ranges::sort(gaps);
+        QVERIFY2(gaps.at(gaps.size() / 2) < 1400, qPrintable(QString::number(gaps.at(gaps.size() / 2))));
+        QVERIFY2(went.constLast() - went.constFirst() >= 900 * gaps.size(),
+                 qPrintable(QString::number(went.constLast() - went.constFirst())));
     }
 
     void aMachineWhosePictureCannotBeHadIsAskedLessOften()

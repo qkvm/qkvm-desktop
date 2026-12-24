@@ -139,15 +139,6 @@ bool Gpu::adapterHasMonitor(AdapterChoice choice)
     return adapter != nullptr && adapter->EnumOutputs(0, &output) == S_OK;
 }
 
-base::Result<std::unique_ptr<Gpu>> Gpu::create(const Options& options)
-{
-    auto gpu = std::make_unique<GpuCore>(options);
-    if (base::Result<void> started = gpu->start(); !started) {
-        return started.error();
-    }
-    return std::unique_ptr<Gpu>(std::move(gpu));
-}
-
 GpuCore::GpuCore(const Options& options)
     : m_options(options),
       m_pool(options.decodeThreads > 0 ? static_cast<unsigned>(options.decodeThreads) : decodeThreads()),
@@ -158,6 +149,9 @@ GpuCore::GpuCore(const Options& options)
 
 GpuCore::~GpuCore()
 {
+    // First what its threads still decode, and the streams that went meanwhile, each of which ends as its decoding
+    // does: they use all of this, the locks and the lists as well as the device.
+    m_pool.join();
     const std::lock_guard guard(m_lock);
     dropDevice();
 }
@@ -280,6 +274,15 @@ base::Result<void> GpuCore::makeDevice()
     return {};
 }
 
+void GpuCore::forgetWhatWasLetGo()
+{
+    const std::lock_guard guard(m_lock);
+    if (m_context != nullptr) {
+        m_context->ClearState();
+        m_context->Flush();
+    }
+}
+
 void GpuCore::dropDevice()
 {
     m_decodingDevice.reset();
@@ -342,10 +345,8 @@ bool GpuCore::ready()
 
 void GpuCore::tell(Fault fault)
 {
-    for (const Host* host : m_hosts) {
-        if (host->fault) {
-            host->fault(fault);
-        }
+    for (HostLine* host : m_hosts) {
+        host->fault(fault);
     }
 }
 
@@ -496,13 +497,13 @@ void GpuCore::detach(CardDecoderHolder* holder)
     std::erase(m_holders, holder);
 }
 
-void GpuCore::attach(const Host* host)
+void GpuCore::attach(HostLine* host)
 {
     const std::lock_guard guard(m_lock);
     m_hosts.push_back(host);
 }
 
-void GpuCore::detach(const Host* host)
+void GpuCore::detach(HostLine* host)
 {
     const std::lock_guard guard(m_lock);
     std::erase(m_hosts, host);

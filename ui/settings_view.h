@@ -2,13 +2,16 @@
 
 #include <functional>
 
+#include <QDateTime>
 #include <QHash>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <QtQml/qqmlregistration.h>
 
 #include <qkvm/core/auto_start.h>
+#include <qkvm/core/incidents.h>
 #include <qkvm/core/settings.h>
 #include <qkvm/engine/gpu.h>
 #include <qkvm/engine/types.h>
@@ -42,6 +45,15 @@ class SettingsView : public QObject {
     Q_PROPERTY(bool startsWithWindows READ startsWithWindows WRITE setStartsWithWindows NOTIFY changed)
     Q_PROPERTY(bool staysInTray READ staysInTray WRITE setStaysInTray NOTIFY changed)
     Q_PROPERTY(bool tellsNews READ tellsNews WRITE setTellsNews NOTIFY changed)
+    // The hours in which Windows shows none of the alerts (core::QuietHours): whether there are any, when they begin
+    // and end (minutes of the day), and the days they begin on ("mon" to "sun"; none: every day). Switched on, they are
+    // 22:00 to 07:00 until others are chosen.
+    Q_PROPERTY(bool quietHours READ quietHours WRITE setQuietHours NOTIFY changed)
+    Q_PROPERTY(int quietFrom READ quietFrom WRITE setQuietFrom NOTIFY changed)
+    Q_PROPERTY(int quietTo READ quietTo WRITE setQuietTo NOTIFY changed)
+    Q_PROPERTY(QStringList quietDays READ quietDays NOTIFY changed)
+    // After how many minutes one is shown again of what is still wrong; 0: never.
+    Q_PROPERTY(int remindAfter READ remindAfter WRITE setRemindAfter NOTIFY changed)
     Q_PROPERTY(QString releaseKey READ releaseKey WRITE setReleaseKey NOTIFY changed)
     // How video is decoded, as core::Remembered::hardwareDecoding says: "automatic", "on" or "off".
     Q_PROPERTY(QString hardwareDecoding READ hardwareDecoding WRITE setHardwareDecoding NOTIFY changed)
@@ -79,6 +91,21 @@ public:
     void setStaysInTray(bool stays);
     bool tellsNews() const { return m_settings.remembered().tellsNews; }
     void setTellsNews(bool tells);
+    bool quietHours() const { return m_settings.remembered().quietHours.areSet(); }
+    void setQuietHours(bool on);
+    int quietFrom() const { return quietHours() ? m_settings.remembered().quietHours.from : 22 * 60; }
+    void setQuietFrom(int minute);
+    int quietTo() const { return quietHours() ? m_settings.remembered().quietHours.to : 7 * 60; }
+    void setQuietTo(int minute);
+    QStringList quietDays() const { return m_settings.remembered().quietHours.days; }
+    Q_INVOKABLE void setQuietDay(const QString& day, bool ticked);
+    // The times one of the two can be, as {value, label}: each half hour of the day, and `now`, which may be another
+    // minute; not the other's.
+    Q_INVOKABLE static QVariantList quietTimes(int now, int other);
+    int remindAfter() const { return m_settings.remembered().remindAfter; }
+    void setRemindAfter(int minutes);
+    // How the alerts are told at a moment of this PC's own clock, as these two stand.
+    core::Incidents::Telling alertsAreToldAt(const QDateTime& local) const;
     QString releaseKey() const { return m_settings.remembered().releaseKey; }
     void setReleaseKey(const QString& key);
     QString hardwareDecoding() const { return m_settings.remembered().hardwareDecoding; }
@@ -156,6 +183,7 @@ signals:
 private:
     // One yes-or-no of what is remembered, chosen: written down, and said where it is new.
     void choose(bool core::Remembered::* which, bool chosen);
+    void chooseQuiet(const core::QuietHours& hours);
 
     // What the adapters are called, asked anew.
     void nameAdapters();

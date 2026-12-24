@@ -65,6 +65,11 @@ Dialog {
     property string what: "auto"
     readonly property bool forAVncServer: what === "vnc" || (what === "auto" && /^\s*vncs?:\/\//i.test(address.text))
     readonly property bool forProxmox: what === "proxmox"
+    // The address line as it stood when the last adding was asked for. What its refusal offers (Keep both, the HTTPS
+    // address it named) is of that KVM: it is offered, and done, only while the line stands so. With another address
+    // typed, the password beside it is that one's, and would have gone to the KVM that was refused.
+    property string askedAddress: ""
+    readonly property bool ofWhatIsTyped: address.text === askedAddress
     // The ticked guests of the list, by number.
     property var ticked: ({})
     // Something was typed that is not added yet: an update that would close the program waits for it.
@@ -113,6 +118,7 @@ Dialog {
         password.conceal();
         if (adding.busy)
             return;
+        askedAddress = address.text;
         if (forProxmox) {
             ticked = {};
             adding.listGuests(address.text, user.text, password.text, group.text);
@@ -128,13 +134,13 @@ Dialog {
     }
     function keepBoth() {
         password.conceal();
-        if (!adding.busy)
+        if (!adding.busy && ofWhatIsTyped)
             adding.addKeepingBoth(typedAddress(), typedUser(), password.text, group.text);
     }
     // Its plain address sends everybody on to HTTPS: added at the HTTPS address it named, as on the page, once the person
     // says so (never by itself). The address line shows what is added.
     function useInstead() {
-        if (adding.busy || adding.useInstead === "")
+        if (adding.busy || adding.useInstead === "" || !ofWhatIsTyped)
             return;
         address.text = adding.useInstead;
         submit();
@@ -163,6 +169,7 @@ Dialog {
         user.text = "";
         password.text = "";
         group.text = "";
+        askedAddress = "";
         chosen = "";
         what = "auto";
         ticked = {};
@@ -516,14 +523,14 @@ Dialog {
                     // It says by its number that it is a KVM of the wall: the person may keep both, as on the page.
                     Button {
                         objectName: "kvmKeepBoth"
-                        visible: box.adding.mayKeepBoth && !box.adding.busy
+                        visible: box.adding.mayKeepBoth && box.ofWhatIsTyped && !box.adding.busy
                         text: Words.keepBoth
                         onClicked: box.keepBoth()
                     }
                     // Its plain address sends everybody on to HTTPS: that address is offered, as on the page (web 0.3.2).
                     Button {
                         objectName: "kvmUseInstead"
-                        visible: box.adding.useInstead !== "" && box.adding.problem !== "" && !box.adding.busy
+                        visible: box.adding.useInstead !== "" && box.adding.problem !== "" && box.ofWhatIsTyped && !box.adding.busy
                         text: Words.useInstead.arg(box.adding.useInstead)
                         onClicked: box.useInstead()
                     }

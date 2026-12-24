@@ -972,6 +972,39 @@ struct SaidOfADevice {
     QString toAWriter; // the same to whoever writes one, of whose wall it would be an entry
 };
 
+// A machine's "Open in" links as a file holds them, or why the machine is left out: _links in the server's exchange.py.
+// (None in a file of a version before, or null.)
+base::Result<OpenIn> linksFrom(const json::Value* said)
+{
+    OpenIn links;
+    if (said == nullptr || said->kind == json::Value::Kind::Null) {
+        return links;
+    }
+    const auto known = [](const auto& member) {
+        return std::ranges::any_of(openInKinds, [&member](const OpenInKind& kind) { return member.name == kind.name; });
+    };
+    if (!said->isObject() || !std::ranges::all_of(said->members, known)) {
+        return base::Error{"invalid",
+                           words("its Open in links are not said in a way this version knows").toStdString()};
+    }
+    for (const OpenInKind& kind : openInKinds) {
+        const json::Value* link = said->find(QString(kind.name));
+        if (link == nullptr) {
+            continue;
+        }
+        const base::Result<QString> kept =
+            link->isText() ? openInChecked(kind, link->text)
+                           : base::Error{"invalid", words("the %1 link is not a text").arg(kind.called).toStdString()};
+        if (!kept) {
+            return base::Error{
+                "invalid",
+                words("its Open in links: %1").arg(QString::fromStdString(kept.error().message)).toStdString()};
+        }
+        links.*kind.link = kept.value();
+    }
+    return links;
+}
+
 // One device of a file, by every rule of the server's reader and in its order (_devices in
 // exchange.py). Nothing where it breaks one, and `said.why` says which, in the server's words;
 // or in this program's own for an address that is none, which the server's sentence shows.
@@ -1116,8 +1149,15 @@ std::optional<Device> deviceFrom(const json::Value& entry, Certificates& certifi
     if (machine != nullptr && ofAPc && !machine->text.isEmpty() && !amt::isOwnNumber(machine->text)) {
         return no("the number its machine gave for itself is not one");
     }
+    const base::Result<OpenIn> links = linksFrom(entry.find(u"open_in"));
+    if (!links) {
+        said.why = QString::fromStdString(links.error().message);
+        said.toAWriter = said.why;
+        return std::nullopt;
+    }
 
     Device device;
+    device.openIn = links.value();
     device.address = address;
     device.name = name->isEmpty() ? nameOfADeviceWithoutOne(address) : *name;
     device.user = user->isEmpty() ? u"admin"_s : *user;
@@ -1912,6 +1952,19 @@ void writeParts(Script& script, const Content& content, bool secrets)
             // 0.1.x, whose server's number is taken from its `ident`. What is no such number is written as none.
             script.name("machine");
             script.text(isAnIdent(device.machine) ? device.machine : QString());
+            // (From the server's 0.4.0, and where there is any alone: a file of a wall without them is one that every
+            // version reads as before.)
+            if (!device.openIn.isEmpty()) {
+                script.name("open_in");
+                script.open('{');
+                for (const OpenInKind& kind : openInKinds) {
+                    if (const QString& link = device.openIn.*kind.link; !link.isEmpty()) {
+                        script.name(QByteArrayView(kind.name));
+                        script.text(link);
+                    }
+                }
+                script.close('}');
+            }
             script.close('}');
         }
         script.close(']');

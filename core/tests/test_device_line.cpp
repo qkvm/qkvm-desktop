@@ -1123,6 +1123,83 @@ private slots:
         QCOMPARE(endOf(ended), DeviceLine::End::Misbehaved);
     }
 
+    void whatCameBeforeARawLineEndedIsReadToItsLastByteWhereItIsToldTo_data()
+    {
+        QTest::addColumn<bool>("readsOutItsEnd");
+        QTest::newRow("read to its last byte") << true;
+        QTest::newRow("not told to") << false;
+    }
+
+    void whatCameBeforeARawLineEndedIsReadToItsLastByteWhereItIsToldTo()
+    {
+        // (A question to a qKVM server in the clear: an answer whose sender closes the line right behind it. More came
+        // than the line takes in here, held back as it is, the rest in its socket, and then its end.)
+        QFETCH(const bool, readsOutItsEnd);
+        FarEndOnItsOwnThread server(true);
+        DeviceLine::Limits limits;
+        limits.largestFrameBytes = 1024; // (the room, then, is 8196 bytes, and as much in the socket)
+        limits.readsOutItsEnd = readsOutItsEnd;
+        DeviceLine::Where where;
+        where.address = server.address();
+        DeviceLine line(where, limits);
+        line.receiveRaw();
+        line.holdBack(true);
+        const QSignalSpy ended(&line, &DeviceLine::ended);
+        QByteArray came;
+        connect(&line, &DeviceLine::bytesCame, this, [&](const QByteArray& bytes) {
+            QVERIFY(ended.isEmpty());
+            came += bytes;
+        });
+        line.open();
+        QTRY_VERIFY(line.isIn());
+        QTRY_VERIFY(server.accepted());
+        const QByteArray said = QByteArray(8196 + 500, 'a') + "the last of it";
+        server.send(said);
+        QTest::qWait(300);
+        QVERIFY(came.isEmpty());
+        server.endItsSide();
+        QTRY_COMPARE(ended.size(), 1);
+        QCOMPARE(line.fellUnread(), !readsOutItsEnd);
+        QCOMPARE(came.size(), readsOutItsEnd ? said.size() : 0);
+        QVERIFY(!readsOutItsEnd || came == said);
+    }
+
+    void aLineSaysThatSomeOfWhatWasSaidHasLeftWhereItIsToldTo()
+    {
+        // (An image that is uploaded through a qKVM server is read as the line takes it, and never held whole here.)
+        for (const bool saysWhatLeft : {true, false}) {
+            FarEndOnItsOwnThread server(true);
+            DeviceLine::Limits limits;
+            limits.mostUnsentBytes = qint64{64} * 1024 * 1024;
+            limits.lateAfterMs = 600'000;
+            limits.saysWhatLeft = saysWhatLeft;
+            DeviceLine::Where where;
+            where.address = server.address();
+            DeviceLine line(where, limits);
+            line.receiveRaw();
+            const QSignalSpy left(&line, &DeviceLine::left);
+            line.open();
+            QTRY_VERIFY(line.isIn());
+            QTRY_VERIFY(server.accepted());
+            QCOMPARE(line.waitsToLeave(), qint64{0});
+            // (In eight messages: Windows takes the first two whole, whatever their size, and no more until the far end
+            // reads. All of it in one was with Windows some ten milliseconds later, and nothing waited any more where
+            // this thread was put aside that long, as on a loaded PC on 2026-12-23. So it is looked at late here.)
+            constexpr qint64 each = qint64{1024} * 1024;
+            constexpr qint64 much = 8 * each;
+            for (qint64 said = 0; said < much; said += each) {
+                QVERIFY(line.sayBytes(QByteArray(each, 'k')));
+            }
+            QThread::msleep(100);
+            QVERIFY(line.waitsToLeave() > 0);
+            server.startReading();
+            QTRY_COMPARE_WITH_TIMEOUT(server.heard(), much, 20'000);
+            QTRY_COMPARE(line.waitsToLeave(), qint64{0});
+            // (Told on this thread, at a turn of its loop.)
+            QTRY_COMPARE(!left.isEmpty(), saysWhatLeft);
+        }
+    }
+
     void aRawLineClosedFromHereGoesAfterWhatWasSaid_data()
     {
         QTest::addColumn<int>("words");

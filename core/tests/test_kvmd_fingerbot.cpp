@@ -394,17 +394,23 @@ private slots:
         // hold's end, measured from after the call returned, were K2's shape.)
         const auto clock = std::make_shared<HoldsClock>();
         const auto boards = HoldsClock::holdsBy(clock);
-        KvmdDevice device(kvm.where(), u"secret"_s, quick(boards));
+        // (The answer has twenty seconds: with 900 + 150 ms a PC that stood still for half a second, as the gate's did,
+        // saw the answer and its limit at once, and a press not answered in time is the case after this one. By a clock
+        // that is set on by hand a long hold costs no time.)
+        KvmdDevice::Pace pace = quick(boards);
+        pace.fingerbotAnswerMs = 20'000;
+        const qint64 held = qint64{pace.fingerbotAnswerMs} + pace.fingerbotPressMs + pace.fingerbotBackMs;
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QVERIFY(heardPaired(device, kvm));
         const base::Result<core::Done> first = doneBy(device, u"fingerbot_power"_s, *clock);
         const qint64 answeredAt = clock->now();
         QCOMPARE(code(first), std::string("action_unknown"));
         QVERIFY(KvmdDevice::mayHaveBeenDone(first.error()));
-        // (Past the hold that began as the click went out, 1250 ms before the answer's own would end.)
-        clock->stopAt(answeredAt + 900);
+        // (Past the hold that began as the click went out, which ends some 500 ms before the answer's own.)
+        clock->stopAt(answeredAt + held - 350);
         const base::Result<core::Done> again = doneBy(device, u"fingerbot_power"_s);
         QVERIFY2(says(again, "The Fingerbot may still be pressing"), said(again).c_str());
-        KvmdDevice anew(kvm.where(), u"secret"_s, quick(boards));
+        KvmdDevice anew(kvm.where(), u"secret"_s, pace);
         const base::Result<core::Done> board = doneBy(anew, u"atx_power"_s);
         QVERIFY2(says(board, "Its Fingerbot may still be pressing the power button"), said(board).c_str());
         const base::Result<core::Done> bot = doneBy(anew, u"fingerbot_power"_s);
@@ -416,8 +422,8 @@ private slots:
         static_cast<void>(lookedAt(device));
         QTest::qWait(100);
         QCOMPARE(kvm.asked("/api/fingerbot/battery"), 0);
-        // Once that time is over (900 + 150 + 200 ms from the answer), a press goes.
-        clock->stopAt(answeredAt + 1250);
+        // Once that time is over (the answer's, the press's and the arm's, from the answer), a press goes.
+        clock->stopAt(answeredAt + held);
         clock->go();
         QVERIFY2(doneBy(anew, u"fingerbot_power"_s).ok(), "after the hold");
         QCOMPARE(clicks(kvm), 2);
@@ -667,14 +673,17 @@ private slots:
         MadeUpKvm kvm;
         paired(kvm);
         Answered slow = good({{u"result"_s, u"success"_s}});
-        slow.afterMs = 1000; // (within the 900 + 150 ms it is given)
+        slow.afterMs = 15'000; // (within the twenty seconds it is given: its driver is let go of long before)
         kvm.first["/api/fingerbot/click"] = {slow};
         // (By the holds' own clock, stopped once the click is out and set on by hand: a driver let go of 800 ms into
-        // the click, and its hold looked at 500 ms after that, past the click's own 1250, however late a loaded PC
-        // runs the steps between. By the program's time they had some 200 ms beside them.)
+        // the click, and its hold looked at just past the click's own, however late a loaded PC runs the steps between.
+        // By the program's time they had some 200 ms beside them.)
         const auto clock = std::make_shared<HoldsClock>();
         const auto boards = HoldsClock::holdsBy(clock);
-        auto device = std::make_unique<KvmdDevice>(kvm.where(), u"secret"_s, quick(boards));
+        KvmdDevice::Pace pace = quick(boards);
+        pace.fingerbotAnswerMs = 20'000;
+        const qint64 held = qint64{pace.fingerbotAnswerMs} + pace.fingerbotPressMs + pace.fingerbotBackMs;
+        auto device = std::make_unique<KvmdDevice>(kvm.where(), u"secret"_s, pace);
         QVERIFY(heardPaired(*device, kvm));
         clock->stop();
         const qint64 outAt = clock->now();
@@ -683,8 +692,8 @@ private slots:
         clock->stopAt(outAt + 800);
         device.reset();
         // (Past the hold that began as the click went out: held from when its driver was let go of.)
-        clock->stopAt(outAt + 1300);
-        KvmdDevice anew(kvm.where(), u"secret"_s, quick(boards));
+        clock->stopAt(outAt + held + 50);
+        KvmdDevice anew(kvm.where(), u"secret"_s, pace);
         const base::Result<core::Done> bot = doneBy(anew, u"fingerbot_power"_s);
         QVERIFY2(says(bot, "The Fingerbot may still be pressing"), said(bot).c_str());
         QCOMPARE(clicks(kvm), 1);

@@ -27,10 +27,12 @@
 
 #include <qkvm/base/clock.h>
 #include <qkvm/base/screen_changes.h>
+#include <qkvm/base/still_shape.h>
 #include <qkvm/engine/gpu.h>
 #include <qkvm/engine/scene.h>
 
 #include "clips.h"
+#include "crafted_stills.h"
 #include "decode_pool.h"
 #include "stand_still.h"
 
@@ -215,6 +217,31 @@ private:
     bool m_letGo = false;
     bool m_running = false;
 };
+// A still that takes about as long to decode as one may that a KVM or a server sends (base/still_shape.h): a PNG of the
+// largest picture there is, sixteen bits a channel with an opacity, each row of it predicted from its neighbours
+// (Paeth), of a pattern that packs well.
+std::vector<std::byte> theLongestStill()
+{
+    StandStill::moved("making the longest still");
+    constexpr qsizetype width = base::mostStillWidth;
+    constexpr qsizetype height = base::mostStillHeight;
+    constexpr qsizetype row = 1 + width * 8;
+    QByteArray rows(row * height, '\0');
+    for (qsizetype y = 0; y < height; ++y) {
+        char* const at = rows.data() + y * row;
+        at[0] = 4;
+        for (qsizetype x = 1; x < row; ++x) {
+            at[x] = static_cast<char>((x * 7 + y) & 0x1F);
+        }
+    }
+    const QByteArray packed = qCompress(rows, 1); // (its length first, four bytes)
+    const engine::crafted::Bytes png =
+        engine::crafted::pngOf(static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height), 16, 6, false, {},
+                               engine::crafted::Bytes(packed.begin() + 4, packed.end()));
+    std::vector<std::byte> bytes(png.size());
+    std::ranges::transform(png, bytes.begin(), [](std::uint8_t byte) { return static_cast<std::byte>(byte); });
+    return bytes;
+}
 } // namespace
 
 class TestEngineRealtime : public QObject {
@@ -550,6 +577,52 @@ private slots:
         QVERIFY2(
             allButOne(tookUs) < 10'000,
             qPrintable(QStringLiteral("retiring work that runs took%1 us, more than one of five over 10 ms").arg(all)));
+    }
+
+    // 9-C1 by the clock: a window's scene and its Gpu, ended on the interface thread while the longest still there may
+    // be is being decoded, waited for the rest of that decoding (the second security review of 0.3.0). They do not:
+    // three windows, all but one of them ended within 100 ms, where the device lives on until the decoding is over.
+    // What it fails that test_engine_endings does not: an end that waits for the decoding a while and goes on.
+    void closingAWindowWhileTheLongestStillDecodesTakesNoneOfIt()
+    {
+        const std::vector<std::byte> still = theLongestStill();
+        std::vector<std::int64_t> tookUs;
+        QString all;
+        int underWay = 0;
+        for (int window = 1; window <= 3; ++window) {
+            const std::string which = "window " + std::to_string(window);
+            std::unique_ptr<engine::Gpu> gpu = softwareGpu();
+            QVERIFY(gpu != nullptr);
+            std::unique_ptr<engine::Scene> scene = gpu->makeScene({});
+            scene->add(1, engine::Codec::Still).push({still, base::steadyNowUs(), true});
+            StandStill::moved(which + ": waiting for its decoding to begin (30 s at the most)");
+            const std::int64_t hungAt = base::steadyNowUs() + hangUs;
+            while (gpu->packetsTaken() == 0 && base::steadyNowUs() < hungAt) {
+                std::this_thread::yield();
+            }
+            QVERIFY2(gpu->packetsTaken() == 1, "hung: the still was not begun in 30 s");
+            StandStill::moved(which + ": its scene and its Gpu end");
+            const std::int64_t began = base::steadyNowUs();
+            scene.reset();
+            gpu.reset();
+            tookUs.push_back(base::steadyNowUs() - began);
+            underWay += engine::Gpu::endingsUnderWay();
+            StandStill::moved(which + ": waiting for its device to go (30 s at the most)");
+            const std::int64_t goneBy = base::steadyNowUs() + hangUs;
+            while (engine::Gpu::endingsUnderWay() != 0 && base::steadyNowUs() < goneBy) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            QCOMPARE(engine::Gpu::endingsUnderWay(), 0);
+            all += QStringLiteral(" %1 (gone after %2)").arg(tookUs.back()).arg(base::steadyNowUs() - began);
+        }
+        qInfo().noquote() << "ending a window's engine while a still of" << still.size() << "bytes decodes took" << all
+                          << "us";
+        QVERIFY2(allButOne(tookUs) < 100'000,
+                 qPrintable(QStringLiteral("ending a window's engine while a still decodes took%1 us, more than one of "
+                                           "three over 100 ms")
+                                .arg(all)));
+        // (And it was being decoded: over by then, the case would show nothing.)
+        QVERIFY2(underWay >= 2, qPrintable(QStringLiteral("only %1 of three were still being decoded").arg(underWay)));
     }
 };
 QTEST_GUILESS_MAIN(TestEngineRealtime)

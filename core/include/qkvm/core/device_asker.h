@@ -297,7 +297,7 @@ public:
     static base::Error packed();
     static base::Error certificateChanged();
     static base::Error certificateNotTrusted();
-    static base::Error certificateOfAnUnknownSigner();
+    static base::Error certificateOfAnUnknownSigner(const QString& host); // (kvm::bySignerSentence)
     // Known by Windows' word, and its chain as sent stops short (kvm::Objected::ChainNotSent).
     static base::Error certificateChainNotSent();
     static base::Error certificateNotRead();
@@ -347,9 +347,6 @@ private:
     // A question is on its line now (`m_onTheLine`), or none: the next that waits behind it, where there is one, goes
     // on the line kept from the answer before, or on a new one.
     void nextOnTheLine();
-    // The whole question as it goes on a line of this program's own: none where a part of it could split it.
-    static std::optional<QByteArray> askingOf(const QByteArray& method, const QUrl& url, const QNetworkRequest& request,
-                                              const QByteArray& body, bool keeps);
 
     Where m_where;
     Times m_times;

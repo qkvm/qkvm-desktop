@@ -130,6 +130,19 @@ public:
         qint64 largestFrameBytes = qint64{64} * 1024;
         qint64 mostBytesASecond = qint64{1024} * 1024;
         int mostMessagesASecond = 2000;
+        // The room Windows gets for what this line has said and the far end has not taken yet: some fifty keys' worth,
+        // since what waits there is out of this program's sight (say). 0: Windows' own choice, for a line that carries
+        // no input (a question to a qKVM server, an image uploaded through one: ServerLines), which 4 KB would hold to
+        // that much a round trip.
+        int roomWithWindowsBytes = 4096;
+        // Whether what came before the line fell is handed out to its last byte before `ended`, however much it is
+        // and whether or not its reader held the line back (fellUnread is never true then): an answer whose sender
+        // closes the line right behind it is whole then. It is what Windows held at this end as the line ended, the
+        // window at the most, which Qt takes into the socket at once there whatever its bound (own_line_reply.h). Not
+        // for a line that is read on without end.
+        bool readsOutItsEnd = false;
+        // Whether `left` is said (a body that is given to the line as the line takes it: OwnLineReply).
+        bool saysWhatLeft = false;
     };
     // The most a message's frame says before what it carries (WebSocket's: two bytes, eight of its length and four that
     // hide it). A line's socket may hold the largest frame and this beside it (device_line.cpp's readBufferFor), on a
@@ -218,6 +231,8 @@ public:
     void holdBack(bool held);
     // The KVM has let it in, and the line has not ended since.
     bool isIn() const { return m_in; }
+    // The host its address names, which a certificate is judged for.
+    QString host() const { return m_where.address.host(); }
     // The address its socket reached (the one its name was found at, where it went by a name), from the moment that
     // socket was up; null before that. For a question that may go once on a line made anew only to where an answer on
     // this one came from, and not to wherever its name is found then (DeviceAsker::Ask::anewToItsPeer).
@@ -288,6 +303,9 @@ public:
     // know of one thing that it left, whatever was said after it (a server's console: a key let go of).
     qint64 mark() const noexcept { return m_written; }
     bool hasLeft(qint64 mark) const;
+    // How many bytes of what was said wait in this program to leave (what Windows took has left, as far as this program
+    // sees).
+    qint64 waitsToLeave() const { return unsent(); }
     // Ends the line from here: goodbye in WebSocket's word where the KVM had let it in, behind
     // what was said before that, all of it handed to the line's socket's thread, which offers it to Windows at once (a
     // raw line has no goodbye: what was said goes, and its connection is ended behind it there). Then the KVM
@@ -332,6 +350,8 @@ signals:
     // thrown away: said once for all that was read in one go, and nothing of what came is handed
     // out. For whoever watches a line for silence. (Not said where what came ended the line.)
     void heard();
+    // Some of what was said has left since this was last said (Limits::saysWhatLeft alone).
+    void left();
     // Once, and not after close() or cut(). The line is reset by then, as one that was cut.
     void ended(qkvm::core::DeviceLine::End why);
     // Once, after close() and never from inside it: nothing more comes of the line. The KVM has
@@ -398,6 +418,7 @@ private:
     void wireCame();
     void wireLate();
     void wireUnasked();
+    void wireLeft();
     // What came is taken from the socket's thread into m_came; and how much of it waits here is told back, with room
     // asked for where that thread waits for it.
     void takeWhatCame();

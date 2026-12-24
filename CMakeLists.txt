@@ -50,7 +50,7 @@ endif()
 # it, and a crash in one can still be read.
 set(CMAKE_MSVC_DEBUG_INFORMATION_FORMAT ProgramDatabase)
 
-project(QkvmDesktop VERSION 0.4.0 LANGUAGES CXX)
+project(QkvmDesktop VERSION 0.5.0 LANGUAGES CXX)
 
 if(NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT MSVC_CXX_ARCHITECTURE_ID MATCHES "^(x64|ARM64)$")
     message(FATAL_ERROR "QKVM Desktop is built for Windows x64 and ARM64 with Microsoft's compiler, and for nothing "
@@ -208,12 +208,14 @@ endfunction()
 # A test is one program on Qt Test, run by ctest with Qt's and FFmpeg's DLLs where Windows looks for them.
 # Qt Test on Windows writes to the debugger alone when no console is attached, which is how ctest and
 # every script run it: it is told to write where it can be read.
-# A test that has not ended after two minutes is taken to hang, unless it names its own time
-# (TIMEOUT, in seconds): one that is slow on a slow day is not one that hangs.
+# A test that has not ended after four minutes is taken to hang, unless it names its own time
+# (TIMEOUT, in seconds): one that is slow on a slow day is not one that hangs. (Two minutes until gate d050g12, on a
+# VM whose disk stood still for up to two seconds at a time. The limits by name are held to the same: each at least 57%
+# above the worst time seen in a gate, as the screens programs' in ui/CMakeLists.txt.)
 function(qkvm_add_test name)
     cmake_parse_arguments(PARSE_ARGV 1 arg "" "TIMEOUT" "SOURCES;LIBRARIES")
     if(NOT arg_TIMEOUT)
-        set(arg_TIMEOUT 120)
+        set(arg_TIMEOUT 240)
     endif()
     qt_add_executable(${name} ${arg_SOURCES})
     target_link_libraries(${name} PRIVATE qkvm_build qkvm_test_quiet Qt6::Test ${arg_LIBRARIES})
@@ -235,7 +237,7 @@ find_program(QKVM_PWSH NAMES pwsh REQUIRED)
 add_test(NAME test_review_guards
     COMMAND "${QKVM_PWSH}" -NoProfile -File "${CMAKE_CURRENT_SOURCE_DIR}/tools/test_review_guards.ps1"
         -BuildDir "${CMAKE_BINARY_DIR}" -Config "$<CONFIG>" -Ctest "${CMAKE_CTEST_COMMAND}")
-set_tests_properties(test_review_guards PROPERTIES TIMEOUT 60)
+set_tests_properties(test_review_guards PROPERTIES TIMEOUT 120)
 qkvm_test_runs(test_review_guards NOTHING) # (PowerShell's)
 # And the guards as the gate runs them (tools/test_review_guards_as_gate.ps1): tools/check.ps1's own step, under the
 # strict mode its common.ps1 sets, which the line above does not run them under (gate box31, 2026-11-28, stopped at a

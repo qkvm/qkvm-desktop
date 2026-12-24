@@ -38,9 +38,10 @@ class ActionsView : public QObject {
     // One thing being done to several machines, as BulkRun::shown() gives it; empty: none is shown.
     Q_PROPERTY(QVariantMap run READ run NOTIFY runChanged)
     Q_PROPERTY(qkvm::ui::Notices* notices READ notices CONSTANT)
-    // The box that is open for keys of one's own choosing ("keys") or for a text to type ("text"),
-    // for which machine, and what is amiss with what was put into it: {kind, machine, problem};
-    // empty: none is open.
+    // The box that is open for keys of one's own choosing ("keys"), for a text to type ("text"), or for where else a
+    // KVM of this PC's own wall is opened ("openIn"), for which machine, and what is amiss with what was put into it:
+    // {kind, machine, problem}, and of "openIn" the links it has as the box opens (meshCentral, rustDesk, rdp); empty:
+    // none is open.
     Q_PROPERTY(QVariantMap form READ form NOTIFY formChanged)
     // What the box for keys offers (see machine_menu.h): each {value, label}.
     Q_PROPERTY(QVariantList heldKeys READ heldKeys CONSTANT)
@@ -91,7 +92,8 @@ public:
     Q_INVOKABLE void openConsole(const QString& machine);
     // The button on a machine's card, where it has one: where it leads is the program's to say.
     Q_INVOKABLE void cardAction(const QString& machine);
-    // And of the open box: that these keys be sent, that this text be typed, or that it be closed.
+    // And of the open box: that these keys be sent, that this text be typed, that these links be kept (each as typed,
+    // empty: none of that kind), or that it be closed.
     Q_INVOKABLE void sendKeys(const QString& keys);
     // Ctrl+Alt+Del ("ctrlAltDel") or Alt+F4 ("altF4") asked for in a machine's large view, with the chord the keyboard
     // on the screen pressed (USB numbers), or none from the bar's buttons: whether they are the program's to ask about,
@@ -104,6 +106,7 @@ public:
         m_viewKeys = std::move(take);
     }
     Q_INVOKABLE void typeText(const QString& text, bool enter);
+    Q_INVOKABLE void saveOpenIn(const QString& meshCentral, const QString& rustDesk, const QString& rdp);
     Q_INVOKABLE void openText(const QString& machine) { emit textFormAsked(machine); }
     Q_INVOKABLE void loadClipboard();
     void readClipboardWith(std::function<QString()> read) { m_clipboard = std::move(read); }
@@ -152,6 +155,7 @@ signals:
     void cardActionAsked(const QString& machine);
     void keysAsked(const QString& keys);
     void textAsked(const QString& text, bool enter);
+    void openInAsked(const QString& meshCentral, const QString& rustDesk, const QString& rdp);
     void clipboardLoaded(const QString& text);
     void formCloseAsked();
 

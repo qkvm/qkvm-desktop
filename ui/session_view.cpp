@@ -40,6 +40,26 @@ void SessionView::signIn(const QString& name, const QString& password, const QSt
     emit signInAsked(name, password, code, keepSignedIn);
 }
 
+void SessionView::signInInBrowser(bool keepSignedIn)
+{
+    emit browserSignInAsked(keepSignedIn);
+}
+
+void SessionView::openBrowserPage()
+{
+    emit browserPageAsked();
+}
+
+void SessionView::cancelBrowserSignIn()
+{
+    emit browserSignInCancelled();
+}
+
+void SessionView::answerBrowserAccount(bool meant)
+{
+    emit browserAccountAnswered(meant);
+}
+
 void SessionView::trustCertificate()
 {
     emit trustAsked();

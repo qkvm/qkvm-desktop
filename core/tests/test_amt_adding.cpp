@@ -1923,6 +1923,139 @@ private slots:
         QCOMPARE(own.wall.kvms().at(1).address, before.address);
     }
 
+    // 3-C2 of the first security review of 0.3.0, and the rest of 3-V1: a card over TLS that knows no number of its PC
+    // (its account may not read it: held to its engine's certificate alone) is told by that certificate, and by nothing
+    // else. A PC typed at its engine's own plain port, by another of its addresses, with an account that may read the
+    // number, was signed in to in the clear and put beside it. The engine's TLS port at that very host is asked what it
+    // shows first, with no password, and where that is the certificate such a card is known by, nothing is signed in
+    // to. Looked at only where it could tell something: a card that knows its number is told by it, as before, also
+    // from another PC whose engine has the same certificate; and at a plain port that is not the engine's own (a
+    // gateway's, that sends each port on to another PC), 16993 beside it says nothing of this PC.
+    void aPlainPcIsLookedAtOverTlsWhereACardKnowsNoNumber_data()
+    {
+        QTest::addColumn<bool>("numberless"); // the card over TLS knows no number of its PC
+        QTest::addColumn<bool>("shownThere"); // the TLS port beside the plain one shows that card's certificate
+        QTest::addColumn<bool>("samePc");     // the plain engine gives that card's PC's number
+        QTest::addColumn<bool>("ownPort");    // the plain port typed is an engine's own
+        QTest::addColumn<bool>("looked");     // the TLS port beside it is asked
+        QTest::addColumn<QString>("said");    // how the refusal begins; empty: added
+        const QString byCertificate = u"This may be the same PC as "_s;
+        const QString byNumber = u"This says it is the same device as "_s;
+        QTest::newRow("no number, its certificate shown there")
+            << true << true << true << true << true << byCertificate;
+        QTest::newRow("no number, another certificate there") << true << false << false << true << true << QString();
+        QTest::newRow("no number, a port of a gateway's") << true << true << false << false << false << QString();
+        QTest::newRow("its number known") << false << true << true << true << false << byNumber;
+        QTest::newRow("its number known, another PC of its certificate")
+            << false << true << false << true << false << QString();
+    }
+    void aPlainPcIsLookedAtOverTlsWhereACardKnowsNoNumber()
+    {
+        QFETCH(const bool, numberless);
+        QFETCH(const bool, shownThere);
+        QFETCH(const bool, samePc);
+        QFETCH(const bool, ownPort);
+        QFETCH(const bool, looked);
+        QFETCH(const QString, said);
+        OwnWall own;
+        AmtByHand onTheWall(tls("first"));
+        AmtByHand another(tls("second"));
+        AmtByHand plain;
+        QVERIFY(onTheWall.isListening() && another.isListening() && plain.isListening());
+        // (Its PC by another of its addresses: 127.0.0.2 on the wall, 127.0.0.1 typed.)
+        QVERIFY(onTheWall.stand->alsoAt(QHostAddress(u"127.0.0.2"_s), onTheWall.port()));
+        if (numberless) {
+            onTheWall.troubles.insert("CIM_ComputerSystemPackage", AmtByHand::Trouble{AmtByHand::Odd::Fault});
+        }
+        if (!samePc) {
+            plain.guid = anotherGuid;
+        }
+        {
+            KvmAdding adding(own.wall, pacedFor(std::nullopt, std::nullopt));
+            KvmAdding::Typed first = typedAt(u"https://127.0.0.2:%1"_s.arg(onTheWall.port()));
+            first.name = u"Lab PC"_s;
+            const auto added = addedBy(adding, first);
+            QVERIFY2(added.ok(), added.ok() ? "" : added.error().message.c_str());
+        }
+        QCOMPARE(own.wall.kvms().constFirst().number.isEmpty(), numberless);
+        const AmtByHand& beside = shownThere ? onTheWall : another;
+        KvmAdding::Pace pace = pacedFor(beside.port(), ownPort ? plain.port() : nobodyListens());
+        KvmAdding adding(own.wall, pace);
+        const auto came = addedBy(adding, typedAt(u"http://127.0.0.1:%1"_s.arg(plain.port())));
+        const std::string told = came.ok() ? "added" : came.error().message;
+        const auto askedThere = std::ranges::count_if(
+            beside.stand->asked, [](const Asked& one) { return one.at == QHostAddress(QHostAddress::LocalHost); });
+        if (said.isEmpty()) {
+            QVERIFY2(came.ok(), told.c_str());
+            QCOMPARE(own.wall.kvms().size(), 2);
+            QCOMPARE(askedThere, looked ? 1 : 0);
+            return;
+        }
+        QVERIFY2(!came.ok(), "added");
+        QCOMPARE(askedThere, looked ? 1 : 0);
+        QCOMPARE(came.error().code, std::string("same_device"));
+        QCOMPARE(own.wall.kvms().size(), 1);
+        QVERIFY2(QString::fromStdString(told).startsWith(said), told.c_str());
+        QVERIFY(!LocalWall::saysItIsTheSame(came.error()));
+        if (numberless) {
+            QCOMPARE(
+                QString::fromStdString(told),
+                u"This may be the same PC as \"Lab PC\", which is on the wall over TLS (127.0.0.2:%1): its TLS port "
+                "shows the certificate that card is known by, and that card knows no number of its PC that would "
+                "tell. A PC with Intel AMT has no card over plain HTTP beside one over TLS. Use that card, or "
+                "remove it first to use this PC over plain HTTP."_s.arg(onTheWall.port()));
+            QTest::qWait(100);
+            QVERIFY2(heardNoPassword(plain), "signed in to over plain HTTP");
+        }
+    }
+
+    // ...and a card moved there alike, before its plain port hears anything: another PC's card, its password typed.
+    void aCardIsNotMovedToThePlainPortOfAPcACardOverTlsKnowsByItsCertificateAlone_data()
+    {
+        QTest::addColumn<bool>("shownThere");
+        QTest::newRow("its certificate shown there") << true;
+        QTest::newRow("another certificate there") << false;
+    }
+    void aCardIsNotMovedToThePlainPortOfAPcACardOverTlsKnowsByItsCertificateAlone()
+    {
+        QFETCH(const bool, shownThere);
+        OwnWall own;
+        AmtByHand onTheWall(tls("first"));
+        AmtByHand another(tls("second"));
+        AmtByHand mine;
+        AmtByHand plain;
+        QVERIFY(onTheWall.isListening() && another.isListening() && mine.isListening() && plain.isListening());
+        QVERIFY(onTheWall.stand->alsoAt(QHostAddress(u"127.0.0.2"_s), onTheWall.port()));
+        mine.guid = anotherGuid;
+        KvmAdding adding(own.wall, pacedFor(std::nullopt, std::nullopt));
+        const auto moved = addedBy(adding, typedAt(mine.address()));
+        QVERIFY2(moved.ok(), moved.ok() ? "" : moved.error().message.c_str());
+        onTheWall.troubles.insert("CIM_ComputerSystemPackage", AmtByHand::Trouble{AmtByHand::Odd::Fault});
+        const auto overTls = addedBy(adding, typedAt(u"https://127.0.0.2:%1"_s.arg(onTheWall.port())));
+        QVERIFY2(overTls.ok(), overTls.ok() ? "" : overTls.error().message.c_str());
+        QCOMPARE(own.wall.kvms().size(), 2);
+        KvmEditing editing(own.wall, pacedFor((shownThere ? onTheWall : another).port(), plain.port()));
+        KvmEditing::Typed change;
+        change.address = u"http://127.0.0.1"_s;
+        change.password = u"secret"_s;
+        const auto came = changedBy(editing, moved.value().id, change);
+        const std::string told = came.ok() ? "saved" : came.error().message;
+        const auto card =
+            std::ranges::find_if(own.wall.kvms(), [&moved](const OwnKvm& kvm) { return kvm.id == moved.value().id; });
+        QVERIFY(card != own.wall.kvms().end());
+        if (!shownThere) {
+            QVERIFY2(came.ok(), told.c_str());
+            QCOMPARE(card->address, plain.address());
+            return;
+        }
+        QVERIFY2(!came.ok(), "saved");
+        QCOMPARE(came.error().code, std::string("same_device"));
+        QVERIFY2(QString::fromStdString(told).startsWith(u"This may be the same PC as "_s), told.c_str());
+        QCOMPARE(card->address, mine.address());
+        QTest::qWait(100);
+        QVERIFY2(plain.stand->asked.isEmpty(), "the plain port was asked something");
+    }
+
     // --- Editing --------------------------------------------------------------------------------------------------
 
     void aCardTypedWithoutAPortStaysAtItsEnginesPort()

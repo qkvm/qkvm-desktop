@@ -936,7 +936,7 @@ private slots:
         row("mesh one number", "meshcentral", u"https://3232235786/"_s, QString());
         row("mesh short", "meshcentral", u"https://192.168.266/"_s, QString());
         row("mesh escaped host", "meshcentral", u"https://%31%30.0.0.5/"_s, QString());
-        row("mesh capitals", "meshcentral", u"https://Mesh.Example.org/"_s, u"https://Mesh.Example.org/"_s);
+        row("mesh capitals", "meshcentral", u"https://Mesh.Example.org/"_s, u"https://mesh.example.org/"_s);
         row("rustdesk", "rustdesk", u"123456789"_s, u"123456789"_s);
         row("rustdesk as shown", "rustdesk", u" 123 456 789 "_s, u"123456789"_s);
         row("rustdesk named", "rustdesk", u"desk_7-a"_s, u"desk_7-a"_s);
@@ -959,7 +959,8 @@ private slots:
         row("rdp port left out", "rdp", u"pc-7:"_s, QString());
         row("rdp v6 port left out", "rdp", u"[fd00::7]:"_s, QString());
         row("rdp port big", "rdp", u"pc-7:65536"_s, QString());
-        row("rdp bare v6", "rdp", u"fd00::7"_s, QString());
+        row("rdp bare v6", "rdp", u"fd00::7"_s, u"[fd00::7]"_s);
+        row("rdp bare v6 zone", "rdp", u"fe80::1%eth0"_s, QString());
         row("rdp zone", "rdp", u"[fe80::1%eth0]"_s, QString());
         row("rdp hexadecimal", "rdp", u"0xc0a8010a"_s, QString());
     }

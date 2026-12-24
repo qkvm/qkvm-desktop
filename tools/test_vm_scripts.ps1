@@ -802,7 +802,7 @@ public static class QkvmVmWindows {
     Check 'Wait-Until and Invoke-Setup are timed by the monotonic clock' { Find-NotMonotonic $tree @('Get-Clock', 'Wait-Until', 'Invoke-Setup') }
 
     # --- the titles of a profile's own views (steps 04 and 06)
-    foreach ($version in '0.1.0', '0.1.1', '0.1.2') {
+    foreach ($version in '0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0') {
         Check "the titles of $version's views are the program's" {
             $titles = @(Get-ProfileTitles (Join-Path $Fixtures "$version\profile\settings.json"))
             $expected = @('Rack A - This PC - qKVM', '127.0.0.1:47391 - qKVM')
@@ -986,12 +986,13 @@ public static class QkvmVmWindows {
         'Get-Installed', 'Add-NotRead', 'Get-FolderSums', 'Test-Earlier', 'Test-Unchanged', 'Reset-ToOlder', 'Write-Step', 'Write-Summary'
     $setupWaits = 'Test-Refusal', 'Test-Condition', 'Wait-Until', 'Get-Clock', 'Get-ClockShift', 'Get-ClockBack', 'Get-UtcOffset', 'Stop-Tree', 'Test-SameStart',
         'Get-SetupProcesses', 'Invoke-Setup', 'Test-Copying', 'Read-Shared', 'Write-Step', 'Write-Summary', 'Test-StartedAgain', 'Read-Log', 'Get-Log', 'Test-Mutex',
-        'Test-ProgramRunning', 'Test-GoneOrEmpty'
+        'Test-ProgramRunning', 'Test-GoneOrEmpty', 'Test-CutNow'
     $setupClock = 'Get-Clock', 'Get-ClockShift', 'Get-UtcOffset', 'Write-Step', 'Write-Summary'
+    $setupStops = @($setupClock) + 'Write-Stopped'
     # (The suite's own settings the functions read: taken from its top level as it sets them, in its order.)
     $setupSettings = 'Clock', 'ClockWallBegan', 'ClockShift', 'ClockShiftAtSetup', 'ClockMoveSeconds', 'ClockOffset', 'AutomationHungSeconds', 'automationHung', 'unread',
-        'results', 'StallSeconds', 'StartedLine', 'AsideEnding'
-    $setupMissing = @(@($setupLooks) + @($setupWaits) | Select-Object -Unique | Where-Object { -not $setupDefined.ContainsKey($_) })
+        'results', 'StallSeconds', 'StartedLine', 'AsideEnding', 'copyBegan'
+    $setupMissing = @(@($setupLooks) + @($setupWaits) + @($setupStops) | Select-Object -Unique | Where-Object { -not $setupDefined.ContainsKey($_) })
     Check 'the setup suite defines every function driven here' { @($setupMissing | ForEach-Object { "$_ is not in the setup suite" }) }
     $settingStatements = @($setupTree.EndBlock.Statements | Where-Object { $_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
             $_.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and $setupSettings -contains $_.Left.VariablePath.UserPath })
@@ -1051,7 +1052,7 @@ public static class QkvmVmWindows {
     # calls only where they belong: a process ended (Kill) only by Stop-Tree, a process opened by its number only by
     # Stop-Tree and Get-SetupProcesses, a program started only by Invoke-Setup, a file opened only by Read-Shared.
     function Find-SetupUnlisted([object[]] $Functions, [string[]] $Commands) {
-        $methodsListed = 'Add', 'Clear', 'Contains', 'Dequeue', 'Dispose', 'Enqueue', 'GetType', 'GetUtcOffset', 'Kill', 'ReadToEnd', 'Replace', 'StartsWith',
+        $methodsListed = 'Add', 'Clear', 'Contains', 'Dequeue', 'Dispose', 'Enqueue', 'GetType', 'GetUtcOffset', 'IndexOf', 'Kill', 'ReadToEnd', 'Replace', 'StartsWith',
             'Substring', 'ToLowerInvariant', 'ToString', 'ToUniversalTime', 'WaitForExit'
         $staticListed = 'Diagnostics.Process::GetProcessById', 'Diagnostics.Process::Start', 'Diagnostics.Stopwatch::StartNew', 'IO.File::Open', 'IO.StreamReader::new', 'Math::Abs', 'Math::Max', 'Math::Min',
             'Math::Round', 'QkvmVm::CallsMade', 'QkvmVm::HungAfter', 'QkvmVm::TakeLate', 'Threading.Mutex::TryOpenExisting', 'TimeZoneInfo::ClearCachedData'
@@ -1069,7 +1070,7 @@ public static class QkvmVmWindows {
             }
         }
     }
-    $setupClosure = @(Get-OwnClosure $setupDefined (@($setupLooks) + @($setupWaits)))
+    $setupClosure = @(Get-OwnClosure $setupDefined (@($setupLooks) + @($setupWaits) + @($setupStops)))
     $setupFunctions = @($setupClosure | ForEach-Object { $setupDefined[$_] })
     # (Step 15's statements and the settings, as the guard reads a function: what they call, under names of their own.)
     $setupParts = @(@{ Name = 'the suite''s settings'; Text = $settingsText }, @{ Name = 'step 15'; Text = "$olderText`n$judgedLook`n$judgedText" }, @{ Name = 'step 44''s wait'; Text = $condition44 }) | ForEach-Object {
@@ -1628,6 +1629,25 @@ try {
     foreach ($one in @($started)) { if (-not $one.HasExited) { $one.Kill(); [void] $one.WaitForExit($HangSeconds * 1000) } }
 }
 
+# --- A setup is cut in the middle of its copy (Test-CutNow): once its log names the file after the one asked for; or
+# 60 s after its copy began, where it does not, and never for the time it took to begin (a setup on a loaded Windows 11
+# VM took 40 s to, 2026-12-19, and was cut before it had copied anything).
+$cutLog = Join-Path $caseRoot 'cut.log'
+if (Test-CutNow $cutLog '\Qt6Core.dll' 200) { Fail 'a setup with no log yet was cut' }
+'2026-12-19 03:14:00.000   Log opened.' | Set-Content -LiteralPath $cutLog -Encoding UTF8
+if (Test-CutNow $cutLog '\Qt6Core.dll' 400) { Fail 'a setup that has copied nothing yet was cut for the time it took' }
+@('Log opened.', 'Dest filename: C:\App\a.dll') | Set-Content -LiteralPath $cutLog -Encoding UTF8
+if (Test-CutNow $cutLog '\Qt6Core.dll' 500) { Fail 'a setup was cut as its copy began' }
+if (Test-CutNow $cutLog '\Qt6Core.dll' 559) { Fail 'a setup was cut 59 s after its copy began' }
+if (-not (Test-CutNow $cutLog '\Qt6Core.dll' 561)) { Fail 'a setup whose copy never named the file was not cut 61 s after its copy began' }
+# (Another setup, its log begun anew: its copy is its own.)
+'Log opened.' | Set-Content -LiteralPath $cutLog -Encoding UTF8
+if (Test-CutNow $cutLog '\Qt6Core.dll' 1) { Fail 'the next setup was cut before its copy' }
+@('Log opened.', 'Dest filename: C:\App\a.dll', 'Dest filename: C:\App\Qt6Core.dll') | Set-Content -LiteralPath $cutLog -Encoding UTF8
+if (Test-CutNow $cutLog '\Qt6Core.dll' 2) { Fail 'a setup was cut as the file asked for was begun, not once it was written' }
+@('Log opened.', 'Dest filename: C:\App\a.dll', 'Dest filename: C:\App\Qt6Core.dll', 'Dest filename: C:\App\Qt6Gui.dll') | Set-Content -LiteralPath $cutLog -Encoding UTF8
+if (-not (Test-CutNow $cutLog '\Qt6Core.dll' 3)) { Fail 'a setup was not cut once the file asked for was written' }
+
 # --- A call of UI Automation's out past its bound ends the setup it was made at and fails the step (3ad8dc5b): the
 # suite's own type, its calls held out by this case (BeginCall, as a look that never comes back holds one); its bound
 # 1 s here (120 s in the suite). (Within its bound, by the run's own turns: the first turn at which the call has
@@ -1770,6 +1790,47 @@ exit 0
             $clears = $body.IndexOf('[TimeZoneInfo]::ClearCachedData()', [StringComparison]::Ordinal)
             $reads = $body.IndexOf('[TimeZoneInfo]::Local', [StringComparison]::Ordinal)
             if ($clears -lt 0 -or $reads -lt 0 -or $clears -gt $reads) { 'Get-UtcOffset does not have .NET forget the offset it read before it reads it' }
+        }
+        # What a step cannot go on from (a program that is not there to be started, after a step before it failed; the
+        # x64 suite of 0.4.0's release ended so, with no summary.json, 2026-12-19): the suite's own trap, over steps of this
+        # case's; and before the machine was judged, thrown on as it always was, with nothing written.
+        $traps = @($setupTree.EndBlock.Traps)
+        $trapText = if ($traps.Count -eq 1) { $traps[0].Extent.Text } else { '' }
+        $stopping = @'
+$judged = JUDGED
+TRAP
+$began = [DateTime]::UtcNow
+$failures = New-Object System.Collections.ArrayList
+STEP_ONE
+$failures = New-Object System.Collections.ArrayList
+[void] $failures.Add('found before it')
+$started = Start-Process -FilePath (Join-Path $caseRoot 'no-such-program.exe') -PassThru
+STEP_TWO
+'@
+        $stopping = $stopping.Replace('TRAP', $trapText).Replace('STEP_ONE', $steps[1]).Replace('STEP_TWO', $steps[2])
+        $stopped = Read-ClockRun (Invoke-SetupChild 'stopped' $setupStops ($stopping.Replace('JUDGED', '$true') + $clockEnd))
+        $early = Read-ClockRun (Invoke-SetupChild 'stopped-early' $setupStops ($stopping.Replace('JUDGED', '$false') + $clockEnd))
+        Check 'the setup suite records what a step could not go on from, and writes its summary' {
+            if ($traps.Count -ne 1) { "the suite has $($traps.Count) traps at its top level, not 1" }
+            if ($stopped.Exit -ne 1) { "the run ended with $($stopped.Exit), not 1: $($stopped.Said)" }
+            if ($stopped.Steps.ContainsKey('02-b')) { 'the step went on past what it could not start' }
+            if (-not $stopped.Summary) { "no summary was written: $($stopped.Said)" }
+            else {
+                if ($stopped.Summary.passed) { 'the summary passes' }
+                if (-not $stopped.Summary.PSObject.Properties['stoppedAfter'] -or $stopped.Summary.stoppedAfter -ne '01-a') { 'the summary does not say the run stopped after step 01' }
+                if ((@($stopped.Summary.steps | ForEach-Object { $_.step }) -join ',') -ne '01-a,99-stopped') { "the summary's steps are $(@($stopped.Summary.steps | ForEach-Object { $_.step }) -join ',')" }
+            }
+            $record = Join-Path $setupScratch 'stopped\results\99-stopped.json'
+            if (-not (Test-Path -LiteralPath $record)) { 'what it stopped at was not recorded' }
+            else {
+                $why = Get-Content -LiteralPath $record -Raw | ConvertFrom-Json
+                if ($why.passed -or -not (@($why.failures) -match 'the step after 01-a could not go on, at line \d+: .').Count) { "its record does not say what it could not go on from: $(@($why.failures) -join ' / ')" }
+                if (@($why.failures) -notcontains 'found before it') { 'its record lost what the step had found before it' }
+            }
+            if ($early.Exit -eq 0 -or $early.Summary) { "before the machine was judged, the run ended with $($early.Exit) and $(if ($early.Summary) { 'a' } else { 'no' }) summary" }
+        }
+        Check 'the setup suite cuts no setup by the time since it was started' {
+            foreach ($line in @(Select-String -LiteralPath $SetupScript -Pattern '-or \$gone -gt')) { "line $($line.LineNumber): $($line.Line.Trim())" }
         }
         Check 'the setup suite lets a move of the wall clock of 1 s through, and stops at one of 3 s' {
             if (-not $small.Steps.ContainsKey('02-b') -or -not $small.Steps['02-b'].passed) { "a move of 1 s back failed step 02: $($small.Said)" }

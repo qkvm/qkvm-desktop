@@ -580,6 +580,30 @@ private slots:
         QVERIFY(!file.value().contains("amt_view"));
     }
 
+    // Where else a machine is opened goes into a file as the web's export writes it (its gather in exchange.py): last,
+    // behind `machine`, the links it has and no others, and nothing at all where it has none; read back whole.
+    void whereElseADeviceIsOpenedIsWrittenAsTheWebWritesIt()
+    {
+        Device linked = deviceAt(u"https://192.168.1.31"_s);
+        linked.openIn = {u"https://mesh.example.org/?gotonode=a"_s, QString(), u"pc-7:3390"_s};
+        Content content;
+        content.devices = QList<Device>{linked, deviceAt(u"https://192.168.1.32"_s)};
+        WatchedWork work;
+        const base::Result<QByteArray> file = written(content, QString(), work);
+        QCOMPARE(saidOf(file), u"read"_s);
+        const QJsonArray devices = QJsonDocument::fromJson(file.value())["devices"_L1].toArray();
+        QCOMPARE(devices.at(0)["open_in"_L1],
+                 QJsonValue(QJsonObject{{u"meshcentral"_s, linked.openIn.meshCentral}, {u"rdp"_s, linked.openIn.rdp}}));
+        QVERIFY(!devices.at(1).toObject().contains("open_in"_L1));
+        QCOMPARE(file.value().count("\"open_in\""), 1);
+        QVERIFY(file.value().indexOf("\"open_in\"") > file.value().indexOf("\"machine\""));
+        QVERIFY(file.value().indexOf("\"meshcentral\"") < file.value().indexOf("\"rdp\""));
+        const base::Result<Content> read = core::exchange::read(file.value(), QString());
+        QCOMPARE(saidOf(read), u"read"_s);
+        QCOMPARE(read.value().leftOut, QStringList());
+        QCOMPARE(read.value().devices, content.devices);
+    }
+
     void aPlainFileHoldsNoSecretAndIsReadWithoutAPassphrase()
     {
         WatchedWork work;

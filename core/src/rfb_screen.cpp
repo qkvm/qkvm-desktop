@@ -66,7 +66,7 @@ std::pair<QString, QString> saidOfTheReader(const base::Error& why, const QStrin
 }
 
 // Why the line ended by itself, in the driver's codes and words (as ServerScreen's, and the web's rfb_socket).
-std::pair<QString, QString> saidOfTheLine(DeviceLine::End why, bool ready, const QString& thing)
+std::pair<QString, QString> saidOfTheLine(DeviceLine::End why, bool ready, const QString& thing, const QString& host)
 {
     if (!thing.isEmpty()) {
         // A server's own connection (a VNC server's), in the web's words for a device's (VncDevice._connect_error and
@@ -112,8 +112,9 @@ std::pair<QString, QString> saidOfTheLine(DeviceLine::End why, bool ready, const
     case DeviceLine::End::CertificateChanged:
         return {u"cert_mismatch"_s, u"Certificate does not match the one saved for this device"_s};
     case DeviceLine::End::CertificateUntrusted:
-    case DeviceLine::End::CertificateOfUnknownSigner:
         return {u"cert_invalid"_s, u"The device's certificate is not trusted"_s};
+    case DeviceLine::End::CertificateOfUnknownSigner:
+        return {u"cert_invalid"_s, QString::fromLatin1(kvm::bySignerSentence(host))};
     case DeviceLine::End::CertificateChainNotSent:
         return {u"cert_invalid"_s, QString::fromLatin1(kvm::chainNotSentSentence)};
     case DeviceLine::End::Silent:
@@ -925,7 +926,8 @@ void RfbScreen::lineEnded(DeviceLine::End why)
 
 void RfbScreen::finishForTheLine(DeviceLine::End why)
 {
-    const auto [code, message] = saidOfTheLine(why, m_session != nullptr && m_session->readyAt >= 0, m_limits.thing);
+    const auto [code, message] = saidOfTheLine(why, m_session != nullptr && m_session->readyAt >= 0, m_limits.thing,
+                                               m_session != nullptr ? m_session->line.host() : QString());
     m_forTheLine = why;
     finish(code, message);
 }

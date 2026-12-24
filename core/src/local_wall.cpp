@@ -301,12 +301,6 @@ base::Error certificateChanged()
     return {"cert_mismatch", "Certificate does not match the one saved for this device"};
 }
 
-base::Error certificateOfAnUnknownSigner()
-{
-    return {"cert_invalid", "The device's certificate was signed by a maker of certificates that Windows does not "
-                            "know. Have Windows trust that maker, and the device is let in by that."};
-}
-
 // And of one that is known by Windows' word, and shows what Windows does not trust: the driver's
 // code, and more than its sentence, since this is where a KVM from a file stands whose file
 // named no certificate for it. Nothing it shows first is taken on trust. (None of these
@@ -1733,6 +1727,7 @@ void LocalWall::askWall(std::function<void(base::Result<Wall>)> done)
         machine.ownMark = markOf(kvm);
         machine.noSignalMinutes = kvm.noSignalMinutes;
         machine.unchangedMinutes = kvm.unchangedMinutes;
+        machine.openIn = kvm.openIn;
         if (followedOntoHttps(kvm.id)) {
             machine.note =
                 kvm.knownByCertificate
@@ -3587,7 +3582,7 @@ void LocalWall::wasAsked(const QString& id, quint64 number, const OwnKvm& askedA
     } else if (asItIs) {
         // Not the KVM, or nothing: said on its card, with its password where it was. Asked
         // again later, and later each time, as a driver leaves a KVM alone that is away.
-        base::Error why = notTheKvm(found, known->kind, kvm::AskedAt::ItsAddress);
+        base::Error why = notTheKvm(found, known->kind, kvm::AskedAt::ItsAddress, QUrl(known->address).host());
         // Where its card says another thing for that than it did, the wall says so by itself.
         // (Not at every asking of a KVM that stays away: nothing has come of that.)
         if (saysAnother(one->saidWhenAsked, why)) {
@@ -3680,6 +3675,38 @@ void LocalWall::setView(const QString& machine, const QString& view, const QStri
     later([done = std::move(done), view] { done(view); });
 }
 
+void LocalWall::setOpenIn(const QString& machine, const OpenIn& typed, const QString& ownMark,
+                          std::function<void(base::Result<OpenIn>)> done)
+{
+    const auto kvm = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+    if (kvm == kvms().end()) {
+        later([done = std::move(done)] { done(unknown()); });
+        return;
+    }
+    if (!ownMark.isEmpty() && markOf(*kvm) != ownMark) {
+        later([done = std::move(done)] { done(base::Error{notWhereItWas, notWhereItWasSaid}); });
+        return;
+    }
+    const base::Result<OpenIn> links = openInChecked(typed);
+    if (!links) {
+        // (A sentence of its own here, as the web's box shows it: a capital, and a full stop.)
+        QString why = QString::fromStdString(links.error().message);
+        why = why.left(1).toUpper() + why.mid(1) + u'.';
+        later([done = std::move(done), why] { done(base::Error{"invalid", why.toStdString()}); });
+        return;
+    }
+    if (kvm->openIn != links.value()) {
+        QList<OwnKvm> with = kvms();
+        with[kvm - kvms().begin()].openIn = links.value();
+        if (const base::Result<void> kept = remember(with, "Its Open in links"); !kept) {
+            later([done = std::move(done), error = kept.error()] { done(error); });
+            return;
+        }
+        emit changed();
+    }
+    later([done = std::move(done), kept = links.value()] { done(kept); });
+}
+
 void LocalWall::sawNote(const QString& machine)
 {
     Remembered with = m_settings.remembered();
@@ -3715,14 +3742,15 @@ base::Error LocalWall::notAskedYet()
                                  .toStdString()};
 }
 
-base::Error LocalWall::notTheKvm(const KvmProbe::Found& found, const QString& family, kvm::AskedAt at)
+base::Error LocalWall::notTheKvm(const KvmProbe::Found& found, const QString& family, kvm::AskedAt at,
+                                 const QString& host)
 {
     if (found.refused) {
         switch (*found.refused) {
         case kvm::Objected::Changed:
             return certificateChanged();
         case kvm::Objected::BySigner:
-            return certificateOfAnUnknownSigner();
+            return {"cert_invalid", kvm::bySignerSentence(host)};
         case kvm::Objected::Untrusted:
             return certificateNotTrustedAndNothingSent();
         case kvm::Objected::ChainNotSent:
@@ -4068,6 +4096,7 @@ LocalWall::AsAFile LocalWall::asAFile(bool withPasswords)
         device.node = kvm.node;
         device.vmid = kvm.vmid;
         device.amtView = kvm.amtView;
+        device.openIn = kvm.openIn;
         const bool encrypted = kvm.address.startsWith("https://"_L1) || kvm.address.startsWith("vncs://"_L1);
         // Over HTTPS (or vncs://) by its certificate, or by Windows' word. (Over plain HTTP there is nothing
         // to check, and a file says "pinned" of that.)

@@ -322,6 +322,21 @@ QQuickItem* theOneToWorkOn(const QQuickWindow* window, const QString& name)
     return found.size() == 1 ? found.constFirst() : nullptr;
 }
 
+// The buttons of every kind that can be seen under an item, but none of a box that lies over the page.
+void buttonsOfThePage(const QQuickItem* under, QList<const QQuickItem*>& found)
+{
+    if (!under->isVisible() || under->inherits("QQuickOverlay")) {
+        return;
+    }
+    if (under->inherits("QQuickAbstractButton")) {
+        found.append(under);
+    }
+    const QList<QQuickItem*> children = under->childItems();
+    for (const QQuickItem* child : children) {
+        buttonsOfThePage(child, found);
+    }
+}
+
 // The line of text that says exactly this and can be seen, under an item.
 const QQuickItem* saying(const QQuickItem* under, const QString& text)
 {
@@ -1352,6 +1367,101 @@ private slots:
         QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
     }
 
+    // The quiet hours and the reminders in the section for alerts: each chosen at its line and kept at once; the times
+    // and days are there to be chosen where there are such hours, and nothing moves as they are switched on.
+    void quietHoursAndRemindersAreChosenInTheirSection_data()
+    {
+        QTest::addColumn<QSize>("size");
+        QTest::newRow("wide") << QSize(1280, 800);
+        QTest::newRow("smallest") << QSize(640, 400);
+    }
+    void quietHoursAndRemindersAreChosenInTheirSection()
+    {
+        QFETCH(QSize, size);
+        Desk desk;
+        const auto fast = [](QByteArrayView text, QByteArrayView salt,
+                             const std::stop_token&) -> base::Result<QByteArray> {
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(salt);
+            hash.addData(text);
+            return hash.result();
+        };
+        desk.security = std::make_unique<ui::AppLock>(desk.secrets, fast, [] { return 1000; });
+        desk.security->submit({}, u"example-password"_s, u"example-password"_s);
+        QTRY_VERIFY(!desk.security->restricted());
+        desk.incidents = std::make_unique<core::Incidents>(desk.folder.filePath(u"incidents"_s));
+        desk.alerts = std::make_unique<ui::AlertsView>(*desk.incidents, *desk.security);
+        desk.ownSettings.useAlerts(*desk.alerts);
+        desk.alerts->context(u"pc"_s, true);
+        QVERIFY(desk.load(size.width(), size.height()) != nullptr);
+        QVERIFY(openSettings(desk));
+        QVERIFY(choose(desk, u"alerts"_s, u"settingsAlerts"_s));
+        const QStringList chosenWithThem{u"quietFrom"_s,    u"quietTo"_s,      u"quietDay-mon"_s,
+                                         u"quietDay-tue"_s, u"quietDay-wed"_s, u"quietDay-thu"_s,
+                                         u"quietDay-fri"_s, u"quietDay-sat"_s, u"quietDay-sun"_s};
+        const auto section = [&desk] { return placeOf(shownSection(desk)); };
+        for (const QString& name : chosenWithThem) {
+            const QQuickItem* one = theOne(desk.window, name);
+            QVERIFY2(one != nullptr && !one->isEnabled(), qPrintable(name));
+            // (Whole within the section's width, the days in the smallest window too.)
+            QVERIFY2(placeOf(one).left() >= section().left() && placeOf(one).right() <= section().right(),
+                     qPrintable(name));
+        }
+        QVERIFY(bringIntoSight(desk, u"quietHours"_s));
+        const QRectF tick = placeOf(theOne(desk.window, u"quietHours"_s));
+        const QRectF below = placeOf(theOne(desk.window, u"remindAfter"_s));
+        clickOn(desk.window, theOne(desk.window, u"quietHours"_s));
+        QTRY_VERIFY(desk.settings.remembered().quietHours.areSet());
+        aFrame(desk.window);
+        QCOMPARE(placeOf(theOne(desk.window, u"quietHours"_s)), tick);
+        QCOMPARE(placeOf(theOne(desk.window, u"remindAfter"_s)), below);
+        for (const QString& name : chosenWithThem) {
+            QVERIFY2(theOne(desk.window, name)->isEnabled(), qPrintable(name));
+        }
+        // From 22:00 to 22:30, one half hour on in its list. (The pointer out of the way: a list that opens under it
+        // goes to the row it is over.)
+        QTest::mouseMove(desk.window, QPoint(1, 1));
+        QVERIFY(bringIntoSight(desk, u"quietFrom"_s));
+        QTest::keyClick(desk.window, Qt::Key_Return);
+        QTest::keyClick(desk.window, Qt::Key_Down);
+        QTest::keyClick(desk.window, Qt::Key_Return);
+        QTRY_COMPARE(desk.settings.remembered().quietHours.from, 22 * 60 + 30);
+        QVERIFY(bringIntoSight(desk, u"quietDay-fri"_s));
+        clickOn(desk.window, theOne(desk.window, u"quietDay-fri"_s));
+        QTRY_COMPARE(desk.settings.remembered().quietHours.days, QStringList{u"fri"_s});
+        // (Of seven ticks, a click on what their line says is none's.)
+        const QQuickItem* left = nullptr;
+        for (const QQuickItem* up = theOne(desk.window, u"quietDay-fri"_s); up != nullptr; up = up->parentItem()) {
+            if (up->property("shape").toString() == u"line"_s) {
+                left = up->findChild<QQuickItem*>(u"lineLeft"_s, Qt::FindDirectChildrenOnly);
+                break;
+            }
+        }
+        QVERIFY(left != nullptr);
+        QVERIFY(!left->property("enabled").toBool());
+        QVERIFY(bringIntoSight(desk, u"remindAfter"_s));
+        clickOn(desk.window, theOne(desk.window, u"remindAfter"_s));
+        QTRY_COMPARE(seenOnes(desk.window, u"choice"_s).size(), 7);
+        const auto choices = seenOnes(desk.window, u"choice"_s);
+        const auto half =
+            std::ranges::find_if(choices, [](const QQuickItem* one) { return one->property("index").toInt() == 1; });
+        QVERIFY(half != choices.end());
+        clickOn(desk.window, *half);
+        QTRY_COMPARE(desk.settings.remembered().remindAfter, 30);
+        const QStringList wrong = laidOutOtherwise(shownSection(desk));
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u'\n')));
+        QVERIFY(bringIntoSight(desk, u"quietDay-sun"_s));
+        keepPictureOf(desk.window, u"alerts-quiet-hours-%1"_s.arg(size.width()));
+        // Locked, none of it is anybody's to change.
+        desk.security->lock();
+        QTRY_VERIFY(!desk.alerts->allowed());
+        for (const QString& name : chosenWithThem + QStringList{u"quietHours"_s, u"remindAfter"_s}) {
+            const QQuickItem* one = theOne(desk.window, name);
+            QVERIFY2(one == nullptr || !one->isEnabled(), qPrintable(name));
+        }
+        QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
+    }
+
     void releaseKeyCanBeChosenFromGeneralSettings()
     {
         Desk desk;
@@ -1569,6 +1679,164 @@ private slots:
         QTRY_VERIFY(!desk.security->restricted());
         QTest::keyClick(desk.window, Qt::Key_L, Qt::ControlModifier);
         QTRY_VERIFY(desk.security->locked());
+        QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
+    }
+
+    // The page before there is a wall: no two of its buttons lie on each other, whatever it asks for and whatever the
+    // app lock is at, in the smallest window and in the usual one. (Until 0.5.0 "Sources" lay under "Lock qKVM", in the
+    // corner that both had taken.) And at its foot there is room for all three, with each of the lock's words.
+    void noTwoButtonsOfTheStartPageLieOnEachOther_data()
+    {
+        QTest::addColumn<QString>("lock");
+        QTest::addColumn<QString>("words");
+        QTest::newRow("no app lock") << u"none"_s << QString();
+        QTest::newRow("no app password yet") << u"setup"_s << u"Unlock qKVM"_s;
+        QTest::newRow("unlocked") << u"unlocked"_s << u"Lock qKVM"_s;
+        QTest::newRow("locked") << u"locked"_s << u"Unlock qKVM"_s;
+        QTest::newRow("wall screen") << u"screen"_s << u"Sign out wall screen"_s;
+    }
+    void noTwoButtonsOfTheStartPageLieOnEachOther()
+    {
+        QFETCH(QString, lock);
+        QFETCH(QString, words);
+        Desk desk;
+        if (lock != u"none"_s) {
+            const auto fast = [](QByteArrayView text, QByteArrayView salt,
+                                 const std::stop_token&) -> base::Result<QByteArray> {
+                QCryptographicHash hash(QCryptographicHash::Sha256);
+                hash.addData(salt);
+                hash.addData(text);
+                return hash.result();
+            };
+            desk.security = std::make_unique<ui::AppLock>(desk.secrets, fast, [] { return 1000; });
+            if (lock != u"setup"_s) {
+                desk.security->submit({}, u"example-password"_s, u"example-password"_s);
+                QTRY_VERIFY(!desk.security->restricted());
+            }
+            if (lock == u"locked"_s) {
+                desk.security->lock();
+                desk.security->cancel();
+                QVERIFY(desk.security->locked());
+            } else if (lock == u"screen"_s) {
+                desk.security->becameWallScreen();
+                QVERIFY(desk.security->wallScreen());
+            }
+        }
+        // (While the lock holds, the program offers neither another source nor the saved workspaces.)
+        const bool held = desk.security != nullptr && desk.security->restricted();
+        ui::WorkspacesView workspaces(desk.settings);
+        if (desk.security != nullptr) {
+            workspaces.useAppLock(*desk.security);
+        }
+        ui::WorkspacesView notHeld(desk.settings);
+
+        struct Page {
+            QString name;
+            ui::SessionView::Shown shown;
+        };
+        QList<Page> pages;
+        ui::SessionView::Shown shown;
+        pages.append({u"no server yet"_s, shown});
+        shown.problem = u"Nothing answers at that address."_s;
+        shown.tryingAgain = true;
+        pages.append({u"no answer"_s, shown});
+        shown = {};
+        shown.stage = u"signIn"_s;
+        shown.address = u"192.168.1.10:8787"_s;
+        shown.encrypted = true;
+        pages.append({u"signed out"_s, shown});
+        shown.asksName = true;
+        shown.browserOffered = true;
+        pages.append({u"signed out, several accounts"_s, shown});
+        shown.encrypted = false;
+        shown.locked = true;
+        shown.asksCode = true;
+        shown.problem = u"That is not the password."_s;
+        pages.append({u"signed out, all there is"_s, shown});
+        shown = {};
+        shown.stage = u"trust"_s;
+        shown.address = u"192.168.1.10:8787"_s;
+        shown.certificate = QStringList(32, u"AB"_s).join(u':');
+        pages.append({u"a certificate"_s, shown});
+        shown.certificateBefore = QStringList(32, u"CD"_s).join(u':');
+        pages.append({u"another certificate"_s, shown});
+        shown = {};
+        shown.stage = u"browser"_s;
+        shown.address = u"192.168.1.10:8787"_s;
+        shown.encrypted = true;
+        shown.browserPlace = u"https://192.168.1.10:8787"_s;
+        shown.browserConnectedTo = u"https://192.168.1.10:8787"_s;
+        shown.browserCode = u"WDJB-MJHT"_s;
+        shown.browserUntil = u"14:35"_s;
+        shown.browserOpened = true;
+        pages.append({u"in the browser"_s, shown});
+
+        desk.session.show(pages.constFirst().shown);
+        QVERIFY(desk.load(640, 400) != nullptr);
+        const auto offer = [&desk](ui::WorkspacesView& saved, bool sources) {
+            desk.session.showSources({}, u"connect"_s, sources);
+            const bool set = desk.window->setProperty("workspaces", QVariant::fromValue(&saved));
+            aFrame(desk.window);
+            return set;
+        };
+        QStringList wrong;
+        for (const QSize& size : {QSize(640, 400), QSize(1280, 800)}) {
+            const QString at = u"%1x%2"_s.arg(size.width()).arg(size.height());
+            desk.window->resize(size);
+            QTRY_COMPARE(desk.window->size(), size);
+            for (const Page& page : pages) {
+                desk.session.show(page.shown);
+                QVERIFY(offer(workspaces, !held));
+                keepPictureOf(desk.window, u"start-%1-%2-%3"_s.arg(lock, page.name, at));
+                QList<const QQuickItem*> buttons;
+                buttonsOfThePage(desk.window->contentItem(), buttons);
+                QVERIFY(buttons.size() >= 2);
+                QCOMPARE(theOne(desk.window, u"startSources"_s) != nullptr, !held);
+                QCOMPARE(theOne(desk.window, u"appLockButton"_s) != nullptr, lock != u"none"_s);
+                for (qsizetype one = 0; one < buttons.size(); ++one) {
+                    for (qsizetype other = one + 1; other < buttons.size(); ++other) {
+                        const QRectF first = placeOf(buttons[one]);
+                        const QRectF second = placeOf(buttons[other]);
+                        if (first.intersects(second)) {
+                            const QRectF both = first.intersected(second);
+                            wrong.append(u"%1, %2: \"%3\" and \"%4\" share %5x%6"_s
+                                             .arg(at, page.name, buttons[one]->property("text").toString(),
+                                                  buttons[other]->property("text").toString())
+                                             .arg(both.width())
+                                             .arg(both.height()));
+                        }
+                    }
+                }
+            }
+
+            // All three at the foot, whatever the lock is at: whole in the window, one beside the other.
+            QVERIFY(offer(notHeld, true));
+            const QQuickItem* saved = theOne(desk.window, u"startWorkspaces"_s);
+            const QQuickItem* sources = theOne(desk.window, u"startSources"_s);
+            const QQuickItem* locking = theOne(desk.window, u"appLockButton"_s);
+            QVERIFY(saved != nullptr);
+            QVERIFY(sources != nullptr);
+            const QRectF whole(QPointF(0, 0), QSizeF(size));
+            QVERIFY2(whole.contains(placeOf(saved)) && whole.contains(placeOf(sources)), qPrintable(at));
+            QVERIFY2(placeOf(saved).right() < placeOf(sources).left(), qPrintable(at));
+            if (lock == u"none"_s) {
+                QVERIFY(locking == nullptr);
+                QCOMPARE(placeOf(sources).bottomRight(), whole.bottomRight() - QPointF(16, 16));
+            } else {
+                QVERIFY(locking != nullptr);
+                QCOMPARE(locking->property("text").toString(), words);
+                QVERIFY2(whole.contains(placeOf(locking)), qPrintable(at));
+                // (On one line, or one above the other where the window is narrow.)
+                const QRectF one = placeOf(sources);
+                const QRectF other = placeOf(locking);
+                const bool beside = one.right() < other.left() && qFuzzyCompare(one.center().y(), other.center().y());
+                const bool above = one.bottom() < other.top() && qFuzzyCompare(one.right(), other.right());
+                if (size.width() < 760 ? !above : !beside) {
+                    wrong.append(u"%1, at the foot: \"Sources\" is not where it belongs by \"%2\""_s.arg(at, words));
+                }
+            }
+        }
+        QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u'\n')));
         QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
     }
 
@@ -2044,7 +2312,7 @@ private slots:
         const QList<std::tuple<QString, QString, int, int>> all{
             {u"kvms"_s, u"settingsKvms"_s, 0, 2},         {u"actions"_s, u"settingsActions"_s, 0, 0},
             {u"files"_s, u"settingsFiles"_s, 4, 0},       {u"general"_s, u"settingsGeneral"_s, 5, 0},
-            {u"video"_s, u"settingsVideo"_s, 2, 0},       {u"alerts"_s, u"settingsAlerts"_s, 4, 0},
+            {u"video"_s, u"settingsVideo"_s, 2, 0},       {u"alerts"_s, u"settingsAlerts"_s, 8, 0},
             {u"security"_s, u"settingsSecurity"_s, 2, 0}, {u"updates"_s, u"settingsUpdates"_s, 4, 0},
             {u"about"_s, u"settingsAbout"_s, 2, 2}};
         for (const auto& [key, section, lines, rows] : all) {

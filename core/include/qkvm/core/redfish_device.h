@@ -575,6 +575,7 @@ private:
         bool refused = false;       // a command the controller answered 401 under its session (not done)
         std::shared_ptr<Held> held; // (where it has a time)
         bool listedAnew = false;    // a command: its controller's list read anew for it, and its computer judged
+        quint64 askedAs = 0;        // the number it went by, the last time it went (ReadAt::asked)
     };
     // What a question with a time is answered with where its time is over before it could go: never sent.
     static constexpr const char* tooLateCode = "too_late";
@@ -737,11 +738,20 @@ private:
     // the look is said as `why`, or as what found it gone.
     void stillThere(const base::Error& why);
     std::optional<base::Error> heldBack() const;
+    // When a question was asked (each time it goes, again after a 401 too), and when its answer came: both on one count
+    // of this driver's, raised at each (m_asks). Of two reads, the one asked after the other's answer came is the later
+    // one for certain; which of two that were out together the board answered later, nothing says (the outside review
+    // of 0.3.0, part B, z1.5).
+    struct ReadAt {
+        quint64 asked = 0;
+        quint64 answered = 0;
+    };
     // What comes with a computer read and judged: the session it was judged under (whatever was signed in since),
-    // and the mark the controller put on its state (redfish::markOf; empty: none).
+    // the mark the controller put on its state (redfish::markOf; empty: none), and when it was read.
     struct Checked {
         QByteArray token;
         QByteArray mark;
+        ReadAt at;
     };
     // The computer at `place`, read and judged by the number it gives for itself under that very session; where `by`
     // is given (this driver's clock; 0: as any question), held to that: its question (Ask::by), and the judge's own
@@ -769,11 +779,13 @@ private:
     // under another (signed in anew meanwhile, maybe at another controller) is not taken for this server's.
     bool underJudged() const { return !m_checkedToken.isEmpty() && m_answeredToken == m_checkedToken; }
 
-    // The press of a button: the kinds of it that would do what is wanted, as the resource (its computer, or its
-    // controller) offers them; the command, sent only among that resource's own actions (6-F1); what came of it;
-    // whether it was carried out.
+    // The press of a button: which server answers and what it is to do, by one read of its computer (again after its
+    // choices were read on a page of their own, 6-F3); the kinds of it that would do what is wanted, as the resource
+    // (its computer, or its controller) offers them; the command, sent only among that resource's own actions (6-F1);
+    // what came of it; whether it was carried out.
+    void decide(const std::shared_ptr<Pressing>& pressing, const Places& places);
     void offer(const std::shared_ptr<Pressing>& pressing, const QJsonObject& resource, QLatin1StringView action,
-               const QString& place, const QStringList& wanted);
+               const QString& place, const QStringList& wanted, const Places& places);
     void press(const std::shared_ptr<Pressing>& pressing, const QString& target, const QString& kind);
     void carriedOut(const std::shared_ptr<Pressing>& pressing, qint64 until, const QString& seen);
     void pressed(const std::shared_ptr<Pressing>& pressing, const base::Result<Done>& result);
@@ -821,16 +833,18 @@ private:
     void restartIntoSetup(const std::shared_ptr<Setup>& setup);
     void sendTheRestart(const std::shared_ptr<Setup>& setup);
     // Why the restart is not to go, by its computer as read right before it (its power, its boot override); nothing:
-    // it goes. Notes what that read shows on the press, as every read after its change does.
+    // it goes. Notes what that read shows on the press, as every read after its change does (what it shows of another
+    // tool's override is kept in mind before: keepInMind).
     std::optional<base::Error> notToRestart(const std::shared_ptr<Setup>& setup, const QJsonObject& computer);
     // What a read of a computer shows of its boot override is kept in mind by every press under way at that place whose
     // change may have gone out (Setup::keepInMind): the press's own reads do so themselves, and so do the discovery's,
     // which reads the same computer anew after a 401 (placesOf, nextComputer; the seventh re-check of the outside
-    // review of 0.2.1, t1.2).
-    void keepInMind(const QString& place, const QJsonObject& system);
+    // review of 0.2.1, t1.2). `at`: when it was read, which is what tells the later of two (z1.5).
+    void keepInMind(const QString& place, const QJsonObject& system, const ReadAt& at);
     // Whether the clearing is not to be sent over what this read of the computer shows, and what is then said of the
     // override (`left`: nothing where there is nothing to clear). Nothing at all: it is to be sent. Asked of the
-    // clearing's own read, and of the read made anew where the clearing is asked again after a 401 (x1.7).
+    // clearing's own read, and of the read made anew where the clearing is asked again after a 401 (x1.7), once it was
+    // kept in mind.
     std::optional<std::optional<QString>> notToClear(const std::shared_ptr<Setup>& setup, const QJsonObject& computer);
     // ...and the press ended for that: nothing sent, the override cleared where it is this press's, and said.
     void refuseTheRestart(const std::shared_ptr<Setup>& setup, const base::Error& why);
@@ -921,6 +935,10 @@ private:
     // session, and that session; another server found at its address, said until this one answers again.
     QString m_machine;
     QByteArray m_answeredToken;
+    // The count every question and every answer is numbered on, and the last answer's (ReadAt; z1.5): read by whoever
+    // is handed that answer, before anything else runs, as the session of it is.
+    quint64 m_asks = 0;
+    ReadAt m_lastAnswer;
     QByteArray m_checkedToken;
     // ...and of that judgement: the place of the computer it was of; whether it rests on that computer being the only
     // one its controller listed (it gave no number); and when that list was read (this driver's clock; -1: none). A

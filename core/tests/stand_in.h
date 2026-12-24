@@ -357,6 +357,15 @@ public:
     // olderServer): aQkvm040 says a qKVM 0.4.0. Empty: it is answered by the case's own answers, as anything else.
     QByteArray saysItIs;
     QList<Asked> healthAsked;
+    // Over plain HTTP the program asks what answers there first of all on every line it makes to a qKVM server, and
+    // keeps what follows to that line (its proof: ServerLines): `/healthz`, without the X-QKVM that each call of the
+    // program's carries, the one that asks what the server is among them. It is answered here as a qKVM 0.4.0 answers
+    // it (or as saysItIs has it), the line kept for what follows, whatever this server does with its lines otherwise,
+    // and noted here and nowhere else: a case of something else counts its calls and not their lines' proofs.
+    QList<Asked> proofs;
+    // ...but where a case plays what answers there itself (another program at the server's address, a server that says
+    // another version or ends that line): then it is answered by the case's own answers, and noted among `asked`.
+    bool provesByItsAnswers = false;
     // Called after a complete request is recorded, before its answer is queued. Certificate
     // replacement tests can switch listeners at the last probe without racing a wall clock.
     std::function<void()> beforeAnswer;
@@ -602,6 +611,16 @@ private:
         one.line = m_lineNumbers.value(line);
         one.at = line->localAddress();
         m_reading.remove(line);
+        // (One that says who asks, or sends anything, is no proof: it is noted among `asked`, where a case sees it.)
+        if (one.method == "GET" && one.path == "/healthz" && !one.headers.contains("x-qkvm") &&
+            !one.headers.contains("cookie") && one.body.isEmpty() && !m_encrypted && !provesByItsAnswers) {
+            proofs.append(one);
+            const QByteArray says = saysItIs.isEmpty() ? QByteArray(aQkvm040) : saysItIs;
+            line->write("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+                        QByteArray::number(says.size()) + "\r\n\r\n" + says);
+            m_answeredAt.insert(line, m_clock.elapsed());
+            return;
+        }
         const bool itself = !saysItIs.isEmpty() && one.path == "/healthz";
         (itself ? healthAsked : asked).append(one);
 

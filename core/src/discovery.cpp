@@ -186,7 +186,7 @@ QList<Discovery::Network> Discovery::networks()
     return result;
 }
 
-base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& scopes)
+base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& scopes, qsizetype tailnets)
 {
     QList<Target> targets;
     QHash<QString, int> positions;
@@ -222,7 +222,7 @@ base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& 
             return invalid(u"A search can include at most %1 addresses. Choose a smaller range."_s.arg(maxTargets));
         }
         positions.insert(key, static_cast<int>(targets.size()));
-        targets.append({address, tryHttp, engines});
+        targets.append({address, tryHttp, engines, {}});
         keptToItsScopes(targets.last());
         return {};
     };
@@ -309,15 +309,15 @@ base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& 
             }
         }
     }
-    if (targets.isEmpty()) {
+    if (targets.isEmpty() && tailnets == 0) {
         return invalid(u"Choose a network or enter an address range to search."_s);
     }
     return targets;
 }
 
-base::Result<Discovery::Plan> Discovery::planFor(const QStringList& scopes)
+base::Result<Discovery::Plan> Discovery::planFor(const QStringList& scopes, qsizetype tailnets)
 {
-    auto targets = targetsFor(scopes);
+    auto targets = targetsFor(scopes, tailnets);
     if (!targets) {
         return targets.error();
     }
@@ -363,7 +363,11 @@ Discovery::Discovery(QObject* parent)
               probe->askForAnEngine(address, std::move(done));
           },
           parent)
-{}
+{
+    m_askTailnet = [](const tailnet::Program& program, QObject* lifetime, std::function<void(tailnet::Said)> done) {
+        tailnet::ask(program, lifetime, std::move(done));
+    };
+}
 
 Discovery::Discovery(Probe probe, QObject* parent) : QObject(parent), m_probe(std::move(probe)) {}
 
@@ -380,12 +384,13 @@ Discovery::~Discovery()
     releaseSearch(this);
 }
 
-base::Result<void> Discovery::start(const QStringList& scopes, bool confirmedLarge)
+base::Result<void> Discovery::start(const QStringList& scopes, bool confirmedLarge,
+                                    const QList<tailnet::Program>& tailnets)
 {
     if (m_running) {
         return base::Error{"busy", "A search is already running. Stop it before starting another."};
     }
-    auto targets = targetsFor(scopes);
+    auto targets = targetsFor(scopes, tailnets.size());
     if (!targets) {
         return targets.error();
     }
@@ -399,6 +404,7 @@ base::Result<void> Discovery::start(const QStringList& scopes, bool confirmedLar
                            "A search is already running in another window. Stop it there before starting another."};
     }
     m_targets = std::move(targets).value();
+    m_tailnets = m_askTailnet ? tailnets : QList<tailnet::Program>{};
     m_next = 0;
     m_completed = 0;
     m_listed.clear();
@@ -408,14 +414,91 @@ base::Result<void> Discovery::start(const QStringList& scopes, bool confirmedLar
     // No request, result or progress signal arrives until start() has returned.
     QTimer::singleShot(0, this, [this, generation] {
         if (m_running && m_generation == generation) {
-            QPointer<Discovery> alive(this);
-            emit progress(0, static_cast<int>(m_targets.size()));
-            if (alive) {
-                pump(generation);
+            if (m_tailnets.isEmpty()) {
+                begin(generation);
+            } else {
+                askTheTailnets(generation);
             }
         }
     });
     return {};
+}
+
+void Discovery::askTheTailnets(quint64 generation)
+{
+    m_tailnetsSaid = QList<std::optional<tailnet::Said>>(m_tailnets.size());
+    auto* attempt = new QObject(m_run.get()); // NOLINT(cppcoreguidelines-owning-memory): owned by the run's Qt lifetime
+    const QPointer<Discovery> scanner(this);
+    const QPointer<QObject> lifetime(attempt);
+    // (All at once: two that are slow take no longer than one.)
+    for (qsizetype index = 0; index < m_tailnets.size(); ++index) {
+        m_askTailnet(m_tailnets.at(index), attempt, [scanner, lifetime, generation, index](const tailnet::Said& said) {
+            if (!scanner || !lifetime) {
+                return;
+            }
+            // (As a probe's answer: never inside its own callback.)
+            QTimer::singleShot(0, scanner, [scanner, generation, index, said] {
+                if (scanner) {
+                    scanner->tailnetAnswered(generation, index, said);
+                }
+            });
+        });
+    }
+}
+
+void Discovery::tailnetAnswered(quint64 generation, qsizetype index, const tailnet::Said& said)
+{
+    if (!m_running || generation != m_generation || index >= m_tailnetsSaid.size() || m_tailnetsSaid.at(index)) {
+        return;
+    }
+    m_tailnetsSaid[index] = said;
+    QList<tailnet::Said> all;
+    for (const std::optional<tailnet::Said>& one : std::as_const(m_tailnetsSaid)) {
+        if (!one) {
+            return;
+        }
+        all.append(*one);
+    }
+    m_tailnetsSaid.clear();
+    // Asked after this PC's own networks, each once, and only at an address of the shared space: whatever a tailnet's
+    // command says, nothing else is asked for it.
+    QSet<QString> listed;
+    for (const tailnet::Said& one : std::as_const(all)) {
+        for (const tailnet::Peer& peer : one.peers) {
+            if (!tailnet::inSharedSpace(peer.address) || listed.contains(peer.address)) {
+                continue;
+            }
+            listed.insert(peer.address);
+            QUrl address;
+            address.setScheme(u"https"_s);
+            address.setHost(peer.address);
+            m_targets.append({address, true, kvm::enginePlacesOf(address, false), peer.name});
+        }
+    }
+    const QPointer<Discovery> alive(this);
+    for (const tailnet::Said& one : std::as_const(all)) {
+        if (!one.note.isEmpty()) {
+            emit note(one.note);
+            if (!alive || !m_running || generation != m_generation) {
+                return;
+            }
+        }
+    }
+    begin(generation);
+}
+
+void Discovery::begin(quint64 generation)
+{
+    const QPointer<Discovery> alive(this);
+    emit progress(0, static_cast<int>(m_targets.size()));
+    if (!alive || !m_running || generation != m_generation) {
+        return;
+    }
+    if (m_targets.isEmpty()) {
+        stop(false); // (tailnets alone were searched, and none has a machine to ask)
+    } else {
+        pump(generation);
+    }
 }
 
 void Discovery::cancel()
@@ -432,6 +515,7 @@ void Discovery::stop(bool cancelled)
     m_active.clear();
     m_enginesActive.clear();
     m_pending.clear();
+    m_tailnetsSaid.clear();
     m_run.reset();
     releaseSearch(this);
     emit finished(cancelled);
@@ -578,6 +662,7 @@ void Discovery::over(quint64 generation, int index)
     }
     const Pending done = m_pending.take(index);
     const auto& [address, answer] = *done.families;
+    const QString name = m_targets[index].name;
     QPointer<Discovery> alive(this);
     // (Listed once in a search: a scope at an address and a range over it are two targets, which may find one there
     // both, 3-F11. Once by its kind and its address: a KVM of a known family at an engine's TLS port, and the engine a
@@ -592,8 +677,9 @@ void Discovery::over(quint64 generation, int index)
     };
     if (recognized(answer.kind) && firstListing(address, answer.kind)) {
         // A shared certificate is not an identity: two IPs may be different cloned devices.
-        // We never join them or change a saved device merely because their fingerprints match.
-        emit found(Device{address, answer.kind, answer.shown, answer.trustedByWindows});
+        // Each is said, and no saved device is changed merely because their fingerprints match. (The box shows a
+        // Comet or a PiKVM found so at two addresses in one row, with both, as the web does: DiscoveryView::list.)
+        emit found(Device{address, answer.kind, answer.shown, answer.trustedByWindows, name});
         if (!alive || !m_running || generation != m_generation) {
             return;
         }
@@ -606,7 +692,8 @@ void Discovery::over(quint64 generation, int index)
             listed.setPort(listed.scheme() == "https"_L1 ? 443 : 80);
         }
         if (firstListing(listed, KvmProbe::Kind::Amt)) {
-            emit found(Device{listed, KvmProbe::Kind::Amt, engine->second.shown, engine->second.trustedByWindows});
+            emit found(
+                Device{listed, KvmProbe::Kind::Amt, engine->second.shown, engine->second.trustedByWindows, name});
             if (!alive || !m_running || generation != m_generation) {
                 return;
             }
