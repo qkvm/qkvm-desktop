@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -45,6 +46,8 @@
 #include "session_view.h"
 #include "source.h"
 #include "stand_in.h"
+#include "thread_held.h"
+#include "turns_of_this_thread.h"
 #include "wall_key.h"
 #include "wall_model.h"
 #include "wall_screen.h"
@@ -56,6 +59,7 @@ using core::testing::Answered;
 using core::testing::Asked;
 using core::testing::MadeUpKvm;
 using core::testing::StandIn;
+using core::testing::Stillness;
 
 namespace {
 
@@ -257,6 +261,8 @@ struct Qkvm {
     // Every pass asked for, by its address.
     QList<QByteArray> passes;
     QString state = u"online"_s;
+    // The trouble behind that state, by its code; empty: none is said.
+    QString errorCode;
     std::optional<QStringList> capabilities;
     // The input each machine's KVM says it shows, of three; none: it says nothing of inputs. And how often how the
     // machines are was asked.
@@ -370,6 +376,11 @@ struct Qkvm {
             QJsonObject all;
             for (const QString& machine : std::as_const(machines)) {
                 all[machine] = QJsonObject{{u"state"_s, state}, {u"console"_s, consoles}};
+                if (!errorCode.isEmpty()) {
+                    auto status = all[machine].toObject();
+                    status[u"error"_s] = QJsonObject{{u"code"_s, errorCode}, {u"message"_s, u"It says why."_s}};
+                    all[machine] = status;
+                }
                 // (Each row of the machine its wall names, as a server 0.4.0 says it: one that names none is not taken
                 // for a tile the wall names one at, the outside review of 0.2.1, 3.1.)
                 if (const QString target = targetOf(machine); !target.isEmpty()) {
@@ -815,6 +826,91 @@ struct Program {
     Window window;
 };
 
+// The longest that the thread the windows are drawn on may stand still by what is done to a machine, whatever that
+// machine does meanwhile, before a case here says it was held up: this tests' own bound, no promise of the program's.
+// It is for a hold of half a second (planted, one is measured at 501 to 520 ms), and leaves room to a PC with far more
+// to do than processors, on which this measures up to 330 ms with nothing held (thread_held.h takes off most of that).
+constexpr qint64 mostHeldMs = 400;
+
+// Keyboard and mouse on a machine that is shown large in a window: a KVM of this PC's own wall, or a machine of a qKVM
+// server's. (Every wall asks how its machines are once a minute: nothing but what a test does is under way.)
+struct Taken {
+    explicit Taken(bool ofAServer) : ofAServer(ofAServer)
+    {
+        desk.firstQkvm.live = true;
+        machine.setInFront(true);
+        QString which;
+        if (ofAServer) {
+            desk.comeTo(desk.first);
+            which = key(desk.first, u"a"_s);
+        } else {
+            which = key(desk.pc, desk.addKvm(u"Rack KVM"_s));
+            MadeUpKvm& kvm = *desk.kvms.front();
+            // (Its picture comes, so that nothing wakes its video by a further line; and it says now and then that it
+            // is there, as a real one does: a line on which nothing comes for three seconds is cut. Two lines stand to
+            // it, for its events and for its keys, and either may have come last.)
+            const QByteArray picture = core::testing::jpeg(1920, 1080);
+            Answered stream(200,
+                            "--boundarydonotcross\r\nContent-Type: image/jpeg\r\nContent-Length: " +
+                                QByteArray::number(picture.size()) + "\r\n\r\n" + picture +
+                                "\r\n--boundarydonotcross\r\n",
+                            "multipart/x-mixed-replace;boundary=boundarydonotcross");
+            stream.streams = true;
+            kvm.instead.insert("/streamer/stream", stream);
+            QObject::connect(&saysItIsThere, &QTimer::timeout, &saysItIsThere,
+                             [&kvm] { kvm.stand->live.sayRawOnEach(uR"({"event_type":"pong","event":{}})"_s); });
+            saysItIsThere.start(400);
+            desk.comeToThisPc();
+        }
+        desk.merged.drive(window.wall, machine);
+        window.wall.setEnlargedPixels(1000);
+        static_cast<void>(QTest::qWaitFor([&] { return keysOf(window.wall).contains(which); }, 10'000));
+        window.wall.enlarge(which);
+    }
+
+    // Asks for them, and is given them.
+    bool take()
+    {
+        if (!QTest::qWaitFor([&] { return view.isPossible(); }, 10'000)) {
+            return false;
+        }
+        view.take();
+        if (ofAServer) {
+            if (!QTest::qWaitFor([&] { return !line().saidOf(u"control"_s).isEmpty(); }, 10'000)) {
+                return false;
+            }
+            line().say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
+        }
+        return QTest::qWaitFor([&] { return view.isOn(); }, 10'000);
+    }
+    // Where the machine hears its keys: the server's live line, or the KVM's own.
+    core::testing::LiveStandIn& line() { return ofAServer ? desk.firstServer.live : desk.kvms.front()->stand->live; }
+    // How many keys went down or up on it.
+    qsizetype keysHeard()
+    {
+        if (ofAServer) {
+            return line().saidOf(u"k"_s).size();
+        }
+        return std::ranges::count_if(
+            line().said, [](const QJsonObject& word) { return word.value(u"event_type"_s).toString() == u"key"_s; });
+    }
+    // The key A, down and up again.
+    void tapA()
+    {
+        constexpr input::Pressed keyA{0x1E, false, 0x41};
+        keys.press(keyA);
+        keys.release(keyA);
+    }
+
+    bool ofAServer;
+    Desk desk{60'000, 60'000};
+    Window& window = desk.window();
+    ui::ControlView view;
+    ui::KeysByHand keys;
+    ui::MachineControl machine{view, keys};
+    QTimer saysItIsThere;
+};
+
 // Whether whoever sits at the window can do nothing to any machine: no way into a menu is drawn,
 // no card may be acted on, and neither does this machine's menu open nor is the machine picked.
 bool nothingActs(Window& window, const QString& machine)
@@ -841,6 +937,14 @@ bool nothingActs(Window& window, const QString& machine)
 // machines of several sources at once.
 class TestMergedWall : public QObject {
     Q_OBJECT
+
+    // Of this PC's own wall, or of a qKVM server's.
+    static void whoseMachine()
+    {
+        QTest::addColumn<bool>("ofAServer");
+        QTest::newRow("a KVM of this PC's own wall") << false;
+        QTest::newRow("a machine of a qKVM server's") << true;
+    }
 
 private slots:
     void aMachinesNoteIsSeenOnceItsDetailsAreOpened()
@@ -967,6 +1071,72 @@ private slots:
         screen.isDisplay = true;
         server.tellWho(screen);
         QVERIFY(!offers(u"one/a"_s));
+        merged.remove(wall);
+    }
+
+    void theHolesOfAMachinesFirmwareAreToldToAnAdminOfItsQkvmInPersonAlone()
+    {
+        // Two servers from before 0.6.0, which say nothing of them, and this PC's own wall: one is an admin at the one
+        // server and an operator at the other. Of this PC's own it is always told.
+        NamedSource first(u"one"_s, {u"a"_s});
+        NamedSource second(u"two"_s, {u"b"_s});
+        NamedSource own(u"pc"_s, {u"c"_s});
+        for (core::Status* status :
+             {&first.named.status[u"a"_s], &second.named.status[u"b"_s], &own.named.status[u"c"_s]}) {
+            status->model = u"RM10"_s;
+            status->version = u"V1.9.0 release2"_s;
+        }
+        for (NamedSource* source : {&first, &second, &own}) {
+            for (core::Machine& machine : source->named.wall.machines) {
+                machine.kind = u"kvmd"_s;
+                machine.own = source == &own;
+            }
+        }
+        ui::WallView wall;
+        ui::ActionsView actions;
+        ui::MergedWall merged(wall);
+        for (NamedSource* source : {&first, &second, &own}) {
+            QVERIFY(merged.addSource(*source));
+        }
+        merged.add(wall, actions, {});
+        core::Account operating = anAdmin();
+        operating.role = u"operator"_s;
+        first.enter();
+        second.enter(operating);
+        own.enter();
+        for (NamedSource* source : {&first, &second, &own}) {
+            source->feed().start();
+        }
+        QTRY_COMPARE(wall.machines()->rowCount(), 3);
+        const auto isTold = [&actions] { return !actions.menu().value(u"firmware"_s).toMap().isEmpty(); };
+        const auto tells = [&](const QString& key) {
+            actions.open(key);
+            const bool open = !actions.menu().isEmpty();
+            const bool told = isTold();
+            actions.close();
+            return open && told;
+        };
+        QTRY_VERIFY(tells(u"one/a"_s));
+        QVERIFY(!tells(u"two/b"_s));
+        QTRY_VERIFY(tells(u"pc/c"_s));
+        // Made an operator while its menu is open, and an admin again: the menu stays, and says it only to an admin.
+        actions.open(u"one/a"_s);
+        QVERIFY(isTold());
+        first.tellWho(operating);
+        QVERIFY(!actions.menu().isEmpty());
+        QVERIFY(!isTold());
+        first.tellWho(anAdmin());
+        QVERIFY(isTold());
+        // (What is said of who sits at another source changes nothing here.)
+        second.tellWho(anAdmin());
+        QVERIFY(isTold());
+        actions.close();
+        QVERIFY(tells(u"two/b"_s));
+        // One who still has to set up a second factor is no admin yet, as far as that goes.
+        core::Account enrolling = anAdmin();
+        enrolling.mustEnroll = true;
+        first.tellWho(enrolling);
+        QVERIFY(!tells(u"one/a"_s));
         merged.remove(wall);
     }
 
@@ -2705,32 +2875,55 @@ private slots:
 
     // M6 2h, after its report: the card of a server's machine in use elsewhere has "Show here" only for whoever may
     // act there (an operator or an admin), as the page has it; a viewer sees none, and none where the program
-    // only shows. (Before: a viewer saw the button, and it did nothing.)
+    // only shows. (Before: a viewer saw the button, and it did nothing.) The same of "Type the code", on the card of
+    // one that needs a two-factor code: on the card, and in the large view, which shows the same card's; and it goes
+    // with the moment this PC becomes a wall screen. (The merged review of 0.6.0, c-2, read cardFor, which gives every
+    // card its button, and not MergedWall::build, which takes it away.)
     void showHereIsOnlyForWhoeverMayActThere_data()
     {
         QTest::addColumn<QString>("role");
-        QTest::addColumn<bool>("button");
-        QTest::newRow("a viewer") << u"viewer"_s << false;
-        QTest::newRow("an operator") << u"operator"_s << true;
-        QTest::newRow("an admin") << u"admin"_s << true;
+        QTest::addColumn<bool>("needsACode");
+        QTest::addColumn<QString>("button");
+        QTest::newRow("a viewer") << u"viewer"_s << false << QString();
+        QTest::newRow("an operator") << u"operator"_s << false << u"Show here"_s;
+        QTest::newRow("an admin") << u"admin"_s << false << u"Show here"_s;
+        QTest::newRow("a code, a viewer") << u"viewer"_s << true << QString();
+        QTest::newRow("a code, an operator") << u"operator"_s << true << u"Type the code"_s;
+        QTest::newRow("a code, an admin") << u"admin"_s << true << u"Type the code"_s;
     }
     void showHereIsOnlyForWhoeverMayActThere()
     {
         QFETCH(QString, role);
-        QFETCH(bool, button);
+        QFETCH(bool, needsACode);
+        QFETCH(QString, button);
+        const bool may = !button.isEmpty();
         Desk desk;
         desk.firstQkvm.role = role;
-        desk.firstQkvm.state = u"busy"_s;
+        desk.firstQkvm.state = needsACode ? u"auth"_s : u"busy"_s;
+        if (needsACode) {
+            desk.firstQkvm.errorCode = u"code_needed"_s;
+        }
         Window& window = desk.window();
         desk.comeTo(desk.first);
         QTRY_COMPARE(keysOf(window.wall).size(), 2);
         const QString a = key(desk.first, u"a"_s);
-        QTRY_COMPARE(onTheCardOf(window.wall, a, ui::WallModel::StateRole).toString(), u"busy"_s);
-        QCOMPARE(onTheCardOf(window.wall, a, ui::WallModel::ActionRole).toString(),
-                 button ? u"Show here"_s : QString());
+        QTRY_COMPARE(onTheCardOf(window.wall, a, ui::WallModel::ToneRole).toString(), u"busy"_s);
+        QCOMPARE(onTheCardOf(window.wall, a, ui::WallModel::ActionRole).toString(), button);
+        window.wall.enlarge(a);
+        QCOMPARE(window.wall.enlargedCard().value(u"action"_s).toString(), button);
+        // A wall screen has none, whoever came to that server; and it is there again once the screen is signed out.
+        desk.screen.becameOneFor(u"second"_s);
+        QVERIFY(desk.merged.onlyShows());
+        QCOMPARE(onTheCardOf(window.wall, a, ui::WallModel::ActionRole).toString(), QString());
+        QCOMPARE(window.wall.enlarged(), a);
+        QCOMPARE(window.wall.enlargedCard().value(u"action"_s).toString(), QString());
+        desk.screen.signedOutAt(u"second"_s);
+        QVERIFY(!desk.merged.onlyShows());
+        QCOMPARE(onTheCardOf(window.wall, a, ui::WallModel::ActionRole).toString(), button);
         // And pressed all the same, it does nothing.
         window.actions.cardAction(a);
-        QCOMPARE(window.actions.question().isEmpty(), !button);
+        QCOMPARE(window.actions.question().isEmpty(), !may || needsACode);
+        QCOMPARE(window.actions.form().isEmpty(), !may || !needsACode);
     }
 
     void capabilityChangesDisableAndReleaseControlWithoutClosingAllowedVideo()
@@ -2865,15 +3058,15 @@ private slots:
         desk.firstServer.live.say({{u"t"_s, u"control"_s}, {u"on"_s, true}});
         QTRY_VERIFY(view.isOn());
         const int held = desk.firstQkvm.statusAsked;
-        QTest::qWait(2300);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(2300);
         QVERIFY2(desk.firstQkvm.statusAsked >= held + 2,
                  qPrintable(QString::number(desk.firstQkvm.statusAsked - held)));
         QVERIFY(view.isOn());
         // Switched elsewhere: given back within about a second.
         desk.firstQkvm.shows = 1;
-        QElapsedTimer since;
-        since.start();
-        while (view.isOn() && since.elapsed() < 1800) {
+        turns.again();
+        while (view.isOn() && turns.ms() < 1800) {
             QTest::qWait(20);
         }
         QVERIFY2(!view.isOn(), "still held 1.8 s after the switch");
@@ -2964,6 +3157,9 @@ private slots:
             desk.first.feed().lookNowAt(u"a"_s);
         });
         qint64 lastWordAt = -1;
+        // (By this thread's own time as well, from that word on: a PC that stands still gives nothing back late.)
+        core::testing::TurnsOfThisThread sinceThatWord;
+        qint64 givenBackAfterMs = -1;
         int words = 0;
         bool wordMade = false;
         desk.firstQkvm.statusSaid = [&] { wordMade = desk.firstQkvm.shows.value_or(-1) >= 0; };
@@ -2976,6 +3172,7 @@ private slots:
         QObject::connect(&feed, &core::WallFeed::statusObserved, &hearing, [&](bool contact) {
             if (std::exchange(wordMade, false) && contact) {
                 lastWordAt = clock.elapsed();
+                sinceThatWord.again();
                 ++words;
             }
         });
@@ -3008,6 +3205,7 @@ private slots:
         QObject::connect(&view, &ui::ControlView::changed, &watching, [&] {
             if (givenBackAt < 0 && !view.isOn()) {
                 givenBackAt = clock.elapsed();
+                givenBackAfterMs = sinceThatWord.ms();
                 listenedAsGivenBack = keys.listens;
             }
         });
@@ -3034,8 +3232,8 @@ private slots:
         // the next and asking nothing, may pass it, and is failed by the control's own test in steps of its own,
         // test_control's keyboardAndMouseAreGivenBackAtTheFirstTurnOnceTheWordIsOld; the outside review of 0.4.0's
         // test timings, F5.)
-        QVERIFY2(after < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
-                 qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
+        QVERIFY2(givenBackAfterMs < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
+                 qPrintable(u"given back %1 ms after the last word"_s.arg(givenBackAfterMs)));
         // (And at the first of its looks once the word was older than allowed, whatever the load: the control asked
         // none while they were held, after that time. Each look it asks while the word is fresh, and at the first once
         // it is not, it gives them back instead; told the word in the wall's own answer, before the time counted here.
@@ -3088,6 +3286,9 @@ private slots:
             desk.first.feed().lookNowAt(u"a"_s);
         });
         qint64 lastWordAt = -1;
+        // (By this thread's own time as well, from that word on: a PC that stands still gives nothing back late.)
+        core::testing::TurnsOfThisThread sinceThatWord;
+        qint64 givenBackAfterMs = -1;
         int saidNoneWhileHeld = 0;
         bool wordMade = false;
         desk.firstQkvm.statusSaid = [&] { wordMade = desk.firstQkvm.shows.value_or(-1) >= 0; };
@@ -3097,6 +3298,7 @@ private slots:
         QObject::connect(&feed, &core::WallFeed::statusObserved, &hearing, [&](bool contact) {
             if (std::exchange(wordMade, false) && contact) {
                 lastWordAt = clock.elapsed();
+                sinceThatWord.again();
             }
             if (contact && feed.status().contains(u"a"_s) && feed.status().value(u"a"_s).shownPort < 0 && view.isOn()) {
                 ++saidNoneWhileHeld;
@@ -3130,6 +3332,7 @@ private slots:
         QObject::connect(&view, &ui::ControlView::changed, &watching, [&] {
             if (givenBackAt < 0 && !view.isOn()) {
                 givenBackAt = clock.elapsed();
+                givenBackAfterMs = sinceThatWord.ms();
                 listenedAsGivenBack = keys.listens;
             }
         });
@@ -3160,8 +3363,8 @@ private slots:
         // the next and asking nothing, may pass it, and is failed by the control's own test in steps of its own,
         // test_control's keyboardAndMouseAreGivenBackAtTheFirstTurnOnceTheWordIsOld; the outside review of 0.4.0's
         // test timings, F5.)
-        QVERIFY2(after < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
-                 qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
+        QVERIFY2(givenBackAfterMs < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
+                 qPrintable(u"given back %1 ms after the last word"_s.arg(givenBackAfterMs)));
         // (And at the first of its looks once the word was older than allowed, whatever the load: the control asked
         // none while they were held, after that time. Each look it asks while the word is fresh, and at the first once
         // it is not, it gives them back instead; told the word in the wall's own answer, before the time counted here.
@@ -3216,6 +3419,9 @@ private slots:
             desk.first.feed().lookNowAt(u"a"_s);
         });
         qint64 lastWordAt = -1;
+        // (By this thread's own time as well, from that word on: a PC that stands still gives nothing back late.)
+        core::testing::TurnsOfThisThread sinceThatWord;
+        qint64 givenBackAfterMs = -1;
         int words = 0;
         int ofAnother = 0;
         bool wordMade = false;
@@ -3229,6 +3435,7 @@ private slots:
         QObject::connect(&feed, &core::WallFeed::statusObserved, &hearing, [&](bool contact) {
             if (std::exchange(wordMade, false) && contact) {
                 lastWordAt = clock.elapsed();
+                sinceThatWord.again();
                 ++words;
             }
         });
@@ -3256,6 +3463,7 @@ private slots:
         QObject::connect(&view, &ui::ControlView::changed, &watching, [&] {
             if (givenBackAt < 0 && !view.isOn()) {
                 givenBackAt = clock.elapsed();
+                givenBackAfterMs = sinceThatWord.ms();
                 listenedAsGivenBack = keys.listens;
             }
         });
@@ -3285,8 +3493,8 @@ private slots:
         // the next and asking nothing, may pass it, and is failed by the control's own test in steps of its own,
         // test_control's keyboardAndMouseAreGivenBackAtTheFirstTurnOnceTheWordIsOld; the outside review of 0.4.0's
         // test timings, F5.)
-        QVERIFY2(after < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
-                 qPrintable(u"given back %1 ms after the last word"_s.arg(after)));
+        QVERIFY2(givenBackAfterMs < pace.inputWordOldAfterMs + pace.inputLookEveryMs + 400,
+                 qPrintable(u"given back %1 ms after the last word"_s.arg(givenBackAfterMs)));
         // (And at the first of its looks once the word was older than allowed, whatever the load: the control asked
         // none while they were held, after that time. Each look it asks while the word is fresh, and at the first once
         // it is not, it gives them back instead; told the word in the wall's own answer, before the time counted here.
@@ -3348,6 +3556,7 @@ private slots:
             if (view.isOn() || attempt == 3 || !stood) {
                 break;
             }
+            qInfo().noquote() << "begun anew: given back," << view.problem();
         }
         QVERIFY2(view.isOn(), qPrintable(view.problem()));
         several.switchAfterMs = 60'000;
@@ -3383,17 +3592,141 @@ private slots:
         window.wall.setEnlargedPixels(1000);
         window.wall.enlarge(key(desk.pc, rack));
         QTRY_VERIFY(view.isPossible());
-        view.take();
-        QTRY_VERIFY(view.isOn());
         // (A look asks its KVM's HID state once.)
         const auto looks = [](const MadeUpKvm& kvm) { return kvm.asked("/api/hid"); };
-        QTest::qWait(300);
-        const int severalBefore = looks(several);
-        const int otherBefore = looks(other);
-        QTest::qWait(2300);
-        QVERIFY2(looks(several) >= severalBefore + 2, qPrintable(QString::number(looks(several) - severalBefore)));
-        QCOMPARE(looks(other), otherBefore);
-        QVERIFY(view.isOn());
+        // (Taken anew where they were given back meanwhile: the KVM's own line for them ended, as where the PC stood
+        // still for a quarter of a second, KvmdConsoleLine::Pace::lateAfterMs. That is not what is counted here.)
+        bool heldAllThrough = false;
+        for (int beginning = 0; beginning < 3 && !heldAllThrough; ++beginning) {
+            QTRY_VERIFY(view.isPossible());
+            // (Taken once the other has not been looked at for two seconds. Where a KVM of the wall has come to
+            // something, its first look among it, the wall says so and all of it is looked at then
+            // (LocalWall::cameToSomething): on a busy PC that came with keyboard and mouse held already.)
+            core::testing::TurnsOfThisThread turns;
+            for (int looked = -1, rests = 0; rests < 10 && looked != looks(other); ++rests) {
+                looked = looks(other);
+                turns.wait(2000);
+            }
+            view.take();
+            QTRY_VERIFY(view.isOn());
+            QTest::qWait(300);
+            const int severalBefore = looks(several);
+            const int otherBefore = looks(other);
+            turns.wait(2300);
+            QCOMPARE(looks(other), otherBefore);
+            heldAllThrough = view.isOn();
+            if (heldAllThrough) {
+                QVERIFY2(looks(several) >= severalBefore + 2,
+                         qPrintable(QString::number(looks(several) - severalBefore)));
+            } else {
+                qInfo().noquote() << "begun anew: given back," << view.problem();
+            }
+        }
+        QVERIFY2(heldAllThrough, "given back three times over");
+    }
+
+    // --- the thread the windows are drawn on is held up by no machine --------------------------------------
+
+    void keysForAMachineThatReadsNoneDoNotHoldTheInterfaceThread_data() { whoseMachine(); }
+    // Keys go to a machine; then the way to it is dead, nothing is read there any more, and keys go on being typed. The
+    // thread the windows are drawn on goes on all the time. (With a hold of half a second in the drivers' `key`: red.)
+    void keysForAMachineThatReadsNoneDoNotHoldTheInterfaceThread()
+    {
+        QFETCH(const bool, ofAServer);
+        Taken taken(ofAServer);
+        QVERIFY2(taken.take(), qPrintable(taken.view.problem()));
+        const Stillness watched;
+        taken.tapA();
+        QTRY_COMPARE(taken.keysHeard(), 2);
+        taken.line().hearNoMoreOnAny();
+        for (int tap = 0; tap < 50; ++tap) {
+            taken.tapA();
+            QTest::qWait(20);
+        }
+        QVERIFY2(watched.longestMs() < mostHeldMs,
+                 qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
+        // (They were typed to it all the time, and went nowhere: what was measured is keys on their way.)
+        QVERIFY2(taken.view.isOn(), qPrintable(taken.view.problem()));
+        QCOMPARE(taken.keysHeard(), 2);
+    }
+
+    void givingBackToAMachineThatReadsNothingDoesNotHoldTheInterfaceThread_data() { whoseMachine(); }
+    // Keyboard and mouse are given back with a key still down, to a machine that hears nothing any more: they are given
+    // back here at once, and the thread goes on while the letting go waits for a machine that never answers. (With a
+    // hold of half a second in MachineControl::giveBack: red.)
+    void givingBackToAMachineThatReadsNothingDoesNotHoldTheInterfaceThread()
+    {
+        QFETCH(const bool, ofAServer);
+        Taken taken(ofAServer);
+        QVERIFY2(taken.take(), qPrintable(taken.view.problem()));
+        taken.keys.press({0x1E, false, 0x41});
+        QTRY_COMPARE(taken.keysHeard(), 1);
+        taken.line().hearNoMoreOnAny();
+        const Stillness watched;
+        taken.view.giveBack();
+        QTRY_VERIFY(!taken.view.isOn());
+        // (Until the line that takes nothing is given up: two seconds, KvmdConsoleLine::Pace::goodbyeWithinMs.)
+        QTest::qWait(2500);
+        QVERIFY2(watched.longestMs() < mostHeldMs,
+                 qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
+    }
+
+    // The program is locked, or made a wall screen, while a text waits for its KVM to say which computer is on screen:
+    // whoever had it typed is told that it was stopped, there and then, nothing of it goes, and the thread goes on.
+    // (With a hold of half a second in LocalWall::stopEveryTyping: red.)
+    void aTypingThatIsStoppedDoesNotHoldTheInterfaceThread()
+    {
+        std::optional<base::Result<core::Done>> answer; // (outlives the drivers that may tell it)
+        Desk desk(60'000, 60'000);
+        const QString rack = desk.addKvm(u"Rack KVM"_s);
+        MadeUpKvm& kvm = *desk.kvms.front();
+        kvm.ports = {true, true};
+        Window& window = desk.window();
+        desk.comeToThisPc();
+        QTRY_COMPARE(stateOnTheCardOf(window.wall, key(desk.pc, rack)), u"online"_s);
+        kvm.switchAfterMs = 1200;
+        const int asked = kvm.asked("/api/switch");
+        core::Action text = core::Action::type(u"dir"_s, true);
+        text.input = 0;
+        const Stillness watched;
+        desk.own.act(rack, text, [&answer](const base::Result<core::Done>& said) { answer = said; });
+        QTRY_VERIFY(kvm.asked("/api/switch") > asked);
+        QVERIFY(!answer);
+        desk.own.stopEveryTyping();
+        QTRY_VERIFY(answer.has_value());
+        const base::Result<core::Done> said = answer.value_or(core::Done{});
+        QCOMPARE(said.ok() ? std::string("(done)") : said.error().code, std::string("stopped"));
+        // (Past the switch's answer, behind which the text would have gone.)
+        QTest::qWait(1500);
+        QVERIFY(kvm.did.isEmpty());
+        QVERIFY2(watched.longestMs() < mostHeldMs,
+                 qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
+    }
+
+    // Pictures of a KVM's card, each of some megabytes and 0.7 s on its way: they come, one after another, and the
+    // thread goes on the whole time. (With a hold of half a second where MergedWall hands one to the engine: red.)
+    void aCardsPicturesThatTakeAWhileDoNotHoldTheInterfaceThread()
+    {
+        Desk desk;
+        const QString rack = desk.addKvm(u"Rack KVM"_s);
+        MadeUpKvm& kvm = *desk.kvms.front();
+        kvm.picture = core::testing::jpeg(1920, 1080, 3'000'000);
+        kvm.pictureAfterMs = 700;
+        Window& window = desk.window(true);
+        window.wall.setCardPixels(500);
+        desk.comeToThisPc();
+        // (Each handed to the window's engine: how many of the card's were.)
+        const auto came = [&] {
+            const quint32 id = onTheCardOf(window.wall, key(desk.pc, rack), ui::WallModel::StreamRole).toUInt();
+            const auto stream = window.scene.streams.find(id);
+            return stream == window.scene.streams.end() ? 0 : stream->second->pushed;
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(came() >= 1, 30'000);
+        const Stillness watched;
+        const int before = came();
+        QTRY_VERIFY_WITH_TIMEOUT(came() >= before + 2, 30'000);
+        QVERIFY2(watched.longestMs() < mostHeldMs,
+                 qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
     }
 
     void takeoverBelongsToTheSelectedSourcesPersonalAdminAccount()

@@ -847,6 +847,7 @@ void OwnLineReply::lineEnded(DeviceLine::End why)
     case DeviceLine::End::CertificateChanged:
     case DeviceLine::End::CertificateUntrusted:
     case DeviceLine::End::CertificateChainNotSent:
+    case DeviceLine::End::CertificateRevoked:
     case DeviceLine::End::CertificateOfUnknownSigner:
     case DeviceLine::End::SignedOut:
     case DeviceLine::End::Refused:

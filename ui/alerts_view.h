@@ -75,7 +75,8 @@ public:
     Q_INVOKABLE void pause(bool paused);
     Q_INVOKABLE void pauseDevice(const QString& id, bool paused);
     Q_INVOKABLE void repair();
-    static QString label(const QString& state);
+    // (`needsACode`: of "auth", that nothing was rejected, and a two-factor code is needed to sign in again.)
+    static QString label(const QString& state, bool needsACode = false);
 signals:
     void changed();
     void openAsked(const QString& scope);
@@ -85,7 +86,7 @@ signals:
 private:
     bool visible(const core::Incidents::Entry& entry) const;
     core::Incidents::Telling how() const { return m_how ? m_how() : core::Incidents::Telling(); }
-    static QString stateText(const QString& state, int minutes);
+    static QString stateText(const QString& state, int minutes, bool needsACode = false);
     void remind(const QString& scope, const QString& sourceName, const core::Incidents::Telling& how);
     core::Incidents& m_incidents;
     AppLock& m_lock;
@@ -99,6 +100,7 @@ private:
         bool inContact = true;
         QHash<QString, core::Machine> machines;
         QHash<QString, QString> states;
+        QSet<QString> needACode; // of those, the ones in "auth" that need a two-factor code
     };
     QHash<QString, Channel> m_channels;
     std::function<core::Incidents::Telling()> m_how;

@@ -213,8 +213,8 @@ QList<Incidents::Reminder> Incidents::remindersDue(const QString& scope, const T
             continue;
         }
         watch.told = at;
-        due.append(
-            {ofAScreen ? machineOf(watch.key) : watch.key, watch.name, watch.stable, open->opened, open->minutes});
+        due.append({ofAScreen ? machineOf(watch.key) : watch.key, watch.name, watch.stable, open->opened, open->minutes,
+                    open->needsACode});
     }
     return due;
 }
@@ -291,10 +291,19 @@ QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Ob
             continue;
         }
         const bool muted = isHeld(watch, how);
+        watch.needsACode = observation.needsACode && observation.state == "auth"_L1;
         if (watch.stable == observation.state) {
             watch.pending.clear();
             watch.count = 0;
             watch.restored = false;
+            // (The same trouble, and another reason for it: said where it is listed, and told to nobody anew.)
+            for (Entry& entry : m_entries) {
+                if (entry.scope == scope && entry.key == watch.key && !entry.closed.isValid() &&
+                    entry.needsACode != watch.needsACode) {
+                    entry.needsACode = watch.needsACode;
+                    altered = true;
+                }
+            }
         } else {
             if (watch.restored && now() < m_grace.value(scope)) {
                 continue;
@@ -317,7 +326,7 @@ QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Ob
                         watch.held = previous;
                     }
                 } else if (watch.held.isEmpty()) {
-                    changes.append({watch.key, watch.name, watch.stable});
+                    changes.append({watch.key, watch.name, watch.stable, watch.needsACode});
                     noteTold(watch);
                 }
             }
@@ -326,7 +335,7 @@ QList<Incidents::Change> Incidents::observe(const QString& scope, const QList<Ob
         // after a fresh settled observation, never because a timer re-read a cached failed picture.
         if (!muted && !watch.held.isEmpty()) {
             if (watch.held != watch.stable) {
-                changes.append({watch.key, watch.name, watch.stable});
+                changes.append({watch.key, watch.name, watch.stable, watch.needsACode});
                 noteTold(watch);
             }
             watch.held.clear();
@@ -371,10 +380,13 @@ void Incidents::transition(const Watch& watch)
                           now(),
                           {},
                           false,
-                          false});
+                          false,
+                          0,
+                          watch.needsACode});
     } else {
         open->name = watch.name;
         open->state = watch.stable;
+        open->needsACode = watch.needsACode;
         open->changed = now();
         open->acknowledged = false;
     }
@@ -534,6 +546,8 @@ void Incidents::load()
             }
             entry.minutes = static_cast<int>(minutes.toInteger());
         }
+        // (A word this program does not know is that of a later one: the entry is read without it.)
+        entry.needsACode = entry.state == "auth"_L1 && obj[u"code"_s] == "code_needed"_L1;
         const QString key = joined(entry.scope, entry.key);
         if (!token(entry.id) || ids.contains(entry.id) || !token(entry.scope) || !token(entry.key) ||
             !obj[u"name"_s].isString() || entry.name.size() > 256 || !knownState(entry.state) ||
@@ -601,6 +615,9 @@ bool Incidents::flush()
                             {u"removed"_s, entry.removed}};
         if (entry.minutes > 0) {
             written.insert(u"minutes"_s, entry.minutes);
+        }
+        if (entry.needsACode) {
+            written.insert(u"code"_s, u"code_needed"_s);
         }
         entries.append(written);
     }

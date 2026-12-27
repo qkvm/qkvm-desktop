@@ -88,6 +88,15 @@ public:
     QString user = u"admin"_s;
     QString password = u"secret"_s;
     bool passAsCookie = false; // as the other maker hands it over
+    // It asks for a two-factor code, as a PiKVM whose two-factor login is on: the password with one of `codes` behind
+    // it is taken, and anything else, the password alone among it, is refused as a wrong password is (403). A code is
+    // good as long as it stands here: kvmd remembers none.
+    bool asksForACode = false;
+    QStringList codes;
+    // What it answers a sign-in with in place of its own answer, once each: a GL.iNet Comet's 429, a gateway's 502.
+    QList<Answered> signInAnswers;
+    // It was started anew, or somebody signed out on its own page as the same user: every session is forgotten.
+    void forgetsEverySession() { passes.clear(); }
     int signInStatus = 200;
     int signInAfterMs = 0; // its sign-ins are answered only after this long, a yes and a no alike
     // Told of every sign-in as it comes, before it is answered (and before signInAfterMs begins): for a test that does
@@ -325,8 +334,13 @@ private:
         const QUrlQuery form(QString::fromUtf8(asked.body));
         signedInAs.append(form.queryItemValue(u"user"_s, QUrl::FullyDecoded) + u":"_s +
                           form.queryItemValue(u"passwd"_s, QUrl::FullyDecoded));
-        if (form.queryItemValue(u"user"_s, QUrl::FullyDecoded) != user ||
-            form.queryItemValue(u"passwd"_s, QUrl::FullyDecoded) != password) {
+        if (!signInAnswers.isEmpty()) {
+            return signInAnswers.takeFirst();
+        }
+        const QString typed = form.queryItemValue(u"passwd"_s, QUrl::FullyDecoded);
+        const bool right =
+            asksForACode ? typed.startsWith(password) && codes.contains(typed.mid(password.size())) : typed == password;
+        if (form.queryItemValue(u"user"_s, QUrl::FullyDecoded) != user || !right) {
             return refusal(403, u"ForbiddenError"_s);
         }
         const QByteArray pass = "pass" + QByteArray::number(signIns);
@@ -387,7 +401,9 @@ private:
         }
         const QByteArray cookie = asked.headers.value("cookie");
         if (!cookie.startsWith("auth_token=") || !passes.contains(cookie.mid(11))) {
-            return refusal(401, u"UnauthorizedError"_s);
+            // (kvmd: 401 with no session at all, 403 with one it does not know.)
+            return asksForACode && cookie.startsWith("auth_token=") ? refusal(403, u"ForbiddenError"_s)
+                                                                    : refusal(401, u"UnauthorizedError"_s);
         }
         if (path == "/api/auth/check") {
             return good();
@@ -407,7 +423,15 @@ private:
             return state;
         }
         if (path == "/api/info") {
-            return good({{u"health"_s, QJsonObject{{u"temp"_s, QJsonObject{{u"cpu"_s, 42.5}}}}}});
+            if (!glinet) {
+                return good(
+                    {{u"hw"_s, QJsonObject{{u"health"_s, QJsonObject{{u"temp"_s, QJsonObject{{u"cpu"_s, 42.5}}}}},
+                                           {u"platform"_s, QJsonObject{{u"model"_s, u"v4plus"_s}}}}},
+                     {u"system"_s, QJsonObject{{u"kvmd"_s, QJsonObject{{u"version"_s, u"4.108"_s}}}}}});
+            }
+            // (GL.iNet's has a kvmd in it too, whose version is not what the KVM is known by.)
+            return good({{u"health"_s, QJsonObject{{u"temp"_s, QJsonObject{{u"cpu"_s, 42.5}}}}},
+                         {u"system"_s, QJsonObject{{u"kvmd"_s, QJsonObject{{u"version"_s, u"4.82"_s}}}}}});
         }
         if (path == "/api/hid") {
             return good({{u"keyboard"_s, QJsonObject{{u"online"_s, keyboard}}},

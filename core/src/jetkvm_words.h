@@ -99,6 +99,9 @@ qint64 comeBackAfterMs(const QByteArray& said, qint64 atMostMs);
 QString numberFrom(const QByteArray& answer);
 // Whether GET /device/status says it is fresh from its box: set up by nobody yet (`isSetup` plainly false).
 bool saysNotSetUp(const QByteArray& status);
+// Which JetKVM it is, by the same answer: a Mini says so (`sku`, "jetkvm-mini-" and more), an older one says nothing of
+// it. They count their versions each by itself, so that a version alone does not tell what is in it.
+QString modelFrom(const QByteArray& status);
 // The version a line's `device-metadata` word says, one short line; nothing where the word is another.
 std::optional<QString> metadataVersion(const QByteArray& text);
 

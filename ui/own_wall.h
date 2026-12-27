@@ -172,6 +172,8 @@ private:
     // serve(EditKvmView&).
     void giveUpChangingFor(const QObject* box);
     void endChangingFor(const QObject* box);
+    // The one that changes a KVM is heard: at the start, and each time a new one is made (endChangingFor).
+    void hearWhatWaits();
     // A box is being closed over what it asked: what of that was done already is said to it.
     void sayWhatWasDoneFor(EditKvmView& box);
     // The two certificates of a KVM, as a reading or a refused yes hands them over, are a

@@ -53,6 +53,9 @@ struct ActivityEntry {
     QString action;
     QString state;
     QString was;
+    // The trouble behind the state, by its code, where the server says it: "code_needed" of a KVM that needs a
+    // two-factor code (from 0.6.0). (Read only where it is text, as `said` is.)
+    QString code;
     std::optional<bool> on;
     QString from;
     QString by;
@@ -76,7 +79,11 @@ struct ActivityEntry {
 struct DeviceActivity {
     QList<ActivityEntry> entries;
     bool more = false;
+    // How many entries the server's log is short of, those of every machine among them.
     int missing = 0;
+    // None of them is lost: they are only not written yet, the server's disk being slow, and are there when it is asked
+    // again in a moment (0.6.0). Where some of them are lost, false.
+    bool notWrittenYet = false;
 };
 
 // The existing server history/audit contracts, bounded before use by the UI.

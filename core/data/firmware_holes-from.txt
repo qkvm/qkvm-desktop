@@ -1,0 +1,12 @@
+core/data/firmware_holes.json is a copy, byte for byte, of the web app's app/qkvm/firmware_holes.json as qKVM 0.6.0 has
+it: the file was last changed there on 2026-12-25 (commit 85e0ae859). SHA-256:
+2aed462979bc5e84d53b9aa1518de843dea26078e2b99788d0387623bb436212
+
+core/tests/data/firmware_holes_vectors.json is one of its app/tests/fixtures/firmware_holes_vectors.json, from the same
+commit: made-up devices, and what is told of each, written by hand. SHA-256:
+5afd3a556e8536d016ed24ac70d04c10ee7ea34731ed629ffed3a9834331ff15
+
+The first is what is publicly known of the firmware of the devices a wall may have (each entry names its sources), and is
+in the program as a resource; the second holds both programs to the same words (test_core_firmware_holes runs every row,
+and holds the two to each other). Nothing in either is changed by hand here: what is wrong in one is put right in the
+web app. When the web's files change, both are copied here again whole, and this note says from where.

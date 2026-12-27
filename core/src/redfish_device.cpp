@@ -1163,6 +1163,7 @@ void RedfishDevice::sendSignIn(DeviceAsker* line, bool compared, int attempt)
     // HTTPS one made anew for it is stopped before a byte goes, and over plain HTTP it goes on the line of the
     // program's own that the root's answer came on, or nowhere (DeviceAsker::keepToOneConnection).
     login.onItsLine = true;
+    login.wantedBy = this; // (let go of before it went: never sent)
     auto out = std::make_shared<SignInOut>();
     out->attempt = attempt;
     out->driver = this;

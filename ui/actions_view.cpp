@@ -88,6 +88,11 @@ void ActionsView::openConsole(const QString& machine)
     emit consoleAsked(machine);
 }
 
+void ActionsView::openFirmwareSource(int hole)
+{
+    emit firmwareSourceAsked(hole);
+}
+
 void ActionsView::cardAction(const QString& machine)
 {
     emit cardActionAsked(machine);
@@ -115,6 +120,11 @@ void ActionsView::typeText(const QString& text, bool enter)
 void ActionsView::saveOpenIn(const QString& meshCentral, const QString& rustDesk, const QString& rdp)
 {
     emit openInAsked(meshCentral, rustDesk, rdp);
+}
+
+void ActionsView::signInWithCode(const QString& code)
+{
+    emit codeAsked(code);
 }
 
 void ActionsView::loadClipboard()

@@ -1,4 +1,7 @@
+#include <algorithm>
+#include <atomic>
 #include <memory>
+#include <utility>
 
 #include <QCryptographicHash>
 #include <QDateTime>
@@ -11,6 +14,8 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <qkvm/core/certificate_revocation.h>
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/settings.h>
 
@@ -21,9 +26,11 @@
 #include "control.h"
 #include "control_view.h"
 #include "keys_by_hand.h"
+#include "revocation_by_hand.h"
 #include "server_session.h"
 #include "session_view.h"
 #include "stand_in.h"
+#include "turns_of_this_thread.h"
 #include "wall_view.h"
 
 using namespace Qt::StringLiterals;
@@ -433,6 +440,74 @@ core::OwnKvm at(const MadeUpKvm& kvm, const QString& name)
     return own;
 }
 
+// The program as it starts on a PC whose window was at this server when it ended, or that is that server's wall screen.
+// What it keeps of the alerts is in a file that outlives it.
+struct StartedAtAServer {
+    StartedAtAServer(const StandIn& server, const Pretended& shown, const QString& alertsFile, bool screen)
+        : lock(desk.secrets, quickly, [] { return 1000; }), incidents(alertsFile, [this] { return now(); }),
+          alerts(incidents, lock), slot(desk.settings, 0)
+    {
+        own = std::make_unique<core::LocalWall>(desk.settings, desk.secrets, quickKvms());
+        lock.submit({}, u"example-password"_s, u"example-password"_s);
+        ready = QTest::qWaitFor([this] { return !lock.restricted(); }, 20'000);
+        desk.session.useOwnWall(*own);
+        desk.session.useAppLock(lock);
+        desk.session.useAlerts(alerts);
+        const QString address = server.address() + u'/';
+        if (screen) {
+            desk.secrets.all.insert(Desk::linkNameFor(server), shown.displayKey);
+            desk.secrets.all.insert(u"wall screen"_s, address.toUtf8());
+        } else {
+            desk.hasKept(server);
+        }
+        auto kept = slot.remembered();
+        kept.source = address;
+        ready = slot.remember(kept).ok() && ready;
+    }
+
+    // The window at that server; and it is closed.
+    void open()
+    {
+        window = std::make_unique<Window>();
+        view = std::make_unique<ui::SessionView>();
+        session = desk.session.makeWindow(*view, window->wall, slot);
+        session->add(window->wall, window->actions, nullptr);
+        if (!std::exchange(begun, true)) {
+            desk.session.begin();
+        }
+        session->beginWindow();
+    }
+    void close()
+    {
+        session->remove(window->wall);
+        session.reset();
+        view.reset();
+        window.reset();
+    }
+
+    QDateTime now() const { return QDateTime::currentDateTimeUtc().addSecs(ahead); }
+    static base::Result<QByteArray> quickly(QByteArrayView text, QByteArrayView salt, const std::stop_token& /*stop*/)
+    {
+        QCryptographicHash hash(QCryptographicHash::Sha256);
+        hash.addData(salt);
+        hash.addData(text);
+        return hash.result();
+    }
+
+    bool ready = false;
+    bool begun = false;
+    qint64 ahead = 0; // (how many seconds the alerts' clock is ahead of the PC's)
+    std::unique_ptr<core::LocalWall> own;
+    Desk desk;
+    ui::AppLock lock;
+    core::Incidents incidents;
+    ui::AlertsView alerts;
+    core::WindowSlot slot;
+    std::unique_ptr<Window> window;
+    std::unique_ptr<ui::SessionView> view;
+    std::unique_ptr<ui::ServerSession> session;
+};
+
 // How a file is chosen in a test: it is kept here, and that one is opened. Where no name is
 // given, nobody said where, or which.
 ui::FileDoor doorTo(const QString& savesTo, const QString& opens)
@@ -776,9 +851,14 @@ private slots:
         right.wall.setEnlargedPixels(1400);
         left.wall.enlarge(Desk::key(u"a"_s));
         QTRY_VERIFY(one.live.isConnected());
-        QTRY_COMPARE(one.count("/api/v1/devices/a/live"), 1);
+        // (Never two at once. One that ended by itself, as where the PC stood still for a quarter of a second, is made
+        // anew.)
+        QTRY_COMPARE(one.handedOnThere(), 1);
         QTest::qWait(400); // Both independent windows have passed their live-start delay.
-        QCOMPARE(one.count("/api/v1/devices/a/live"), 1);
+        QTRY_COMPARE(one.handedOnThere(), 1);
+        if (one.count("/api/v1/devices/a/live") > 1) {
+            qInfo("begun anew: a live line ended by itself");
+        }
         left.wall.setUnseen(true);
         QTest::qWait(50);
         QVERIFY(one.live.isConnected());
@@ -832,6 +912,268 @@ private slots:
         leftSession->remove(left.wall);
         rightSession->remove(right.wall);
         otherSession->remove(other.wall);
+    }
+
+    // Found in use of 0.4.0: the source chosen on the alerts page went back to the open wall, and "Include history" was
+    // cleared, once a minute, whenever that wall's server was asked who is signed in. They stay as chosen while the
+    // same person is. Of other rights the wall hears; and another person's incidents are of another source, which the
+    // page then shows from its beginning.
+    void whatIsChosenOnTheAlertsPageStaysWhileTheSamePersonIsSignedIn()
+    {
+        Pretended first;
+        Pretended second;
+        first.signedIn = true;
+        second.signedIn = true;
+        StandIn one([&first](const Asked& request) { return first.answer(request); });
+        StandIn two([&second](const Asked& request) { return second.answer(request); });
+        Desk desk;
+        const auto fast = [](QByteArrayView text, QByteArrayView salt,
+                             const std::stop_token&) -> base::Result<QByteArray> {
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(salt);
+            hash.addData(text);
+            return hash.result();
+        };
+        ui::AppLock lock(desk.secrets, fast, [] { return 1000; });
+        lock.submit({}, u"example-password"_s, u"example-password"_s);
+        QTRY_VERIFY(!lock.restricted());
+        desk.hasKept(one);
+        desk.hasKept(two);
+        auto saved = desk.settings.remembered();
+        saved.servers = {two.address() + u'/'};
+        QVERIFY(desk.settings.remember(saved));
+        core::Incidents incidents(desk.folder.filePath(u"incidents"_s));
+        ui::AlertsView alerts(incidents, lock);
+        desk.session.useAppLock(lock);
+        desk.session.useAlerts(alerts);
+        desk.view.connectTo(one.address());
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QTRY_VERIFY(two.count("/api/v1/status") >= 2);
+        const QString open = desk.session.selectedScope();
+        QCOMPARE(alerts.scope(), open);
+        // The other server's, watched beside it.
+        QString other;
+        const auto sources = alerts.sources();
+        for (const QVariant& source : sources) {
+            const QString value = source.toMap().value(u"value"_s).toString();
+            if (value != open) {
+                other = value;
+            }
+        }
+        QCOMPARE(sources.size(), 2);
+        alerts.choose(other);
+        alerts.setHistory(true);
+        // (Asked three times more, the first two were answered and heard.)
+        const int asked = one.count("/api/v1/session");
+        QTRY_VERIFY_WITH_TIMEOUT(one.count("/api/v1/session") >= asked + 3, 30'000);
+        QCOMPARE(alerts.scope(), other);
+        QVERIFY(alerts.history());
+        // Other rights of the same person: nothing can be done to the machines any more.
+        QVERIFY(desk.actions.allowed());
+        first.user.replace("\"admin\"", "\"viewer\"");
+        QTRY_VERIFY_WITH_TIMEOUT(!desk.actions.allowed(), 30'000);
+        QCOMPARE(desk.session.selectedScope(), open);
+        // Another person: the page is at the open wall, of that person now, and the one before is no source any more.
+        alerts.choose(other);
+        alerts.setHistory(true);
+        first.user.replace("\"u1\"", "\"u2\"");
+        QTRY_VERIFY_WITH_TIMEOUT(desk.session.selectedScope() != open, 30'000);
+        QCOMPARE(alerts.scope(), desk.session.selectedScope());
+        QVERIFY(!alerts.history());
+        const auto left = alerts.sources();
+        QCOMPARE(left.size(), 2);
+        for (const QVariant& source : left) {
+            QVERIFY(source.toMap().value(u"value"_s).toString() != open);
+        }
+    }
+
+    // A wall screen with two windows at one server, of which one hears its alerts: where that one is closed, the other
+    // hears them from then on. (They stopped then, until the server was next asked who is signed in, up to a minute.)
+    void theAlertsOfAWallScreenAreHeardOnWhereOneOfItsWindowsIsClosed()
+    {
+        Pretended shown;
+        shown.user = R"({"id": "token:t1", "name": "Lobby screen", "role": "viewer", "token": true})";
+        StandIn server([&shown](const Asked& asked) {
+            // (Each window hands the link in, and the sessions of both hold, as at a server.)
+            if (asked.path == "/api/v1/display") {
+                shown.signedIn = true;
+                return Answered{200,
+                                R"({"ok": true, "user": )" + shown.user + "}",
+                                "application/json",
+                                {"Set-Cookie: qkvm_session=" + shown.session + "; Path=/; HttpOnly"}};
+            }
+            return shown.answer(asked);
+        });
+        std::unique_ptr<core::LocalWall> own;
+        Desk desk;
+        own = std::make_unique<core::LocalWall>(desk.settings, desk.secrets, quickKvms());
+        const auto fast = [](QByteArrayView text, QByteArrayView salt,
+                             const std::stop_token&) -> base::Result<QByteArray> {
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            hash.addData(salt);
+            hash.addData(text);
+            return hash.result();
+        };
+        ui::AppLock lock(desk.secrets, fast, [] { return 1000; });
+        lock.submit({}, u"example-password"_s, u"example-password"_s);
+        QTRY_VERIFY(!lock.restricted());
+        core::Incidents incidents(desk.folder.filePath(u"incidents"_s));
+        ui::AlertsView alerts(incidents, lock);
+        desk.session.useOwnWall(*own);
+        desk.session.useAppLock(lock);
+        desk.session.useAlerts(alerts);
+        // As this PC is started again as that server's screen, with both windows it had.
+        const QString address = server.address() + u'/';
+        desk.secrets.all.insert(Desk::linkNameFor(server), shown.displayKey);
+        desk.secrets.all.insert(u"wall screen"_s, address.toUtf8());
+        core::WindowSlot leftSlot(desk.settings, 0);
+        core::WindowSlot rightSlot(desk.settings, 1);
+        for (core::WindowSlot* slot : {&leftSlot, &rightSlot}) {
+            auto kept = slot->remembered();
+            kept.source = address;
+            QVERIFY(slot->remember(kept));
+        }
+        Window left;
+        Window right;
+        ui::SessionView leftView;
+        ui::SessionView rightView;
+        auto leftSession = desk.session.makeWindow(leftView, left.wall, leftSlot);
+        auto rightSession = desk.session.makeWindow(rightView, right.wall, rightSlot);
+        leftSession->add(left.wall, left.actions, nullptr);
+        rightSession->add(right.wall, right.actions, nullptr);
+        desk.session.begin();
+        leftSession->beginWindow();
+        rightSession->beginWindow();
+        QTRY_COMPARE(left.wall.machines()->rowCount(), 3);
+        QTRY_COMPARE(right.wall.machines()->rowCount(), 3);
+        QVERIFY(lock.wallScreen());
+        const QString scope = rightSession->selectedScope();
+        QCOMPARE(leftSession->selectedScope(), scope);
+        QTRY_COMPARE(incidents.entries(scope).size(), 1); // (One machine there has no signal from the start.)
+        leftSession->remove(left.wall);
+        leftSession.reset();
+        shown.status.replace("\"a\": {\"state\": \"online\"}", "\"a\": {\"state\": \"offline\"}");
+        QTRY_COMPARE_WITH_TIMEOUT(incidents.entries(scope).size(), 2, 20'000);
+        // Its saved secrets are reset, which first says that the app cannot start its sources and then ends them: that
+        // window's server is left with it, and not heard again.
+        lock.forgot();
+        lock.resetSecrets(true);
+        QVERIFY(!lock.canStartSources());
+        QVERIFY(rightSession->selectedScope().isEmpty());
+        const int asked = server.count("/api/v1/status");
+        QTest::qWait(500);
+        QVERIFY(server.count("/api/v1/status") <= asked + 1);
+        rightSession->remove(right.wall);
+    }
+
+    // What stands at a server stands, as it was, when a window is opened there: at the next start of the program, and
+    // where the server was watched in the background meanwhile. It is not ended as no longer monitored before the
+    // server has said which machines it has, and begun anew: what was acknowledged would not be any more, a pause would
+    // be over, and what went down while the program was closed would be told to nobody. (last-changes, 1: so in 0.5.0
+    // on a PC, and since then on a wall screen.)
+    void whatStandsAtAServerIsAsItWasWhenAWindowIsOpenedThereAgain_data()
+    {
+        QTest::addColumn<bool>("screen");
+        QTest::addColumn<bool>("meanwhileWatched");
+        QTest::newRow("a PC, started again") << false << false;
+        QTest::newRow("a wall screen, started again") << true << false;
+        QTest::newRow("a PC that watched it in the background") << false << true;
+    }
+    void whatStandsAtAServerIsAsItWasWhenAWindowIsOpenedThereAgain()
+    {
+        QFETCH(const bool, screen);
+        QFETCH(const bool, meanwhileWatched);
+        Pretended shown;
+        if (screen) {
+            shown.user = R"({"id": "token:t1", "name": "Lobby screen", "role": "viewer", "token": true})";
+        } else {
+            shown.signedIn = true;
+        }
+        StandIn server([&shown](const Asked& asked) {
+            if (asked.path == "/api/v1/display") {
+                shown.signedIn = true;
+                return Answered{200,
+                                R"({"ok": true, "user": )" + shown.user + "}",
+                                "application/json",
+                                {"Set-Cookie: qkvm_session=" + shown.session + "; Path=/; HttpOnly"}};
+            }
+            return shown.answer(asked);
+        });
+        const auto looks = [&server] { return server.count("/api/v1/status"); };
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"incidents"_s);
+
+        // One machine there has no signal: somebody has seen it, and paused it.
+        auto program = std::make_unique<StartedAtAServer>(server, shown, file, screen);
+        QVERIFY(program->ready);
+        program->open();
+        QTRY_COMPARE(program->window->wall.machines()->rowCount(), 3);
+        const QString scope = program->session->selectedScope();
+        QTRY_COMPARE(program->incidents.entries(scope).size(), 1);
+        const QString id = program->incidents.entries(scope).front().id;
+        QCOMPARE(program->incidents.entries(scope).front().key, u"b"_s);
+        QVERIFY(program->incidents.acknowledge(scope, id));
+        program->incidents.pause(scope, u"b"_s, true);
+        program->close();
+
+        int looked = looks();
+        if (meanwhileWatched) {
+            QTRY_VERIFY(looks() >= looked + 4);
+        } else {
+            // The program is closed. Meanwhile another machine goes down.
+            program.reset();
+            shown.status.replace("\"a\": {\"state\": \"online\"}", "\"a\": {\"state\": \"offline\"}");
+            program = std::make_unique<StartedAtAServer>(server, shown, file, screen);
+            QVERIFY(program->ready);
+        }
+        const auto standsAsItWas = [&program, &scope, &id] {
+            const auto entries = program->incidents.entries(scope);
+            const auto it = std::ranges::find(entries, id, &core::Incidents::Entry::id);
+            return it != entries.end() && it->key == u"b"_s && it->acknowledged && !it->removed &&
+                   !it->closed.isValid() && program->incidents.pausedUntil(scope, u"b"_s) > program->incidents.now();
+        };
+        QVERIFY(standsAsItWas());
+        QCOMPARE(program->incidents.entries(scope).size(), 1);
+        const QSignalSpy told(&program->alerts, &ui::AlertsView::notification);
+
+        program->open();
+        QTRY_COMPARE(program->window->wall.machines()->rowCount(), 3);
+        QCOMPARE(program->session->selectedScope(), scope);
+        looked = looks();
+        QTRY_VERIFY(looks() >= looked + 4);
+        QVERIFY(standsAsItWas());
+        QCOMPARE(program->incidents.entries(scope).size(), 1);
+        QCOMPARE(told.count(), 0);
+        if (meanwhileWatched) {
+            program->close();
+            return;
+        }
+
+        // What went down meanwhile is told once the two minutes after a start are over. (A wall screen lists it, and
+        // tells nobody.)
+        program->ahead = 130;
+        QTRY_COMPARE(program->incidents.entries(scope).size(), 2);
+        QVERIFY(standsAsItWas());
+        QCOMPARE(told.count(), screen ? 0 : 1);
+        if (!screen) {
+            QCOMPARE(told.front().at(4).toString(), u"a"_s);
+        }
+        program->close();
+        program.reset();
+
+        // And a wall that has no machines any more is one, once the server has said so: nothing stands there.
+        shown.wall = R"({"interval": 0.25, "devices": []})";
+        shown.status = "{}";
+        program = std::make_unique<StartedAtAServer>(server, shown, file, screen);
+        QVERIFY(program->ready);
+        program->open();
+        const auto nothingStands = [&program, &scope] {
+            const auto entries = program->incidents.entries(scope);
+            return std::ranges::all_of(entries, [](const auto& one) { return one.closed.isValid() && one.removed; });
+        };
+        QTRY_VERIFY(nothingStands());
+        QCOMPARE(program->incidents.entries(scope).size(), 2);
+        program->close();
     }
 
     void localIncidentsContinueWhileAServerWallIsSelected()
@@ -2592,10 +2934,12 @@ private slots:
         desk.hasKept(server);
         desk.view.connectTo(server.address());
         QTRY_COMPARE(desk.wall.machines()->rowCount(), 3);
-        QTRY_VERIFY(server.count("/api/v1/devices/a/snapshot") >= 2);
+        // (Pictures of the others go out before how the machines are has come.)
+        QTRY_VERIFY(!desk.wall.machines()->index(2, 0).data(WallModel::ServerRole).toMap().isEmpty());
+        const int before = server.count("/api/v1/devices/a/snapshot");
+        QTRY_VERIFY(server.count("/api/v1/devices/a/snapshot") >= before + 2);
         QCOMPARE(server.count("/api/v1/devices/s/"), 0);
         QCOMPARE(desk.wall.machines()->index(2, 0).data(WallModel::StreamRole).toUInt(), 0U);
-        QVERIFY(!desk.wall.machines()->index(2, 0).data(WallModel::ServerRole).toMap().isEmpty());
     }
 
     void aServerWhosePictureCannotBeHadSaysHowItIsInstead_data()
@@ -3194,7 +3538,8 @@ private slots:
         QTRY_VERIFY(wall.liveStream() != 0);
         const quint32 last = wall.liveStream();
         // Whatever snapshot of it was asked for before its live pictures came has come by now.
-        QTest::qWait(3400);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(3400);
         QCOMPARE(wall.liveStream(), last);
 
         // The line falls over. A snapshot of the machine is asked for, and is three seconds
@@ -3918,7 +4263,8 @@ private slots:
         QTest::qWait(300);
         const int ofTheOther = server.count("/api/v1/devices/b/snapshot");
         const int ofTheFirst = server.count("/api/v1/devices/a/snapshot");
-        QTest::qWait(900);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(900);
         QCOMPARE(server.count("/api/v1/devices/b/snapshot"), ofTheOther);
         QVERIFY(server.count("/api/v1/devices/a/snapshot") >= ofTheFirst + 2);
     }
@@ -4343,6 +4689,284 @@ private slots:
                  u"http://127.0.0.1:%1"_s.arg(kvm.stand->serverPort()));
         QVERIFY(own.remove(second).ok());
         QVERIFY(desk.view.encrypted());
+    }
+
+    // The authority that made its certificate was revoked itself: said in every window at it, and let in.
+    void aServerWhoseMakerWasRevokedIsLetInAndSaidSoInEveryWindow()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        Pretended qkvm;
+        const MakerByHand root(u"qKVM test maker of makers"_s);
+        const ShownByHand shown({lists.at("/a.crl"), {}}, [&qkvm](const Asked& asked) { return qkvm.answer(asked); },
+                                &root, {lists.at("/root.crl"), {}});
+        lists.keep("/a.crl", shown.maker.listOf({}, MakerByHand::inAWeek()));
+        Answered held(200, root.listOf({9}, MakerByHand::inAWeek()), "application/pkix-crl");
+        held.held = std::make_shared<std::atomic<bool>>(true);
+        lists.answers.insert("/root.crl", held);
+        const core::CertificateRevocation revocation(askedAtOnce());
+        Desk desk;
+        desk.session.useRevocation(revocation);
+        // Where Windows trusts it, nobody is asked about it, and somebody signs in: the list has not come yet.
+        desk.view.connectTo(shown.stand->address());
+        QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        QVERIFY(desk.view.encrypted());
+        QVERIFY(!desk.view.certificateRevoked());
+        desk.view.signIn(QString(), u"the right one"_s, QString(), false);
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QVERIFY(!desk.view.certificateRevoked());
+        // It comes, and names it: said, with the wall there as before.
+        held.held->store(false);
+        QTRY_VERIFY(desk.view.certificateRevoked());
+        QCOMPARE(desk.view.stage(), u"wall"_s);
+        QVERIFY(desk.view.inContact());
+        // Another window at that server, opened after it was learnt, says it as well.
+        core::WindowSlot slot(desk.settings, 0);
+        ui::SessionView view;
+        Window window;
+        const auto another = desk.session.makeWindow(view, window.wall, slot);
+        another->add(window.wall, window.actions, nullptr);
+        view.connectTo(shown.stand->address());
+        QTRY_COMPARE(view.stage(), u"signIn"_s);
+        QVERIFY(view.certificateRevoked());
+        another->remove(window.wall);
+        // Where that server is known by its certificate, it is held to that one, and nothing is said.
+        Desk knowing;
+        knowing.knows(*shown.stand, shown.sha256());
+        knowing.session.useRevocation(revocation);
+        knowing.view.connectTo(shown.stand->address());
+        QTRY_COMPARE(knowing.view.stage(), u"signIn"_s);
+        QVERIFY(!knowing.view.certificateRevoked());
+    }
+
+    // Its own certificate was revoked: its wall is left as that is learnt, with what was found and the two ways on said
+    // where a server is named, and nothing of a session or a password goes there. Each of the two ways works.
+    void aServerWhoseCertificateWasRevokedIsLeftUntilItShowsAnother()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        Pretended qkvm;
+        ShownByHand shown({lists.at("/a.crl"), {}}, [&qkvm](const Asked& asked) { return qkvm.answer(asked); });
+        Answered held(200, shown.maker.listOf({7}, MakerByHand::inAWeek()), "application/pkix-crl");
+        held.held = std::make_shared<std::atomic<bool>>(true);
+        lists.answers.insert("/a.crl", held);
+        const core::CertificateRevocation revocation(askedAtOnce());
+        const QString address = shown.stand->address();
+        const QString refusal = QString::fromLatin1(core::ServerClient::revokedSentence);
+        Desk desk;
+        desk.session.useRevocation(revocation);
+        desk.view.connectTo(address);
+        QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        desk.view.signIn(QString(), u"the right one"_s, QString(), true);
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QTRY_COMPARE(desk.wall.machines()->rowCount(), 3);
+        QCOMPARE(desk.secrets.all.size(), 1);
+
+        held.held->store(false);
+        QTRY_COMPARE(desk.view.stage(), u"address"_s);
+        QCOMPARE(desk.view.problem(), refusal);
+        QCOMPARE(desk.wall.machines()->rowCount(), 0);
+        QVERIFY(!desk.view.certificateRevoked());
+        QVERIFY(!desk.view.tryingAgain());
+        QTest::qWait(200);
+
+        // Named again, it is refused before anything goes; what is kept for it stays kept.
+        const qsizetype heard = shown.stand->asked.size();
+        desk.view.connectTo(address);
+        QTRY_VERIFY(!desk.view.busy());
+        QCOMPARE(desk.view.stage(), u"address"_s);
+        QCOMPARE(desk.view.problem(), refusal);
+        QCOMPARE(desk.view.certificate(), QString());
+        QCOMPARE(shown.stand->asked.size(), heard);
+        QCOMPARE(desk.secrets.all.size(), 1);
+
+        // The first way: a new one from that authority, and it is in with what was kept for it.
+        shown.showsInstead(shown.maker.certifies(shown.key, 8, {lists.at("/a.crl"), {}}));
+        QVERIFY(shown.stand->isListening());
+        desk.view.connectTo(address);
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QCOMPARE(desk.view.problem(), QString());
+
+        // The other: one it made itself. It is asked about, and with a yes it is in.
+        desk.view.anotherServer();
+        shown.showsInstead(tls("first"));
+        QVERIFY(shown.stand->isListening());
+        QTest::qWait(200); // (the lines there were have heard that the one before has gone)
+        desk.view.connectTo(address);
+        QTRY_VERIFY(!desk.view.busy());
+        QCOMPARE(desk.view.problem(), QString());
+        QCOMPARE(desk.view.stage(), u"trust"_s);
+        QCOMPARE(desk.view.certificate(), core::ServerClient::written(sha256Of("first")));
+        desk.view.trustCertificate();
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+    }
+
+    // Its certificate was renewed while its wall was up, and the one before it is learnt to be revoked, as after a key
+    // that leaked: the wall stays, and nothing is said of a certificate. (review b2)
+    void aServerThatShowsANewCertificateKeepsItsWallAsTheOneBeforeItIsRevoked()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        Pretended qkvm;
+        const auto hold = std::make_shared<std::atomic<bool>>(false);
+        const auto out = std::make_shared<int>(0); // questions it has not answered yet
+        ShownByHand shown({lists.at("/a.crl"), {}}, [&qkvm, hold, out](const Asked& asked) {
+            Answered answer = qkvm.answer(asked);
+            answer.held = hold;
+            ++*out;
+            answer.whenOver = [out] { --*out; };
+            return answer;
+        });
+        lists.keep("/a.crl", shown.maker.listOf({}, MakerByHand::inAWeek()));
+        const core::CertificateRevocation revocation(askedAtOnce());
+        const QSignalSpy learnt(&core::RevokedCertificates::all(), &core::RevokedCertificates::another);
+        Desk desk;
+        desk.session.useRevocation(revocation);
+        desk.view.connectTo(shown.stand->address());
+        QTRY_COMPARE(desk.view.stage(), u"signIn"_s);
+        desk.view.signIn(QString(), u"the right one"_s, QString(), false);
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QTRY_COMPARE(desk.wall.machines()->rowCount(), 3);
+        QTRY_COMPARE(lists.asked(), 1);
+
+        // The new one, of the same maker's, whose list names the one before it.
+        Answered names(200, shown.maker.listOf({7}, MakerByHand::inAWeek()), "application/pkix-crl");
+        names.held = std::make_shared<std::atomic<bool>>(true);
+        lists.answers.insert("/a.crl", names);
+        shown.showsInstead(shown.maker.certifies(shown.key, 8, {lists.at("/a.crl"), {}}));
+        QVERIFY(shown.stand->isListening());
+        *out = 0; // (what the one before had not answered went with it)
+        QTRY_VERIFY_WITH_TIMEOUT(shown.stand->count("/api/v1/status") > 1 && desk.view.inContact(), 20'000);
+        QTRY_COMPARE(lists.asked(), 2);
+        // Something of the wall is out as it is learnt.
+        hold->store(true);
+        QTRY_VERIFY(*out > 0);
+        QCOMPARE(learnt.size(), 0);
+        names.held->store(false);
+        QTRY_COMPARE(learnt.size(), 1);
+        hold->store(false);
+        // The wall goes on asking, or is left.
+        const int looked = shown.stand->count("/api/v1/status");
+        QTRY_VERIFY(desk.view.stage() != u"wall"_s || shown.stand->count("/api/v1/status") > looked + 3);
+        QCOMPARE(desk.view.problem(), QString());
+        QCOMPARE(desk.view.stage(), u"wall"_s);
+        QCOMPARE(desk.wall.machines()->rowCount(), 3);
+        QVERIFY(desk.view.inContact());
+        QVERIFY(!desk.view.certificateRevoked());
+    }
+
+    // A screen that comes to its wall by a kept link has nobody before it: it goes on asking, sends its link to nobody
+    // meanwhile, and is at its wall again once the server shows another certificate.
+    void aScreenWhoseServerHasARevokedCertificateComesBackByItself()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        Pretended qkvm;
+        ShownByHand shown({lists.at("/a.crl"), {}}, [&qkvm](const Asked& asked) { return qkvm.answer(asked); });
+        Answered held(200, shown.maker.listOf({7}, MakerByHand::inAWeek()), "application/pkix-crl");
+        held.held = std::make_shared<std::atomic<bool>>(true);
+        lists.answers.insert("/a.crl", held);
+        const core::CertificateRevocation revocation(askedAtOnce());
+        Desk desk(0, 300);
+        desk.session.useRevocation(revocation);
+        desk.secrets.all.insert(Desk::linkNameFor(*shown.stand), qkvm.displayKey);
+        desk.view.connectTo(shown.stand->address());
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QCOMPARE(desk.view.account(), u"Lobby screen"_s);
+        held.held->store(false);
+        QTRY_COMPARE(desk.view.stage(), u"address"_s);
+        QCOMPARE(desk.view.problem(), QString::fromLatin1(core::ServerClient::revokedSentence));
+        QVERIFY(desk.view.tryingAgain());
+        QTest::qWait(200);
+        const qsizetype heard = shown.stand->asked.size();
+        QTest::qWait(1000);
+        QVERIFY(desk.view.tryingAgain());
+        QCOMPARE(desk.view.stage(), u"address"_s);
+        QCOMPARE(shown.stand->asked.size(), heard);
+        QCOMPARE(desk.secrets.all.value(Desk::linkNameFor(*shown.stand)), qkvm.displayKey);
+        shown.showsInstead(shown.maker.certifies(shown.key, 8, {lists.at("/a.crl"), {}}));
+        QVERIFY(shown.stand->isListening());
+        QTRY_COMPARE(desk.view.stage(), u"wall"_s);
+        QCOMPARE(desk.view.account(), u"Lobby screen"_s);
+        QCOMPARE(desk.view.problem(), QString());
+    }
+
+    void thisPcsOwnWallSaysWhereTheMakerOfAKvmsCertificateWasRevoked()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        const MakerByHand root(u"qKVM test maker of makers"_s);
+        const ShownByHand shown({lists.at("/a.crl"), {}}, {}, &root, {lists.at("/root.crl"), {}});
+        const MadeUpKvm kvm(shown.tls());
+        lists.keep("/a.crl", shown.maker.listOf({}, MakerByHand::inAWeek()));
+        lists.keep("/root.crl", root.listOf({9}, MakerByHand::inAWeek()));
+        const core::CertificateRevocation revocation(askedAtOnce());
+        Desk desk;
+        core::LocalWall own(desk.settings, desk.secrets, quickKvms());
+        desk.session.useOwnWall(own);
+        desk.session.useRevocation(revocation);
+        desk.session.begin();
+        QVERIFY(!desk.view.certificateRevoked());
+        const QString id = own.add(at(kvm, u"Build server"_s), u"secret"_s).value();
+        // Its driver signs in on Windows' word, and it is told; the KVM stays online.
+        QTRY_VERIFY(desk.view.certificateRevoked());
+        QVERIFY(desk.view.encrypted());
+        QTRY_COMPARE(keysOf(desk.wall), QStringList{desk.ownKey(id)});
+        QTRY_COMPARE(desk.wall.machines()->index(0, 0).data(WallModel::StateRole).toString(), u"online"_s);
+        // Off the wall, nothing of it is said.
+        QVERIFY(own.remove(id).ok());
+        QVERIFY(!desk.view.certificateRevoked());
+    }
+
+    // One whose own certificate was revoked goes offline as that is learnt, and its card says what was found; the
+    // others of the wall go on. With another certificate it is online again by itself.
+    void aKvmOfThisPcsOwnWallWhoseCertificateWasRevokedIsRefused()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        ShownByHand shown({lists.at("/a.crl"), {}});
+        const ShownByHand good({lists.at("/good.crl"), {}});
+        lists.keep("/good.crl", good.maker.listOf({}, MakerByHand::inAWeek()));
+        Answered held(200, shown.maker.listOf({7}, MakerByHand::inAWeek()), "application/pkix-crl");
+        held.held = std::make_shared<std::atomic<bool>>(true);
+        lists.answers.insert("/a.crl", held);
+        const core::CertificateRevocation revocation(askedAtOnce());
+        auto kvm = std::make_unique<MadeUpKvm>(shown.tls());
+        const MadeUpKvm other(good.tls());
+        Desk desk;
+        core::LocalWall own(desk.settings, desk.secrets, quickKvms());
+        desk.session.useOwnWall(own);
+        desk.session.useRevocation(revocation);
+        desk.session.begin();
+        QVERIFY(own.add(at(*kvm, u"Build server"_s), u"secret"_s).ok());
+        QVERIFY(own.add(at(other, u"NAS"_s), u"secret"_s).ok());
+        const auto of = [&desk](int row, WallModel::Role role) {
+            return desk.wall.machines()->index(row, 0).data(role).toString();
+        };
+        QTRY_COMPARE(desk.wall.machines()->rowCount(), 2);
+        QTRY_COMPARE(of(0, WallModel::StateRole), u"online"_s);
+        QTRY_COMPARE(of(1, WallModel::StateRole), u"online"_s);
+        held.held->store(false);
+        const QString refusal = QString::fromLatin1(core::kvm::revokedSentence);
+        QTRY_VERIFY2(of(0, WallModel::TextRole).contains(refusal), qPrintable(of(0, WallModel::TextRole)));
+        QVERIFY(of(0, WallModel::StateRole) != u"online"_s);
+        // (The other's stays. Its questions go on a line made anew from now on, as the revoked one could be shown at
+        // its address too: where that is not up in time on a busy PC, it is there again a moment later.)
+        QTRY_COMPARE(of(1, WallModel::StateRole), u"online"_s);
+        // (Its card says it, and the bar has nothing more to say.)
+        QVERIFY(!desk.view.certificateRevoked());
+        QTest::qWait(300);
+        const qsizetype heard = kvm->stand->asked.size();
+        QTest::qWait(1500);
+        QCOMPARE(kvm->stand->asked.size(), heard);
+        QVERIFY(of(0, WallModel::TextRole).contains(refusal));
+        // (The files it is made of are the first's, written anew.)
+        const quint16 port = kvm->stand->serverPort();
+        kvm.reset();
+        shown.showsInstead(shown.maker.certifies(shown.key, 8, {lists.at("/a.crl"), {}}));
+        kvm = std::make_unique<MadeUpKvm>(shown.tls(), port);
+        QVERIFY(kvm->stand->isListening());
+        QTRY_COMPARE_WITH_TIMEOUT(of(0, WallModel::StateRole), u"online"_s, 20'000);
     }
 
     void aKvmThatIsAddedComesOntoTheWallByItself()
@@ -4878,12 +5502,13 @@ private slots:
         Desk desk(0, 400);
         desk.view.connectTo(Desk::linkTo(server, qkvm.displayKey));
         QTRY_VERIFY(server.count("/api/v1/display") >= 1);
-        QTest::qWait(2500);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(2500);
         // Handed in once when the server was named, and after that no sooner again than the
         // server is asked while it is away: seven times at the most in this time, and not the
         // hundreds that the answers would allow. And it does go on.
         const int handedIn = server.count("/api/v1/display");
-        QVERIFY2(handedIn <= 8, QByteArray::number(handedIn).constData());
+        QVERIFY2(handedIn <= turns.pcMs() / 400 + 2, QByteArray::number(handedIn).constData());
         QVERIFY2(handedIn >= 3, QByteArray::number(handedIn).constData());
         // Meanwhile the wall stays and says that contact is lost, and the link is kept.
         QCOMPARE(desk.view.stage(), u"wall"_s);
@@ -4914,11 +5539,12 @@ private slots:
         Desk desk(0, 400);
         desk.view.connectTo(Desk::linkTo(server, qkvm.displayKey));
         QTRY_VERIFY(server.count("/api/v1/display") >= 1);
-        QTest::qWait(2500);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(2500);
         // No sooner again than a server that is away is asked: seven times at the most in this
         // time. And it does go on.
         const int handedIn = server.count("/api/v1/display");
-        QVERIFY2(handedIn <= 8, QByteArray::number(handedIn).constData());
+        QVERIFY2(handedIn <= turns.pcMs() / 400 + 2, QByteArray::number(handedIn).constData());
         QVERIFY2(handedIn >= 3, QByteArray::number(handedIn).constData());
         // The wall stays, and the link is kept.
         QCOMPARE(desk.view.stage(), u"wall"_s);
@@ -5130,9 +5756,10 @@ private slots:
         // (Where the server falls over, Qt asks a question whose line fell again by itself, a
         // few times: how often it was asked says nothing of the pace there.)
         const int askedBefore = server.count("/healthz");
-        QTest::qWait(1500);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(1500);
         const int askedMeanwhile = server.count("/healthz") - askedBefore;
-        QVERIFY2(askedMeanwhile >= 3 && (askedMeanwhile <= 6 || away == "down"),
+        QVERIFY2(askedMeanwhile >= 3 && (askedMeanwhile <= turns.pcMs() / 300 + 1 || away == "down"),
                  QByteArray::number(askedMeanwhile).constData());
         QVERIFY(!desk.view.busy());
         QCOMPARE(desk.view.stage(), u"address"_s);

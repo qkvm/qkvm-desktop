@@ -37,6 +37,10 @@ class SessionView : public QObject {
     Q_PROPERTY(bool chainNotSent READ chainNotSent NOTIFY changed)
     // Whether what goes to that server is encrypted on the way.
     Q_PROPERTY(bool encrypted READ encrypted NOTIFY changed)
+    // Whether the maker of the certificate that server showed, let in on Windows' word, was revoked itself, by the one
+    // above it; of this PC's own wall, whether that of one of its KVMs was (core::CertificateRevocation). False too
+    // where nothing is known of it; and where the certificate itself was revoked, which is refused.
+    Q_PROPERTY(bool certificateRevoked READ certificateRevoked NOTIFY changed)
     // Whether the server wants a name beside the password, and a code from an authenticator app.
     Q_PROPERTY(bool asksName READ asksName NOTIFY changed)
     Q_PROPERTY(bool asksCode READ asksCode NOTIFY changed)
@@ -99,6 +103,7 @@ public:
         QString certificateBefore;
         bool chainNotSent = false;
         bool encrypted = false;
+        bool certificateRevoked = false;
         bool asksName = false;
         bool asksCode = false;
         QString account;
@@ -147,6 +152,7 @@ public:
     QString certificateBefore() const { return m_shown.certificateBefore; }
     bool chainNotSent() const { return m_shown.chainNotSent; }
     bool encrypted() const { return m_shown.encrypted; }
+    bool certificateRevoked() const { return m_shown.certificateRevoked; }
     bool asksName() const { return m_shown.asksName; }
     bool asksCode() const { return m_shown.asksCode; }
     QString account() const { return m_shown.account; }
@@ -178,6 +184,9 @@ public:
     // the account that said yes there is meant (`browserAccount`).
     Q_INVOKABLE void signInInBrowser(bool keepSignedIn);
     Q_INVOKABLE void openBrowserPage();
+    // The code, and nothing with it, onto the clipboard, by a press beside it, and not into Windows' clipboard history
+    // or to other devices; whether it is there now.
+    Q_INVOKABLE bool copyBrowserCode() const;
     Q_INVOKABLE void cancelBrowserSignIn();
     Q_INVOKABLE void answerBrowserAccount(bool meant);
     // Yes to the certificate that is shown: this server is known by it from now on.

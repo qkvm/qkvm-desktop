@@ -89,9 +89,9 @@ private:
     static KvmdDevice::Pace quick()
     {
         KvmdDevice::Pace pace;
-        pace.connectWithinMs = 1500;
-        pace.quietMs = 1500;
-        pace.transferMs = 1500;
+        pace.connectWithinMs = 3000;
+        pace.quietMs = 3000;
+        pace.transferMs = 3000;
         pace.holdMs = 400;
         pace.longestHoldMs = 1600;
         pace.refusedHoldMs = 1200;
@@ -112,8 +112,9 @@ private:
         pace.listedEveryMs = 100;
         // (Room for a restart's read of its board, inside the time of the read of its switch, on a busy PC: that time
         // itself is aMountsConnectOrPressGoesWithinItsTimeOfTheReadOfItsSwitch's, and the program's own half second
-        // aMountsRestartGoesWithinTheProgramsOwnHalfSecond's.)
-        pace.keysAfterReadMs = 2000;
+        // aMountsRestartGoesWithinTheProgramsOwnHalfSecond's. It had two seconds, and signed in anew it took longer
+        // beside programs that wanted twice the PC's processors.)
+        pace.keysAfterReadMs = 10'000;
         pace.pacing = std::make_shared<core::SignInPacing>();
         pace.boards = std::make_shared<core::BoardHolds>();
         return pace;

@@ -106,6 +106,9 @@ public:
     bool garbles = false;
     bool garblesAfterChallenge = false; // its challenge, and in the same breath a result that means nothing (7)
     int hangsUpAfterKeys = 0;           // a connection ended at once once it was sent this many key events
+    // Where it is set, a challenge, which is answered with what the password makes of it, goes out only once this says
+    // false (looked at every 10 ms, as StandIn's answers are).
+    std::shared_ptr<std::atomic<bool>> challengesHeld;
 
     // What it was told and did.
     int connections = 0;
@@ -114,6 +117,7 @@ public:
     std::vector<qint64> letInAtMs;
     std::vector<qint64> endedAtMs;
     int handshakes = 0; // ServerInit said
+    int challenges = 0; // clients that asked to be let in by the password
     int passwordTries = 0;
     int rejected = 0;
     int open = 0;
@@ -136,6 +140,7 @@ public:
         int buttons = 0;
     };
     std::vector<Pointer> pointers;
+    std::vector<std::string> wire; // the keys, the pointer and the requests, in the order they came (rfbt::inWords)
 
     quint16 port() const { return m_server->serverPort(); }
     // Its address as the program writes it: vnc:// (or vncs://) and the port, which is never 5900 here.
@@ -263,8 +268,21 @@ private:
                     if (garblesAfterChallenge) {
                         asked = rfb::tests::join({asked, rfb::tests::word(7)});
                     }
-                    send(line, asked);
+                    ++challenges;
                     seat.stage = 2;
+                    if (challengesHeld != nullptr && challengesHeld->load()) {
+                        auto* const poll = new QTimer(line); // NOLINT(cppcoreguidelines-owning-memory): the line's own
+                        connect(poll, &QTimer::timeout, line, [poll, line, asked, held = challengesHeld] {
+                            if (!held->load()) {
+                                poll->stop();
+                                poll->deleteLater();
+                                send(line, asked);
+                            }
+                        });
+                        poll->start(10);
+                        continue;
+                    }
+                    send(line, asked);
                     continue;
                 }
                 if (tooMany) {
@@ -357,6 +375,9 @@ private:
             const rfb::tests::Bytes message(heard.begin(), heard.begin() + static_cast<std::ptrdiff_t>(length));
             drop(length);
             const auto be16 = [&message](std::size_t at) { return (int{message[at]} << 8) | message[at + 1]; };
+            if (message[0] >= 3 && message[0] <= 5) {
+                wire.push_back(rfb::tests::inWords(seat.number, message));
+            }
             if (message[0] == 3) {
                 Request asked{message[1] != 0, be16(2), be16(4), be16(6), be16(8)};
                 requests.push_back(asked);

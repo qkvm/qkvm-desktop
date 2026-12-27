@@ -3,6 +3,7 @@
 #include <QTest>
 
 #include "wall_cards.h"
+#include "wall_model.h"
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
@@ -334,6 +335,64 @@ private slots:
         }
         QCOMPARE(ui::cardFor(own, nullptr, 7, false).action, QString());
         QCOMPARE(ui::cardWayOf(own, nullptr), ui::CardWay::None);
+    }
+
+    // (0.6.0) A KVM that needs a two-factor code did not fail, and is not said to have: its label is "Needs a code",
+    // its colour that of a KVM in use elsewhere, never the red of a trouble, though its state is a refused login's
+    // (which is what an app before 0.6.0 shows). Its button leads to the box the code is typed in: of this PC's own
+    // wall, and of a server's, whose session it is there (API-CHANGES-0.6.0, pikvm2fa).
+    void aKvmThatNeedsATwoFactorCodeSaysSoAndIsNoFailure()
+    {
+        core::Status needing;
+        needing.state = u"auth"_s;
+        needing.errorCode = u"code_needed"_s;
+        needing.errorMessage = u"This KVM asks for a two-factor code to sign in, and qKVM has no session on it yet: it "
+                               "keeps none over a restart of its own."_s;
+        for (const bool ofThisPc : {true, false}) {
+            core::Machine machine = kvm();
+            machine.own = ofThisPc;
+            const WallTile card = ui::cardFor(machine, &needing, 7, false);
+            QCOMPARE(card.state, u"auth"_s);
+            QCOMPARE(card.tone, u"busy"_s);
+            QCOMPARE(card.label, u"Needs a code"_s);
+            QCOMPARE(card.title, u"Needs a code"_s);
+            QCOMPARE(card.text, needing.errorMessage);
+            QCOMPARE(card.action, u"Type the code"_s);
+            QCOMPARE(ui::cardWayOf(machine, &needing), ui::CardWay::TypeCode);
+        }
+        // What the card is painted by: the colour it is given, and its own state's where it is given none.
+        core::Status refused = needing;
+        refused.errorCode = u"auth_failed"_s;
+        const auto toneOf = [](const core::Status& status) {
+            ui::WallModel model;
+            model.setTiles({ui::cardFor(kvm(), &status, 7, false)});
+            return model.index(0, 0).data(ui::WallModel::ToneRole).toString();
+        };
+        QCOMPARE(toneOf(needing), u"busy"_s);
+        QCOMPARE(toneOf(refused), u"auth"_s);
+        QCOMPARE(toneOf(live()), u"online"_s);
+        // A login that was refused is one still, on this PC's own wall and on a server's; and a KVM that is away while
+        // it needs a code is away.
+        core::Machine own = kvm();
+        own.own = true;
+        const WallTile failed = ui::cardFor(own, &refused, 7, false);
+        QCOMPARE(failed.label, u"Login failed"_s);
+        QCOMPARE(failed.title, u"Login failed"_s);
+        QVERIFY(failed.tone.isEmpty());
+        QCOMPARE(failed.action, u"Update login"_s);
+        core::Status away = needing;
+        away.state = u"offline"_s;
+        away.errorCode = u"unreachable"_s;
+        const WallTile gone = ui::cardFor(own, &away, 7, false);
+        QCOMPARE(gone.label, u"Offline"_s);
+        QVERIFY(gone.tone.isEmpty());
+        QCOMPARE(gone.action, QString());
+        // One that restarts, and needs a code as it comes up, is restarting for as long as that takes.
+        WallTile restarting = ui::cardFor(own, &needing, 7, false);
+        ui::Restart restart{180'000, false};
+        QVERIFY(ui::whileRestarting(restarting, restart, 20'000, false));
+        QVERIFY(restarting.tone.isEmpty());
+        QCOMPARE(restarting.state, u"connecting"_s);
     }
 
     void noOtherMachineHasAButtonOnItsCard()

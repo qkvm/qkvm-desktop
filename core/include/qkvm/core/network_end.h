@@ -3,6 +3,7 @@
 #include <memory>
 
 class QNetworkAccessManager;
+class QObject;
 
 namespace qkvm::core {
 
@@ -33,5 +34,9 @@ using OwnNetwork = std::unique_ptr<QNetworkAccessManager, EndedOffThisThread>;
 
 // One made for its owner (with no parent: it is the owner's by this alone).
 OwnNetwork ownNetwork();
+
+// One whose owner asks nothing more on it: the questions that are out on it go on to their end, and it ends with the
+// last of them, or with `owner`, on whose thread it lives.
+void endWithItsLastQuestion(OwnNetwork network, QObject* owner);
 
 } // namespace qkvm::core

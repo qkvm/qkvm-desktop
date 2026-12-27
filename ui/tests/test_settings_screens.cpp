@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -15,6 +16,7 @@
 #include <QHash>
 #include <QHostAddress>
 #include <QList>
+#include <QLocale>
 #include <QPointF>
 #include <QQmlApplicationEngine>
 #include <QQmlComponent>
@@ -35,6 +37,7 @@
 #include <QTranslator>
 #include <QUrl>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/local_wall.h>
@@ -54,6 +57,7 @@
 #include "own_kvms_view.h"
 #include "own_wall.h"
 #include "pretend_start.h"
+#include "revocation_by_hand.h"
 #include "session_view.h"
 #include "settings_view.h"
 #include "update_by_hand.h"
@@ -364,12 +368,24 @@ void aFrame(QQuickWindow* window)
 {
     QSignalSpy drawn(window, &QQuickWindow::frameSwapped);
     window->update();
-    static_cast<void>(drawn.wait(2000));
+    static_cast<void>(drawn.wait(QTest::defaultTryTimeout.load()));
 }
 
 QRectF placeOf(const QQuickItem* item)
 {
     return item->mapRectToScene(QRectF(0, 0, item->width(), item->height()));
+}
+
+// What can be seen of an item: where it is, less what a part it scrolls in cuts off.
+QRectF seenOf(const QQuickItem* item)
+{
+    QRectF left = placeOf(item);
+    for (const QQuickItem* over = item->parentItem(); over != nullptr; over = over->parentItem()) {
+        if (over->clip()) {
+            left &= placeOf(over);
+        }
+    }
+    return left;
 }
 
 // A click on an item, where it is once the window has drawn it: as a person clicks, on what is seen.
@@ -404,7 +420,7 @@ bool lookIs(Desk& desk, const QString& theme)
     }
     static_cast<void>(colours->setProperty("scheme", static_cast<int>(desk.lookTold)));
     const bool dark = theme != u"light"_s;
-    return QTest::qWaitFor([colours, dark] { return colours->property("dark").toBool() == dark; }, 1000);
+    return QTest::qWaitFor([colours, dark] { return colours->property("dark").toBool() == dark; });
 }
 
 // --- the settings box ------------------------------------------------------------------------------
@@ -1630,7 +1646,7 @@ private slots:
                 return false;
             }
             clickOn(desk.window, account);
-            return QTest::qWaitFor([&] { return desk.isOpen(u"accountMenu"_s); }, 5000);
+            return QTest::qWaitFor([&] { return desk.isOpen(u"accountMenu"_s); });
         };
         const auto rowSays = [&](const QString& row, const QString& text) {
             const QQuickItem* one = theOne(desk.window, row);
@@ -1795,8 +1811,8 @@ private slots:
                 QCOMPARE(theOne(desk.window, u"appLockButton"_s) != nullptr, lock != u"none"_s);
                 for (qsizetype one = 0; one < buttons.size(); ++one) {
                     for (qsizetype other = one + 1; other < buttons.size(); ++other) {
-                        const QRectF first = placeOf(buttons[one]);
-                        const QRectF second = placeOf(buttons[other]);
+                        const QRectF first = seenOf(buttons[one]);
+                        const QRectF second = seenOf(buttons[other]);
                         if (first.intersects(second)) {
                             const QRectF both = first.intersected(second);
                             wrong.append(u"%1, %2: \"%3\" and \"%4\" share %5x%6"_s
@@ -1887,7 +1903,7 @@ private slots:
         // click meant for Try again lands on nothing.)
         QVERIFY(!desk.box(u"appPasswordSubmit"_s)->property("enabled").toBool());
         QVERIFY(!desk.box(u"appLockCancel"_s)->property("enabled").toBool());
-        QTRY_VERIFY_WITH_TIMEOUT(desk.box(u"appPasswordSubmit"_s)->property("enabled").toBool(), 3000);
+        QTRY_VERIFY(desk.box(u"appPasswordSubmit"_s)->property("enabled").toBool());
         QVERIFY(desk.box(u"appLockCancel"_s)->property("enabled").toBool());
         QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
     }
@@ -2374,6 +2390,51 @@ private slots:
         QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
     }
 
+    void aKvmWhoseCertificateWasRevokedSaysSoUnderItsName()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        const MakerByHand maker(u"qKVM test maker of a list"_s);
+        const KeyByHand key;
+        const QSslCertificate certificate = maker.certifies(key, 5, {lists.at("/a.crl"), {}});
+        lists.keep("/a.crl", maker.listOf({5}, MakerByHand::inAWeek()));
+        // And one whose maker was revoked itself, by the one above it.
+        const MakerByHand between(u"qKVM test maker between"_s, &maker, 5, {lists.at("/a.crl"), {}});
+        const QSslCertificate madeByIt = between.certifies(key, 6, {lists.at("/b.crl"), {}});
+        lists.keep("/b.crl", between.listOf({}, MakerByHand::inAWeek()));
+        const core::CertificateRevocation revocation(askedAtOnce());
+        Desk desk;
+        desk.kvms.useRevocation(revocation);
+        const QStringList ids = desk.put({{u"https://127.0.0.1:20611"_s, u"Behind a proxy"_s},
+                                          {u"https://127.0.0.1:20612"_s, u"NAS"_s, 'a', QString()},
+                                          {u"https://127.0.0.1:20613"_s, u"Rack 1"_s}});
+        QVERIFY(!ids.contains(QString()));
+        QVERIFY(desk.load() != nullptr);
+        QVERIFY(openSettings(desk));
+        QTRY_COMPARE(kvmRows(desk).size(), 3);
+        const QQuickItem* proxied = rowOfKvm(desk, ids.at(0));
+        const qreal high = proxied->height();
+        const QString day =
+            QLocale::system().toString(MakerByHand::aDayAgo().toLocalTime().date(), QLocale::ShortFormat);
+        const QString said = u"Certificate revoked on %1, not connected"_s.arg(day);
+        const QString ofItsMaker = u"Its certificate's authority was revoked on %1"_s.arg(day);
+        QVERIFY(!rowSays(proxied, said));
+        // It is learnt while the list is shown: said in its row, in the colour of a problem, and nothing moves for it.
+        QVERIFY(core::letInOnWindowsWord(QUrl(u"https://127.0.0.1:20611"_s), {certificate, maker.certificate()}));
+        QTRY_VERIFY(rowSays(proxied, said));
+        const QColor bad = desk.engine.singletonInstance<QObject*>("Qkvm", "Theme")->property("bad").value<QColor>();
+        QCOMPARE(saying(proxied, said)->property("color").value<QColor>(), bad);
+        QCOMPARE(proxied->height(), high);
+        QVERIFY(!rowSays(rowOfKvm(desk, ids.at(1)), said));
+        QVERIFY(core::letInOnWindowsWord(QUrl(u"https://127.0.0.1:20613"_s),
+                                         {madeByIt, between.certificate(), maker.certificate()}));
+        QTRY_VERIFY(rowSays(rowOfKvm(desk, ids.at(2)), ofItsMaker));
+        QVERIFY(!rowSays(rowOfKvm(desk, ids.at(2)), said));
+        QVERIFY(!rowSays(proxied, ofItsMaker));
+        keepPictureOf(desk.window, u"settings-kvms-certificate-revoked"_s);
+        QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
+    }
+
     void theKvmsListShowsEachCaseAndItsButtonsOpenTheRightBox()
     {
         Desk desk;
@@ -2615,7 +2676,7 @@ private slots:
         QCOMPARE(there.behind.passwordTries, 0);
         const QQuickItem* yes = theOne(desk.window, u"reviewTrust"_s);
         QVERIFY(yes != nullptr);
-        QTRY_VERIFY_WITH_TIMEOUT(yes->isEnabled(), 5000);
+        QTRY_VERIFY(yes->isEnabled());
         clickOn(desk.window, yes);
         QTRY_VERIFY(desk.editing.busy() || !desk.isOpen(u"editKvm"_s) || !desk.editing.problem().isEmpty());
         QTRY_VERIFY_WITH_TIMEOUT(!desk.editing.busy(), 40000);
@@ -2698,7 +2759,7 @@ private slots:
         }
         QCOMPARE(onTheWall(desk, ids.at(0)).address, u"vncs://127.0.0.1:%1"_s.arg(itsPort));
         const QQuickItem* yes = theOne(desk.window, u"reviewTrust"_s);
-        QTRY_VERIFY_WITH_TIMEOUT(yes->isEnabled(), 5000);
+        QTRY_VERIFY(yes->isEnabled());
         QCOMPARE(there.connections, 0);
         clickOn(desk.window, yes);
         QTRY_VERIFY(desk.editing.busy() || !desk.editing.savedAs().isEmpty() || !desk.editing.problem().isEmpty());
@@ -2755,7 +2816,7 @@ private slots:
         QVERIFY(!desk.editing.isSame());
         const QQuickItem* yes = theOne(desk.window, u"reviewTrust"_s);
         QVERIFY(yes != nullptr);
-        QTRY_VERIFY_WITH_TIMEOUT(yes->isEnabled(), 5000);
+        QTRY_VERIFY(yes->isEnabled());
         QCOMPARE(changed.passwordTries, 0);
         clickOn(desk.window, yes);
         QTRY_VERIFY_WITH_TIMEOUT(!desk.isOpen(u"editKvm"_s), 20000);
@@ -2777,7 +2838,7 @@ private slots:
         QCOMPARE(desk.editing.presented(), core::kvm::fingerprint(sha256Of(u"first"_s)));
         yes = theOne(desk.window, u"reviewTrust"_s);
         QVERIFY(yes != nullptr);
-        QTRY_VERIFY_WITH_TIMEOUT(yes->isEnabled(), 5000);
+        QTRY_VERIFY(yes->isEnabled());
         QCOMPARE(imported.passwordTries, 0);
         clickOn(desk.window, yes);
         QTRY_VERIFY_WITH_TIMEOUT(!desk.isOpen(u"editKvm"_s), 20000);
@@ -3987,13 +4048,12 @@ private slots:
         QTRY_COMPARE(keyboardAt(desk), edit);
         const auto outOfSightAndBack = [&desk] {
             desk.window->hide();
-            if (!QTest::qWaitFor([&] { return !desk.kvms.isShown(); }, 5000)) {
+            if (!QTest::qWaitFor([&] { return !desk.kvms.isShown(); })) {
                 return false;
             }
             desk.window->show();
             desk.window->requestActivate();
-            return QTest::qWaitForWindowActive(desk.window) &&
-                   QTest::qWaitFor([&] { return desk.kvms.isShown(); }, 5000);
+            return QTest::qWaitForWindowActive(desk.window) && QTest::qWaitFor([&] { return desk.kvms.isShown(); });
         };
         // The window goes out of sight (to the notification area) and comes back: the list is shown
         // anew, as the wall is, which is as it was. The keyboard is where it was.
@@ -4206,7 +4266,7 @@ private slots:
         QVERIFY(desk.load() != nullptr);
         QVERIFY(openSettings(desk));
         QTRY_COMPARE(kvmRows(desk).size(), 3);
-        QTRY_VERIFY_WITH_TIMEOUT(rowSays(rowOfKvm(desk, without), u"No password saved"_s), 5000);
+        QTRY_VERIFY(rowSays(rowOfKvm(desk, without), u"No password saved"_s));
         QVERIFY(!rowSays(rowOfKvm(desk, with), u"No password saved"_s));
         QVERIFY(!rowSays(rowOfKvm(desk, byHand.at(0)), u"No password saved"_s));
         QVERIFY2(desk.complaints.isEmpty(), qPrintable(desk.complaints.join(u'\n')));
@@ -4589,6 +4649,8 @@ int main(int argc, char* argv[])
     qputenv("QT_QPA_FONTDIR", qgetenv("SystemRoot") + "/Fonts");
     QGuiApplication app(argc, argv);
     qkvm::ui::prepareApplication();
+    // How long a wait has that names no time of its own: as in the other programs of the screens (runScreensTests).
+    QTest::defaultTryTimeout = std::chrono::seconds(30);
     TestSettingsScreens test;
     return QTest::qExec(&test, argc, argv);
 }

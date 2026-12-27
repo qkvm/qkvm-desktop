@@ -14,6 +14,7 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/typed_keys.h src/typed_keys.cpp
     include/qkvm/core/incidents.h src/incidents.cpp
     include/qkvm/core/quiet_hours.h src/quiet_hours.cpp
+    include/qkvm/core/firmware_holes.h src/firmware_holes.cpp
     include/qkvm/core/update_release.h src/update_release.cpp
     include/qkvm/core/updates.h src/updates.cpp
     include/qkvm/core/folder_rights.h src/folder_rights.cpp
@@ -66,7 +67,9 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/own_device.h
     include/qkvm/core/own_media.h
     include/qkvm/core/own_sign_in.h
+    include/qkvm/core/calls_out.h src/calls_out.cpp
     include/qkvm/core/sign_in_pacing.h
+    include/qkvm/core/kvmd_codes.h src/kvmd_codes.cpp src/kvmd_two_factor.cpp
     include/qkvm/core/pacing_file.h
     include/qkvm/core/kvmd_stream.h
     include/qkvm/core/live.h
@@ -90,6 +93,7 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/tailnet.h
     include/qkvm/core/tls.h
     include/qkvm/core/certificate_fetches.h
+    include/qkvm/core/certificate_revocation.h
     include/qkvm/core/vnc_auth.h
     include/qkvm/core/vnc_device.h
     include/qkvm/core/wall_exchange.h
@@ -175,6 +179,8 @@ qt_add_library(qkvm_core STATIC
     src/strict_json.cpp
     src/tls.cpp
     src/certificate_fetches.cpp
+    src/certificate_revocation.cpp
+    src/revocation_list.h src/revocation_list.cpp
     src/vnc_auth.cpp
     src/vnc_device.cpp
     src/wall_exchange.cpp
@@ -217,6 +223,12 @@ add_custom_command(OUTPUT "${qkvm_layouts_made}"
     COMMENT "Making the JetKVM keyboard layouts' tables" VERBATIM)
 target_sources(qkvm_core PRIVATE src/jetkvm_layouts.cpp "${qkvm_layouts_made}")
 target_include_directories(qkvm_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/made")
+# The firmware with publicly known holes (firmware_holes.h): the web's own file, byte for byte, in the program itself
+# (data/firmware_holes-from.txt).
+qt_add_resources(qkvm_core qkvm_firmware_holes
+    PREFIX "/qkvm" BASE data
+    FILES data/firmware_holes.json
+)
 set(QKVM_UPDATE_FEED "" CACHE STRING "Stable desktop release manifest HTTPS URL")
 set(QKVM_UPDATE_PUBLIC_KEY "" CACHE STRING "Pinned ECDSA P-256 public X and Y, as 128 hexadecimal digits")
 if(NOT QKVM_UPDATE_FEED STREQUAL "" OR NOT QKVM_UPDATE_PUBLIC_KEY STREQUAL "")
@@ -272,6 +284,8 @@ qkvm_add_test(test_core_connection SOURCES tests/test_connection.cpp LIBRARIES q
 # capacity (8192 marks, each made by Windows' SHA-256 over a buffer written over: F5), and 192 s whole on the slow
 # cores with a build beside it. 300, about 56% above that.
 qkvm_add_test(test_core_sign_in_pacing SOURCES tests/test_sign_in_pacing.cpp LIBRARIES qkvm_core TIMEOUT 300)
+# The sessions of the KVMs that ask for a two-factor code, and the codes they did not take, by a clock of the test's.
+qkvm_add_test(test_core_kvmd_codes SOURCES tests/test_kvmd_codes.cpp LIBRARIES qkvm_core)
 qkvm_add_test(test_core_pacing_file SOURCES tests/test_pacing_file.cpp tests/memory_secrets.h tests/deny_this_user.h
     LIBRARIES qkvm_core)
 # The profile's way back at a start of another version (SPEC.md section 11.2), in a scratch folder.
@@ -332,7 +346,7 @@ target_compile_definitions(test_core_kvmd_console_line PRIVATE QKVM_TESTDATA="${
 # the address sanitizer, 146 s in Debug on a test VM. 300, about twice that.
 qkvm_add_test(test_core_device_asker
     SOURCES tests/test_device_asker.cpp tests/signer_far_away.h tests/signer_far_away.cpp tests/held_at.h
-    tests/line_ends.h tests/line_ends.cpp tests/held_in_the_clear.h tests/held_in_the_clear.cpp
+    tests/line_ends.h tests/line_ends.cpp tests/held_in_the_clear.h tests/held_in_the_clear.cpp tests/slow_way.h
     LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 300)
 target_compile_definitions(test_core_device_asker PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 target_include_directories(test_core_device_asker PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src") # (own_line_reply.h)
@@ -421,6 +435,27 @@ target_compile_definitions(test_core_jetkvm_device PRIVATE QKVM_TESTDATA="${CMAK
 qkvm_add_test(test_core_kvmd_device SOURCES tests/test_kvmd_device.cpp LIBRARIES qkvm_core qkvm_core_stand_in
     TIMEOUT 500)
 target_compile_definitions(test_core_kvmd_device PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# Signing in to a KVM that asks for a two-factor code, rule by rule against a made-up one that asks for it as kvmd does.
+# (With a maker's certificates and its list made as it runs: the one that was withdrawn, 0.6.0.)
+qkvm_add_test(test_core_kvmd_two_factor
+    SOURCES tests/test_kvmd_two_factor.cpp tests/certificates_by_hand.h tests/revocation_by_hand.h
+    LIBRARIES qkvm_core qkvm_core_stand_in bcrypt TIMEOUT 240)
+target_compile_definitions(test_core_kvmd_two_factor PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# And such a KVM on this PC's own wall: added, changed, taken off, and asked for its code on its card.
+qkvm_add_test(test_core_local_wall_codes
+    SOURCES tests/test_local_wall_codes.cpp tests/certificates_by_hand.h tests/revocation_by_hand.h
+    LIBRARIES qkvm_core qkvm_core_stand_in bcrypt)
+# The boxes that add a KVM, change one and list a Proxmox's guests, given up at the worst moments, each family against
+# its stand-in: nothing of a password goes any more, and no driver is freed while it is on the stack (CallsOut).
+qkvm_add_test(test_core_box_given_up
+    SOURCES tests/test_box_given_up.cpp tests/amt_by_hand.h tests/jetkvm_by_hand.h tests/made_up_kvm.h
+    tests/memory_secrets.h tests/proxmox_by_hand.h tests/proxmox_device_tests.h tests/redfish_by_hand.h
+    tests/vnc_by_hand.h
+    LIBRARIES qkvm_core qkvm_core_stand_in TIMEOUT 300)
+target_include_directories(test_core_box_given_up PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
+target_compile_definitions(test_core_box_given_up PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# (More tests than the sections an object file holds by default in Debug, C1128.)
+target_compile_options(test_core_box_given_up PRIVATE /bigobj)
 # How soon keys follow the read of a KVM's switch, and on which connection (the outside review of 0.2.1): apart from
 # test_core_kvmd_device, which stood near its limit then. Winsock's own for a server in the clear that lets callers in late
 # (held_in_the_clear.h). Its limit is measured, as the gate's time margins ask (F2: 102.2 s of the two minutes, 85%,
@@ -572,7 +607,7 @@ qkvm_add_test(test_core_scrypt SOURCES tests/test_scrypt.cpp LIBRARIES qkvm_core
 # VNC authentication's answer (Windows' own DES) against published vectors.
 qkvm_add_test(test_core_vnc_auth SOURCES tests/test_vnc_auth.cpp LIBRARIES qkvm_core)
 # A VNC server of this PC's own wall, against VNC servers by hand on this PC's loopback address.
-qkvm_add_test(test_core_vnc_device SOURCES tests/test_vnc_device.cpp tests/vnc_by_hand.h
+qkvm_add_test(test_core_vnc_device SOURCES tests/test_vnc_device.cpp tests/vnc_by_hand.h tests/busy_far_end.h
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_include_directories(test_core_vnc_device PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 target_compile_definitions(test_core_vnc_device PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
@@ -622,7 +657,8 @@ target_include_directories(test_core_amt_setup PRIVATE "${CMAKE_SOURCE_DIR}/rfb/
 # stand-in with each fault of the step: each step of Intel's handshake held, late and cut, another viewer, another
 # engine, the PC starting, the engine's own time for a session.
 # (Some 330 s in debug on vm16.)
-qkvm_add_test(test_core_amt_screen SOURCES tests/test_amt_screen.cpp tests/amt_by_hand.h TIMEOUT 700
+qkvm_add_test(test_core_amt_screen SOURCES tests/test_amt_screen.cpp tests/amt_by_hand.h tests/busy_far_end.h
+    TIMEOUT 700
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_include_directories(test_core_amt_screen PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 target_compile_definitions(test_core_amt_screen PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
@@ -660,7 +696,7 @@ target_compile_definitions(test_core_open_in
 # re-check of the outside review of 0.2.1: 341 to 351 s in gate int1202q's three builds: 600, some 70% above.)
 qkvm_add_test(test_core_server_client
     SOURCES tests/test_server_client.cpp tests/signer_far_away.h tests/signer_far_away.cpp tests/held_at.h
-    tests/line_ends.h tests/line_ends.cpp
+    tests/line_ends.h tests/line_ends.cpp tests/slow_way.h
     LIBRARIES qkvm_core qkvm_core_stand_in ws2_32 TIMEOUT 750)
 target_compile_definitions(test_core_server_client PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # (Its cases make more sections than an object file holds by default.)
@@ -682,7 +718,7 @@ qkvm_add_test(test_core_server_client_turns SOURCES tests/test_server_client_tur
     LIBRARIES qkvm_core qkvm_core_stand_in)
 # A sign-in in the browser (0.5.0): what a server answers held to its shape, the page a browser is sent to, the verifier,
 # and the two calls, over plain HTTP and over HTTPS with a certificate that changes on the way.
-qkvm_add_test(test_core_server_client_handoff SOURCES tests/test_server_client_handoff.cpp
+qkvm_add_test(test_core_server_client_handoff SOURCES tests/test_server_client_handoff.cpp tests/slow_way.h
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_compile_definitions(test_core_server_client_handoff PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # A machine's virtual media through a server: its list, a mount, an unmount, a deletion.
@@ -693,7 +729,7 @@ qkvm_add_test(test_core_server_client_media SOURCES tests/test_server_client_med
 # sent as ever to 0.4.0 and later.
 qkvm_add_test(test_core_server_client_older SOURCES tests/test_server_client_older.cpp
     LIBRARIES qkvm_core qkvm_core_stand_in)
-# The released API as data (tests/data/api_v1.json, web 0.4.0's, api_v1-from.txt): every request the client can send is
+# The released API as data (tests/data/api_v1.json, api_v1-from.txt): every request the client can send is
 # one it promises, as it is sent, and every code of a server's the program treats specially is one it lists; the
 # client's own source and the views' that read a server's answers are looked through for that.
 qkvm_add_test(test_core_server_api SOURCES tests/test_server_api.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
@@ -722,6 +758,17 @@ target_compile_definitions(test_core_address_certificates PRIVATE QKVM_TESTDATA=
 # has a program of its own.
 qkvm_add_test(test_core_tls SOURCES tests/test_tls.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 target_compile_definitions(test_core_tls PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
+# Whether a certificate taken on Windows' word was revoked: makers, certificates and lists made as the test runs, in
+# memory, the lists served at this PC's own address. No store of the machine has any of it.
+# 239 s under the address sanitizer in 0.6.0's first whole gate, three others beside it (2026-12-24); in debug 198 s
+# with four beside it. 400, two thirds above the worst.
+qkvm_add_test(test_core_certificate_revocation
+    SOURCES tests/test_certificate_revocation.cpp tests/certificates_by_hand.h tests/revocation_by_hand.h
+    tests/slow_way.h
+    LIBRARIES qkvm_core qkvm_core_stand_in bcrypt TIMEOUT 400)
+target_include_directories(test_core_certificate_revocation PRIVATE src)
+# (A certificate a device makes for itself is one of the tests' own.)
+target_compile_definitions(test_core_certificate_revocation PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 qkvm_add_test(test_core_tls_other_first
     SOURCES tests/test_tls_other_first.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 # Where this PC's Qt has no TLS but Windows' own, that program can show nothing and skips all it
@@ -756,8 +803,8 @@ target_compile_definitions(test_core_webrtc_offer PRIVATE QKVM_TESTDATA="${CMAKE
 target_include_directories(test_core_webrtc_offer PRIVATE src)
 # One WebRTC session to a JetKVM, against a JetKVM by hand and its viewer on 127.0.0.1 (M6 2f).
 qkvm_add_test(test_core_jetkvm_connection SOURCES tests/test_jetkvm_connection.cpp tests/jetkvm_viewer_by_hand.h
-    tests/jetkvm_by_hand.h tests/jetkvm_peer_by_hand.h tests/film_sender.h
-    LIBRARIES qkvm_core qkvm_core_stand_in qkvm_webrtc qkvm_clips TIMEOUT 240)
+    tests/jetkvm_by_hand.h tests/jetkvm_peer_by_hand.h tests/film_sender.h tests/revocation_by_hand.h
+    LIBRARIES qkvm_core qkvm_core_stand_in qkvm_webrtc qkvm_clips bcrypt TIMEOUT 240)
 target_compile_definitions(test_core_jetkvm_connection PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # A JetKVM's one viewer: its cards, its windows, one connection across its drivers, giving it back, how it is,
 # and stepping aside (M6 2g), against a JetKVM by hand and its viewer on 127.0.0.1.
@@ -822,6 +869,12 @@ qkvm_add_test(test_core_incidents SOURCES tests/test_incidents.cpp LIBRARIES qkv
 qkvm_add_test(test_core_quiet_hours SOURCES tests/test_quiet_hours.cpp LIBRARIES qkvm_core)
 target_compile_definitions(test_core_quiet_hours
     PRIVATE QKVM_QUIET_HOURS_WEB="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/quiet-hours-web.json")
+# The firmware with publicly known holes: the web's own file (data/firmware_holes.json, which the program has in it) and
+# its rows of devices and what is told of each (tests/data/firmware_holes_vectors.json, written by hand there).
+qkvm_add_test(test_core_firmware_holes SOURCES tests/test_firmware_holes.cpp LIBRARIES qkvm_core)
+target_compile_definitions(test_core_firmware_holes
+    PRIVATE QKVM_FIRMWARE_HOLES="${CMAKE_CURRENT_SOURCE_DIR}/data/firmware_holes.json"
+            QKVM_FIRMWARE_VECTORS="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/firmware_holes_vectors.json")
 # Who may change a copy's own folder, read from folders and files made with each kind of list of who may do what.
 qkvm_add_test(test_core_folder_rights SOURCES tests/test_folder_rights.cpp LIBRARIES qkvm_core)
 # (The files of the ZIP as it is published, laid out as it unpacks.)
@@ -839,6 +892,15 @@ qkvm_add_test(test_core_amt_fuzz SOURCES tests/test_amt_fuzz.cpp fuzz/fuzz_amt.h
     src/wiped.cpp LIBRARIES qkvm_base Qt6::Core bcrypt)
 target_include_directories(test_core_amt_fuzz PRIVATE include src)
 target_include_directories(test_core_fuzz_found PRIVATE src "${CMAKE_SOURCE_DIR}/bmc/include")
+# The readers of what a KVM and a server answer, with every source they read with: one list for each fuzz target that has
+# them compiled in, and for a test built of the very sources fuzz_kvmd is built of. Without qkvm_core, that test does not
+# link in any preset where one is missing from the list, which only the gate's fuzz step saw before (d060g1: the status
+# had begun to read a server's word of a firmware's holes).
+set(qkvm_answer_readers src/kvmd_answers.cpp src/server_types.cpp src/firmware_holes.cpp src/strict_json.cpp
+    src/open_in.cpp src/wiped.cpp)
+qkvm_add_test(test_core_kvmd_fuzz SOURCES tests/test_kvmd_fuzz.cpp fuzz/fuzz_kvmd.h fuzz/fuzz_status.h
+    ${qkvm_answer_readers} LIBRARIES qkvm_base Qt6::Core Qt6::Network)
+target_include_directories(test_core_kvmd_fuzz PRIVATE include src)
 
 # libFuzzer's targets of the readers here of what a device or a server sends that DESIGN.md section 8 names (the fuzz
 # preset, which the gate runs:
@@ -860,19 +922,17 @@ if(QKVM_FUZZ)
             src/jpeg_pixels.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core qkvm_ffmpeg bcrypt MAX_LEN 16384 MALLOC_MB 1024 SEEDS vnc)
     qkvm_add_fuzzer(fuzz_redfish
-        SOURCES fuzz/fuzz_redfish.cpp fuzz/fuzz_redfish.h src/redfish_answers.cpp src/kvmd_answers.cpp
-            src/server_types.cpp src/open_in.cpp src/wiped.cpp
+        SOURCES fuzz/fuzz_redfish.cpp fuzz/fuzz_redfish.h src/redfish_answers.cpp ${qkvm_answer_readers}
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS redfish)
     qkvm_add_fuzzer(fuzz_kvmd
-        SOURCES fuzz/fuzz_kvmd.cpp fuzz/fuzz_kvmd.h src/kvmd_answers.cpp src/server_types.cpp src/open_in.cpp src/wiped.cpp
+        SOURCES fuzz/fuzz_kvmd.cpp fuzz/fuzz_kvmd.h ${qkvm_answer_readers}
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS kvmd)
     qkvm_add_fuzzer(fuzz_kvmd_media
-        SOURCES fuzz/fuzz_kvmd_media.cpp fuzz/fuzz_kvmd_media.h src/kvmd_media_answers.cpp src/kvmd_answers.cpp
-            src/server_types.cpp src/open_in.cpp src/wiped.cpp
+        SOURCES fuzz/fuzz_kvmd_media.cpp fuzz/fuzz_kvmd_media.h src/kvmd_media_answers.cpp
+            ${qkvm_answer_readers}
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS kvmd_media)
     qkvm_add_fuzzer(fuzz_multipart
-        SOURCES fuzz/fuzz_multipart.cpp fuzz/fuzz_multipart.h src/multipart_pictures.cpp src/kvmd_answers.cpp
-            src/server_types.cpp src/open_in.cpp src/wiped.cpp
+        SOURCES fuzz/fuzz_multipart.cpp fuzz/fuzz_multipart.h src/multipart_pictures.cpp ${qkvm_answer_readers}
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS multipart)
     qkvm_add_fuzzer(fuzz_strict_json SOURCES fuzz/fuzz_strict_json.cpp fuzz/fuzz_strict_json.h src/strict_json.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core MAX_LEN 65536 MALLOC_MB 256 SEEDS strict_json)
@@ -881,8 +941,8 @@ if(QKVM_FUZZ)
     qkvm_add_fuzzer(fuzz_h264_rtp SOURCES fuzz/fuzz_h264_rtp.cpp fuzz/fuzz_h264_rtp.h src/h264_rtp.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core MAX_LEN 65536 MALLOC_MB 256 SEEDS h264_rtp)
     qkvm_add_fuzzer(fuzz_jetkvm
-        SOURCES fuzz/fuzz_jetkvm.cpp fuzz/fuzz_jetkvm.h src/jetkvm_words.cpp src/strict_json.cpp src/rtc_sdp.cpp
-            src/h264_rtp.cpp src/kvmd_answers.cpp src/server_types.cpp src/open_in.cpp src/wiped.cpp
+        SOURCES fuzz/fuzz_jetkvm.cpp fuzz/fuzz_jetkvm.h src/jetkvm_words.cpp src/rtc_sdp.cpp src/h264_rtp.cpp
+            ${qkvm_answer_readers}
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core Qt6::Network MAX_LEN 65536 MALLOC_MB 256 SEEDS jetkvm)
     qkvm_add_fuzzer(fuzz_amt SOURCES fuzz/fuzz_amt.cpp fuzz/fuzz_amt.h src/amt_answers.cpp src/wiped.cpp
         INCLUDES ${qkvm_fuzz_includes} LIBRARIES Qt6::Core bcrypt MAX_LEN 135168 MALLOC_MB 256 SEEDS amt)

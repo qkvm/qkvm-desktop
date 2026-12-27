@@ -24,6 +24,7 @@
 #include <QThread>
 #include <QTimer>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/tls.h>
@@ -474,10 +475,13 @@ void DeviceLine::Wire::begin()
         const QByteArray digest = shown.isNull() ? QByteArray() : shown.digest(QCryptographicHash::Sha256);
         const bool changed = m_setup.known && digest != m_setup.certificate;
         const QByteArray der = changed ? QByteArray() : shown.toDer();
+        // (Let in on Windows' word: the line looks at who signed it, wireEncrypted.)
+        const QList<QSslCertificate> chain =
+            m_setup.known ? QList<QSslCertificate>() : m_socket->peerCertificateChain();
         look();
-        tell([der, changed, peer = m_socket->peerAddress()](DeviceLine& line) {
+        tell([der, changed, chain, peer = m_socket->peerAddress()](DeviceLine& line) {
             line.m_reached = peer;
-            line.wireEncrypted(der, changed);
+            line.wireEncrypted(der, changed, chain);
         });
     });
     connect(socket, &QSslSocket::connected, this, [this] {
@@ -1266,7 +1270,7 @@ void DeviceLine::wireConnected()
     }
 }
 
-void DeviceLine::wireEncrypted(const QByteArray& der, bool changed)
+void DeviceLine::wireEncrypted(const QByteArray& der, bool changed, const QList<QSslCertificate>& onWindowsWord)
 {
     if (m_over) {
         return;
@@ -1274,6 +1278,21 @@ void DeviceLine::wireEncrypted(const QByteArray& der, bool changed)
     if (changed) {
         end(End::CertificateChanged);
         return;
+    }
+    if (!onWindowsWord.isEmpty()) {
+        // Whether its maker revoked it is asked beside the line, which waits for no answer; where that is known, the
+        // line ends: here, before a byte goes out, and later, as it is learnt. (Told of what is learnt from now on
+        // first, and looked at then: nothing falls between the two.)
+        m_letInWith = onWindowsWord.constFirst().digest(QCryptographicHash::Sha256);
+        connect(&RevokedCertificates::all(), &RevokedCertificates::another, this, [this] {
+            if (RevokedCertificates::all().has(m_letInWith)) {
+                end(End::CertificateRevoked);
+            }
+        });
+        if (!letInOnWindowsWord(m_where.address, onWindowsWord)) {
+            end(End::CertificateRevoked);
+            return;
+        }
     }
     emit certificateShown(der);
     if (m_over) {

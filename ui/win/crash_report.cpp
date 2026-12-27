@@ -6,6 +6,7 @@
 #include <csignal>
 #include <exception>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <windows.h>
@@ -18,7 +19,14 @@ namespace qkvm::ui {
 namespace fs = std::filesystem;
 namespace {
 HANDLE report = INVALID_HANDLE_VALUE;
-volatile LONG recorded = 0;
+// The same file, for taking it away (theLoopIsOver).
+HANDLE removing = INVALID_HANDLE_VALUE;
+// Whose the record is: a session's under way; a crash's, which writes it; or that of whoever takes it away. The first
+// to change it has it.
+constexpr LONG underWay = 0;
+constexpr LONG aCrashs = 1;
+constexpr LONG over = 2;
+volatile LONG recorded = underWay;
 std::array<char, 2048> prefix{};
 std::terminate_handler priorTerminate = nullptr;
 using SignalHandler = void (*)(int);
@@ -31,7 +39,7 @@ volatile LONG alsoDone = 0;
 // (what main adds, alsoAtACrash, is held to the same).
 void writeSummary(const char* outcome, DWORD code, const void* address)
 {
-    if (report == INVALID_HANDLE_VALUE || InterlockedCompareExchange(&recorded, 1, 0) != 0)
+    if (report == INVALID_HANDLE_VALUE || InterlockedCompareExchange(&recorded, aCrashs, underWay) != underWay)
         return;
     std::array<char, 4096> text{};
     size_t used = 0;
@@ -156,13 +164,13 @@ CrashReport::CrashReport(const fs::path& directory) : m_state(std::make_unique<S
                                    "\nNo memory, keys, text, credentials or device addresses are collected.\n";
         std::copy(header.begin(), header.end(), prefix.begin());
         prefix[header.size()] = '\0';
-        report = CreateFileW(m_state->file.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
-                             FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+        report = CreateFileW(m_state->file.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr,
+                             CREATE_NEW, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
         if (report == INVALID_HANDLE_VALUE)
             return;
-        recorded = 0;
+        recorded = underWay;
         writeSummary("unfinished_session", 0, nullptr);
-        recorded = 0;
+        recorded = underWay;
         m_state->previous = SetUnhandledExceptionFilter(unhandled);
         priorTerminate = std::set_terminate(terminated);
         priorAbort = std::signal(SIGABRT, aborted);
@@ -181,6 +189,31 @@ void CrashReport::alsoAtACrash(AtACrash what)
     also = what;
 }
 
+void CrashReport::theLoopIsOver() const
+{
+    // (Not from the beginning: while a file is open for deleting, most programs could not open it to read.)
+    if (m_state->active && removing == INVALID_HANDLE_VALUE)
+        removing = CreateFileW(m_state->file.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+void CrashReport::endTheProcess(int code)
+{
+    const LONG was = InterlockedCompareExchange(&recorded, over, underWay);
+    if (was == aCrashs)
+        return;
+    if (was == over) {
+        Sleep(200); // (the program takes it away itself this moment, below: a few calls)
+    } else if (removing != INVALID_HANDLE_VALUE) {
+        // (By its handle, which is one call into Windows. By its name it would be more, and take of the process's
+        // heap.)
+        FILE_DISPOSITION_INFO away{};
+        away.DeleteFile = TRUE;
+        SetFileInformationByHandle(removing, FileDispositionInfo, &away, sizeof(away));
+    }
+    TerminateProcess(GetCurrentProcess(), static_cast<UINT>(code));
+}
+
 CrashReport::~CrashReport()
 {
     if (!m_state->active)
@@ -188,10 +221,16 @@ CrashReport::~CrashReport()
     SetUnhandledExceptionFilter(m_state->previous);
     std::set_terminate(priorTerminate);
     std::signal(SIGABRT, priorAbort);
-    const bool normal = recorded == 0;
+    const LONG was = InterlockedCompareExchange(&recorded, over, underWay);
+    if (was == over) {
+        Sleep(1000); // (endTheProcess has it, and the process ends this moment: not before it is taken away)
+        return;
+    }
     CloseHandle(report);
     report = INVALID_HANDLE_VALUE;
-    if (normal)
+    if (removing != INVALID_HANDLE_VALUE)
+        CloseHandle(std::exchange(removing, INVALID_HANDLE_VALUE));
+    if (was == underWay)
         DeleteFileW(m_state->file.c_str());
 }
 } // namespace qkvm::ui

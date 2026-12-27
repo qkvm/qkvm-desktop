@@ -30,6 +30,9 @@ struct MenuOf {
     // this PC's own wall. Its row is there where the server says the machine has some (`media` in `can`), or, on this
     // PC's own wall, where the KVM's driver says so (Status::offersMedia).
     bool media = false;
+    // Whoever sits here is an admin of the qKVM the machine is of, signed in in person: they are told of its firmware's
+    // publicly known holes (Menu::firmware). Of this PC's own KVMs whoever sits here always is.
+    bool administered = false;
     // Why nothing may be done to it from here, where nothing may (core::WallSource::keptToLooking: a qKVM server that
     // does not say it is 0.4.0 or later). Then it is only looked at: its menu has the way to its console's page, where
     // else it is opened and its large view, and says this.
@@ -74,8 +77,11 @@ struct MenuSection {
 };
 
 struct Menu {
-    QString title;    // the machine's name
-    QString about;    // its address, and what it says it is
+    QString title; // the machine's name
+    QString about; // its address, and what it says it is
+    // The publicly known holes of the firmware it says it runs, for an admin of its wall; nothing: none is told
+    // (core::firmwareWarning). Told quietly, here and nowhere else, and nothing is refused for it.
+    std::optional<core::FirmwareWarning> firmware;
     QString warning;  // how it is, where it is not simply there
     QString kindNote; // what is to be known of this kind of device
     QString battery;  // that the battery of its Fingerbot is low, where it is
@@ -100,7 +106,7 @@ Menu menuForSeveral(const QList<MenuOf>& of);
 struct Target {
     QString name;
     QString host;
-    QString state; // the server's word, for the colour of its dot
+    QString tone;  // the state whose colour its dot has, as its card's (WallTile::tone, or its own)
     QString label; // how it is, in a word
 };
 

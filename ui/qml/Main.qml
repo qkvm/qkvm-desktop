@@ -31,7 +31,7 @@ Window {
     readonly property bool screenshotHoldsWindow: (enlargedLoader.item as Enlarged)?.screenshotHoldsWindow ?? false
     // The title of a box of this window with changes that are not saved; empty: none. The program does not close for an
     // update while one is (WallWindows::whatHoldsAnUpdate).
-    readonly property string unsavedEdit: addKvmBox.unsaved ? addKvmBox.title : editKvmBox.unsaved ? editKvmBox.title : textBox.unsaved ? textBox.title : openInBox.unsaved ? openInBox.title : settingsBox.unsavedEdit
+    readonly property string unsavedEdit: addKvmBox.unsaved ? addKvmBox.title : editKvmBox.unsaved ? editKvmBox.title : textBox.unsaved ? textBox.title : openInBox.unsaved ? openInBox.title : codeBox.unsaved ? codeBox.title : settingsBox.unsavedEdit
     property bool consoleOnTop: false
     readonly property bool consolePinAllowed: enlarged && !displaying && visibility !== Window.FullScreen && (security === null || !security.locked)
     flags: Qt.Window | (consolePinAllowed && consoleOnTop ? Qt.WindowStaysOnTopHint : 0)
@@ -49,7 +49,7 @@ Window {
     // The wall is only shown, for a monitor on the wall: no bar, as the page's display mode.
     readonly property bool displaying: walled && wall.displaying
     // A box lies over the wall.
-    readonly property bool boxOpen: sourcesBox.opened || workspacesBox.opened || appLockBox.opened || aboutBox.opened || exportBox.opened || importBox.opened || ownExportBox.opened || ownImportBox.opened || settingsBox.opened || machineMenu.opened || keysBox.opened || textBox.opened || openInBox.opened || runBox.opened || questionBox.opened || addKvmBox.opened || editKvmBox.opened || mediaBox.opened
+    readonly property bool boxOpen: sourcesBox.opened || workspacesBox.opened || appLockBox.opened || aboutBox.opened || exportBox.opened || importBox.opened || ownExportBox.opened || ownImportBox.opened || settingsBox.opened || machineMenu.opened || firmwareBox.opened || keysBox.opened || textBox.opened || openInBox.opened || codeBox.opened || runBox.opened || questionBox.opened || addKvmBox.opened || editKvmBox.opened || mediaBox.opened
 
     // The wall's own order is being made by hand: the cards are moved, and nothing else is done.
     readonly property bool arranging: walled && wall.arranging
@@ -305,6 +305,7 @@ Window {
         workspacesAvailable: window.workspaces !== null && window.workspaces.allowed
         look: window.look
         encrypted: window.session.encrypted
+        certificateRevoked: window.session.certificateRevoked
         manages: window.session.manages
         ownWall: window.session.ownWall
         selectable: window.actions.allowed
@@ -352,12 +353,13 @@ Window {
         view: window.workspaces
     }
     Button {
+        id: startWorkspaces
+
         objectName: "startWorkspaces"
         anchors.left: parent.left
-        // (In a narrow window clear of the start page's card.)
         anchors.leftMargin: window.width < 760 ? 8 : 16
         anchors.bottom: parent.bottom
-        anchors.bottomMargin: 16
+        anchors.bottomMargin: appLockButton.visible ? appLockButton.anchors.margins : 16
         visible: !window.walled && window.workspaces !== null && window.workspaces.allowed
         text: qsTr("Saved workspaces…")
         onClicked: workspacesBox.open()
@@ -530,6 +532,8 @@ Window {
         anchors.fill: parent
         visible: !window.walled
         session: window.session
+        // (The line of buttons at the foot of the window, whichever of them there are.)
+        roomBelow: startWorkspaces.anchors.bottomMargin + startWorkspaces.height + 8
     }
 
     About {
@@ -659,6 +663,14 @@ Window {
 
         objectName: "machineMenu"
         actions: window.actions
+        onKnownAsked: firmwareBox.open()
+    }
+    // What is known of the firmware of the machine whose menu is open.
+    FirmwareBox {
+        id: firmwareBox
+
+        objectName: "firmwareBox"
+        actions: window.actions
     }
     // The boxes a menu leads to: keys of one's own choosing, and a text to type.
     SendKeys {
@@ -678,6 +690,13 @@ Window {
         id: openInBox
 
         objectName: "openInBox"
+        actions: window.actions
+    }
+    // The code of a KVM that asks for one to be signed in to.
+    TypeCode {
+        id: codeBox
+
+        objectName: "typeCode"
         actions: window.actions
     }
     // How one thing done to several machines is going.

@@ -604,6 +604,27 @@ private slots:
         QCOMPARE(read.value().devices, content.devices);
     }
 
+    // That a KVM asks for a two-factor code goes into a file only where it does, as the web's export writes it, and
+    // comes back.
+    void thatAKvmAsksForACodeIsWrittenOnlyWhereItDoes()
+    {
+        Device asks = deviceAt(u"https://192.168.1.31"_s);
+        asks.twoFactor = true;
+        Content content;
+        content.devices = QList<Device>{asks, deviceAt(u"https://192.168.1.32"_s)};
+        WatchedWork work;
+        const base::Result<QByteArray> file = written(content, QString(), work);
+        QCOMPARE(saidOf(file), u"read"_s);
+        const QJsonArray devices = QJsonDocument::fromJson(file.value())["devices"_L1].toArray();
+        QCOMPARE(devices.at(0)["two_factor"_L1], QJsonValue(true));
+        QVERIFY(!devices.at(1).toObject().contains("two_factor"_L1));
+        QCOMPARE(file.value().count("two_factor"), 1);
+        const base::Result<Content> read = core::exchange::read(file.value(), QString());
+        QCOMPARE(saidOf(read), u"read"_s);
+        QCOMPARE(read.value().leftOut, QStringList());
+        QCOMPARE(read.value().devices, content.devices);
+    }
+
     void aPlainFileHoldsNoSecretAndIsReadWithoutAPassphrase()
     {
         WatchedWork work;

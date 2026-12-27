@@ -46,6 +46,7 @@
 #include "line_threads.h"
 #include "own_line_reply.h"
 #include "signer_far_away.h"
+#include "slow_way.h"
 #include "stand_in.h"
 
 using namespace Qt::StringLiterals;
@@ -57,6 +58,7 @@ using qkvm::core::testing::Answered;
 using qkvm::core::testing::Asked;
 using qkvm::core::testing::heldInTheClear;
 using qkvm::core::testing::NobodyThere;
+using qkvm::core::testing::SlowWay;
 using qkvm::core::testing::StandIn;
 using qkvm::core::testing::Tls;
 
@@ -1132,6 +1134,61 @@ private slots:
         }
     }
 
+    // Known by its certificate: a line that was made for a question which went on another one comes up with nobody
+    // looking. What stands there shows another certificate, and the line falls by itself, since nobody passes over what
+    // Windows objects to in it: of two questions that are out together later, none goes there.
+    void aLineThatComesUpWithNoQuestionWaitingFallsWhereTheDeviceIsKnownByItsCertificate()
+    {
+        const auto hold = std::make_shared<std::atomic<bool>>(false);
+        const auto answers = [hold](const Asked&) {
+            Answered answer{200, "{}"};
+            answer.held = hold;
+            return answer;
+        };
+        StandIn device(answers, tls("first"));
+        StandIn other(answers, tls("second"));
+        QVERIFY(device.isListening() && other.isListening());
+        device.keepsLines = true;
+        other.keepsLines = true;
+        SlowWay way;
+        way.to = device.serverPort();
+        DeviceAsker::Where where = at(way.address());
+        where.knownByCertificate = true;
+        where.certificate = StandIn::certificateIn(tls("first").certificateFile).digest(QCryptographicHash::Sha256);
+        QList<std::string> said; // (there for longer than who writes it)
+        DeviceAsker asker(where, DeviceAsker::Times{20000, 20000, 20000}, inAHeader());
+        const auto asks = [&asker, &said] {
+            asker.send(asking("GET"_ba, u"/redfish/v1/Systems/Self"_s), "the-session"_ba,
+                       [&said](const base::Result<DeviceAsker::Reply>& reply) { said.append(codeOf(reply)); });
+        };
+        hold->store(true);
+        asks();
+        QTRY_COMPARE(device.asked.size(), 1);
+        way.holds = true;
+        asks();
+        QTRY_COMPARE(way.waiting(), 1);
+        hold->store(false);
+        QTRY_COMPARE(said.size(), 2);
+        QCOMPARE(device.asked.size(), 2);
+        QCOMPARE(device.asked.at(1).line, device.asked.at(0).line);
+        // (Should Qt stop keeping the line, nothing is tried here any more, and this says so.)
+        way.to = other.serverPort();
+        QCOMPARE(way.letThrough(), 1);
+        way.to = device.serverPort();
+        QTRY_COMPARE(way.callers(), 1);
+        hold->store(true);
+        asks();
+        asks();
+        QTRY_VERIFY(device.asked.size() == 4 || !other.asked.isEmpty() || said.size() > 2);
+        hold->store(false);
+        QTRY_COMPARE(said.size(), 4);
+        QCOMPARE(other.asked.size(), 0);
+        QCOMPARE(device.asked.size(), 4);
+        for (const std::string& one : std::as_const(said)) {
+            QCOMPARE(one, std::string("ok"));
+        }
+    }
+
     void aQuestionThatGoesOnlyOnItsLineIsStoppedWhereANewOneIsMadeForIt_data()
     {
         QTest::addColumn<bool>("silently");
@@ -1326,6 +1383,7 @@ private slots:
         const QUrl there(device.address());
         DeviceLine::Limits limits;
         limits.letInWithinMs = 5000;
+        limits.lateAfterMs = 5000; // (as long as its answer may be silent, as the asker has it)
         const auto question = [&](const QByteArray& path) {
             const QByteArray& way = path == "/first" ? "GET"_ba : method;
             const QByteArray rest = way == "POST" ? "Content-Length: 2\r\n\r\n{}"_ba : "\r\n"_ba;
@@ -1384,6 +1442,7 @@ private slots:
         elsewhere.setHost(u"127.0.0.2"_s);
         DeviceLine::Limits limits;
         limits.letInWithinMs = 5000;
+        limits.lateAfterMs = 5000; // (as above)
         OwnLineReply::Asked asked{there, there, "GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n"_ba, limits};
         asked.keeps = true;
         asked.quietMs = 5000;
@@ -1426,6 +1485,7 @@ private slots:
         for (const bool keeps : {true, false}) {
             OwnLineReply::Asked asked{there, there, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"_ba, {}};
             asked.limits.letInWithinMs = 20'000;
+            asked.limits.lateAfterMs = 20'000; // (as the asker has it: a PC that stands still ends no line of its)
             asked.keeps = keeps;
             OwnLineReply reply(asked, nullptr);
             const QSignalSpy over(&reply, &QNetworkReply::finished);
@@ -2810,7 +2870,8 @@ private slots:
         DeviceAsker::Where where = at(device.address());
         where.knownByCertificate = true;
         where.certificate = StandIn::certificateIn(tls("first").certificateFile).digest(QCryptographicHash::Sha256);
-        DeviceAsker asker(where, DeviceAsker::Times{400, 3000, 3000}, inAHeader());
+        // (Ten seconds for the quiet: being let in is given that much more where Qt says nothing.)
+        DeviceAsker asker(where, DeviceAsker::Times{400, 10'000, 3000}, inAHeader());
         DeviceAsker::Ask question = asking(method, u"/redfish/v1/Systems/Self"_s);
         question.body = body;
         question.bodyIs = "application/json"_ba;
@@ -3283,6 +3344,198 @@ private slots:
         QTest::qWait(300);
         QCOMPARE(device.asked.size(), 0);
         QCOMPARE(device.lines, 0);
+    }
+
+    void whatNobodyWantsAnyMoreGoesOnNoLineThatIsMadeForIt_data()
+    {
+        QTest::addColumn<bool>("https");
+        QTest::addColumn<bool>("wordHad");
+        QTest::addColumn<bool>("wanted");
+        QTest::newRow("HTTPS, Qt's word of that line had") << true << true << false;
+        QTest::newRow("HTTPS, that word not had") << true << false << false;
+        QTest::newRow("HTTPS, wanted yet") << true << true << true;
+        QTest::newRow("plain HTTP") << false << true << false;
+        QTest::newRow("plain HTTP, wanted yet") << false << true << true;
+    }
+
+    // Whom a question is for goes while the line made for it is not let in yet (Ask::wantedBy: a box's sign-in, and
+    // Cancel; a-6 of the recheck of 0.6.0): it is let go of there and then, and nothing of it goes once that line is
+    // let in; or, over HTTPS, where Qt's word that such a line is being made was not had, it is stopped as the two
+    // agree on how to speak. Wanted yet, it goes, however late that is.
+    void whatNobodyWantsAnyMoreGoesOnNoLineThatIsMadeForIt()
+    {
+        QFETCH(const bool, https);
+        QFETCH(const bool, wordHad);
+        QFETCH(const bool, wanted);
+        const auto answer = [](const Asked&) { return Answered{200, "{}"}; };
+        const auto device = https ? std::make_unique<StandIn>(answer, tls("first"))
+                                  : std::make_unique<StandIn>(answer, heldInTheClear());
+        QVERIFY(device->isListening());
+        auto asker = std::make_unique<DeviceAsker>(whereOf(*device, https), DeviceAsker::Times{60'000, 60'000, 60'000},
+                                                   "auth_token"_ba);
+        if (https) {
+            device->door()->holdsThem = true;
+        } else {
+            device->holdCallers(true);
+        }
+        auto whoever = std::make_unique<QObject>();
+        DeviceAsker::Ask question = asking("POST"_ba, u"/api/auth/login"_s);
+        question.body = "user=admin"_ba;
+        question.bodyIs = "application/x-www-form-urlencoded"_ba;
+        question.doesSomething = true;
+        question.wantedBy = whoever.get();
+        UnheardLine unheard;
+        bool saidToBeMade = false;
+        question.handed = [&](QNetworkReply* reply) {
+            if (!wordHad) {
+                reply->installEventFilter(&unheard);
+            }
+            connect(reply, &QNetworkReply::socketStartedConnecting, reply, [&saidToBeMade] { saidToBeMade = true; });
+        };
+        QList<base::Result<DeviceAsker::Reply>> answers;
+        asker->send(question, {},
+                    [&answers](base::Result<DeviceAsker::Reply> reply) { answers.append(std::move(reply)); });
+        const auto isBeingMade = [&] { return !https || (device->door()->atTheDoor() > 0 && saidToBeMade); };
+        QVERIFY(qkvm::core::testing::turnUntil(isBeingMade, 60'000));
+        if (!wanted) {
+            whoever.reset();
+        }
+        if (!wanted && wordHad) {
+            // (Its line waits yet.)
+            QVERIFY(qkvm::core::testing::turnUntil([&] { return !answers.isEmpty(); }, 60'000));
+        }
+        if (https) {
+            device->door()->holdsThem = false;
+            device->door()->letThemIn();
+        } else {
+            device->holdCallers(false);
+        }
+        QVERIFY(qkvm::core::testing::turnUntil([&] { return !answers.isEmpty(); }, 60'000));
+        QCOMPARE(codeOf(answers.constFirst()), std::string(wanted ? "ok" : DeviceAsker::notWantedCode));
+        asker.reset();
+        QVERIFY(qkvm::core::testing::turnUntil(
+            [&] { return https ? device->door()->callersThere() == 0 : device->linesThere() == 0; }, 60'000));
+        QCOMPARE(device->count("/api/auth/login"), wanted ? 1 : 0);
+    }
+
+    void whatNobodyWantsAnyMoreGoesOnTheLineKeptOnlyWhereItHadGone_data()
+    {
+        QTest::addColumn<bool>("https");
+        QTest::addColumn<bool>("had");
+        QTest::newRow("HTTPS, before Qt starts it") << true << false;
+        QTest::newRow("HTTPS, gone by then") << true << true;
+        QTest::newRow("plain HTTP, before it is said") << false << false;
+        QTest::newRow("plain HTTP, gone by then") << false << true;
+    }
+
+    // ...and on a line that is open it does not go either, up to where it is given to that line. What had gone by then
+    // cannot be called back: it is not told as one that never went, and its answer is waited for.
+    void whatNobodyWantsAnyMoreGoesOnTheLineKeptOnlyWhereItHadGone()
+    {
+        QFETCH(const bool, https);
+        QFETCH(const bool, had);
+        const auto answer = [](const Asked&) { return Answered{200, "{}"}; };
+        const auto device = https ? std::make_unique<StandIn>(answer, tls("first")) : std::make_unique<StandIn>(answer);
+        device->keepsLines = true;
+        DeviceAsker asker(whereOf(*device, https), DeviceAsker::Times{60'000, 60'000, 60'000}, "auth_token"_ba);
+        if (!https) {
+            asker.keepToOneConnection();
+        }
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/auth/check"_s), {}, 60'000));
+        auto whoever = std::make_unique<QObject>();
+        DeviceAsker::Ask question = asking("POST"_ba, u"/api/auth/login"_s);
+        question.body = "user=admin"_ba;
+        question.bodyIs = "application/x-www-form-urlencoded"_ba;
+        question.doesSomething = true;
+        question.wantedBy = whoever.get();
+        if (had) {
+            device->beforeAnswer = [&whoever] { whoever.reset(); };
+        }
+        QList<base::Result<DeviceAsker::Reply>> answers;
+        asker.send(question, {},
+                   [&answers](base::Result<DeviceAsker::Reply> reply) { answers.append(std::move(reply)); });
+        if (!had) {
+            whoever.reset();
+        }
+        QVERIFY(qkvm::core::testing::turnUntil([&] { return !answers.isEmpty(); }, 60'000));
+        QCOMPARE(codeOf(answers.constFirst()), std::string(had ? "ok" : DeviceAsker::notWantedCode));
+        device->beforeAnswer = {};
+        // (A question behind it, on whichever line: by its answer the one before would have come.)
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/auth/check"_s), {}, 60'000));
+        QCOMPARE(device->count("/api/auth/login"), had ? 1 : 0);
+    }
+
+    // ...nor where it was said to a line over plain HTTP that ended before any of it went, and is to be said once more
+    // to one made for it: whom it was for went in between.
+    void whatNobodyWantsAnyMoreIsNotSaidASecondTime_data()
+    {
+        QTest::addColumn<bool>("wanted");
+        QTest::newRow("wanted yet") << true;
+        QTest::newRow("wanted no more") << false;
+    }
+    void whatNobodyWantsAnyMoreIsNotSaidASecondTime()
+    {
+        QFETCH(const bool, wanted);
+        QVERIFY(QTest::qWaitFor([] { return qkvm::core::lines::running() == 0; }, 10'000)); // (this asker's alone)
+        SpeaksUnasked device([](const SpeaksUnasked::Heard&) { return wholeAnswer(200, "{}"_ba); }, {}, false, true);
+        DeviceAsker asker(at(device.address()), DeviceAsker::Times{60'000, 60'000, 60'000}, inAHeader());
+        asker.keepToOneConnection();
+        const auto aside = std::make_shared<Aside>();
+        const auto noMore = qScopeGuard([aside] {
+            qkvm::core::lines::beforeALook({});
+            aside->on.release(100);
+        });
+        auto whoever = std::make_unique<QObject>();
+        bool held = false;
+        bool said = false;
+        QList<base::Result<DeviceAsker::Reply>> answers;
+        asker.send(asking("GET"_ba, u"/redfish/v1/"_s), {}, [&](const base::Result<DeviceAsker::Reply>&) {
+            qkvm::core::lines::beforeALook([aside](const void* message) {
+                if (!qkvm::core::testing::saysThatItEnded(message)) {
+                    return false;
+                }
+                aside->waitHere();
+                return true;
+            });
+            device.endTheLine();
+            held = aside->there.tryAcquire(1, 60'000);
+            DeviceAsker::Ask question = keysFor(QDeadlineTimer(QDeadlineTimer::Forever));
+            question.wantedBy = whoever.get();
+            question.handed = [&said](QNetworkReply* reply) {
+                connect(reply, &QNetworkReply::requestSent, reply, [&said] { said = true; });
+            };
+            asker.send(question, {},
+                       [&answers](base::Result<DeviceAsker::Reply> answer) { answers.append(std::move(answer)); });
+        });
+        QVERIFY(qkvm::core::testing::turnUntil([&] { return said; }, 60'000));
+        QVERIFY2(held, "the line's thread was not put aside: it hung");
+        if (!wanted) {
+            whoever.reset();
+        }
+        QVERIFY(answers.isEmpty());
+        aside->on.release();
+        QVERIFY(qkvm::core::testing::turnUntil([&] { return !answers.isEmpty(); }, 60'000));
+        QCOMPARE(codeOf(answers.constFirst()), std::string(wanted ? "ok" : DeviceAsker::notWantedCode));
+        QCOMPARE(device.heard().size(), wanted ? 2 : 1);
+    }
+
+    // ...nor where nobody wanted it by the time it was asked: no line is made for it. And an answer without end is not
+    // fit to be sent so, as one by a time is not (anAnswerWithoutEndByATimeIsNotFitToBeSent).
+    void whatNobodyWantsAsItIsAskedMakesNoLine()
+    {
+        StandIn device([](const Asked&) { return Answered{200, "{}"}; });
+        DeviceAsker asker(at(device.address()), quick(), "auth_token"_ba);
+        auto whoever = std::make_unique<QObject>();
+        DeviceAsker::Ask question = asking("GET"_ba, u"/api/auth/check"_s);
+        question.wantedBy = whoever.get();
+        question.endless = true;
+        QCOMPARE(codeOf(answerTo(asker, question)), std::string("invalid"));
+        question.endless = false;
+        whoever.reset();
+        QCOMPARE(codeOf(answerTo(asker, question)), std::string(DeviceAsker::notWantedCode));
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/auth/check"_s), {}, 60'000));
+        QCOMPARE(device.lines, 1);
+        QCOMPARE(device.asked.size(), 1);
     }
 
     void aQuestionForATimeGoesOnTheLineKeptOrOnOneMadeForItInTime_data()

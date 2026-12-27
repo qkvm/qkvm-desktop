@@ -1,5 +1,11 @@
 #include "session_view.h"
 
+#include <QClipboard>
+#include <QGuiApplication>
+#include <QMimeData>
+
+#include <memory>
+
 namespace qkvm::ui {
 
 SessionView::SessionView(QObject* parent) : QObject(parent) {}
@@ -48,6 +54,26 @@ void SessionView::signInInBrowser(bool keepSignedIn)
 void SessionView::openBrowserPage()
 {
     emit browserPageAsked();
+}
+
+bool SessionView::copyBrowserCode() const
+{
+    QClipboard* clipboard = QGuiApplication::clipboard();
+    if (clipboard == nullptr || m_shown.browserCode.isEmpty()) {
+        return false;
+    }
+    auto code = std::make_unique<QMimeData>();
+    code->setText(m_shown.browserCode);
+    // (Windows keeps what is marked with these out of its clipboard history, and does not send it to the person's other
+    // devices: each a format of Windows by its registered name, with a DWORD of 0 in it.)
+    for (const QLatin1StringView mark :
+         {QLatin1StringView("CanIncludeInClipboardHistory"), QLatin1StringView("CanUploadToCloudClipboard"),
+          QLatin1StringView("ExcludeClipboardContentFromMonitorProcessing")}) {
+        code->setData(QStringLiteral("application/x-qt-windows-mime;value=\"%1\"").arg(mark), QByteArray(4, '\0'));
+    }
+    clipboard->setMimeData(code.release());
+    // (Another program may hold the clipboard just then: what is on it is what counts.)
+    return clipboard->text() == m_shown.browserCode;
 }
 
 void SessionView::cancelBrowserSignIn()

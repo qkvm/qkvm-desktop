@@ -17,6 +17,8 @@ Item {
     required property string name
     required property string host
     required property string status
+    // The state whose colour it has (WallTile::tone): its own, but for a KVM that needs a code.
+    required property string tone
     required property string title
     required property string text
     required property string action
@@ -48,7 +50,7 @@ Item {
     property bool beingDragged: false
     property int dropMark: 0
 
-    readonly property color topLine: status === "no_signal" || status === "busy" ? Theme.warn : status === "offline" || status === "auth" || status === "error" ? Theme.bad : "transparent"
+    readonly property color topLine: tone === "no_signal" || tone === "busy" ? Theme.warn : tone === "offline" || tone === "auth" || tone === "error" ? Theme.bad : "transparent"
 
     signal actionAsked
     // The machine is to be shown large: by a click on the card, or by a key.
@@ -70,6 +72,9 @@ Item {
     activeFocusOnTab: !arranging
     Accessible.role: selecting ? Accessible.CheckBox : Accessible.Button
     Accessible.name: selecting ? Words.selectNamed.arg(name) : Words.pressEnterToEnlarge.arg(name)
+    // (The heading and the sentence, whether or not its picture has the room for that: neither is an item of its own to a
+    // screen reader.)
+    Accessible.description: [title, text].filter(said => said !== "").join(": ")
     Accessible.checkable: selecting
     Accessible.checked: picked
     Keys.onReturnPressed: selecting ? card.pickAsked() : card.enlargeAsked(false)
@@ -105,14 +110,22 @@ Item {
         height: Math.round(width * 9 / 16)
         stream: card.stream
         status: card.status
+        tone: card.tone
         title: card.title
         text: card.text
         action: card.action
         ports: card.ports
         server: card.server
         old: card.old
+        // (Neither while cards are picked nor while they are moved: a key would work them under what lies over it.)
+        worked: !card.selecting && !card.arranging
         onActionAsked: card.actionAsked()
         onPortAsked: port => card.portAsked(port)
+        // Whoever begins to pick with the keyboard on one of them picks this card with it.
+        onKeyboardLeft: {
+            if (card.selecting)
+                card.forceActiveFocus();
+        }
     }
     T.Button {
         id: favoriteButton
@@ -234,7 +247,7 @@ Item {
             width: 8
             height: 8
             radius: 4
-            color: Theme.stateColor(card.status)
+            color: Theme.stateColor(card.tone)
         }
         Text {
             id: metaText

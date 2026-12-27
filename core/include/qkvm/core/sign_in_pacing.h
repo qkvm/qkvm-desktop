@@ -33,7 +33,8 @@ namespace qkvm::core {
 //   once its answer came, a sign-in whose driver was let go meanwhile left nothing behind. While it is
 //   out, nobody else sends the same, and what it comes to (a no, a yes, nothing, "come back then", put
 //   back) ends that: the end of its line, which every family's sign-in has of its own and which
-//   outlives its driver (a driver let go of mid sign-in leaves its line to hear the answer). Held by
+//   outlives its driver (a driver let go of mid sign-in leaves its line to hear the answer; and one that
+//   had not gone by then, its line still being made, goes no more and is put back at once). Held by
 //   the clock only for one that ran out of time ten seconds after it went, a no that a slow controller
 //   sent after twelve came after the hold, and the other driver of the same KVM sent the wrong password
 //   a second time; by the clock the hold is only a cap now, for a line that never ends: twice as long

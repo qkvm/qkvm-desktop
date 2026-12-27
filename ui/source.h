@@ -65,8 +65,9 @@ public:
     virtual void looked() {}
 
 signals:
-    // Somebody is at its wall from now on, as this account; and whoever it is now. (Before the
-    // state that follows is shown, and before its feed starts.)
+    // Somebody is at its wall from now on, as this account (before the state that follows is
+    // shown, and before its feed starts); and it is another there now, or the same person who may
+    // do other things: said only then, and not each time the source was asked who it is.
     void entered(const core::Account& account);
     void whoChanged(const core::Account& account);
     // Nobody is at its wall any more; and then, once it has forgotten who was, what was shown of

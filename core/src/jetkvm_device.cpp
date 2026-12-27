@@ -132,6 +132,8 @@ base::Error whyTheLineEnded(DeviceLine::End why, const QString& host)
         return DeviceAsker::certificateNotTrusted();
     case DeviceLine::End::CertificateChainNotSent:
         return DeviceAsker::certificateChainNotSent();
+    case DeviceLine::End::CertificateRevoked:
+        return DeviceAsker::certificateRevoked();
     case DeviceLine::End::CertificateOfUnknownSigner:
         return DeviceAsker::certificateOfAnUnknownSigner(host);
     case DeviceLine::End::Silent:
@@ -292,7 +294,7 @@ JetKvmDevice::JetKvmDevice(Where where, QString password, Pace pace, std::shared
 JetKvmDevice::~JetKvmDevice()
 {
     // (As a kvmd's driver: a sign-in that is out goes on without this, its line the program's from now on, and what it
-    // comes to is told to the pacing there, which ends its hold.)
+    // comes to is told to the pacing there, which ends its hold; and one of which nothing has gone goes no more.)
     if (m_signInOut && m_signInOut->line != nullptr) {
         m_signInOut->line->setParent(QCoreApplication::instance());
     }
@@ -601,6 +603,7 @@ void JetKvmDevice::sendSignIn(DeviceAsker* line, const Ask& login)
     Ask sent = login;
     sent.body = secretJson({{"password", m_password.view()}});
     const WipedOnLeaving overTheBody(sent.body);
+    sent.wantedBy = this; // (let go of before it went: never sent)
     line->send(sent, {}, [out](const base::Result<Reply>& reply) {
         if (out->line != nullptr) {
             out->line->deleteLater();
@@ -736,6 +739,30 @@ void JetKvmDevice::signedIn(const base::Result<QByteArray>& token)
     }
 }
 
+void JetKvmDevice::askItsModel(std::function<void(const QString& model)> then)
+{
+    Ask status;
+    status.path = u"/device/status"_s;
+    status.largest = largestStatusBytes;
+    status.wholeMs = m_pace.modelWithinMs;
+    // (As its number and its line, to one address of its name: another JetKVM may answer at another of them.)
+    DeviceAsker* const line = m_lineAt.isNull() ? nullptr : lineHeldTo(m_lineAt);
+    (line == nullptr ? m_asker : *line)
+        .send(status, {},
+              [self = QPointer<JetKvmDevice>(this), line, then = std::move(then)](const base::Result<Reply>& reply) {
+                  if (line != nullptr) {
+                      line->deleteLater();
+                  }
+                  if (self == nullptr) {
+                      return;
+                  }
+                  const QString model =
+                      jetkvm_words::modelFrom(reply && reply.value().status == 200 ? reply.value().body : QByteArray());
+                  self->m_model = model;
+                  then(model);
+              });
+}
+
 void JetKvmDevice::freshFromItsBox(std::function<void(bool fresh)> then)
 {
     Ask status;
@@ -823,6 +850,8 @@ void JetKvmDevice::identify(std::function<void(base::Result<Identity>)> done)
 
 void JetKvmDevice::openSignalling(std::function<void(base::Result<DeviceLine*>)> done)
 {
+    // (Its model is asked once a connection: it may be another by now, or have learned to say it.)
+    m_model.reset();
     auto road = std::make_shared<Road>();
     road->done = std::move(done);
     openRoad(road);
@@ -1005,6 +1034,7 @@ void JetKvmDevice::openTheLine(const std::shared_ptr<Road>& road, const QByteArr
     // To the address its number was just read at, and to no other (askWhichItIs): its name is not found anew for it.
     // Where its address is one, that one (`at` null).
     where.at = at;
+    m_lineAt = m_where.at.isNull() ? at : QHostAddress();
     DeviceLine::Limits limits;
     limits.letInWithinMs = m_pace.lineWithinMs;
     auto* line = new DeviceLine(std::move(where), limits, this);
@@ -1085,7 +1115,8 @@ void JetKvmDevice::said(const std::shared_ptr<Identifying>& asking)
     if (!asking->version.isEmpty()) {
         m_version = asking->version; // (one it did not say this time is no other version)
     }
-    finish(asking, Identity{u"JetKVM"_s, asking->version, asking->number});
+    askItsModel(
+        [this, asking](const QString& model) { finish(asking, Identity{model, asking->version, asking->number}); });
 }
 
 void JetKvmDevice::finish(const std::shared_ptr<Identifying>& asking, const base::Result<Identity>& result)
@@ -1175,6 +1206,17 @@ void JetKvmDevice::look()
         return;
     }
     m_looking = true;
+    // Its model first, once a connection, and how it is behind that: an event of its input that came while the model
+    // was waited for would be undone by an answer from before it.
+    if (m_viewer->isOpen() && !m_model) {
+        askItsModel([this](const QString&) { lookOverItsConnection(); });
+        return;
+    }
+    lookOverItsConnection();
+}
+
+void JetKvmDevice::lookOverItsConnection()
+{
     // While its connection is open, how it is is asked over that (design 3.6): a look never connects, and
     // never counts as somebody watching. Where that connection went meanwhile (given back by this program,
     // which tells what waited "may have been done"), nothing was heard of the JetKVM: it is looked at the
@@ -1196,6 +1238,7 @@ void JetKvmDevice::look()
                 }
             }
             status.version = m_version;
+            status.model = m_model.value_or(status.model);
             lookOver(std::move(status), true);
         });
     if (!overIt) {
@@ -1268,7 +1311,7 @@ void JetKvmDevice::lookThePlainWay()
         m_lastOkAt = QDateTime::currentSecsSinceEpoch();
         lookTheOtherWay(false);
         Status there;
-        there.model = u"JetKVM"_s;
+        there.model = jetkvm_words::modelFrom(reply.value().body);
         there.version = m_version;
         there.hasPicture = true;
         if (m_other) {

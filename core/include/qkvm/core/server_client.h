@@ -17,6 +17,7 @@
 #include <QUrl>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/handoff.h>
 #include <qkvm/core/live_link.h>
 #include <qkvm/core/media_place.h>
@@ -343,6 +344,11 @@ public:
     // nothing changed, and the wall is asked for again, wallToAskAgain); and held as an action is (act).
     void setView(const QString& machine, const QString& view, const QString& target,
                  std::function<void(base::Result<QString>)> done) override;
+    // A two-factor code typed for a KVM of the server's: POST .../code {code, target}, an operator's or an admin's,
+    // signed in in person (from the server's 0.6.0). The server signs in with it for its whole wall. Held to its
+    // `target` as an action is (act). The code's body is written over once it went, as a password's is.
+    void typeCode(const QString& machine, QString code, const QString& target, const QString& ownMark,
+                  std::function<void(base::Result<void>)> done) override;
     // The picture that set off an alert of a machine's screen watch (b7), by the stamp its entry in the
     // activity log names: GET .../alert-picture/{stamp}, an admin's. A JPEG or a PNG within the
     // picture limit (largestPictureBytes), as a snapshot is; "no_picture" (404) once the server keeps
@@ -436,6 +442,15 @@ public:
     // Windows does not trust. A server is known by a certificate only where it made the
     // certificate for itself; one that somebody signed is let in where Windows trusts the signer.
     static constexpr const char* certificateSignerUnknown = "desktop:certificate_signer_unknown";
+    // What is said with it, of a server at `host`: what helps there.
+    static const char* signerUnknownSentence(const QString& host);
+    // The server showed a certificate that Windows trusts, and that its maker is known to have revoked
+    // (certificate_revocation.h): nothing was sent, or the lines it was let in on were ended as it was learnt.
+    static constexpr const char* certificateRevoked = "desktop:certificate_revoked";
+    // What is said with it: what was found, and the two ways on.
+    static constexpr const char* revokedSentence =
+        "This qKVM server's certificate was revoked by the authority that issued it, so qKVM Desktop does not connect. "
+        "Give the server a new one from that authority, or one it makes itself, and trust that one here.";
     // A QKVM answered, and the version of its API that this program speaks is not among those it
     // speaks: one of the two is older than the other.
     static constexpr const char* otherVersion = "desktop:other_version";
@@ -482,7 +497,7 @@ private:
     // is a secret, for as long as Qt does; or `size` bytes of `file`, read as they go). Each from inside what `ask` is
     // handed, which holds it to contact, to its session and to its machine; over plain HTTP the line it goes on says
     // first what answers there (server_lines.h).
-    QNetworkReply* asked(const QNetworkRequest& request);
+    QNetworkReply* asked(QNetworkRequest request);
     QNetworkReply* sent(const QByteArray& method, const QNetworkRequest& request, const QByteArray& body,
                         const std::shared_ptr<const void>& keeper = nullptr);
     QNetworkReply* sentFrom(QNetworkRequest request, QIODevice& file, qint64 size);
@@ -513,6 +528,10 @@ private:
     // which Windows may hold. (The lines for one question each are not the client's to end: each ends with its answer.)
     // So over plain HTTP as well (ServerLines::leave).
     void endItsLines();
+    // A certificate came to be known as revoked: the questions that only ask, and the uploads, are ended and told as
+    // that where their own line showed it, and no line of the client's that did is used again. (One that does
+    // something, and is out, has its answer: that is all that says whether it was done.)
+    void lookAtWhatWasLetIn();
     // Whether the session was set, taken or let go of, or another attempt to have one began (a sign-in, a display
     // link), since `had` (m_sessionsHad) was taken: an answer to the attempt of then is nothing to the session now.
     bool leftSince(quint64 had) const;
@@ -541,6 +560,10 @@ private:
     // images), which a server reads from 0.4.0 on (the outside re-check of 0.2.1, n3.3; the second re-check, r3.1).
     // What acts on a machine goes only to a server that says 0.4.0 or later, by either (sendOut).
     enum class Aim : quint8 { none, byListed, byTarget };
+    // askHealth, and whether this is the once more it asks by itself: where its question was taken back on a line that
+    // nobody had looked at, as the certificate before was learnt to be revoked (lookAtWhatWasLetIn), and the server and
+    // the visit are the same still. Once, and then it is told as given up.
+    void askWhatItIs(std::function<void(base::Result<Health>)> done, bool onceMore);
     // Waits for the reply, within `largest` bytes, and hands over the body of a good answer or why not. (The reply was
     // told its bound, a byte over `largest`, the moment it was made: server_client.cpp's boundAtOnce.)
     void finish(QNetworkReply* reply, qsizetype largest, bool signInCall, Answer done);
@@ -645,6 +668,10 @@ private:
     OwnNetwork m_network = ownNetwork();
     // ...and over plain HTTP, of the server named (lines): this client's child.
     ServerLines* m_lines = nullptr;
+    // What was let in on Windows' word on m_network, and the managers that take its place where they have to; and the
+    // uploads that go by that word, each on a line of its own.
+    LinesOnWindowsWord m_onWindowsWord{m_network, &ServerClient::prepare, this};
+    QList<QPointer<QNetworkReply>> m_uploads;
     QUrl m_address;
     // The session the calls carry; empty: nobody is signed in here.
     QByteArray m_session;

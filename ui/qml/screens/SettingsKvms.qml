@@ -174,10 +174,17 @@ Section {
             required property bool noPassword
             required property bool gone
             required property string family
-            // What is said under its name, each in its tone: the others that are the same device, and
-            // that no password is kept. That is a problem but of a JetKVM, which runs without one as it
-            // comes out of its box: said so, and not as a problem.
-            readonly property var saidUnder: [twins !== "" ? {
+            required property string revoked
+            required property bool refused
+            // What is said under its name, each in its tone: that its certificate, or that of the authority that
+            // made it, was revoked, or the others that are the same device; and that no password is kept. That is a
+            // problem but of a JetKVM, which runs without one as it comes out of its box: said so, and not as a
+            // problem. (One whose certificate was revoked is known by Windows' word, and one that has a twin by its
+            // certificate: never both, and no row needs a third line.)
+            readonly property var saidUnder: [revoked !== "" ? {
+                    "said": (refused ? Words.certificateRevokedOn : Words.authorityRevokedOn).arg(revoked),
+                    "tone": "bad"
+                } : twins !== "" ? {
                     "said": Words.sameDeviceAs.arg(twins),
                     "tone": "bad"
                 } : null, !noPassword ? null : family === "jetkvm" || family === "vnc" ? {

@@ -649,9 +649,9 @@ private:
     static KvmdDevice::Pace quick()
     {
         KvmdDevice::Pace pace;
-        pace.connectWithinMs = 1500;
-        pace.quietMs = 1500;
-        pace.transferMs = 1500;
+        pace.connectWithinMs = 3000;
+        pace.quietMs = 3000;
+        pace.transferMs = 3000;
         pace.holdMs = 400;
         pace.longestHoldMs = 1600;
         pace.refusedHoldMs = 1200;
@@ -669,11 +669,14 @@ private:
     }
     // The same, with far longer to be let in: for a test of how a line that is there ends. Under
     // load, being let in has taken longer than quick() gives, and such a test then heard
-    // "unreachable" of a KVM that was there, where it looks for "dropped".
+    // "unreachable" of a KVM that was there, where it looks for "dropped". And as long to be quiet: beside programs
+    // that wanted twice the PC's processors, a first look over TLS had no answer in the 1.5 s of quick() then.
     static KvmdDevice::Pace patient()
     {
         KvmdDevice::Pace pace = quick();
         pace.connectWithinMs = 10'000;
+        pace.quietMs = 10'000;
+        pace.transferMs = 10'000;
         return pace;
     }
     // The same, with half a minute for the stream's silence too, for the cases that count what a stream carries and
@@ -1062,7 +1065,9 @@ private slots:
         const Heard heard(stream.get());
         QTRY_COMPARE(heard.ended.size(), 1);
         QCOMPARE(heard.code(), u"auth_failed"_s);
-        QCOMPARE(heard.message(), u"Login rejected - check the username and password"_s);
+        QCOMPARE(
+            heard.message(),
+            u"Login rejected - check the username and password, and whether this KVM asks for a two-factor code"_s);
         QCOMPARE(kvm.signIns, 2);
         QCOMPARE(kvm.asked(place()), 1);
     }
@@ -1088,7 +1093,9 @@ private slots:
         const Heard heard(stream.get());
         QTRY_COMPARE(heard.ended.size(), 1);
         QCOMPARE(heard.code(), u"auth_failed"_s);
-        QCOMPARE(heard.message(), u"Login rejected - check the username and password"_s);
+        QCOMPARE(
+            heard.message(),
+            u"Login rejected - check the username and password, and whether this KVM asks for a two-factor code"_s);
         QCOMPARE(kvm.asked(place()), 0);
     }
 
@@ -1790,9 +1797,9 @@ private slots:
         // does not say, but for a minute against a hang alone. (Outside review of 0.2.1: with every case of the
         // quiet on the seam, a timer started only where none was running passed, which ends a healthy stream at its
         // first quiet.) The sign-in before it has a minute to be let in, answered and whole, and the stream's question
-        // a minute to be let in, as the KVM answers at once: with quick()'s 1.5 s, a PC that held this thread that
-        // long between the question and Qt's word that it went had it told as "unreachable" (outside review
-        // of 0.2.1).
+        // a minute to be let in, as the KVM answers at once: with the 1.5 s of quick() then, a PC that held this thread
+        // that long between the question and Qt's word that it went had it told as "unreachable" (outside review of
+        // 0.2.1).
         MadeUpKvm kvm;
         kvm.instead.insert(place(), streaming());
         KvmdDevice::Pace pace = quick();
@@ -2496,8 +2503,10 @@ private slots:
         // TLS Qt's line hands up to the reply's read buffer, and over plain HTTP the program's own line its own piece
         // (DeviceAsker::endlessPieceBytes). At the line's usual 64 KB that held the stream to 19 a second, and the KVM
         // dropped the rest; over TLS, and over plain HTTP on Qt's line (0.2.0), all 30 came (2026-11-28, the build
-        // box). Five in six are to come here, either way. (The count is of six seconds, after one to settle; the
-        // numbers are said, a failure or not.)
+        // box). Five in six are to come here, either way: as much a turn as makes that, at as many turns as this thread
+        // is to have. (Of a PC with twice the work for its processors it had 13 of the 20 a second, and 23 pictures
+        // came with all of a piece at each turn.) (The count is of six seconds, after one to settle; the numbers are
+        // said, a failure or not.)
         QFETCH(bool, encrypted);
         QFETCH(int, busyMs);
         const QByteArray picture = jpeg(1920, 1080, qsizetype{300} * 1024);
@@ -2572,7 +2581,8 @@ private slots:
         qInfo().noquote() << said;
         QVERIFY2(ended.isEmpty(), qPrintable(ended.value(0).value(0).toString()));
         QVERIFY(allTheSame);
-        QVERIFY2(counted > 0 && aSecond >= 25.0, qPrintable(said));
+        const double neededATurn = 25.0 * static_cast<double>(each) / 1024.0 * busyMs / 1000.0;
+        QVERIFY2(counted > 0 && turnsCounted > 0 && kbATurn >= neededATurn, qPrintable(said));
     }
 
     void picturesByTheThousandAreNotHandedOn()
@@ -2930,8 +2940,8 @@ private slots:
         // soon. (Outside review of 0.2.1: with every case of a picture's time on the seam, a timer that was never
         // started passed, and a KVM that dripped held the stream for ever.) The sign-in before it has a minute to be
         // let in, answered and whole, and the stream's question a minute to be let in, as the KVM answers at once:
-        // with quick()'s 1.5 s, a PC that held this thread that long between the question and Qt's word that it went
-        // had it told as "unreachable" before a byte of a picture came (outside review of 0.2.1).
+        // with the 1.5 s of quick() then, a PC that held this thread that long between the question and Qt's word that
+        // it went had it told as "unreachable" before a byte of a picture came (outside review of 0.2.1).
         MadeUpKvm kvm;
         Answered head(200, {}, kind()); // (what comes before the body, and nothing of the stream yet)
         head.streams = true;

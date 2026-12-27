@@ -58,6 +58,11 @@ QString fingerprint(const QByteArray& sha256);
 //    (kvm::mayBeOverTlsAlready).
 // 4. What is asked of the KVM before anything is saved, by what was changed:
 //    * The name or the group, and nothing else: nothing.
+//    * That it asks for a two-factor code or does not any more (OwnKvm::twoFactor, of a kvmd), or a
+//      code typed for it: one sign-in, as for another user name. A KVM that asks for one is signed in
+//      to with the code that was typed, or under a session the program holds of that very sign-in
+//      already (KvmdCodes); with neither, "code_needed", and its password was not sent. So a name or
+//      a group costs no code, and another address, user name, password or certificate does.
 //    * A JetKVM spoken to over plain HTTP that is to be signed in to anew (as the web has it: with
 //      whatever it is signed in to with): its password typed at the address it has; or the one kept,
 //      under another user name, or moved with nothing typed to its own HTTPS. Its other way (HTTPS
@@ -275,6 +280,11 @@ public:
         // Its screen watches, in minutes (0: not watched); nothing: as they are.
         std::optional<int> noSignalMinutes;
         std::optional<int> unchangedMinutes;
+        // Whether it asks for a two-factor code to sign in (OwnKvm::twoFactor); nothing: as it is. And the code its
+        // authenticator app showed as somebody typed it (empty: none): used once, for this change's sign-in, and kept
+        // nowhere. Of a KVM of another family than kvmd's, neither is looked at.
+        std::optional<bool> twoFactor;
+        QString code;
     };
 
     // The KVM as it is on the wall now.
@@ -343,9 +353,10 @@ public:
     // Gives up the change that is under way: a KVM that answers a byte at a time is not waited
     // for to the end. Nothing is changed; whoever asked is told so ("given_up"), later and once,
     // as of any other end. What the KVM was asked up to then it was asked (it may have been
-    // signed in to); nothing more goes to it. Nothing where no change is under way, or one
-    // whose result is on its way already, or one that the wall is being told of this moment:
-    // whoever gives up then is told what came of it, and that may be that it was saved.
+    // signed in to); no password and no code goes to it any more (CallsOut). Nothing where no
+    // change is under way, or one whose result is on its way already, or one that the wall is
+    // being told of this moment: whoever gives up then is told what came of it, and that may be
+    // that it was saved.
     void giveUp();
     // What the change that is under way has come to, where that is settled and whoever asked
     // has not been told yet: in the turn of the loop between the two, and while the wall says
@@ -433,6 +444,8 @@ private:
     QHostAddress m_answeredAt;
     // (Written over when it goes, or is given another: from the merged review, 3.)
     SecretText m_password;
+    // The two-factor code typed for this change (Typed::code), until its sign-in has it.
+    SecretText m_code;
     // What was said yes to for this change (Typed::saidYesTo); empty: nothing.
     QByteArray m_saidYesTo;
     bool m_saidYesOnWindowsWord = false;

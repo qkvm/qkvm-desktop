@@ -8,6 +8,7 @@
 
 #include <QJsonDocument>
 #include <QJsonValue>
+#include <QPointer>
 #include <QTimer>
 
 using namespace Qt::StringLiterals;
@@ -265,7 +266,12 @@ void KvmdDevice::askWhetherOneIsPaired(std::function<void(base::Result<std::opti
         });
         // (A line that ends, or never is let in, said nothing.)
         connect(line, &AwakeLine::ended, this, [settle] { settle(std::optional<bool>()); });
-        QTimer::singleShot(m_pace.fingerbotAskWithinMs, line, [settle] { settle(std::optional<bool>()); });
+        // (On the line, which may be there a turn longer than this driver.)
+        QTimer::singleShot(m_pace.fingerbotAskWithinMs, line, [here = QPointer<KvmdDevice>(this), settle] {
+            if (here != nullptr) {
+                settle(std::optional<bool>());
+            }
+        });
         line->open();
     });
 }

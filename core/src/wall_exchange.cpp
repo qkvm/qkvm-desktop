@@ -503,6 +503,8 @@ QList<Judged> judged(const QList<exchange::Device>& devices, const QList<OwnKvm>
         kvm.machine = device.machine;
         // And where else it is opened.
         kvm.openIn = device.openIn;
+        // And that it asks for a two-factor code: it says "Needs a code" until somebody types one (none is in a file).
+        kvm.twoFactor = device.twoFactor;
         // A PC with Intel AMT is known by one number, the PC its card is held to, as the wall keeps one (T31): its
         // machine, or where the file names none, the number it gave for itself where that is a PC's; and its view.
         if (device.kind == "amt"_L1) {

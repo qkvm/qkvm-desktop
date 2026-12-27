@@ -10,6 +10,7 @@
 #include <QString>
 #include <QtQml/qqmlregistration.h>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/local_wall.h>
 
 namespace qkvm::ui {
@@ -59,12 +60,17 @@ public:
         NoPasswordRole,             // no password is kept for it: the wall's mark, or what its driver found
         GoneRole,                   // it was taken off the wall while the list was shown
         FamilyRole,                 // its family (core::OwnKvm::kind): "kvmd" or "jetkvm"
+        RevokedRole,                // its certificate, taken on Windows' word, was revoked by its maker, or that
+                                    // maker's was: the day, as this PC writes it; empty: not, or nothing is known
+        RefusedRole,                // ...and it is its own, for which it is refused
     };
 
     explicit OwnKvmsView(QObject* parent = nullptr);
 
     // The wall whose KVMs these are, from now on; none: the list is empty.
     void use(core::LocalWall* wall);
+    // What the program learnt of certificates that were revoked, from now on.
+    void useRevocation(const core::CertificateRevocation& revocation);
 
     int count() const { return static_cast<int>(m_rows.size()); }
     // Whether any box shows the list just now.
@@ -90,6 +96,8 @@ private:
         QString way;
         QString twins;
         QString family;
+        QString revoked;
+        bool refused = false;
         bool noPassword = false;
         bool gone = false;
 
@@ -112,6 +120,7 @@ private:
     void follow();
 
     QPointer<core::LocalWall> m_wall;
+    QPointer<const core::CertificateRevocation> m_revocation;
     QMetaObject::Connection m_heard;
     QMetaObject::Connection m_cameToSomething;
     QList<Row> m_rows;

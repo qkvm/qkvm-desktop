@@ -60,6 +60,10 @@
 #include <qkvm/core/open_in.h>
 #define QKVM_PROFILE_KEEPS_OPEN_IN 1
 #endif
+// (That a KVM asks for a two-factor code, from 0.6.0 on: a version before keeps no such word.)
+#if __has_include(<qkvm/core/kvmd_codes.h>)
+#define QKVM_PROFILE_KEEPS_TWO_FACTOR 1
+#endif
 // (The quiet hours and reminders of the alerts, from 0.5.0 on.)
 #if __has_include(<qkvm/core/quiet_hours.h>)
 #include <qkvm/core/quiet_hours.h>
@@ -621,6 +625,18 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
             kept->openIn = build.kvm.openIn;
         }
 #endif
+        // And that it asks for a two-factor code (from 0.6.0 on), as its box keeps it.
+#ifdef QKVM_PROFILE_KEEPS_TWO_FACTOR
+        {
+            Kvm& build = kvms[0];
+            check(build.kvm.kind == "kvmd"_L1, u"the build server is no KVM kvmd runs on"_s);
+            build.kvm.twoFactor = true;
+            const auto kept =
+                std::ranges::find_if(chosen.kvms, [&build](const core::OwnKvm& one) { return one.id == build.kvm.id; });
+            check(kept != chosen.kvms.end(), u"the build server is not on the wall"_s);
+            kept->twoFactor = true;
+        }
+#endif
         core::WallWindow first;
         first.source = u"pc"_s;
         first.place = core::WindowPlace{40, 40, 960, 640, false, false};
@@ -820,6 +836,10 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
                                  {u"rdp"_s, one.kvm.openIn.rdp}};
         }
 #endif
+        bool twoFactor = false;
+#ifdef QKVM_PROFILE_KEEPS_TWO_FACTOR
+        twoFactor = one.kvm.twoFactor;
+#endif
         madeKvms.append(QJsonObject{
             {u"id"_s, one.kvm.id},
             {u"name"_s, one.kvm.name},
@@ -846,7 +866,8 @@ void makeAPerson(const QDir& out, const QString& commit, const QDateTime& now)
                                       : QJsonValue()},
             {u"no_signal_minutes"_s, one.kvm.noSignalMinutes},
             {u"unchanged_minutes"_s, one.kvm.unchangedMinutes},
-            {u"open_in"_s, openIn}});
+            {u"open_in"_s, openIn},
+            {u"two_factor"_s, twoFactor}});
     }
     QJsonArray madeActions;
     for (const Typed& one : std::as_const(actions)) {

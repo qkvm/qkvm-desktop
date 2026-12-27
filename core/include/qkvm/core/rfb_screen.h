@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <QByteArray>
@@ -59,7 +60,22 @@ class RfbReader;
 //   modifiers, then what goes down; each key by its keysym as the key is without Shift (rfb::keysymFor), and a key that
 //   has none goes nowhere. The pointer at its place in the screen's pixels, with RFB's buttons (1 left, 2 middle, 4
 //   right); a notch of the wheel a press of its button (8 up, 16 down) and its letting go.
-// * What is down is let go of before a session is let go of from here.
+// * What is down is let go of before a session is let go of from here. Straight on its connection (WayIn::raw) RFB says
+//   no goodbye, and what was not read yet may be lost with the connection: there the session, gone from this screen at
+//   once, ends its line only once one pixel asked for behind that was answered, or after Limits::goodbyeWithinMs; at
+//   the program's end at once (endEveryLastWord). Where the line falls first, or the server ends the session (Intel
+//   AMT's engine does, every few minutes), nobody can say it any more, and a server need not let go by itself as a
+//   client leaves (x11vnc does not, by its source; no engine was tried). So the screen keeps what may have stayed down,
+//   the keys by their keysyms and the pointer's button with its place, and the next session begins with letting go of
+//   it once it takes input, before anything else goes there: whichever session it is, one for a still alone too, which
+//   is held until then (letGo). None is opened for it, and it goes with the screen: where the machine is edited into
+//   another, or taken away. RFB answers no key, so a key or a button counts as let go of only once an asking for the
+//   screen made after that was answered (a server reads in the order it was told; its goodbye counts for nothing, being
+//   maybe on its way before that); until then a session that ends leaves it to the next. A session that lets go of what
+//   was left asks at once, for one pixel outright, and is held for the answer (Limits::lettingGoWithinMs): it is said
+//   once more only where a session ends before that, and forgotten where the server itself ended three in a row at just
+//   that. Nothing is pressed anew: keyboard and mouse went with the session's turn, so nobody holds what was down by
+//   then; whoever takes them again and presses has that after it.
 // * Typings (an action's keys, a text) as the web types them for obmc-ikvm: a combination pressed in its order and let
 //   go of in the other; a text character by character, by its keysym on the US layout, Shift down around those that
 //   layout types with it (obmc-ikvm holds Shift only between a Shift key's own events), and what that layout has no key
@@ -167,13 +183,18 @@ public:
             60000;                // the reader telling nothing this long while its queue holds the line: not waited for
         int pieceWithinMs = 8000; // the next piece of a message begun (READ_WAIT)
         std::array<int, 4> retryMs = {30000, 60000, 120000, 300000}; // after one that came to nothing (CONSOLE_RETRY)
-        int settledMs = 30000;      // a session that served this long and ended is no failure (SETTLED)
-        int tickMs = 250;           // how often the times above are looked at
-        int goodbyeWithinMs = 1000; // for the line to go once it is closed from here
+        int settledMs = 30000; // a session that served this long and ended is no failure (SETTLED)
+        int tickMs = 250;      // how often the times above are looked at
+        // For the line to go once it is closed from here; and before that, on a raw one, for the server to have read
+        // what was let go of last (the web's LAST_WORDS_WITHIN).
+        int goodbyeWithinMs = 1000;
         // Keys and the pointer: obmc-ikvm takes none in a client's first frames (INPUT_AFTER), and they wait for a
         // session that takes them at the most this long (OPENBMC_WAIT).
         int inputAfterMs = 1500;
         int inputWaitMs = 10000;
+        // A session nobody has any more is held this long at the most for letting go of what one before it left down;
+        // and a server that ends one within this after that has ended it at that.
+        int lettingGoWithinMs = 10000;
         int keysAtOnce = 32;  // key events said in one piece (KEYS_AT_ONCE)
         int piecePauseMs = 2; // between two pieces of a typing
         // The longest message of the console's WebSocket (OPENBMC_MOST), and what may wait unread in this program
@@ -259,8 +280,14 @@ public:
     // for keys or the pointer, and no typing is under way (an Intel AMT engine's still, whose session shows a border on
     // the PC's own monitor while it lasts). `whoeverHasIt`: whatever holds it (a power cut its engine does not do while
     // a session is open; a view that holds none): what is down let go of, as ever, and a typing under way ended there
-    // ("stopped"). Not for good, as close() is. Whether nothing holds it now.
+    // ("stopped"). Not for good, as close() is. Whether nothing holds it now. A session that has yet to let go of what
+    // one before it may have left down, or to hear that the server has read that, is held by it too (not against
+    // `whoeverHasIt`), and goes by itself right after, where nobody has looked again meanwhile.
     bool letGo(bool whoeverHasIt = false);
+    // At the program's end, once its loop runs no more: each session that was let go of and still waits to hear that
+    // its server has read what came up last (leave) ends its connection now, behind what was said. On the program's
+    // thread.
+    static void endEveryLastWord();
     // Why the last session came to nothing, for as long as the next may not be asked for yet.
     std::optional<base::Error> standing() const;
     // The family's own ladder (Hold), in place of Limits::retryMs.
@@ -326,6 +353,21 @@ private:
     // askForInput, of a typing (`typing`, its number) or of whoever else (0).
     void askForInput(InputAnswer answer, std::uint64_t typing);
     void letGoOfWhatIsDown(Session& session);
+    // What the sessions that are over may have left down on the server: keys by their keysyms, in the order they went
+    // down, and a button of the pointer, by where it was last down or let go of (in the screen's pixels).
+    struct LeftDown {
+        std::vector<std::uint32_t> keys;
+        std::optional<std::pair<int, int>> pointer;
+        bool any() const { return !keys.empty() || pointer.has_value(); }
+    };
+    // The session that is open takes keys and the pointer by now.
+    bool takesInput() const;
+    // What lets go of it on that session, in pieces.
+    std::vector<QByteArray> lettingGoOf(const LeftDown& left, const Session& session) const;
+    // The first that goes on a session that takes them: what one before it may have left down is let go of.
+    void letGoOfWhatWasLeft();
+    // ...and whether the server has read that is asked for behind it.
+    void askWhetherItWasRead();
     void queueTyping(std::unique_ptr<Typing> typing);
     void typingStep();
     void endTyping(const base::Result<void>& how);
@@ -363,6 +405,10 @@ private:
     std::deque<std::unique_ptr<Typing>> m_typings;
     std::uint64_t m_typingsMade = 0;
     QTimer m_typingSteps;
+    LeftDown m_left;
+    int m_timesSaid = 0;          // on so many sessions in a row that the server ended at just that
+    bool m_goesAfterThat = false; // the session is let go of once that is done, and read (letGo)...
+    qint64 m_heldForItSince = 0;  // ...and held for it since then
 };
 
 } // namespace qkvm::core

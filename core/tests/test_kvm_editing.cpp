@@ -13,9 +13,11 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEvent>
+#include <QEventLoop>
 #include <QFile>
 #include <QHostAddress>
 #include <QHostInfo>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
@@ -24,6 +26,7 @@
 #include <QTcpServer>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 
 // (Windows' own word on what touches memory that was freed: PlaceOfAPartThatGoes.)
 #ifndef NOMINMAX
@@ -104,9 +107,11 @@ private:
 core::KvmdDevice::Pace quickDriver()
 {
     core::KvmdDevice::Pace pace;
-    pace.connectWithinMs = 1500;
-    pace.quietMs = 1500;
-    pace.transferMs = 1500;
+    // (As long to be let in and to be quiet as the probe has: a PC that stood still for a second, beside an answer that
+    // took its time, was told as the KVM's "timeout".)
+    pace.connectWithinMs = 5000;
+    pace.quietMs = 5000;
+    pace.transferMs = 5000;
     pace.holdMs = 400;
     pace.longestHoldMs = 1600;
     pace.freshMs = 200;
@@ -273,7 +278,8 @@ private:
 // itself (an answer on its way to whoever asked: DeviceAsker::later), which an object of the class named tells, and of
 // those the `which`th once it `mayBegin`. Whatever is posted from there comes behind that word. So a click and the
 // closing of a window come before an answer that is there already: Qt hands on every key and click it has in the one
-// pass, and what was posted meanwhile in the next, in the order it was posted.
+// pass, and what was posted meanwhile in the next, in the order it was posted. (Whoever would have told that word may
+// have gone with what was done: the word goes with it then, as Qt drops what waits for an object that goes.)
 class RightBeforeItIsTold : public QObject {
 public:
     RightBeforeItIsTold(QByteArray by, int which, std::function<void()> what)
@@ -287,16 +293,22 @@ public:
     {
         if (m_mayBegin && m_what && event->type() == QEvent::MetaCall && watched->inherits(m_by.constData()) &&
             --m_before == 0) {
+            const QPointer<QObject> tells = watched;
             std::exchange(m_what, nullptr)();
+            m_wasGone = tells == nullptr;
+            return m_wasGone;
         }
         return false;
     }
+    // Whether whoever would have told it went with what was done.
+    bool wasGone() const { return m_wasGone; }
 
 private:
     QByteArray m_by;
     int m_before;
     std::function<void()> m_what;
     bool m_mayBegin = false;
+    bool m_wasGone = false;
 };
 
 } // namespace
@@ -687,7 +699,8 @@ private slots:
         const auto refused = changedBy(editing, id, typed);
         QVERIFY(!refused.ok());
         QCOMPARE(refused.error().code, std::string("auth_failed"));
-        QCOMPARE(refused.error().message, std::string("Login rejected - check the username and password"));
+        QCOMPARE(refused.error().message, std::string("Login rejected - check the username and password, and whether "
+                                                      "this KVM asks for a two-factor code"));
         QCOMPARE(kvm.last(signInQuestion)->body, "user=root&passwd=secret"_ba);
         // Nothing is changed, the name no more than the user: and the old sign-in stays.
         QCOMPARE(kvmOf(own.wall, id), before);
@@ -748,7 +761,8 @@ private slots:
         const auto refused = changedBy(editing, id, typed);
         QVERIFY(!refused.ok());
         QCOMPARE(refused.error().code, std::string("auth_failed"));
-        QCOMPARE(refused.error().message, std::string("Login rejected - check the username and password"));
+        QCOMPARE(refused.error().message, std::string("Login rejected - check the username and password, and whether "
+                                                      "this KVM asks for a two-factor code"));
         // Nothing of it: not on the wall, not in the file, not with the secrets.
         QCOMPARE(kvmOf(own.wall, id), before);
         QCOMPARE(core::Settings(own.file).remembered().kvms.constFirst(), before);
@@ -1098,7 +1112,8 @@ private slots:
         QCOMPARE(refused.error().code, std::string("password_needed"));
         QCOMPARE(refused.error().message,
                  std::string("This device could not be checked at its new address (Login rejected - check the "
-                             "username and password). Type its password to save it there all the same."));
+                             "username and password, and whether this KVM asks for a two-factor code). Type its "
+                             "password to save it there all the same."));
         QCOMPARE(kvmOf(own.wall, id), before);
         QCOMPARE(there.signIns, 1);
     }
@@ -1341,7 +1356,7 @@ private slots:
         const MadeUpKvm here(tls("first"));
         MadeUpKvm there(tls("first"));
         Answered late = good({{u"hostname"_s, u"glkvm"_s}});
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         there.first[namesQuestion].append(late);
         const MadeUpKvm other(tls("second"));
         const QString id = put(own, at(other.stand->address(), u"Other"_s, "second"));
@@ -1357,6 +1372,7 @@ private slots:
         editing.change(id, typed, [&told](const KvmEditing::Outcome& outcome) { told.append(outcome.result); });
         QTRY_COMPARE(there.asked(signInQuestion), 1);
         QVERIFY(!put(own, at(here.stand->address(), u"Build server"_s, "first")).isEmpty());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 20000);
         QVERIFY(!told.constFirst().ok());
         QCOMPARE(told.constFirst().error().code, std::string("same_device"));
@@ -1415,7 +1431,7 @@ private slots:
         OwnWall own;
         MadeUpKvm door(tls("signed"));
         Answered late = good({{u"hostname"_s, u"glkvm"_s}});
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         door.first[namesQuestion].append(late);
         const MadeUpKvm other(tls("second"));
         const QString id = put(own, at(other.stand->address(), u"Other"_s, "second"));
@@ -1430,6 +1446,7 @@ private slots:
         editing.change(id, typed, [&told](const KvmEditing::Outcome& outcome) { told.append(outcome.result); });
         QTRY_COMPARE(door.asked(signInQuestion), 1);
         QVERIFY(!put(own, at(u"https://127.0.0.1:%1"_s.arg(nobody.port()), u"Build server"_s, "signed")).isEmpty());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 20000);
         QVERIFY(!told.constFirst().ok());
         QCOMPARE(told.constFirst().error().code, std::string("same_device"));
@@ -1549,7 +1566,7 @@ private slots:
         OwnWall own;
         MadeUpKvm kvm;
         Answered late = good({{u"hostname"_s, u"glkvm"_s}});
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         kvm.first[namesQuestion].append(late);
         OwnKvm one = at(kvm.stand->address(), u"Build server"_s);
         one.user = u"root"_s;
@@ -1566,6 +1583,7 @@ private slots:
         // another password. The made-up KVM knows one user, and would not let that box sign in.)
         QVERIFY(own.wall.change(id, before, u"another one"_s).ok());
         QCOMPARE(kvmOf(own.wall, id), before);
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 20000);
         QVERIFY(!told.constFirst().ok());
         QCOMPARE(told.constFirst().error().code, std::string("conflict"));
@@ -2984,7 +3002,7 @@ private slots:
         OwnWall own;
         MadeUpKvm kvm;
         Answered late = good({{u"hostname"_s, u"glkvm"_s}});
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         kvm.first[namesQuestion].append(late);
         const MadeUpKvm beside;
         const QString id = put(own, at(kvm.stand->address(), u"One"_s));
@@ -3012,6 +3030,7 @@ private slots:
         // The first goes on as if nothing had been asked.
         QVERIFY(toldTheFirst.isEmpty());
         QVERIFY(editing.isUnderWay());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(toldTheFirst.size(), 1, 20000);
         QVERIFY(toldTheFirst.constFirst().ok());
         QCOMPARE(kvmOf(own.wall, id).name, u"One, signed in to anew"_s);
@@ -3088,7 +3107,7 @@ private slots:
         // Gone while the KVM is being signed in to.
         MadeUpKvm signingIn;
         Answered lateIn = good({{u"token"_s, u"pass1"_s}});
-        lateIn.afterMs = 800;
+        const auto lateInHeld = lateIn.hold();
         signingIn.first[signInQuestion].append(lateIn);
         const QString id = put(own, at(signingIn.stand->address(), u"Build server"_s));
         const OwnKvm before = kvmOf(own.wall, id);
@@ -3105,7 +3124,7 @@ private slots:
         // Gone while a new address is being asked what it is.
         MadeUpKvm probing;
         Answered late = refusal(401, u"UnauthorizedError"_s);
-        late.afterMs = 800;
+        const auto lateHeld = late.hold();
         probing.instead.insert(kvmdsQuestion, late);
         typed.address = probing.stand->address();
         {
@@ -3119,8 +3138,10 @@ private slots:
             editing.change(u"00000000"_s, typed, count);
             editing.change(id, typed, count);
         }
-        // (Longer than either of the two was to take over its answer.)
-        QTest::qWait(1300);
+        // (The two answer now, and there is time for what would come of it.)
+        lateInHeld->store(false);
+        lateHeld->store(false);
+        QTest::qWait(500);
         QCOMPARE(told, 0);
         QCOMPARE(kvmOf(own.wall, id), before);
         QCOMPARE(own.secrets.all.value(LocalWall::secretOf(id)), savedAs(own.wall, id, "secret"));
@@ -3168,7 +3189,7 @@ private slots:
         OwnWall own;
         MadeUpKvm kvm;
         Answered late = good({{u"hostname"_s, u"glkvm"_s}});
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         kvm.first[namesQuestion].append(late);
         const QString id = put(own, at(kvm.stand->address(), u"Build server"_s));
         KvmEditing first(own.wall, quick());
@@ -3183,6 +3204,7 @@ private slots:
         KvmEditing::Typed other = asItIs(own.wall, id);
         other.group = u"From the second box"_s;
         QVERIFY(changedBy(second, id, other).ok());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 20000);
         QVERIFY(!told.constFirst().ok());
         QCOMPARE(told.constFirst().error().code, std::string("conflict"));
@@ -3192,10 +3214,12 @@ private slots:
         QCOMPARE(kvmOf(own.wall, id).group, u"From the second box"_s);
 
         // And one that was taken off the wall meanwhile is not put back.
+        lateHeld->store(true);
         kvm.first[namesQuestion].append(late);
         first.change(id, typed, note);
         QTRY_COMPARE(kvm.asked(signInQuestion), 2);
         QVERIFY(own.wall.remove(id).ok());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 2, 20000);
         QCOMPARE(told.constLast().error().code, std::string("not_found"));
         QVERIFY(own.wall.kvms().isEmpty());
@@ -3902,7 +3926,7 @@ private slots:
         OwnWall own;
         MadeUpKvm kvm;
         Answered lateIn = good({{u"token"_s, u"pass1"_s}});
-        lateIn.afterMs = 700;
+        const auto lateInHeld = lateIn.hold();
         kvm.first[signInQuestion].append(lateIn);
         const QString id = put(own, at(kvm.stand->address(), u"Build server"_s));
         const OwnKvm before = kvmOf(own.wall, id);
@@ -3939,7 +3963,8 @@ private slots:
         QCOMPARE(changed.count(), 1);
         // And when the KVM answers at last, nothing of what was given up is saved, and nothing
         // more is asked of it.
-        QTest::qWait(1000);
+        lateInHeld->store(false);
+        QTest::qWait(500);
         QCOMPARE(told.size(), 1);
         QCOMPARE(changed.count(), 1);
         OwnKvm now = before;
@@ -3951,7 +3976,7 @@ private slots:
         // Given up while a new address is being asked what it is: its password goes nowhere.
         MadeUpKvm elsewhere;
         Answered late = refusal(401, u"UnauthorizedError"_s);
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         elsewhere.instead.insert(kvmdsQuestion, late);
         typed = asItIs(own.wall, id);
         typed.address = elsewhere.stand->address();
@@ -3961,7 +3986,8 @@ private slots:
         editing.giveUp();
         QTRY_COMPARE(told.size(), 2);
         QCOMPARE(told.constLast().error().code, std::string("given_up"));
-        QTest::qWait(900);
+        lateHeld->store(false);
+        QTest::qWait(500);
         QCOMPARE(elsewhere.asked(signInQuestion), 0);
         QCOMPARE(kvmOf(own.wall, id), now);
         QCOMPARE(told.size(), 2);
@@ -4008,36 +4034,46 @@ private slots:
     void aChangeGivenUpAndGoneWithItsLastAnswerOnItsWayIsNotToldOfIt_data()
     {
         // Where it is signed in to; whether that comes to a yes; the last question it is asked there; and the word that
-        // tells what it came to, of those told once that question has come: whose, and which of them. (A kvmd's: the
-        // first, of the line asked, or the one right behind it, posted with it. A JetKVM's driver tells of its line
-        // first, and then of the end of it all.)
+        // tells what it came to, of those told once that question has come: whose, and which of them. (A kvmd's sign-in
+        // goes on a line of the program's own, which first has the next question's turn come: the second. Of its name:
+        // the first. A JetKVM's driver tells of its line first, and then of the end of it all.)
         QTest::addColumn<QString>("where");
         QTest::addColumn<bool>("taken");
         QTest::addColumn<QByteArray>("last");
         QTest::addColumn<QByteArray>("toldBy");
         QTest::addColumn<int>("which");
+        // And whether that is in a loop of events somebody began meanwhile, where its driver is not known to be off the
+        // stack and stays until that loop has ended (CallsOut), or not, where it goes there and then.
+        QTest::addColumn<bool>("deeper");
         const QByteArray asker = "qkvm::core::DeviceAsker"_ba;
         const QByteArray signIn = signInQuestion;
         const QByteArray name = namesQuestion;
-        QTest::newRow("where it is, its password refused") << u"here"_s << false << signIn << asker << 1;
-        QTest::newRow("where it is, signed in to") << u"here"_s << true << name << asker << 1;
-        QTest::newRow("at another address, its password refused") << u"there"_s << false << signIn << asker << 1;
-        QTest::newRow("at another address, signed in to") << u"there"_s << true << name << asker << 1;
-        QTest::newRow("a JetKVM at its own HTTPS, its password refused")
-            << u"its https"_s << false << "/auth/login-local"_ba << "qkvm::core::JetKvmDevice"_ba << 2;
+        for (const bool deeper : {false, true}) {
+            const auto row = [deeper](const char* what) -> QTestData& {
+                return QTest::addRow("%s%s", what, deeper ? ", in a deeper loop" : "");
+            };
+            row("where it is, its password refused") << u"here"_s << false << signIn << asker << 2 << deeper;
+            row("where it is, signed in to") << u"here"_s << true << name << asker << 1 << deeper;
+            row("at another address, its password refused") << u"there"_s << false << signIn << asker << 2 << deeper;
+            row("at another address, signed in to") << u"there"_s << true << name << asker << 1 << deeper;
+            row("a JetKVM at its own HTTPS, its password refused")
+                << u"its https"_s << false << "/auth/login-local"_ba << "qkvm::core::JetKvmDevice"_ba << 2 << deeper;
+        }
     }
     void aChangeGivenUpAndGoneWithItsLastAnswerOnItsWayIsNotToldOfIt()
     {
         // "Cancel" in a box, and its window closed right after, both while the answer that ends the sign-in waits in
-        // the loop's queue: the change is given up, which lets go of its driver a turn of the loop later, and is gone
-        // itself at once (OwnWall::endChangingFor), before that turn. The driver is there still when its answer is
-        // told, and tells it on: to nobody, and nothing of the change that is gone is read (finding b-1 of the review
-        // of 0.6.0, area a: `turn == m_turn` was looked at in what was freed).
+        // the loop's queue: the change is given up, which lets go of its driver, and is gone itself at once
+        // (OwnWall::endChangingFor). The driver goes there and then, and its answer with it; or, where it cannot be
+        // known to be off the stack, later, and is there still when its answer is told, and tells it on: to nobody.
+        // Nothing of the change that is gone is read (finding b-1 of the review of 0.6.0, area a: `turn == m_turn` was
+        // looked at in what was freed).
         QFETCH(const QString, where);
         QFETCH(const bool, taken);
         QFETCH(const QByteArray, last);
         QFETCH(const QByteArray, toldBy);
         QFETCH(const int, which);
+        QFETCH(const bool, deeper);
         const bool aJetKvm = where == "its https"_L1;
         OwnWall own;
         const MadeUpKvm here;
@@ -4063,9 +4099,21 @@ private slots:
         };
         std::unique_ptr<KvmEditing, std::function<void(KvmEditing*)>> editing(
             std::construct_at(static_cast<KvmEditing*>(place.at()), own.wall, pace), freed);
-        RightBeforeItIsTold order(toldBy, which, [&editing] {
-            editing->giveUp();
-            editing.reset();
+        RightBeforeItIsTold order(toldBy, which, [&editing, deeper] {
+            const auto cancelled = [&editing] {
+                editing->giveUp();
+                editing.reset();
+            };
+            if (!deeper) {
+                cancelled();
+                return;
+            }
+            QEventLoop another;
+            QTimer::singleShot(0, &another, [&cancelled, &another] {
+                cancelled();
+                another.quit();
+            });
+            another.exec();
         });
         StandIn& asked = aJetKvm ? *secure.stand : where == "here"_L1 ? *here.stand : *there.stand;
         asked.beforeAnswer = [&asked, &order, last] {
@@ -4083,6 +4131,9 @@ private slots:
         int told = 0;
         editing->change(id, typed, [&told](const KvmEditing::Outcome&) { ++told; });
         QTRY_VERIFY2_WITH_TIMEOUT(editing == nullptr, "its last answer never came", 20000);
+        // (Gone with the change and its driver, or there to tell its answer: as a kvmd's sign-in is in any case, whose
+        // answer the pacing of its sign-ins has whatever became of the driver.)
+        QCOMPARE(order.wasGone(), !deeper && last != signInQuestion);
         QVERIFY2(place.isWatched(), "Windows does not say who touches what was freed: this case shows nothing");
         // (That word, which was held up by this alone, its driver's going, and whatever either would have begun.)
         QTest::qWait(300);
@@ -4391,9 +4442,7 @@ private slots:
         // One that is signed in to first: open while the KVM is asked, and settled from the
         // moment the wall says aloud that it has changed.
         Answered lateIn = good({{u"token"_s, u"pass1"_s}});
-        // (Late enough for the box to be looked at while it waits, also on a busy PC under the
-        // address sanitizer, where the lines are let in one after the other on this thread.)
-        lateIn.afterMs = 1000;
+        const auto lateInHeld = lateIn.hold();
         kvm.first[signInQuestion].append(lateIn);
         QStringList atThatWord;
         const auto listening = connect(&own.wall, &LocalWall::changed, &editing, [&] { atThatWord.append(cameTo()); });
@@ -4402,6 +4451,7 @@ private slots:
         editing.change(id, typed, note);
         QTRY_COMPARE(kvm.asked(signInQuestion), 1);
         QCOMPARE(cameTo(), u"open"_s);
+        lateInHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 2, 20000);
         QCOMPARE(atThatWord, QStringList{u"saved"_s});
         QVERIFY(told.constLast().result.ok());
@@ -4421,10 +4471,7 @@ private slots:
         OwnWall own;
         MadeUpKvm kvm(tls("second"));
         Answered late = refusal(401, u"UnauthorizedError"_s);
-        // (Late enough for the review to be looked at while it waits for it: the three lines of a
-        // reading are let in one after the other on this thread, and on a busy PC under the
-        // address sanitizer the last came after an answer given 400 ms.)
-        late.afterMs = 1000;
+        const auto lateHeld = late.hold();
         kvm.instead.insert(kvmdsQuestion, late);
         const QString id = put(own, at(kvm.stand->address(), u"Build server"_s, "first"));
         KvmCertificateReview review(own.wall, quickProbe());
@@ -4443,6 +4490,7 @@ private slots:
         review.trust(id, sha256Of("second"), note);
         QTRY_COMPARE(kvm.stand->asked.size(), 3);
         QCOMPARE(cameTo(), u"open"_s);
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 20000);
         QVERIFY(told.constFirst().result.ok());
         QCOMPARE(atThatWord, QStringList{u"trusted"_s});
@@ -4521,7 +4569,7 @@ private slots:
         OwnWall own;
         MadeUpKvm kvm(tls("first"));
         Answered late = refusal(401, u"UnauthorizedError"_s);
-        late.afterMs = 500;
+        const auto lateHeld = late.hold();
         kvm.instead.insert(kvmdsQuestion, late);
         const QString id = put(own, at(kvm.stand->address(), u"Build server"_s, "first"));
         KvmCertificateReview review(own.wall, quickProbe());
@@ -4544,6 +4592,7 @@ private slots:
         QCOMPARE(trusted.constFirst().error().code, std::string("busy"));
         // The first goes on as if nothing had been asked, and comes once.
         QVERIFY(shown.isEmpty());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(shown.size(), 1, 20000);
         QVERIFY(shown.constFirst().ok());
         QVERIFY(!review.isUnderWay());
@@ -4574,7 +4623,7 @@ private slots:
         MadeUpKvm kvm(tls("first"));
         QVERIFY(kvm.stand->letInOnlyAfter(delayedTls));
         Answered late = refusal(401, u"UnauthorizedError"_s);
-        late.afterMs = 500;
+        const auto lateHeld = late.hold();
         kvm.instead.insert(kvmdsQuestion, late);
         const MadeUpKvm elsewhere(tls("second"));
         const QString id = put(own, at(kvm.stand->address(), u"Build server"_s, "first"));
@@ -4590,6 +4639,7 @@ private slots:
         OwnKvm moved = kvmOf(own.wall, id);
         moved.address = elsewhere.stand->address();
         QVERIFY(own.wall.change(id, moved, std::nullopt).ok());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 1, 20000);
         QCOMPARE(told.constFirst().error().code, std::string("conflict"));
         QCOMPARE(told.constFirst().error().message,
@@ -4598,9 +4648,11 @@ private slots:
         // And one that is taken off the wall meanwhile is not there.
         moved.address = kvm.stand->address();
         QVERIFY(own.wall.change(id, moved, std::nullopt).ok());
+        lateHeld->store(true);
         review.trust(id, sha256Of("first"), note);
         QTRY_COMPARE_WITH_TIMEOUT(kvm.stand->asked.size(), 6, 20000);
         QVERIFY(own.wall.remove(id).ok());
+        lateHeld->store(false);
         QTRY_COMPARE_WITH_TIMEOUT(told.size(), 2, 20000);
         QCOMPARE(told.constLast().error().code, std::string("not_found"));
         QVERIFY(own.wall.kvms().isEmpty());
@@ -4611,7 +4663,7 @@ private slots:
         OwnWall own;
         MadeUpKvm kvm(tls("second"));
         Answered late = refusal(401, u"UnauthorizedError"_s);
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         kvm.instead.insert(kvmdsQuestion, late);
         const QString id = put(own, at(kvm.stand->address(), u"Build server"_s, "first"));
         const OwnKvm before = kvmOf(own.wall, id);
@@ -4627,7 +4679,8 @@ private slots:
             KvmCertificateReview review(own.wall, quickProbe());
             review.trust(u"00000000"_s, sha256Of("second"), [&told](const KvmCertificateReview::Outcome&) { ++told; });
         }
-        QTest::qWait(1000);
+        lateHeld->store(false);
+        QTest::qWait(500);
         QCOMPARE(told, 0);
         QCOMPARE(kvmOf(own.wall, id), before);
         QVERIFY(changed.isEmpty());
@@ -4665,7 +4718,7 @@ private slots:
         MadeUpKvm kvm(tls("second"));
         QVERIFY(kvm.stand->letInOnlyAfter(delayedTls));
         Answered late = refusal(401, u"UnauthorizedError"_s);
-        late.afterMs = 600;
+        const auto lateHeld = late.hold();
         kvm.instead.insert(kvmdsQuestion, late);
         const QString id = put(own, at(kvm.stand->address(), u"Build server"_s, "first"));
         const OwnKvm before = kvmOf(own.wall, id);
@@ -4708,7 +4761,8 @@ private slots:
         QVERIFY2(next.ok(), next.ok() ? "" : next.error().message.c_str());
         QCOMPARE(next.value().presented, sha256Of("second"));
         // And when the KVM answers at last, nothing is trusted, and nobody is told a second time.
-        QTest::qWait(900);
+        lateHeld->store(false);
+        QTest::qWait(500);
         QCOMPARE(shown.size(), 1);
         QCOMPARE(trusted.size(), 1);
         QCOMPARE(kvmOf(own.wall, id), before);
@@ -5070,10 +5124,11 @@ private slots:
         Answered late = refusal(401, u"UnauthorizedError"_s);
         late.streams = true;
         slowThere.first[kvmdsQuestion].append(late);
-        // Keep the existing deadline while the test explicitly controls the answer's end.
+        // (The answer's end is this case's to say: no deadline of the box's comes before it. It had six seconds, and
+        // the wall took longer beside programs that wanted twice the PC's processors.)
         KvmEditing::Pace patient = quick();
-        patient.probe.quietMs = 6000;
-        patient.probe.withinMs = 9000;
+        patient.probe.quietMs = 60'000;
+        patient.probe.withinMs = 90'000;
         KvmEditing patientBox(own.wall, patient);
         LocalWall::FromAFile second;
         second.kvm = at(where.stand->address(), u"Moving"_s, "second");

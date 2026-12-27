@@ -802,7 +802,7 @@ public static class QkvmVmWindows {
     Check 'Wait-Until and Invoke-Setup are timed by the monotonic clock' { Find-NotMonotonic $tree @('Get-Clock', 'Wait-Until', 'Invoke-Setup') }
 
     # --- the titles of a profile's own views (steps 04 and 06)
-    foreach ($version in '0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0') {
+    foreach ($version in '0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0', '0.6.0') {
         Check "the titles of $version's views are the program's" {
             $titles = @(Get-ProfileTitles (Join-Path $Fixtures "$version\profile\settings.json"))
             $expected = @('Rack A - This PC - qKVM', '127.0.0.1:47391 - qKVM')
@@ -986,7 +986,7 @@ public static class QkvmVmWindows {
         'Get-Installed', 'Add-NotRead', 'Get-FolderSums', 'Test-Earlier', 'Test-Unchanged', 'Reset-ToOlder', 'Write-Step', 'Write-Summary'
     $setupWaits = 'Test-Refusal', 'Test-Condition', 'Wait-Until', 'Get-Clock', 'Get-ClockShift', 'Get-ClockBack', 'Get-UtcOffset', 'Stop-Tree', 'Test-SameStart',
         'Get-SetupProcesses', 'Invoke-Setup', 'Test-Copying', 'Read-Shared', 'Write-Step', 'Write-Summary', 'Test-StartedAgain', 'Read-Log', 'Get-Log', 'Test-Mutex',
-        'Test-ProgramRunning', 'Test-GoneOrEmpty', 'Test-CutNow'
+        'Test-ProgramRunning', 'Test-GoneOrEmpty', 'Test-CutNow', 'Test-AnyUpdateCheckAt'
     $setupClock = 'Get-Clock', 'Get-ClockShift', 'Get-UtcOffset', 'Write-Step', 'Write-Summary'
     $setupStops = @($setupClock) + 'Write-Stopped'
     # (The suite's own settings the functions read: taken from its top level as it sets them, in its order.)
@@ -1050,18 +1050,19 @@ public static class QkvmVmWindows {
     # What they may call: the helpers' guard (Find-UnlistedCalls) with the setup suite's own lists (PowerShell's scopes are
     # dynamic: the lists set in Find-SetupUnlisted are the ones the guard reads in the calls made from it), and a few
     # calls only where they belong: a process ended (Kill) only by Stop-Tree, a process opened by its number only by
-    # Stop-Tree and Get-SetupProcesses, a program started only by Invoke-Setup, a file opened only by Read-Shared.
+    # Stop-Tree and Get-SetupProcesses, a program started only by Invoke-Setup, a file opened only by Read-Shared and
+    # Test-AnyUpdateCheckAt, to be read.
     function Find-SetupUnlisted([object[]] $Functions, [string[]] $Commands) {
-        $methodsListed = 'Add', 'Clear', 'Contains', 'Dequeue', 'Dispose', 'Enqueue', 'GetType', 'GetUtcOffset', 'IndexOf', 'Kill', 'ReadToEnd', 'Replace', 'StartsWith',
+        $methodsListed = 'Add', 'Clear', 'Contains', 'Dequeue', 'Dispose', 'Enqueue', 'GetType', 'GetUtcOffset', 'IndexOf', 'Kill', 'Read', 'ReadToEnd', 'Replace', 'StartsWith',
             'Substring', 'ToLowerInvariant', 'ToString', 'ToUniversalTime', 'WaitForExit'
         $staticListed = 'Diagnostics.Process::GetProcessById', 'Diagnostics.Process::Start', 'Diagnostics.Stopwatch::StartNew', 'IO.File::Open', 'IO.StreamReader::new', 'Math::Abs', 'Math::Max', 'Math::Min',
             'Math::Round', 'QkvmVm::CallsMade', 'QkvmVm::HungAfter', 'QkvmVm::TakeLate', 'Threading.Mutex::TryOpenExisting', 'TimeZoneInfo::ClearCachedData'
         $unnamedListed = @{ 'Invoke-Setup' = @('$During', '$Patient'); 'Test-Condition' = @('$Condition') }
-        $typesListed = 'System.Collections.ArrayList', 'System.Collections.Queue', 'System.Diagnostics.ProcessStartInfo'
+        $typesListed = 'System.Collections.ArrayList', 'System.Collections.Queue', 'System.Diagnostics.ProcessStartInfo', 'byte[]'
         $scratchRoots = 'Out'
         Find-UnlistedCalls $Functions $Commands
         $onlyIn = @{ 'Kill' = @('Stop-Tree'); 'Diagnostics.Process::GetProcessById' = @('Stop-Tree', 'Get-SetupProcesses'); 'Diagnostics.Process::Start' = @('Invoke-Setup')
-            'IO.File::Open' = @('Read-Shared') }
+            'IO.File::Open' = @('Read-Shared', 'Test-AnyUpdateCheckAt') }
         foreach ($function in $Functions) {
             foreach ($call in @($function.Body.FindAll({ param($node) $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst] -and
                             $node.Member -is [System.Management.Automation.Language.StringConstantExpressionAst] }, $true))) {
@@ -1647,6 +1648,39 @@ if (Test-CutNow $cutLog '\Qt6Core.dll' 1) { Fail 'the next setup was cut before 
 if (Test-CutNow $cutLog '\Qt6Core.dll' 2) { Fail 'a setup was cut as the file asked for was begun, not once it was written' }
 @('Log opened.', 'Dest filename: C:\App\a.dll', 'Dest filename: C:\App\Qt6Core.dll', 'Dest filename: C:\App\Qt6Gui.dll') | Set-Content -LiteralPath $cutLog -Encoding UTF8
 if (-not (Test-CutNow $cutLog '\Qt6Core.dll' 3)) { Fail 'a setup was not cut once the file asked for was written' }
+
+# --- What is at the program's name, looked at while a setup may move it: gone between the look and its opening, or its
+# folder with it, it is not there; one that is held is no such thing, and its error stands. (Red before, 2026-12-23: the
+# file gone ended the run. The look here is the suite's own, by Get-Item, after which this case does what a setup does;
+# its size is read before that, since a FileInfo reads it only when it is asked for.)
+$checkFolder = Join-Path $caseRoot 'check-at'
+$checkFile = Join-Path $checkFolder 'qkvm-desktop.exe'
+$checkAside = Join-Path $caseRoot 'moved-aside'
+$script:afterLook = $null
+function Get-Item([string] $LiteralPath, [switch] $Force, [string] $ErrorAction = 'Stop') {
+    $found = Microsoft.PowerShell.Management\Get-Item -LiteralPath $LiteralPath -Force:$Force -ErrorAction $ErrorAction
+    if ($found) { [void] $found.Length }
+    if ($found -and $script:afterLook) { & $script:afterLook }
+    return $found
+}
+function Get-CheckSeen($AfterLook) {
+    if (Test-Path -LiteralPath $checkAside) { [IO.Directory]::Delete($checkAside, $true) }
+    [void] [IO.Directory]::CreateDirectory($checkFolder)
+    [IO.File]::WriteAllText($checkFile, 'MZ, and what follows')
+    $script:afterLook = $AfterLook
+    try { return [string] (Test-AnyUpdateCheckAt $checkFile) } catch { return "threw $($_.Exception.GetBaseException().GetType().Name)" } finally { $script:afterLook = $null }
+}
+$seen = Get-CheckSeen $null
+if ($seen -ne 'True') { Fail "a small Windows program at the program's name gave $seen, not True" }
+$seen = Get-CheckSeen { [IO.File]::Move($checkFile, "$checkFile.old-update") }
+if ($seen -ne 'False') { Fail "a file moved aside between the look and its opening gave $seen, not False" }
+[IO.File]::Delete("$checkFile.old-update")
+$seen = Get-CheckSeen { [IO.Directory]::Move($checkFolder, $checkAside) }
+if ($seen -ne 'False') { Fail "a folder gone between the look and the opening gave $seen, not False" }
+$script:checkLock = $null
+$seen = Get-CheckSeen { $script:checkLock = Lock-File $checkFile }
+$script:checkLock.Dispose()
+if ($seen -ne 'threw IOException') { Fail "a file held with no sharing gave $seen, where only one that is gone is not there" }
 
 # --- A call of UI Automation's out past its bound ends the setup it was made at and fails the step (3ad8dc5b): the
 # suite's own type, its calls held out by this case (BeginCall, as a look that never comes back holds one); its bound

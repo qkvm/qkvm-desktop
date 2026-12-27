@@ -209,6 +209,13 @@ About aboutFrom(const QJsonObject& version)
     return {plain(version.value("model"_L1), 40), plain(version.value("version"_L1), 40)};
 }
 
+About stockAboutFrom(const QJsonObject& info)
+{
+    const QString version = plain(at(info, {"system"_L1, "kvmd"_L1, "version"_L1}), 32);
+    return {plain(at(info, {"hw"_L1, "platform"_L1, "model"_L1}), 40),
+            version.isEmpty() ? QString() : u"kvmd "_s + version};
+}
+
 QString hostnameFrom(const QJsonObject& said)
 {
     return plain(said.value("hostname"_L1));
@@ -443,8 +450,9 @@ Status statusFrom(const Looked& looked)
         }
         status.temperature = number(at(health, {"temp"_L1, "cpu"_L1}), -100, 300);
     }
-    status.model = looked.about.model;
-    status.version = looked.about.version;
+    const About about = looked.isStock && looked.info ? stockAboutFrom(*looked.info) : looked.about;
+    status.model = about.model;
+    status.version = about.version;
     if (looked.ports) {
         status.ports = looked.ports->list;
         status.shownPort = looked.ports->shown;

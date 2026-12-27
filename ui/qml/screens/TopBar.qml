@@ -13,6 +13,9 @@ Rectangle {
     property bool workspacesAvailable: false
     // Whether what goes to the server is encrypted on its way: said on the bar where it is not.
     property bool encrypted: true
+    // Whether the maker of the server's certificate, or of that of a KVM of this PC's wall, was revoked itself: said
+    // beside that. (One whose own certificate was revoked is refused.)
+    property bool certificateRevoked: false
     // Whoever is signed in manages this QKVM: machines are added on its page, and the way there is
     // offered.
     property bool manages: false
@@ -43,11 +46,14 @@ Rectangle {
     // window there is, the bar stays one row and stays inside the window. The widths are measured
     // ones: a test holds the bar to them at every step (ui/tests/test_bar_screens.cpp), on a wall
     // whose count has two figures; where it has more, the filters keep more room for their counts,
-    // and that is taken out of the room for the rest (room).
-    readonly property real room: width - filters.beyondTwoFigures
+    // and that is taken out of the room for the rest (room). So is a second sign beside "Not encrypted": the widths
+    // are those of a bar with one. (Its words come only where they have room of their own.)
+    readonly property real beyondOneSign: certificateRevoked && !encrypted ? 14 + 8 : 0
+    readonly property real room: width - filters.beyondTwoFigures - beyondOneSign
     // (In a window too narrow for Settings, "Find a KVM" gives way by what More takes beside the
     // account there, and by the room the filters keep for counts of more than two figures.)
-    readonly property real findGivesWay: roomForSettings ? 0 : 16 + filters.beyondTwoFigures
+    readonly property real findGivesWay: roomForSettings ? 0 : 16 + filters.beyondTwoFigures + beyondOneSign
+    readonly property bool roomForRevokedWords: room >= 1540
     readonly property bool roomForClock: room >= 1400
     readonly property bool roomForSelectWords: room >= 1270
     readonly property bool roomForName: room >= 1216
@@ -188,6 +194,54 @@ Rectangle {
         }
         Item {
             Layout.fillWidth: true
+        }
+        Row {
+            id: revoked
+
+            objectName: "barCertificateRevoked"
+            visible: bar.certificateRevoked
+            spacing: 6
+            Accessible.role: Accessible.StaticText
+            Accessible.name: Words.certificateRevoked
+            Accessible.description: revokedTip.text
+
+            Icon {
+                anchors.verticalCenter: parent.verticalCenter
+                name: "alert"
+                color: Theme.bad
+            }
+            Text {
+                textFormat: Text.PlainText
+                anchors.verticalCenter: parent.verticalCenter
+                visible: bar.roomForRevokedWords
+                text: Words.certificateRevoked
+                color: Theme.bad
+                font.pixelSize: Theme.smallSize
+            }
+            // What it means, and what to do, a moment after the pointer came to rest there.
+            HoverHandler {
+                onHoveredChanged: {
+                    if (hovered) {
+                        revokedRest.restart();
+                    } else {
+                        revokedRest.stop();
+                        revokedTip.close();
+                    }
+                }
+            }
+            Timer {
+                id: revokedRest
+
+                interval: 500
+                onTriggered: revokedTip.open()
+            }
+            Tip {
+                id: revokedTip
+
+                objectName: "barCertificateRevokedTip"
+                parent: revoked
+                text: bar.ownWall ? Words.certificateRevokedHintOwnWall : Words.certificateRevokedHint
+            }
         }
         Row {
             objectName: "barNotEncrypted"

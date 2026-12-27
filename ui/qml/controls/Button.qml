@@ -8,8 +8,9 @@ import Qkvm
 // "danger"), `ghost` has no frame until the pointer is over it, `noted` has its symbol and its words
 // in the colour of a warning: what it stands for is not as it usually is. `symbol` puts one of the
 // page's icons before the words, and a button with a symbol and no words is as wide as it is high;
-// `drops` puts the small arrow of a button that opens something behind them. `hint` says what the
-// button is for to whoever cannot see it.
+// `drops` puts the small arrow of a button that opens something behind them, where there are words
+// (as on the page: beside a symbol alone there is no room for it). `hint` says what the button is
+// for to whoever cannot see it.
 T.Button {
     id: control
 
@@ -64,7 +65,7 @@ T.Button {
             }
             Icon {
                 anchors.verticalCenter: parent.verticalCenter
-                visible: control.drops
+                visible: control.drops && control.text !== ""
                 name: "chevronDown"
                 size: 12
                 color: Theme.muted

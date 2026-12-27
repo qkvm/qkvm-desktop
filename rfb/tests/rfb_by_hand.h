@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <span>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <vector>
@@ -842,6 +843,45 @@ inline Bytes tightRect(int x, int y, const Picture& pixels, TightFilter filter, 
     compact(said, deflated.size());
     said.insert(said.end(), deflated.begin(), deflated.end());
     return said;
+}
+
+// What a client's message says, in words, with the session it came on (1 the first), for what has to come in its order
+// on the wire: "2: key ffe3 up", "2: pointer 1 at 10,20", "2: asks for a pixel", "2: asks for the whole screen", "2:
+// asks for what changed". The whole message is there: a key event is 8 bytes, a pointer event 6, a request 10.
+inline std::string inWords(int session, std::span<const std::uint8_t> message)
+{
+    const auto at16 = [message](std::size_t at) { return (unsigned{message[at]} << 8) | message[at + 1]; };
+    const std::string on = std::to_string(session) + ": ";
+    if (message[0] == 4) {
+        std::string hex;
+        for (std::uint32_t left = (std::uint32_t{at16(4)} << 16) | at16(6); left != 0; left >>= 4) {
+            hex.insert(hex.begin(), "0123456789abcdef"[left & 15]);
+        }
+        return on + "key " + hex + (message[1] != 0 ? " down" : " up");
+    }
+    if (message[0] == 5) {
+        return on + "pointer " + std::to_string(int{message[1]}) + " at " + std::to_string(at16(2)) + "," +
+               std::to_string(at16(4));
+    }
+    return on + (message[1] != 0                ? "asks for what changed"
+                 : at16(6) == 1 && at16(8) == 1 ? "asks for a pixel"
+                                                : "asks for the whole screen");
+}
+
+// What of `wire` (inWords, each) came on that session, of these kinds alone where they are named, without the session.
+inline std::vector<std::string> cameOn(int session, const std::vector<std::string>& wire,
+                                       std::initializer_list<std::string_view> kinds = {"key", "pointer"})
+{
+    const std::string on = std::to_string(session) + ": ";
+    std::vector<std::string> came;
+    for (const std::string& one : wire) {
+        if (one.starts_with(on) && std::ranges::any_of(kinds, [&](std::string_view kind) {
+                return std::string_view(one).substr(on.size()).starts_with(kind);
+            })) {
+            came.push_back(one.substr(on.size()));
+        }
+    }
+    return came;
 }
 
 // What the reader's tests take for a JPEG: "JPG", its width and height, and its pixels as they are.

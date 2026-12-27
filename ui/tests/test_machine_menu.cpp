@@ -1125,11 +1125,11 @@ private slots:
         QCOMPARE(hold.value(u"danger"_s).toBool(), true);
         QCOMPARE(hold.value(u"targets"_s).toList(), (QVariantList{QVariantMap{{u"name"_s, u"NAS"_s},
                                                                               {u"host"_s, u"192.168.1.22"_s},
-                                                                              {u"state"_s, u"online"_s},
+                                                                              {u"tone"_s, u"online"_s},
                                                                               {u"label"_s, u"Online"_s}},
                                                                   QVariantMap{{u"name"_s, u"Build box"_s},
                                                                               {u"host"_s, u"192.168.1.23"_s},
-                                                                              {u"state"_s, u"offline"_s},
+                                                                              {u"tone"_s, u"offline"_s},
                                                                               {u"label"_s, u"Offline"_s}}}));
         // A few at a time; or one after the other, at once or with a pause.
         QVariantList values;
@@ -1468,6 +1468,116 @@ private slots:
                               {u"targets"_s, QVariantList()},
                               {u"tick"_s, QString()},
                               {u"paces"_s, QVariantList()}}));
+    }
+
+    // Publicly known holes of a machine's firmware (0.6.0) are told to an admin of its wall, who can do something about
+    // them, and to nobody else: as its qKVM server says, null too, which may know more than this program does; and by
+    // this program's own list where the server says nothing of it (one before 0.6.0) and of this PC's own KVMs.
+    void theHolesOfItsFirmwareAreToldToAnAdminAlone_data()
+    {
+        QTest::addColumn<bool>("own");
+        QTest::addColumn<bool>("administered");
+        QTest::addColumn<QByteArray>("said"); // of the row in the server's status, behind what it says it is
+        QTest::addColumn<QString>("updateTo");
+        const QByteArray other = R"(, "firmware": {"update_to": "9.9.9", "how": "Ask.",
+            "holes": [{"id": "new", "says": "A new one.", "first": null, "known_as": [], "source": null}]})";
+        const QByteArray null = R"(, "firmware": null)";
+        QByteArray noneKnown = other;
+        noneKnown.replace(R"("9.9.9")", "null");
+        QTest::newRow("this PC's own") << true << false << QByteArray() << u"1.10.3"_s;
+        QTest::newRow("an admin, the field there") << false << true << other << u"9.9.9"_s;
+        QTest::newRow("an admin, and no version without") << false << true << noneKnown << u"none"_s;
+        QTest::newRow("an admin, null") << false << true << null << QString();
+        QTest::newRow("an admin, no such field") << false << true << QByteArray() << u"1.10.3"_s;
+        QTest::newRow("no admin, the field there") << false << false << other << QString();
+        QTest::newRow("no admin, null") << false << false << null << QString();
+        QTest::newRow("no admin, no such field") << false << false << QByteArray() << QString();
+    }
+
+    void theHolesOfItsFirmwareAreToldToAnAdminAlone()
+    {
+        QFETCH(bool, own);
+        QFETCH(bool, administered);
+        QFETCH(QByteArray, said);
+        QFETCH(QString, updateTo);
+        const auto read = core::statusFrom(
+            R"({"k1": {"state": "online", "about": {"model": "RM10", "version": "V1.9.0 release2"})" + said + "}}");
+        QVERIFY(read.ok());
+        MenuOf of;
+        of.machine = kvm();
+        of.machine.own = own;
+        of.status = read.value().value(u"k1"_s);
+        of.administered = administered;
+        const auto told = [&of] {
+            return ui::shown(ui::menuFor(of)).value(u"firmware"_s).toMap().value(u"update"_s).toString();
+        };
+        const auto itSays = [&updateTo](const QString& update) {
+            // (Without how: there is nothing to update to.)
+            return updateTo.isEmpty()    ? update.isEmpty()
+                   : updateTo == u"none" ? update == u"qKVM knows of no version without them yet: ask its maker."_s
+                                         : update.startsWith(u"Update it to %1 or later. "_s.arg(updateTo));
+        };
+        QVERIFY2(itSays(told()), qPrintable(told()));
+        // It is no word of how the machine is, and takes nothing out of its menu.
+        MenuOf plain = of;
+        plain.status->version.clear();
+        plain.status->firmware.reset();
+        QCOMPARE(ui::menuFor(of).warning, QString());
+        QCOMPARE(titles(ui::menuFor(of)), titles(ui::menuFor(plain)));
+        // Nor does it wait for a server new enough to act through: whoever has an old one needs it most.
+        of.keptToLooking = u"Only looked at."_s;
+        QVERIFY2(itSays(told()), qPrintable(told()));
+        // A machine of which nothing was heard yet: nothing.
+        of.status.reset();
+        QCOMPARE(told(), QString());
+    }
+
+    // What is told, in the page's words and order.
+    void whatIsToldOfItsFirmware()
+    {
+        Menu menu;
+        QVERIFY(ui::shown(menu).value(u"firmware"_s).toMap().isEmpty());
+        core::FirmwareWarning warning;
+        warning.updateTo = u"1.2 (%2)"_s;
+        warning.how = u"Ask <b>its maker</b>."_s;
+        warning.holes = {
+            {u"one"_s, u"A."_s, QString(), {u"CVE-1"_s, u"GHSA-2"_s}, QUrl(u"https://www.example.com/a?b=c#d"_s)},
+            {u"two"_s, u"B."_s, u"Look first."_s, {}, QUrl(u"https://example.com:8443/"_s)},
+            {u"three"_s, u"C."_s, u"Look again."_s, {}, QUrl()},
+            // A site in letters that look like another's, and one of a very long name: whose it is stands at its end.
+            {u"four"_s, u"D."_s, QString(), {}, QUrl(u"https://ex%1mple.com/"_s.arg(QChar(0x0430)))},
+            {u"five"_s, u"E."_s, QString(), {}, QUrl(u"https://"_s + QString(60, u'a') + u".example.com/"_s)},
+        };
+        menu.firmware = warning;
+        const QVariantMap told = ui::shown(menu).value(u"firmware"_s).toMap();
+        QCOMPARE(told.value(u"update"_s).toString(), u"Update it to 1.2 (%2) or later. Ask <b>its maker</b>."_s);
+        const auto lines = [&told](const QString& list, const QStringList& members) {
+            QStringList all;
+            for (const QVariant& one : told.value(list).toList()) {
+                QStringList line;
+                for (const QString& member : members) {
+                    line.append(one.toMap().value(member).toString());
+                }
+                all.append(line.join(u" | "_s));
+            }
+            return all;
+        };
+        QCOMPARE(lines(u"first"_s, {u"hole"_s, u"says"_s, u"link"_s}),
+                 (QStringList{u"1 | Look first. | Read more at example.com:8443"_s, u"2 | Look again. | "_s}));
+        QCOMPARE(lines(u"holes"_s, {u"hole"_s, u"says"_s, u"knownAs"_s, u"link"_s}),
+                 (QStringList{u"0 | A. | CVE-1, GHSA-2 | Read more at www.example.com"_s,
+                              u"1 | B. |  | Read more at example.com:8443"_s, u"2 | C. |  | "_s,
+                              u"3 | D. |  | Read more at xn--exmple-4nf.com"_s,
+                              u"4 | E. |  | Read more at "_s + QChar(0x2026) + QString(24, u'a') + u".example.com"_s}));
+        // Of several machines at once nothing is said of it.
+        MenuOf one;
+        one.machine = kvm();
+        one.administered = true;
+        one.status = online();
+        one.status->model = u"RM10"_s;
+        one.status->version = u"V1.9.0 release2"_s;
+        QVERIFY(ui::menuFor(one).firmware.has_value());
+        QVERIFY(!ui::menuForSeveral({one, one}).firmware.has_value());
     }
 
     void everyRowOfAMenuIsKnownByItsOwnId()

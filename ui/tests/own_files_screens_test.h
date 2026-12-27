@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <memory>
 
@@ -291,7 +292,7 @@ inline void aFrame(QQuickWindow* window)
 {
     QSignalSpy drawn(window, &QQuickWindow::frameSwapped);
     window->update();
-    static_cast<void>(drawn.wait(2000));
+    static_cast<void>(drawn.wait(QTest::defaultTryTimeout.load()));
 }
 
 inline QPoint middleOf(const QQuickItem* item)
@@ -575,7 +576,7 @@ protected:
         }
         static_cast<void>(colours->setProperty("scheme", static_cast<int>(desk.lookTold)));
         const bool dark = theme != u"light"_s;
-        return QTest::qWaitFor([colours, dark] { return colours->property("dark").toBool() == dark; }, 1000);
+        return QTest::qWaitFor([colours, dark] { return colours->property("dark").toBool() == dark; });
     }
 
     // What a box shows at one moment, for what somebody who points at something in it finds
@@ -954,6 +955,9 @@ int runOwnFilesScreensTests(int argc, char* argv[])
     qputenv("QT_QPA_FONTDIR", qgetenv("SystemRoot") + "/Fonts");
     QGuiApplication app(argc, argv);
     qkvm::ui::prepareApplication();
+    // How long a wait has that names no time of its own: as in the other programs of the screens (screens_test.h,
+    // runScreensTests).
+    QTest::defaultTryTimeout = std::chrono::seconds(30);
     Tests test;
     return QTest::qExec(&test, argc, argv);
 }

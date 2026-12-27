@@ -291,6 +291,10 @@ struct Device {
     // any. A link that is none, or a kind this version does not know, leaves the device out, as the web's reader has
     // it.
     OpenIn openIn;
+    // Of a KVM kvmd runs on: that it asks for a two-factor code to sign in (the web's `two_factor`, from its 0.6.0),
+    // written only where it is so. Anything but true, false or null leaves the device out, whatever its kind (the web's
+    // rule); of another kind, false. No code and no session is ever in a file.
+    bool twoFactor = false;
     // Where it stood in the file it was read from (PlaceInAFile, above): nothing a file holds.
     PlaceInAFile place;
 

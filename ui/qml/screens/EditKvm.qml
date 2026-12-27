@@ -26,7 +26,7 @@ Dialog {
     readonly property bool typing: !removing && !comparing
     // A line differs from what stood in it when the box was opened (a password typed at all): an update that would close
     // the program waits for it.
-    readonly property bool unsaved: opened && typing && (name.text !== editing.name || address.text !== editing.address || user.text !== editing.user || password.text !== "" || group.text !== editing.group || noSignal.text !== (editing.noSignalMinutes > 0 ? String(editing.noSignalMinutes) : "") || unchanged.text !== (editing.unchangedMinutes > 0 ? String(editing.unchangedMinutes) : ""))
+    readonly property bool unsaved: opened && typing && (name.text !== editing.name || address.text !== editing.address || user.text !== editing.user || password.text !== "" || group.text !== editing.group || noSignal.text !== (editing.noSignalMinutes > 0 ? String(editing.noSignalMinutes) : "") || unchanged.text !== (editing.unchangedMinutes > 0 ? String(editing.unchangedMinutes) : "") || (twoFactor.offered && (twoFactor.asked !== editing.twoFactor || twoFactor.typed !== "")))
     // What is shown is the certificate another KVM of the wall is known by: no yes is taken to
     // it. Otherwise one is offered wherever the two that stand there are not the same.
     readonly property bool isAnothers: editing.presentedIsCalled !== ""
@@ -53,7 +53,7 @@ Dialog {
     // last: it is there again when the asking is over (a click on a button of the box takes the
     // keyboard away).
     property bool asking: false
-    property Field typedInLast: null
+    property var typedInLast: null
     // Its KVM was taken off the wall elsewhere while it is open (and what it was asking then, if
     // anything, is over): there is nothing of it to change, to take off or to say yes to any more.
     // The box stays where it is, and as large, whatever it shows. At its question before a KVM is
@@ -185,11 +185,19 @@ Dialog {
     canClose: !editing.busy
     closesBeside: !editing.busy
 
+    // (Of a KVM kvmd runs on alone: nothing is said of any other.)
+    function typeTheTwoFactor() {
+        if (twoFactor.offered) {
+            twoFactor.askedAt = address.text;
+            editing.typeTwoFactor(twoFactor.asked, twoFactor.typed);
+        }
+    }
     function submit() {
         // (What is sent is on show no longer, as on the page.)
         password.conceal();
         if (!editing.busy && !gone) {
             editing.typeWatches(noSignal.text, unchanged.text);
+            typeTheTwoFactor();
             editing.save(name.text, address.text, user.text, password.text, group.text);
         }
     }
@@ -197,6 +205,7 @@ Dialog {
         password.conceal();
         if (!editing.busy && !gone) {
             editing.typeWatches(noSignal.text, unchanged.text);
+            typeTheTwoFactor();
             editing.saveKeepingBoth(name.text, address.text, user.text, password.text, group.text);
         }
     }
@@ -206,8 +215,15 @@ Dialog {
     function useInstead() {
         if (editing.busy || editing.useInstead === "")
             return;
-        address.text = editing.useInstead;
+        retype(editing.useInstead);
         password.takeFocus();
+    }
+
+    // The same KVM's address, written otherwise: a code that nothing was sent of yet stands with it.
+    function retype(at) {
+        if (twoFactor.askedAt !== "")
+            twoFactor.askedAt = at;
+        address.text = at;
     }
 
     // The line the keyboard has come to is in sight.
@@ -231,6 +247,8 @@ Dialog {
         group.text = editing.group;
         noSignal.text = editing.noSignalMinutes > 0 ? String(editing.noSignalMinutes) : "";
         unchanged.text = editing.unchangedMinutes > 0 ? String(editing.unchangedMinutes) : "";
+        twoFactor.asked = editing.twoFactor;
+        twoFactor.letGo();
         removing = editing.removesOnly;
         typedInLast = null;
         asking = editing.busy;
@@ -295,6 +313,8 @@ Dialog {
         group.text = "";
         noSignal.text = "";
         unchanged.text = "";
+        twoFactor.asked = false;
+        twoFactor.letGo();
         removing = false;
         typedInLast = null;
         asking = false;
@@ -324,6 +344,7 @@ Dialog {
         onClicked: {
             if (box.differing) {
                 box.editing.typeWatches(noSignal.text, unchanged.text);
+                box.typeTheTwoFactor();
                 box.editing.saveKnownByWhatIsShown(name.text, address.text, user.text, password.text, group.text);
             } else {
                 box.editing.trust();
@@ -361,7 +382,7 @@ Dialog {
         // The address that was asked is another than the one typed (a JetKVM, asked both ways): its line
         // says that one from here on, as it is typed, so that a yes the box then gives goes with it.
         function onAddressRetyped(at: string) {
-            address.text = at;
+            box.retype(at);
         }
         // The program closes the box: its window is out of sight.
         function onCloseAsked() {
@@ -397,8 +418,15 @@ Dialog {
         }
         // What was asked is over, and the box is still there: the keyboard is back where it was.
         function onChanged() {
-            if (box.asking && !box.editing.busy)
+            if (box.asking && !box.editing.busy) {
+                // (A code is typed for one saving. It stands only where nothing was sent it yet: where somebody is to
+                // look at a certificate first, or another address is offered.)
+                if (!box.differing && (box.editing.useInstead === "" || box.editing.wantsCode))
+                    twoFactor.letGo();
+                if (box.editing.wantsCode)
+                    box.typedInLast = twoFactor;
                 box.settle();
+            }
             box.asking = box.editing.busy;
         }
     }
@@ -508,6 +536,19 @@ Dialog {
                             color: Theme.muted
                             font.pixelSize: Theme.smallSize
                             wrapMode: Text.WordWrap
+                        }
+                        TwoFactor {
+                            id: twoFactor
+
+                            called: "edit"
+                            at: address.text
+                            width: parent.width
+                            visible: offered
+                            offered: box.editing.family === "kvmd"
+                            free: !box.editing.busy && !box.gone
+                            hint: Words.twoFactorCodeEditing
+                            onAccepted: box.submit()
+                            onHasKeyboardChanged: box.bringIntoSight(twoFactor)
                         }
                         Field {
                             id: group

@@ -4,6 +4,7 @@
 #include <optional>
 #include <utility>
 
+#include <QLocale>
 #include <QSet>
 #include <QStringList>
 
@@ -35,6 +36,16 @@ void OwnKvmsView::use(core::LocalWall* wall)
     if (isShown()) {
         takeAnew();
     }
+}
+
+void OwnKvmsView::useRevocation(const core::CertificateRevocation& revocation)
+{
+    m_revocation = &revocation;
+    connect(&revocation, &core::CertificateRevocation::changed, this, [this] {
+        if (isShown()) {
+            follow();
+        }
+    });
 }
 
 void OwnKvmsView::begin()
@@ -80,6 +91,10 @@ QVariant OwnKvmsView::data(const QModelIndex& index, int role) const
         return row.gone;
     case FamilyRole:
         return row.family;
+    case RevokedRole:
+        return row.revoked;
+    case RefusedRole:
+        return row.refused;
     default:
         return {};
     }
@@ -87,9 +102,10 @@ QVariant OwnKvmsView::data(const QModelIndex& index, int role) const
 
 QHash<int, QByteArray> OwnKvmsView::roleNames() const
 {
-    return {{KeyRole, "key"},   {NameRole, "name"},    {HostRole, "host"},
-            {WayRole, "way"},   {TwinsRole, "twins"},  {NoPasswordRole, "noPassword"},
-            {GoneRole, "gone"}, {FamilyRole, "family"}};
+    return {{KeyRole, "key"},        {NameRole, "name"},     {HostRole, "host"},
+            {WayRole, "way"},        {TwinsRole, "twins"},   {NoPasswordRole, "noPassword"},
+            {GoneRole, "gone"},      {FamilyRole, "family"}, {RevokedRole, "revoked"},
+            {RefusedRole, "refused"}};
 }
 
 OwnKvmsView::Alike OwnKvmsView::alikeIn(const QList<core::OwnKvm>& all)
@@ -132,6 +148,11 @@ OwnKvmsView::Row OwnKvmsView::rowOf(const core::OwnKvm& kvm, const Alike& alike,
             others.removeIf([&twin](const core::OwnKvm& one) { return one.id == twin->id; });
         }
         row.twins = twins.join(u", "_s);
+    }
+    // (Never of one known by its certificate: it is held to that one, whoever signed it.)
+    if (const auto revoked = m_revocation != nullptr ? m_revocation->of(kvm) : std::nullopt) {
+        row.revoked = QLocale::system().toString(revoked->since.toLocalTime().date(), QLocale::ShortFormat);
+        row.refused = revoked->itsOwn;
     }
     // No password is kept for it where the wall's mark says none, and where its driver found none
     // at its last look, whatever the mark says. (Nothing of the store is read for either.)
@@ -192,6 +213,8 @@ void OwnKvmsView::follow()
         } else {
             now.gone = true;
             now.twins.clear();
+            now.revoked.clear();
+            now.refused = false;
             now.noPassword = false;
         }
         if (now != row) {

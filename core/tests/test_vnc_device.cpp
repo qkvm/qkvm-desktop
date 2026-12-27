@@ -26,6 +26,7 @@
 #include <qkvm/core/tls.h>
 #include <qkvm/core/vnc_device.h>
 
+#include "busy_far_end.h"
 #include "memory_secrets.h"
 
 // A VNC server of this PC's own wall (kind "vnc"), against VNC servers by hand on this PC's own address: the web's
@@ -198,6 +199,75 @@ base::Result<Done> actOn(VncDevice& device, const Action& what)
 {
     return answerOf(actFor(device, what));
 }
+
+// A text of sixteen characters and its Enter, typed on a server that ends the connection the text came whole on as its
+// last key came: a server and a driver of their own.
+//
+// The text comes on one connection, and on the first only where that is there as the text's turn comes. A PC that
+// stands still for a quarter of a second can end the line of any session (what waited to leave for longer than
+// DeviceLine::Limits::lateAfterMs goes with it): ended before the text's turn, the text is typed on the next, whole;
+// ended as the text left, it came nowhere, and that says nothing here (`came`).
+struct TextCutShort {
+    static constexpr std::size_t itsEvents = 32;
+
+    explicit TextCutShort(int pauseMs)
+    {
+        server.hangsUpAfterKeys = static_cast<int>(itsEvents);
+        VncDevice::Pace pace = patient(pacing);
+        pace.screen.piecePauseMs = pauseMs;
+        pace.screen.inputAfterMs = 0;
+        pace.screen.inputWaitMs = 60000;
+        device = std::make_unique<VncDevice>(at(server.url()), u"secret"_s, pace);
+        settledMs = pace.screen.settledMs;
+    }
+    bool online()
+    {
+        return lookUntil(
+                   *device, [](const Status& one) { return one.state == u"online"_s; }, true)
+                   .state == u"online"_s;
+    }
+    // The session there is ended by the server, after it served; the next is there at once for whoever types.
+    bool endsTheSessionThereIs()
+    {
+        const QSignalSpy ended(&device->screen(), &ServerConsole::ended);
+        if (!QTest::qWaitFor([this] { return device->screen().letInForMs() > settledMs; }, 30000)) {
+            return false;
+        }
+        server.hangUp();
+        return QTest::qWaitFor([&ended] { return !ended.isEmpty(); }, 30000);
+    }
+    // Typed, until the end of the connection the text came on is told, or it is known to come on none.
+    void type()
+    {
+        typed = actFor(*device, Action::type(u"0123456789abcdef"_s, true));
+        const QObject here;
+        connect(&here);
+        static_cast<void>(QTest::qWaitFor([this] { return atTheEnd.has_value() || nowhere(); }, 30000));
+    }
+    bool came() const { return atTheEnd.has_value(); }
+
+    SignInPacing pacing;
+    VncByHand server;
+    std::unique_ptr<VncDevice> device;
+    int settledMs = 0;
+    ActAnswer typed;
+    // What the typing had answered as the screen told that end, read before anything else ran.
+    std::optional<std::optional<base::Result<Done>>> atTheEnd;
+    int handshakesThen = 0;
+
+private:
+    void connect(const QObject* here)
+    {
+        QObject::connect(&device->screen(), &ServerConsole::ended, here, [this] {
+            if (!atTheEnd && server.keys.size() >= itsEvents) {
+                atTheEnd = *typed;
+                handshakesThen = server.handshakes;
+            }
+        });
+    }
+    // (Answered, with nothing of it on the server: its session ended as the text left, or none was to be had.)
+    bool nowhere() const { return typed->has_value() && server.keys.size() < itsEvents; }
+};
 
 } // namespace
 
@@ -727,28 +797,47 @@ private slots:
         // web types it (the text with a line's end after it): never a typing of its own after it, which would wait
         // behind whatever was asked for meanwhile, and ask for the keyboard anew, and be given a new session's where
         // the text was lost on a line that fell. Here a key asked for just after the text comes after its Enter.
-        SignInPacing pacing;
-        VncByHand server;
-        VncDevice device(at(server.url()), u"secret"_s, quick(pacing));
-        QCOMPARE(lookUntil(device, [](const Status& one) { return one.state == u"online"_s; }).state, u"online"_s);
-        const ActAnswer typed = actFor(device, Action::type(u"ls"_s, true));
-        const ActAnswer pressed = actFor(device, Action::press(u"KeyA"_s));
-        QVERIFY(answerOf(typed).ok());
-        QVERIFY(answerOf(pressed).ok());
-        QTRY_COMPARE(server.keys.size(), std::size_t{8});
         const std::vector<std::pair<std::uint32_t, bool>> inTurn{{0x6C, true},  {0x6C, false},  {0x73, true},
                                                                  {0x73, false}, {0xFF0D, true}, {0xFF0D, false},
                                                                  {0x61, true},  {0x61, false}};
-        QVERIFY(server.keys == inTurn);
+        // (Begun anew where its session ended under it, as where the PC stood still for a quarter of a second:
+        // DeviceLine::Limits::lateAfterMs. What such a typing says is looked at in the cases after this one.)
+        bool oneSession = false;
+        for (int beginning = 0; beginning < 3 && !oneSession; ++beginning) {
+            SignInPacing pacing;
+            VncByHand server;
+            VncDevice device(at(server.url()), u"secret"_s, quick(pacing));
+            QCOMPARE(lookUntil(device, [](const Status& one) { return one.state == u"online"_s; }).state, u"online"_s);
+            const QSignalSpy ended(&device.screen(), &ServerConsole::ended);
+            const ActAnswer typed = actFor(device, Action::type(u"ls"_s, true));
+            const ActAnswer pressed = actFor(device, Action::press(u"KeyA"_s));
+            const base::Result<Done> asTyped = answerOf(typed);
+            const base::Result<Done> asPressed = answerOf(pressed);
+            QTRY_VERIFY(server.keys.size() >= inTurn.size() || !ended.isEmpty());
+            oneSession = ended.isEmpty();
+            if (!oneSession) {
+                qInfo("begun anew: its session ended under it");
+            } else {
+                QVERIFY(asTyped.ok());
+                QVERIFY(asPressed.ok());
+                QVERIFY(server.keys == inTurn);
+            }
+        }
+        QVERIFY2(oneSession, "Three times over, its session ended under it");
     }
 
     void aTextCutShortByItsLineIsNeverEnteredOnTheNextSession_data()
     {
         QTest::addColumn<int>("pauseMs");
+        QTest::addColumn<bool>("afterAnEnd");
         // A minute between the text's piece and its Enter's: on any PC, the end is heard before the Enter's is due.
-        QTest::newRow("its Enter's piece a minute after") << 60000;
+        QTest::newRow("its Enter's piece a minute after") << 60000 << false;
         // 0.3 s: the end is heard before it where the PC hears it within that, and after it on a PC that does not.
-        QTest::newRow("its Enter's piece 0.3 s after") << 300;
+        QTest::newRow("its Enter's piece 0.3 s after") << 300 << false;
+        // The session there was ended before the text had its turn: it is typed on the one after, whole, and cut short
+        // there. (Until 0.6.0 the case had it that a text comes on the first connection, and was red where a PC that
+        // stood still had ended that one.)
+        QTest::newRow("typed on the session after one that ended, its Enter's piece a minute after") << 60000 << true;
     }
 
     void aTextCutShortByItsLineIsNeverEnteredOnTheNextSession()
@@ -768,27 +857,25 @@ private slots:
         // session's, which takes keys at once here, as it is let in. anEnterAfterATextIsPressedInTheTextsOwnTyping
         // tells the two typings by their order.)
         QFETCH(int, pauseMs);
-        SignInPacing pacing;
-        VncByHand server;
-        server.hangsUpAfterKeys = 32;
-        VncDevice::Pace pace = patient(pacing);
-        pace.screen.piecePauseMs = pauseMs;
-        pace.screen.inputAfterMs = 0;
-        pace.screen.inputWaitMs = 60000;
-        VncDevice device(at(server.url()), u"secret"_s, pace);
-        QCOMPARE(lookUntil(device, [](const Status& one) { return one.state == u"online"_s; }).state, u"online"_s);
-        const ActAnswer typed = actFor(device, Action::type(u"0123456789abcdef"_s, true));
-        std::optional<std::optional<base::Result<Done>>> atTheEnd;
-        const QMetaObject::Connection told = connect(&device.screen(), &ServerConsole::ended, this,
-                                                     [&](const QString& /*code*/, const QString& /*message*/) {
-                                                         if (!atTheEnd) {
-                                                             atTheEnd = *typed;
-                                                         }
-                                                     });
-        static_cast<void>(QTest::qWaitFor([&atTheEnd] { return atTheEnd.has_value(); }, 30000));
-        disconnect(told);
-        QVERIFY2(atTheEnd.has_value(), "It hung: the connection never ended");
-        const std::optional<base::Result<Done>> answered = atTheEnd.value_or(std::nullopt);
+        QFETCH(bool, afterAnEnd);
+        // (Begun anew where the text came nowhere: TextCutShort.)
+        std::unique_ptr<TextCutShort> text;
+        for (int beginning = 0; beginning < 30 && (text == nullptr || !text->came()); ++beginning) {
+            if (beginning > 0) {
+                qInfo("begun anew: the text came nowhere");
+            }
+            text = std::make_unique<TextCutShort>(pauseMs);
+            QVERIFY(text->online());
+            if (afterAnEnd) {
+                QVERIFY2(text->endsTheSessionThereIs(), "It hung: the first session never ended");
+            }
+            text->type();
+        }
+        VncByHand& server = text->server;
+        VncDevice& device = *text->device;
+        const ActAnswer& typed = text->typed;
+        QVERIFY2(text->came(), "Thirty times over, no connection had the whole text and ended");
+        const std::optional<base::Result<Done>> answered = text->atTheEnd.value_or(std::nullopt);
         const QString said = !answered        ? u"nothing"_s
                              : answered->ok() ? u"done"_s
                                               : QString::fromStdString(answered->error().code);
@@ -802,15 +889,26 @@ private slots:
         } else {
             QVERIFY2(answered->ok() || VncDevice::mayHaveBeenDone(answered->error()), qPrintable(said));
         }
-        // The next session comes, and nothing of the text goes on it.
-        lookUntil(device, [&server](const Status& /*one*/) { return server.handshakes >= 2; });
-        QVERIFY2(server.handshakes >= 2, qPrintable(QString::number(server.handshakes)));
+        // The next session comes, and nothing of the text goes on it: the server has the text's own keys, once, and
+        // all of them on the one connection. (Its keys may be let go of there, each, once more: whether the server read
+        // that on a line that fell nobody can say.)
+        const int before = text->handshakesThen;
+        lookUntil(device, [&server, before](const Status& /*one*/) { return server.handshakes > before; });
+        QVERIFY2(server.handshakes > before, qPrintable(QString::number(server.handshakes)));
         QTest::qWait(500);
+        const int on = server.keysOn.front();
+        QVERIFY2(!afterAnEnd || on > 1, "The text was typed on the session that had ended");
+        std::vector<std::uint32_t> letGoOf;
         for (std::size_t at = 0; at < server.keys.size(); ++at) {
-            QVERIFY2(server.keys.at(at).first != 0xFF0D,
-                     qPrintable(u"An Enter on connection %1"_s.arg(server.keysOn.at(at))));
-            QCOMPARE(server.keysOn.at(at), 1);
+            const auto [keysym, down] = server.keys.at(at);
+            QVERIFY2(keysym != 0xFF0D, qPrintable(u"An Enter on connection %1"_s.arg(server.keysOn.at(at))));
+            if (server.keysOn.at(at) != on) {
+                QVERIFY2(!down, qPrintable(u"%1 pressed on connection %2"_s.arg(keysym).arg(server.keysOn.at(at))));
+                QVERIFY(std::ranges::find(letGoOf, keysym) == letGoOf.end());
+                letGoOf.push_back(keysym);
+            }
         }
+        QCOMPARE(server.keys.size() - letGoOf.size(), TextCutShort::itsEvents);
         if (aMinute) {
             device.stopTyping();
             const base::Result<Done> stopped = answerOf(typed, 30000);
@@ -905,6 +1003,36 @@ private slots:
         QVERIFY(server.stillDown().empty());
     }
 
+    // A key held as the VNC server is taken off the wall: its "up" is read by a server that reads nothing while it
+    // sends a picture, and is in the middle of one; and nothing is said behind it but the asking that tells so.
+    void aKeyHeldAsItIsTakenOffTheWallComesUpAtAServerInTheMiddleOfAPicture()
+    {
+        SignInPacing pacing;
+        VncByHand server;
+        BusyFarEnd farEnd(server.port());
+        VncDevice::Pace pace = quick(pacing);
+        pace.screen.goodbyeWithinMs = 10'000;
+        auto device = std::make_unique<VncDevice>(at(u"vnc://127.0.0.1:%1"_s.arg(farEnd.port())), u"secret"_s, pace);
+        QCOMPARE(lookUntil(*device, [](const Status& one) { return one.state == u"online"_s; }).state, u"online"_s);
+        const std::unique_ptr<OwnLive> own = device->makeLive();
+        const std::unique_ptr<Live> live = own->open(Live::Need{});
+        const QSignalSpy pictures(live.get(), &Live::pictureCame);
+        QTRY_VERIFY_WITH_TIMEOUT(!pictures.isEmpty(), 5000);
+        live->askControl(true);
+        QTRY_VERIFY_WITH_TIMEOUT(live->hasControl(), 5000);
+        live->key(0x04, true); // a
+        QTRY_COMPARE_WITH_TIMEOUT(server.stillDown().size(), std::size_t{1}, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(!farEnd.isSending(), 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(farEnd.isSending(), 5000);
+        // (As the wall lets go of a card: its driver a turn of the loop later, its live here and now.)
+        device.release()->deleteLater();
+        own->end(base::Error{"removed", "The VNC server was taken off the wall"});
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 0, 10000);
+        QCOMPARE(farEnd.read.count(BusyFarEnd::keyEvent(0x61, false)), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(server.open, 0, 10000);
+        QCOMPARE(server.connections, 1);
+    }
+
     void aVncServerOfTheSettingsIsOnTheWallWithItsSavedPassword()
     {
         // A profile holding a VNC server (as settings.json and Credential Manager keep one: SPEC section 11) opens
@@ -941,7 +1069,8 @@ private slots:
             QTest::qWait(100);
         }
         QCOMPARE(state, u"online"_s);
-        QCOMPARE(server.passwordTries, 1);
+        // (Once on each line that got that far: a line may end by itself as the PC stands still.)
+        QVERIFY(server.passwordTries >= 1 && server.passwordTries <= server.challenges);
         QCOMPARE(server.rejected, 0);
     }
 

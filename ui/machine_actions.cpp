@@ -85,12 +85,14 @@ MachineActions::MachineActions(ActionsView& view, WallView& wall, WallMachines& 
     connect(&m_view, &ActionsView::portAsked, this, &MachineActions::showPort);
     connect(&m_view, &ActionsView::consoleAsked, this, &MachineActions::openConsole);
     connect(&m_view, &ActionsView::cardActionAsked, this, &MachineActions::cardAction);
+    connect(&m_view, &ActionsView::firmwareSourceAsked, this, &MachineActions::openFirmwareSource);
     connect(&m_view, &ActionsView::keysAsked, this, &MachineActions::sendKeys);
     connect(&m_view, &ActionsView::textAsked, this, &MachineActions::typeText);
     connect(&m_view, &ActionsView::openInAsked, this,
             [this](const QString& meshCentral, const QString& rustDesk, const QString& rdp) {
                 saveTheLinks({meshCentral, rustDesk, rdp});
             });
+    connect(&m_view, &ActionsView::codeAsked, this, &MachineActions::sendTheCode);
     connect(&m_view, &ActionsView::formCloseAsked, this, [this] { closeForm(); });
     connect(&m_view, &ActionsView::textFormAsked, this, [this](const QString& key) {
         const auto* machine = machineOf(key);
@@ -278,6 +280,10 @@ void MachineActions::enter(const QString& source, bool mayAct)
     }
     sideOf(source).mayAct = mayAct;
     m_view.setAllowed(anyMayAct());
+    // An open menu is of who they are now: an admin who is one no longer is not told of its machine's firmware.
+    if (!m_open.isEmpty() && m_openOf == source) {
+        fill();
+    }
     // The media box goes where whoever sits here may have that source's media no longer.
     keepTheMediaBox();
 }
@@ -487,6 +493,8 @@ void MachineActions::close()
     m_severalOf.clear();
     m_menuSavedOf.reset();
     m_menu = {};
+    m_firmwareToldOf.reset();
+    m_firmwareKept = false;
     m_wake.clear();
     m_still = 0;
     holdStill(false);
@@ -518,11 +526,20 @@ void MachineActions::fill()
     of.wake = m_wake;
     of.enlarged = m_wall.enlarged() == m_open;
     of.media = mediaOf(m_openOf) != nullptr;
+    of.administered = m_administers && m_administers(m_openOf);
     // (Of a qKVM server that does not say it is 0.4.0 or later: only looked at, 8-F2.)
     if (const Reached at = m_machines.reach(m_open)) {
         of.keptToLooking = at.place->keptToLooking();
     }
     m_menu = menuFor(of);
+    // (What is told of its firmware stays as it was when the menu opened: every row stands under it, and would move by
+    // its height under the pointer. To an admin alone, all the same.)
+    if (!m_firmwareKept) {
+        m_firmwareToldOf = m_menu.firmware;
+        m_firmwareKept = true;
+    } else {
+        m_menu.firmware = machine->own || of.administered ? m_firmwareToldOf : std::nullopt;
+    }
     m_view.showMenu(shown(m_menu));
 }
 
@@ -658,6 +675,12 @@ void MachineActions::cardAction(const QString& machine)
         perform(whom, ask, false, std::nullopt);
         return;
     }
+    if (way == CardWay::TypeCode) {
+        if (!refusedAsNotShown(*known) && !refusedAsUnknown(*known)) {
+            openTheCode(core::Machine(*known));
+        }
+        return;
+    }
     if (way != CardWay::None) {
         emit m_view.editAsked(at.machine, way == CardWay::ReviewCertificate);
     }
@@ -684,6 +707,19 @@ void MachineActions::browseTo(const core::Machine& machine, const QUrl& address)
     if (page.isEmpty() || !m_opener || !m_opener(page)) {
         m_view.notices()->tell(Notices::Kind::Failed,
                                words("%1: no browser could be opened for its console.").arg(machine.name));
+    }
+}
+
+void MachineActions::openFirmwareSource(int hole)
+{
+    if (m_open.isEmpty() || !m_menu.firmware || hole < 0 || hole >= m_menu.firmware->holes.size()) {
+        return;
+    }
+    const QUrl source = m_menu.firmware->holes.at(hole).source;
+    if (source.isEmpty() || !m_opener || !m_opener(source)) {
+        m_view.notices()->tell(
+            Notices::Kind::Failed,
+            words("%1: no browser could be opened for what is known of its firmware.").arg(m_menu.title));
     }
 }
 
@@ -948,6 +984,105 @@ void MachineActions::saveTheLinks(const core::OpenIn& typed)
         });
 }
 
+void MachineActions::openTheCode(const core::Machine& machine)
+{
+    close();
+    m_formFor = machine;
+    m_formOf = sourceOf(machine.id);
+    m_formKind = u"code"_s;
+    m_formSeen.reset();
+    m_codeOut = 0;
+    ++m_codeOpening;
+    showTheCode(machine, QString());
+}
+
+void MachineActions::showTheCode(const core::Machine& machine, const QString& amiss)
+{
+    m_view.showForm({{u"kind"_s, u"code"_s},
+                     {u"opening"_s, m_codeOpening},
+                     {u"machine"_s, machine.name},
+                     {u"problem"_s, amiss},
+                     {u"own"_s, machine.own},
+                     {u"sending"_s, m_codeOut != 0}});
+}
+
+void MachineActions::sendTheCode(const QString& code)
+{
+    if (!m_formFor || m_formKind != "code"_L1 || m_codeOut != 0) {
+        return;
+    }
+    const core::Machine machine = *m_formFor;
+    const Reached at = m_machines.reach(machine.id);
+    if (!at || !mayActAt(at.source)) {
+        return;
+    }
+    const quint64 sent = ++m_codesSent;
+    m_codeOut = sent;
+    showTheCode(machine, QString());
+    // (Text of its own, which the place writes over: what is shared with the line it was typed in is written over by
+    // nobody, wipeInPlace.)
+    at.place->typeCode(at.machine, QString(code.constData(), code.size()), machine.target, machine.ownMark,
+                       [guard = QPointer<MachineActions>(this), source = at.source, turn = turnOf(at.source), machine,
+                        sent](const base::Result<void>& taken) {
+                           if (guard != nullptr && turn == guard->turnOf(source)) {
+                               guard->toldOfTheCode(machine, sent, taken);
+                           }
+                       });
+}
+
+void MachineActions::toldOfTheCode(const core::Machine& machine, quint64 sent, const base::Result<void>& taken)
+{
+    // (Answered in up to half a minute: the box may be gone by then, or be open for another, or anew for this one.)
+    const bool stillOpen = m_formFor && m_formKind == "code"_L1 && m_codeOut == sent;
+    if (stillOpen) {
+        m_codeOut = 0;
+    }
+    // Its card says so at its next looks, which come sooner; so it does where this wall was told that it is not at all
+    // as its card has it.
+    m_machines.lookAgainSoon(machine.id);
+    if (taken) {
+        if (stillOpen) {
+            closeForm();
+        }
+        m_view.notices()->tell(Notices::Kind::Done, words("%1 is signed in").arg(machine.name));
+        return;
+    }
+    const std::string& code = taken.error().code;
+    const QString why = QString::fromStdString(taken.error().message);
+    // (The box is of a KVM that is not there any more, or asks for none, or whoever sits here may not type it any more:
+    // there is nothing to type into it.)
+    const bool ofNoUse = code == "not_offered" || code == "machine_changed" || code == "not_found" ||
+                         code == "not_allowed" || code == "stopped" || code == core::notWhereItWas;
+    if (!stillOpen || ofNoUse) {
+        if (stillOpen) {
+            closeForm();
+        }
+        m_view.notices()->tell(Notices::Kind::Failed, words("%1: %2").arg(machine.name, why));
+        return;
+    }
+    showTheCode(machine, why);
+    watchTheCode();
+}
+
+void MachineActions::watchTheCode()
+{
+    // (While one of this box's own is out, its answer says it.)
+    if (!m_formFor || m_formKind != "code"_L1 || m_codeOut != 0) {
+        return;
+    }
+    const core::Machine machine = *m_formFor;
+    const auto status = m_machines.status().constFind(machine.id);
+    // Signed in to: it answers, and shows its picture or that its computer is off. (Away, or in another trouble, it may
+    // need the code still: the box stays, and says so where one is sent.)
+    if (status == m_machines.status().constEnd() || (status->state != "online"_L1 && status->state != "no_signal"_L1)) {
+        return;
+    }
+    closeForm();
+    // (With no word of who typed the code: whoever sits here may have, in another box or window, or in this one, with
+    // the answer lost on its way.)
+    m_view.notices()->tell(Notices::Kind::Done, words("%1 is signed in").arg(machine.name));
+}
+
 void MachineActions::closeForm(bool continuing)
 {
     if (!continuing && m_formKind == "text"_L1 && m_control != nullptr) {
@@ -960,11 +1095,16 @@ void MachineActions::closeForm(bool continuing)
     m_formSeveralSeen.clear();
     m_formSeveralOf.clear();
     m_formKind.clear();
+    m_codeOut = 0;
     m_view.showForm({});
 }
 
 void MachineActions::keepTheForm()
 {
+    if (m_formKind == "code"_L1) {
+        watchTheCode();
+        return;
+    }
     const auto amiss = [this](const core::Machine& asOpened, const core::Status* seen) {
         const std::optional<core::Action> aim = core::aimed(core::Action::plain(m_formKind), asOpened, seen);
         const core::Machine* now = machineOf(asOpened.id);
@@ -1416,8 +1556,8 @@ void MachineActions::askOfSeveral(const QList<core::Machine>& targets, const Ask
         }
         const std::optional<core::Action> aim = core::aimed(ask.action, machine, aimedBy);
         const WallTile card = cardFor(machine, now, 0, false);
-        listed.append(Target{namedFor(machine.name, aimedBy, aim ? aim->input : std::nullopt), machine.host, card.state,
-                             card.label});
+        listed.append(Target{namedFor(machine.name, aimedBy, aim ? aim->input : std::nullopt), machine.host,
+                             card.tone.isEmpty() ? card.state : card.tone, card.label});
     }
     m_view.showQuestion(shown(ask, listed));
 }

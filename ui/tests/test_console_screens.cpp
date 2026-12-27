@@ -898,7 +898,7 @@ private slots:
             for (int frame = 0; frame < 3; ++frame) {
                 QSignalSpy swapped(window, &QQuickWindow::frameSwapped);
                 window->update();
-                static_cast<void>(swapped.wait(2000));
+                static_cast<void>(swapped.wait(QTest::defaultTryTimeout.load()));
             }
         };
         // (A machine whose own console can be opened: the page's "Open console".)
@@ -1137,7 +1137,7 @@ private slots:
         for (int frame = 0; frame < 3; ++frame) {
             QSignalSpy swapped(window, &QQuickWindow::frameSwapped);
             window->update();
-            static_cast<void>(swapped.wait(2000));
+            static_cast<void>(swapped.wait(QTest::defaultTryTimeout.load()));
         }
         QTRY_VERIFY(theBarsButtonsKeepTheirPlace(window));
         if (before != 0) {
@@ -2081,7 +2081,7 @@ private slots:
                 return false;
             }
             clickOn(window, theOne(window, button));
-            return QTest::qWaitFor([&] { return question->property("opened").toBool(); }, 5000);
+            return QTest::qWaitFor([&] { return question->property("opened").toBool(); });
         };
 
         // A name in such a sentence: set off; and a name that shows nothing is "this machine".

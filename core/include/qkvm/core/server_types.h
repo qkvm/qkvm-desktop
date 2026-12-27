@@ -10,6 +10,7 @@
 #include <QUrl>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/firmware_holes.h>
 #include <qkvm/core/open_in.h>
 
 // What a QKVM server says, as types. The server's answers are JSON; nothing of an answer is used
@@ -247,6 +248,11 @@ struct Status {
     std::optional<double> temperature;
     QString model;
     QString version; // of the software on the KVM or the controller, as it says it
+    // A qKVM server 0.6.0 says of each machine, to an admin, whether its firmware has publicly known holes (`firmware`
+    // of its row): that it says anything of it, null too, and what it told. (Of its own KVMs this PC's wall says
+    // nothing here: firmwareWarning judges them.)
+    bool saysFirmware = false;
+    std::optional<FirmwareWarning> firmware;
     // A server's controller hands out a pass that leads straight into its console, signed in.
     bool opensSignedIn = false;
     QList<Port> ports;

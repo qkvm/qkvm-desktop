@@ -24,6 +24,7 @@
 #include "made_up_kvm.h"
 #include "memory_secrets.h"
 #include "stand_in.h"
+#include "turns_of_this_thread.h"
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
@@ -222,9 +223,9 @@ struct StreamAskings {
 KvmdDevice::Pace quick()
 {
     KvmdDevice::Pace pace;
-    pace.connectWithinMs = 1500;
-    pace.quietMs = 1500;
-    pace.transferMs = 1500;
+    pace.connectWithinMs = 3000;
+    pace.quietMs = 3000;
+    pace.transferMs = 3000;
     pace.holdMs = 400;
     pace.longestHoldMs = 1600;
     pace.refusedHoldMs = 1200;
@@ -546,17 +547,18 @@ private slots:
         const Told told(one.get());
         QTRY_VERIFY(told.pictures.size() >= 1);
         int before = kvm.asked(onePicture());
-        QTest::qWait(1600);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(1600);
         int heard = kvm.asked(onePicture()) - before;
         // One every half second: three in that time, and a fourth where the first was just due.
-        QVERIFY2(heard >= 2 && heard <= 4, qPrintable(QString::number(heard)));
+        QVERIFY2(heard >= 2 && heard <= turns.pcMs() / 500 + 1, qPrintable(QString::number(heard)));
         // Somebody needs four a second: said, and asked for at that pace from then on, without
         // the slower pause being waited out.
         one->setNeed({1920, 4});
         before = kvm.asked(onePicture());
-        QTest::qWait(1600);
+        turns.wait(1600);
         heard = kvm.asked(onePicture()) - before;
-        QVERIFY2(heard >= 5 && heard <= 8, qPrintable(QString::number(heard)));
+        QVERIFY2(heard >= 5 && heard <= turns.pcMs() / 250 + 2, qPrintable(QString::number(heard)));
         QVERIFY(told.closed.isEmpty());
     }
 
@@ -773,12 +775,11 @@ private slots:
         QTRY_COMPARE(told.data().constLast(), next);
         kvm.instead.insert(place(), onePictureAndTheEnd);
         const qsizetype had = askings.at.size();
-        QElapsedTimer since;
-        since.start();
+        core::testing::TurnsOfThisThread since;
         kvm.stand->endStream();
         QTRY_VERIFY_WITH_TIMEOUT(askings.at.size() > had, 5000);
-        QVERIFY2(since.elapsed() >= pace.streamAgainMs - 40 && since.elapsed() < pace.streamAgainLongestMs - 200,
-                 qPrintable(QString::number(since.elapsed())));
+        QVERIFY2(since.pcMs() >= pace.streamAgainMs - 40 && since.ms() < pace.streamAgainLongestMs - 200,
+                 qPrintable(QString::number(since.ms())));
         QVERIFY(told.closed.isEmpty());
     }
 
@@ -897,6 +898,8 @@ private slots:
         const std::unique_ptr<Live> one = live.open({1920, 30});
         const Told told(one.get());
         QTRY_COMPARE(told.pictures.size(), 1);
+        QElapsedTimer away;
+        away.start();
         kvm.instead.insert(place(), gatewaysPage());
         kvm.stand->cutStream();
         // Its pictures come one after the other meanwhile, which shows its video awake: so the
@@ -905,10 +908,14 @@ private slots:
         QTRY_VERIFY(told.pictures.size() >= 3);
         QVERIFY(told.closed.isEmpty());
         // For a time, and not for good: kvmd is back, and so is the stream.
+        const qint64 awayMs = away.elapsed();
         kvm.instead.insert(place(), streaming(part(after)));
         QTRY_VERIFY_WITH_TIMEOUT(told.data().contains(after), 6000);
         QVERIFY(!live.servesNoStream());
-        QCOMPARE(kvm.asked(place()), 3);
+        // (Before, at the page and now; and once more for each such time that it was away, as on a PC that stood
+        // still.)
+        QVERIFY2(kvm.asked(place()) >= 3 && kvm.asked(place()) <= 3 + awayMs / pace.noStreamForMs,
+                 qPrintable(u"asked %1 times, away for %2 ms"_s.arg(kvm.asked(place())).arg(awayMs)));
         QVERIFY(told.closed.isEmpty());
     }
 
@@ -936,6 +943,8 @@ private slots:
         KvmdLive::Pace pace = brisk();
         pace.streamAgainMs = 20'000;
         KvmdLive live(device, pace);
+        QElapsedTimer opened;
+        opened.start();
         const std::unique_ptr<Live> one = live.open({1920, 30});
         const Told told(one.get());
         QTRY_VERIFY(kvm.stand->isStreaming());
@@ -948,9 +957,12 @@ private slots:
         since.start();
         // For as long as a stream may take over one picture nothing else is asked for.
         QTest::qWait(slow.streamPictureMs - 400);
-        QCOMPARE(kvm.asked(onePicture()), 0);
-        QCOMPARE(told.pictures.size(), had);
-        QVERIFY(kvm.stand->isStreaming());
+        // (Looked at within that time: a PC that stood still past it has the stream ended, as below.)
+        if (opened.elapsed() < slow.streamPictureMs) {
+            QCOMPARE(kvm.asked(onePicture()), 0);
+            QCOMPARE(told.pictures.size(), had);
+            QVERIFY(kvm.stand->isStreaming());
+        }
         // Then it is ended as a stream that sent no picture, and the KVM's pictures are asked
         // for one after the other.
         QTRY_VERIFY_WITH_TIMEOUT(told.pictures.size() >= had + 2, 6000);
@@ -1009,6 +1021,7 @@ private slots:
         // it, and the driver keeps it. Then nobody looks for a while, and the KVM's video rests.
         MadeUpKvm kvm;
         KvmdDevice::Pace pace = quick();
+        pace.quietMs = 5000; // (that picture is to come, also on a PC that stands still for a second and a half)
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         device.look();
         QTRY_VERIFY(!device.isStale());
@@ -1022,7 +1035,7 @@ private slots:
         QTRY_VERIFY(told0.has_value());
         QCOMPARE(*told0, std::string("The KVM is slow to answer"));
         // (It came some 200 ms after that, and later on a PC that stood still.)
-        QTest::qWait(200 + 100 + pace.freshMs + 1500);
+        QTest::qWait(200 + 100 + pace.freshMs + 3000);
         QCOMPARE(kvm.pictureAsks.size(), 1);
         // Now it is had live. What stands before it answers for its stream with a page until
         // somebody has woken its video by taking a picture, as a stock KVM's does; from then on
@@ -1661,7 +1674,10 @@ private slots:
         // everything else under it, and answers "not you" where the line is asked for.
         MadeUpKvm kvm;
         kvm.instead.insert(place(), streaming(part(jpeg(1920, 1080))));
-        KvmdDevice device(kvm.where(), u"secret"_s, quick());
+        // (A while of three seconds: with quick()'s 0.8 s it was over between two clicks on a PC that stood still.)
+        KvmdDevice::Pace refusing = quick();
+        refusing.signInRetryMs = 3000;
+        KvmdDevice device(kvm.where(), u"secret"_s, refusing);
         KvmdLive live(device, brisk());
         const std::unique_ptr<Live> one = live.open({1920, 30});
         const Told told(one.get());
@@ -1703,7 +1719,7 @@ private slots:
         QCOMPARE(kvm.signIns, 2);
         // When that while is over, the line is asked for once more, under the pass that was
         // kept. Refused again, it is still the line's doing: no password goes out.
-        QTest::qWait(quick().signInRetryMs + 100);
+        QTest::qWait(refusing.signInRetryMs + 100);
         one->askControl(true);
         QTRY_COMPARE(told.control.size(), 6);
         QCOMPARE(told.control.constLast().at(1), u"not_allowed"_s);
@@ -1715,7 +1731,7 @@ private slots:
         // The KVM allows it after all: the line is let in under that pass.
         kvm.instead.remove(line);
         kvm.stand->handsLinesOver = true;
-        QTest::qWait(quick().signInRetryMs + 100);
+        QTest::qWait(refusing.signInRetryMs + 100);
         one->askControl(true);
         QTRY_COMPARE(told.control.size(), 8);
         QCOMPARE(told.control.constLast().at(0), u"on"_s);

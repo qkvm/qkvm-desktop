@@ -65,8 +65,10 @@ reproduce it helps most.
   that answers at your server's very address, over plain HTTP or with a certificate you
   accepted, is not held off by this, as with a password. **Type the code only on the page the
   program opened**: whoever gets you to type a code of theirs on your server's page is signed
-  in as you. That is why it is typed and not clicked, is never put in the address or on the
-  clipboard, and why the page says which address asked. The server never says what is opened:
+  in as you. That is why it is typed and not clicked, is never put in the address, goes on
+  the clipboard only when you press "Copy" beside it (from 0.6.0; before, never; marked so
+  that Windows keeps it out of its clipboard history and off your other devices), and why the
+  page says which address asked. The server never says what is opened:
   the program puts the address together of the server's own address, or the scheme, host and
   port the server names where people sign in at another address of it, and an id it has
   checked. Another place than the one you connected to is shown first and opened only when you
@@ -120,9 +122,25 @@ reproduce it helps most.
   beside a card over TLS of the same PC where both know the PC's number. Use the TLS port where
   the PC has it: there the engine's certificate holds every question.
 - **Revocation.** From 0.3.0 qKVM lets Windows fetch nothing that a certificate names (below), so a
-  certificate taken on Windows' word is not looked up for revocation: one that was revoked is let
-  in unless Windows already holds that answer. A device or server known by its own certificate is
-  held to that certificate, revoked or not.
+  certificate taken on Windows' word that was revoked is let in unless Windows already holds that
+  answer. From 0.6.0 qKVM asks for its maker's list of revoked certificates itself, beside the
+  connection, and refuses a device or a server whose own certificate is on it: its connections are
+  ended, no new one is let in, and the KVM's card, or the place where a server is named, says why.
+  An action that is already on its way to the device is answered first. There is no switch for it.
+  The refusal ends by itself once the device shows another certificate, or a newer list no longer
+  names this one. The way on is a new certificate from its maker, or one the device makes itself,
+  known here by that. Each connection goes by the certificate it showed itself: one that showed the
+  new certificate is not ended because the one before it is revoked.
+  Only a list that this certificate's own maker signed, that is still good and that is not older
+  than the last one read can refuse, or end a refusal: anything else, a damaged list, a page in its
+  place or no answer, changes nothing. So a wall without internet works as before, and qKVM does
+  not learn of a revocation where the list cannot be reached (no internet, or only through a
+  proxy), where the certificate names no list over plain http, or where somebody on the way holds
+  the list back or hands out an older one that is still good. The first connection after a start
+  never waits: it may go before the answer, and nothing that was learnt is kept once qKVM ends.
+  Where not the certificate but the authority that made it was revoked, qKVM warns (on the top bar,
+  before the password at a server's sign-in, and in *Settings, KVMs*) and still connects. A device
+  or server known by its own certificate is held to that certificate, revoked or not.
 - **A BIOS setup boot override that a server's controller only queued.** Where a controller
   answers Start into BIOS setup by queueing the change (a 202, or a task), the change may be
   made at any time later, and the server's next boot may then land in its BIOS setup. qKVM marks
@@ -220,6 +238,11 @@ reproduce it helps most.
   action, sessions with qKVM servers, display links) are in Windows Credential Manager, and
   nowhere else: not in the settings file, not in a log, not on a command line.
 - **The program's own password** is never kept: only what scrypt makes of it, with its salt.
+- **A KVM's two-factor code** (from 0.6.0) is sent to the KVM once and kept nowhere: not in the
+  settings, a log or an exported file, and it is written over in memory after it. The session it
+  buys is held in memory only, so after a restart of the program each such KVM needs a code. The
+  KVM's password is still kept as above, and never goes to that KVM without a code. The code does
+  not protect the KVM from somebody who uses this PC while the program is signed in to it.
 - **Settings** (the devices on this PC's wall, the servers, the layouts) are in
   `settings.json` in `%LOCALAPPDATA%\QKVM Desktop`. **Crash summaries, video diagnostics and
   update downloads** are under `%LOCALAPPDATA%\qKVM\Cache`. Nothing in them is a secret, and
@@ -254,7 +277,16 @@ reproduce it helps most.
 - The KVMs and servers added in it, directly, at the addresses saved for them; for a PC with
   Intel AMT, also its engine's screen port beside that address (16994, or 16995 over TLS).
 - The qKVM servers it is signed in to.
-- Nothing that a device's or a server's certificate names (0.3.0): Windows is not let fetch a
+- The lists of revoked certificates (0.6.0): where Windows trusts the certificate of a device or
+  a server that is not known by its own, the address that certificate names for its maker's list,
+  and those of the makers above it. Over plain http, a few seconds after the first connection and
+  then once a day while qKVM runs; again after an hour, and then less often, where the list did
+  not come. It cannot be turned off. The question holds no sign-in, no cookie, and nothing of which
+  certificate or device it is about. It goes through no proxy, and to no address it is sent on to.
+  Once asked for, a list is asked for until qKVM ends, also where its device or server was taken off
+  since, or is known by its own certificate now. In one run that is done for the first 4096
+  addresses that were connected to: of a certificate at any further one, no list is asked for.
+- Nothing else that a device's or a server's certificate names (0.3.0): Windows is not let fetch a
   missing part of a certificate's chain, or a revocation list, for qKVM, which could carry your
   Windows sign-in to an address a device chose. A device or server taken on Windows' word that
   does not send its whole chain is refused, and says so. Only Windows' own list of trusted roots
@@ -293,6 +325,12 @@ reproduce it helps most.
   the same links for a KVM of this PC's own wall (*Open in...* in its menu): held to the same
   rule, and kept in `settings.json` and in an exported wall file, in the clear, so no password
   is taken for them.
+
+- Nothing of itself for firmware with publicly known holes (0.6.0). What is told of a device's
+  firmware is judged by a list that is in the program and is renewed with a release only, from the
+  model and version the device says anyway, or is the word of the device's qKVM server. *Read more
+  at...* hands the address it names to your browser, only when you press it, only an `https://`
+  address, and only one with no user or password in it.
 
 Nothing else: no telemetry, no licence check, nothing that reports use. It takes no incoming
 network connection.
@@ -384,9 +422,9 @@ network connection.
 - Each release lists the SHA-256 of its files in `SHA256SUMS`, on its GitHub release page.
   Check the setup before you run it, or the ZIP before you unpack it:
 
-      Get-FileHash .\qKVM-Desktop-0.5.0-windows-setup.exe -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.5.0-windows-x64.zip -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.5.0-windows-arm64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.6.0-windows-setup.exe -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.6.0-windows-x64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.6.0-windows-arm64.zip -Algorithm SHA256
 
   A different value means: do not run it.
 - From 0.4.0 each release also lists what it ships, in `qKVM-Desktop-<version>-sbom.cdx.json` (an

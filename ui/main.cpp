@@ -13,6 +13,7 @@
 
 #include <qkvm/core/auto_start.h>
 #include <qkvm/core/certificate_fetches.h>
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/data_folder.h>
 #include <qkvm/core/folder_rights.h>
 #include <qkvm/core/jetkvm_connection.h>
@@ -56,6 +57,7 @@
 #include "win/file_dialogs.h"
 #include "win/hand_over_end.h"
 #include "win/keyboard_hook.h"
+#include "win/last_end.h"
 #include "win/own_temp.h"
 #include "win/profile_lock.h"
 #include "win/quit_requests.h"
@@ -134,12 +136,17 @@ int main(int argc, char* argv[])
     }
     // A program that qKVM's Setup started at its end has Setup's own TEMP and TMP: the person's own again, first.
     qkvm::ui::takeBackOwnTemp();
+    // (Longer there than Qt's application: a crash inside Qt's own end is recorded too.)
     std::unique_ptr<qkvm::ui::CrashReport> crashReport;
     // The engine draws underneath the QML scene with Direct3D 11 (DESIGN.md section 3.6), so Qt Quick
     // has to draw with it too, whatever Qt would choose by itself.
     QQuickWindow::setGraphicsApi(QSGRendererInterface::Direct3D11);
 
     QGuiApplication app(argc, argv);
+    // Everything below goes before it, and then Qt's own end, which has a second, and what is still being written then
+    // half a minute more. Ended by force after that it is no session that did not end, and its record goes along; where
+    // a crash is being recorded by then, that ends it.
+    qkvm::ui::LastEnd last(std::chrono::seconds(1), &qkvm::ui::CrashReport::endTheProcess);
     qkvm::ui::prepareApplication();
     if (app.arguments().contains(u"--check-package"_s)) {
         const int result = qkvm::ui::checkPackage();
@@ -154,7 +161,7 @@ int main(int argc, char* argv[])
     // One running copy: started again, the program shows the copy that runs, and ends here. Where Windows does not let
     // it see whether another runs (another account's copy in this session), or no copy of this account answers where
     // its name was there already (10-C1), it says so, and ends: two copies never write one profile.
-    const qkvm::ui::SingleInstance only(u"QKVM Desktop"_s);
+    qkvm::ui::SingleInstance only(u"QKVM Desktop"_s);
     if (only.cannotTell()) {
         MessageBoxW(nullptr, only.whyNot().toStdWString().c_str(), L"qKVM", MB_OK | MB_ICONERROR);
         return 1;
@@ -180,8 +187,11 @@ int main(int argc, char* argv[])
         return 1;
     }
     // One copy of this account writes its profile, in whatever Windows session it runs (outside review of 0.1.2, C3):
-    // the lock of a file beside the settings, kept until this copy ends. Held by a copy in another session: said, and
-    // the program ends; held by an uninstall at work: ended at once, without a word. Where it cannot be told: said.
+    // the lock of a file beside the settings, kept until all of this copy's own is over. (Not until the process is: a
+    // file that is still being written then, on a slow disk, is one that a start in that half minute, ui::LastEnd's,
+    // reads as it was before. Kept for that long, such a start could only say that qKVM is running.) Held by a copy in
+    // another session: said, and the program ends; held by an uninstall at work: ended at once, without a word. Where
+    // it cannot be told: said.
     const qkvm::ui::ProfileLock writes(qkvm::core::profile::runningFile(qkvm::core::Settings::usualFile()));
     if (!writes.taken()) {
         if (writes.heldElsewhere() && setupAtWork()) {
@@ -269,6 +279,10 @@ int main(int argc, char* argv[])
     // (review 4's MEDIUM 1): read before any of their drivers is made, and kept beside the settings from now on.
     qkvm::core::SetupOverrides::program().keepIn(
         qkvm::core::profile::setupOverridesFile(qkvm::core::Settings::usualFile()));
+    // Whether a certificate taken on Windows' word was revoked: asked beside the lines that were let in by one, from
+    // the first of them on, and told on the bar and in the settings' list. (It ends after the walls whose lines tell
+    // it, and gives up what it fetches then.)
+    const qkvm::core::CertificateRevocation revocation;
     // This PC's own wall: the KVMs that were added in the program, and the adding of one.
     qkvm::ui::OwnWall own(settings, *secrets);
     own.useAppLock(security);
@@ -286,8 +300,10 @@ int main(int argc, char* argv[])
     // Its KVMs as the settings list them, for every window.
     qkvm::ui::OwnKvmsView kvms;
     kvms.use(&own.wall());
+    kvms.useRevocation(revocation);
     qkvm::ui::ServerSession server(session, wall, settings, *secrets);
     server.useOwnWall(own.wall());
+    server.useRevocation(revocation);
     server.useAppLock(security);
     // Persistent incidents follow completed observations; hidden windows can notify through the icon.
     qkvm::core::Incidents incidents(qkvm::core::profile::incidentsFile(qkvm::core::Settings::usualFile()));
@@ -403,8 +419,8 @@ int main(int argc, char* argv[])
     // A Setup copy's: once Setup has started, the windows close and the program ends, Setup waiting for its single-
     // instance mutex to go before it installs. Where the quit is held up, the program is ended by force 9 s after its
     // goodbyes, and within 50 s in any case (Setup gives up after 60 s): ui::HandOverEnd.
-    const auto handOver = [&windows, &handOverEnd] {
-        handOverEnd.begin();
+    const auto handOver = [&windows, &only, &handOverEnd] {
+        qkvm::ui::handOverToSetup(only, handOverEnd);
         windows.end();
         QCoreApplication::quit();
     };
@@ -523,5 +539,7 @@ int main(int argc, char* argv[])
     updateClock.start(60000);
     QTimer::singleShot(15000, &updates, [&updates] { updates.checkIfDue(QDateTime::currentDateTimeUtc()); });
 
-    return QGuiApplication::exec();
+    const int code = QGuiApplication::exec();
+    crashReport->theLoopIsOver();
+    return last.with(code);
 }

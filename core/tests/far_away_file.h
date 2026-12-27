@@ -7,14 +7,13 @@
 #include <mutex>
 #include <thread>
 
-#include <QElapsedTimer>
 #include <QIODevice>
-#include <QObject>
 #include <QString>
-#include <QTimer>
 
-// For the tests of an image carried through a server from a file that answers slowly, or stops answering: the file,
-// and a watch on the thread the program draws its windows on.
+#include "thread_held.h"
+
+// For the tests of an image carried through a server from a file that answers slowly, or stops answering: the file.
+// (And a watch on the thread the program draws its windows on: thread_held.h.)
 namespace qkvm::core::testing {
 
 // The byte at a place of the pattern the upload tests write their files of (a piece of a megabyte, again and again).
@@ -82,24 +81,6 @@ private:
     qint64 m_failAt;
     qint64 m_stopAt;
     std::shared_ptr<Gate> m_gate;
-};
-
-// How long the thread this is made on stood still at the most while it was watched: a beat every 10 ms.
-struct ThreadWatch {
-    QElapsedTimer clock;
-    qint64 last = 0;
-    qint64 longest = 0;
-    QTimer beat;
-
-    ThreadWatch()
-    {
-        clock.start();
-        QObject::connect(&beat, &QTimer::timeout, &beat, [this] {
-            longest = std::max(longest, clock.elapsed() - last);
-            last = clock.elapsed();
-        });
-        beat.start(10);
-    }
 };
 
 } // namespace qkvm::core::testing

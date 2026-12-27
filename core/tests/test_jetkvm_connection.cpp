@@ -1,3 +1,4 @@
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -12,14 +13,17 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/jetkvm_connection.h>
 #include <qkvm/core/jetkvm_device.h>
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/sign_in_pacing.h>
 #include <qkvm/core/tls.h>
 #include <qkvm/core/video_diagnostics.h>
 
 #include "jetkvm_by_hand.h"
 #include "jetkvm_viewer_by_hand.h"
+#include "revocation_by_hand.h"
 
 using namespace Qt::StringLiterals;
 namespace base = qkvm::base;
@@ -333,6 +337,34 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(pictures > before + 30, 10000);
         QVERIFY(ending.codes.isEmpty());
         QVERIFY(connection.isOpen());
+    }
+
+    // And ends all the same once the certificate it was arranged under is known to have been revoked (0.6.0): its
+    // pictures, keys and mouse go over the connection, not over that line.
+    void aConnectionWithoutItsLineEndsWhereItsCertificateWasRevoked()
+    {
+        using namespace qkvm::core::testing;
+        namespace core = qkvm::core;
+        ListPlace lists;
+        const ShownByHand shown({lists.at("/a.crl"), {}});
+        Answered held(200, shown.maker.listOf({7}, MakerByHand::inAWeek()), "application/pkix-crl");
+        held.held = std::make_shared<std::atomic<bool>>(true);
+        lists.answers.insert("/a.crl", held);
+        const core::CertificateRevocation revocation(askedAtOnce());
+        JetKvmByHand jet(shown.tls());
+        const JetKvmViewerByHand viewer(jet);
+        jet.closesLineAfterItsAddresses = true;
+        JetKvmDevice device(at(jet), u"secret"_s, quick());
+        JetKvmConnection connection(device, 1, watchedOften());
+        const Ending ending(connection);
+        QVERIFY(opens(connection));
+        QTRY_COMPARE(lists.asked(), 1);
+        QTest::qWait(500);
+        QVERIFY(ending.codes.isEmpty());
+        held.held->store(false);
+        QTRY_COMPARE(ending.codes, QStringList{u"cert_invalid"_s});
+        QCOMPARE(ending.messages, QStringList{QString::fromLatin1(core::kvm::revokedSentence)});
+        QVERIFY(!connection.isOpen());
     }
 
     // Only a whole number of its own that waits answers a call: a stranger's number, the same number as

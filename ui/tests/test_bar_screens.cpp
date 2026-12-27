@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "screens_test.h"
 
 // The wall's bar and its room: the bar at every width of the window and with counts of every size,
@@ -232,6 +234,11 @@ private slots:
             QTest::addRow("%d wide, not encrypted, 100 machines", width) << width << false << 100;
             QTest::addRow("%d wide, not encrypted, 1000 machines", width) << width << false << 1000;
         }
+        // And with a certificate that was revoked beside it, the widths where its words come among them.
+        for (const int width : {640, 689, 690, 711, 712, 1421, 1422, 1539, 1540, 1561, 1562, 1920}) {
+            QTest::addRow("%d wide, encrypted, a certificate revoked", width) << width << true << -15;
+            QTest::addRow("%d wide, not encrypted, a certificate revoked", width) << width << false << -15;
+        }
         // And ten thousand, where the bar is narrow: the counts are written short there ("10k").
         for (const int width : {640, 689, 690, 766, 767, 809, 810}) {
             QTest::addRow("%d wide, not encrypted, 10000 machines", width) << width << false << 10000;
@@ -243,6 +250,8 @@ private slots:
         QFETCH(int, width);
         QFETCH(bool, encrypted);
         QFETCH(int, machines);
+        const bool revoked = machines < 0; // (written so in the rows, for a wall of as many)
+        machines = qAbs(machines);
         qkvm::ui::AboutModel about;
         qkvm::ui::WallView wall;
         if (machines == 15) {
@@ -267,6 +276,7 @@ private slots:
         qkvm::ui::SessionView session;
         qkvm::ui::SessionView::Shown shown = signedIn();
         shown.encrypted = encrypted;
+        shown.certificateRevoked = revoked;
         session.show(shown);
         // Whoever is signed in may act and manages: every button of the bar is there.
         qkvm::ui::ActionsView actions;
@@ -293,12 +303,41 @@ private slots:
         const auto* notEncrypted = window->findChild<QQuickItem*>(u"barNotEncrypted"_s);
         QVERIFY(notEncrypted != nullptr);
         QCOMPARE(notEncrypted->isVisible(), !encrypted);
-        if (!encrypted) {
+        const auto* itsCertificate = window->findChild<QQuickItem*>(u"barCertificateRevoked"_s);
+        QVERIFY(itsCertificate != nullptr);
+        QCOMPARE(itsCertificate->isVisible(), revoked);
+        if (revoked) {
+            keepPictureOf(window, u"bar-%1-revoked%2"_s.arg(width).arg(encrypted ? QString() : u"-in-the-clear"_s));
+        }
+        if (!encrypted && !revoked) {
             QVERIFY(notEncrypted->mapToScene(QPointF(0, 0)).x() >= 0);
             QVERIFY(notEncrypted->width() > 0);
             keepPictureOf(window, machines == 15 ? u"bar-%1"_s.arg(width) : u"bar-%1-of-%2"_s.arg(width).arg(machines));
         }
         QVERIFY(whatGaveWayIsInMore(window));
+        // What stands in a button of the bar stands well inside it, also where its words gave way: the symbols of two
+        // of them lay on their left border, in a window too narrow for their words.
+        for (const QString& name :
+             {u"groupsButton"_s, u"viewButton"_s, u"selectButton"_s, u"addButton"_s, u"fullScreenButton"_s,
+              u"themeButton"_s, u"settingsButton"_s, u"moreButton"_s, u"accountButton"_s}) {
+            const auto* button = window->findChild<QQuickItem*>(name);
+            QVERIFY2(button != nullptr, qPrintable(name));
+            if (!button->isVisible()) {
+                continue;
+            }
+            const auto* content = button->property("contentItem").value<QQuickItem*>();
+            QVERIFY2(content != nullptr && content->childItems().size() == 1, qPrintable(name));
+            for (const QQuickItem* const part : content->childItems().constFirst()->childItems()) {
+                const qreal left = part->mapToItem(button, QPointF(0, 0)).x();
+                const qreal right = button->width() - left - part->width();
+                QVERIFY2(
+                    !part->isVisible() || (left >= 7 && right >= 7),
+                    qPrintable(u"%1, %2 wide: what stands in it is %3 from its left and %4 from its right"_s.arg(name)
+                                   .arg(button->width())
+                                   .arg(left)
+                                   .arg(right)));
+            }
+        }
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 
@@ -333,7 +372,7 @@ private slots:
                 return false;
             }
             clickOn(window, one);
-            return QTest::qWaitFor([&] { return opened(menu); }, 2000);
+            return QTest::qWaitFor([&] { return opened(menu); });
         };
 
         for (const auto& [button, menu] :
@@ -477,6 +516,58 @@ private slots:
         QTRY_VERIFY(notEncrypted->isVisible());
         QCOMPARE(described(), u"What is seen and typed here goes to this qKVM unencrypted: its address is not an "
                               "https:// one."_s);
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // That the maker of a certificate was revoked itself is said on the bar, and a moment after the pointer rests
+    // there, what it means: of the server's, or of a KVM's of this PC's own wall. (One that was revoked is refused, and
+    // stands on no bar.)
+    void aRevokedMakerIsSaidOnTheBarAndWhatItMeansUnderThePointer()
+    {
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        wall.machines()->setTiles(qkvm::ui::pretendWall());
+        qkvm::ui::SessionView session;
+        qkvm::ui::SessionView::Shown shown = signedIn();
+        shown.encrypted = true;
+        session.show(shown);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        window->resize(1280, 800);
+        QVERIFY(bringUp(window));
+        QTRY_COMPARE(window->width(), 1280);
+        auto* sign = window->findChild<QQuickItem*>(u"barCertificateRevoked"_s);
+        auto* tip = window->findChild<QObject*>(u"barCertificateRevokedTip"_s);
+        QVERIFY(sign != nullptr && tip != nullptr);
+        QVERIFY(!sign->isVisible());
+        shown.certificateRevoked = true;
+        session.show(shown);
+        QTRY_VERIFY(sign->isVisible());
+        QVERIFY(!tip->property("opened").toBool());
+        // (Laid out, before the pointer goes to it.)
+        QTRY_VERIFY(sign->width() > 0 && sign->mapToScene(QPointF(0, 0)).x() > 640);
+        letTheWallComeToRest(window);
+        QTest::mouseMove(window, sign->mapToScene(QPointF(sign->width() / 2, sign->height() / 2)).toPoint());
+        QTRY_VERIFY(tip->property("opened").toBool());
+        QCOMPARE(tip->property("text").toString(),
+                 u"The authority that issued the certificate of this qKVM was itself revoked, so what answers at its "
+                 "address may not be your qKVM. Ask whoever runs it, and give it a certificate from another "
+                 "authority."_s);
+        keepPictureOf(window, u"bar-certificate-revoked"_s);
+        QTest::mouseMove(window, QPoint(640, 700));
+        QTRY_VERIFY(!tip->property("opened").toBool());
+        qkvm::ui::SessionView::Shown own = atItsOwnWall();
+        own.certificateRevoked = true;
+        session.show(own);
+        QTRY_COMPARE(tip->property("text").toString(),
+                     u"The authority that issued the certificate of a KVM of this wall was itself revoked, so what "
+                     "answers at its address may not be your KVM. Settings, KVMs says which one. Give it a "
+                     "certificate from another authority."_s);
+        QVERIFY(std::ranges::any_of(sign->findChildren<QQuickItem*>(), [](const QQuickItem* one) {
+            return one->property("text").toString() == u"Authority revoked"_s;
+        }));
+        QVERIFY(sign->isVisible());
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 };

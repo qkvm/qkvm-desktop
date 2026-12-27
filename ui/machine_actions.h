@@ -112,6 +112,9 @@ public:
     // while the program only shows (the windows' wall says: MergedWall). Nothing: of none, as without this. Asked
     // whenever a menu is filled, a box opened, or who is there is told.
     void useMedia(std::function<core::MediaPlace*(const QString& source)> of) { m_mediaOf = std::move(of); }
+    // Of which source whoever sits here is an admin, signed in in person: they are told of publicly known holes in the
+    // firmware of its machines (MenuOf::administered). Without this, of none. Asked as useMedia's is.
+    void useAdministers(std::function<bool(const QString& source)> of) { m_administers = std::move(of); }
     // The machine this window's large view shows a key for, as its live picture took it when it came to be shown
     // (LivePicture::shownFor: the wall's mark of its tile then, and where it was); nothing: the key is not shown large.
     // What is opened, asked or sent for it goes only where the wall still names that one, there (refusedAsNotShown).
@@ -215,6 +218,16 @@ private:
     void openTheLinks(const core::Machine& machine);
     void showTheLinks(const core::Machine& machine, const QString& amiss);
     void saveTheLinks(const core::OpenIn& typed);
+    // (0.6.0) The box for the two-factor code of a KVM that asks for one to be signed in to, of this PC's own wall or a
+    // server's: opened by the button on its card or in its large view, and never by itself. The code goes to the KVM's
+    // place once (WallSource::typeCode), one at a time; not taken, the box stays, empty, and says why; and it closes,
+    // which is said, where somebody else's was taken meanwhile (watchTheCode). Closed while one is out, what comes of
+    // that is told in the corner.
+    void openTheCode(const core::Machine& machine);
+    void showTheCode(const core::Machine& machine, const QString& amiss);
+    void sendTheCode(const QString& code);
+    void toldOfTheCode(const core::Machine& machine, quint64 sent, const base::Result<void>& taken);
+    void watchTheCode();
     void sendKeys(const QString& keys);
     void typeText(const QString& text, bool enter);
     void closeForm(bool continuing = false);
@@ -249,6 +262,9 @@ private:
     // false: the large view's own, over its line, as before (a server before 0.4.0, this PC's own machines of another
     // family, which have no inputs to choose from).
     bool keysOfTheView(const QString& key, const QString& which, const QList<int>& chord);
+    // Where the hole at this place in the open menu's firmware is public, in the browser of whoever sits here: only
+    // over https, and only an address with no name or password in it (core::firmwareSource).
+    void openFirmwareSource(int hole);
     // The media box of this machine (by its key), for whoever may have its media; and where they are: the place of
     // that source where whoever sits here may have them, and nothing otherwise. The box goes where that is so no
     // longer (keepTheMediaBox).
@@ -335,6 +351,10 @@ private:
     // that one only, not one opened since for the same key.
     quint64 m_openings = 0;
     Menu m_menu;
+    // What the open menu tells of its machine's firmware, as it was when the menu opened (`m_firmwareKept`: it was
+    // filled since).
+    std::optional<core::FirmwareWarning> m_firmwareToldOf;
+    bool m_firmwareKept = false;
     // The source whose saved actions the open menu lists: that of its machine, or the one source
     // all of its several are of; nothing where they are of more than one.
     std::optional<QString> m_menuSavedOf;
@@ -361,6 +381,11 @@ private:
     QString m_formOf;
     QString m_formKind;
     std::optional<core::Status> m_formSeen;
+    // Which of the codes sent from here the open box waits for; 0: none.
+    quint64 m_codeOut = 0;
+    quint64 m_codesSent = 0;
+    // Which opening of that box this is: what was typed in one is not there in the next, whosever KVM it is of.
+    int m_codeOpening = 0;
     // The machines that were picked and whose menu is open, where it is the menu of several, and the
     // machine each tile was at as it opened, by its key; and those the open box is for, where it is for
     // several, and how each was as it opened; each with the sources they are of.
@@ -407,6 +432,8 @@ private:
     bool m_viewing = false;
     // Whose media whoever sits here may have (useMedia).
     std::function<core::MediaPlace*(const QString& source)> m_mediaOf;
+    // Whose admin whoever sits here is (useAdministers).
+    std::function<bool(const QString& source)> m_administers;
     std::function<std::optional<ShownAs>(const QString& key)> m_shownFor;
     // Where the wall said that machine is when its box was opened (its host and page): where it says another, the box
     // goes (MediaView::movedElsewhere).

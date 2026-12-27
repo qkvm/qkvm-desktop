@@ -15,6 +15,8 @@ Item {
 
     required property int stream
     required property string status
+    // The state whose colour its sign has (WallTile::tone).
+    property string tone: status
     required property string title
     required property string text
     required property string action
@@ -23,6 +25,9 @@ Item {
     // What is shown is as it was a while ago, and may be so no longer: the server that tells of
     // the machine does not answer. A picture that is as bright as a live one would be taken for one.
     property bool old: false
+    // Its buttons may be worked: the one of what it says, and the numbers of a KVM's computers. Where not, they look as
+    // ever, and take no click, no key and no focus.
+    property bool worked: true
     // The view it is shown in where it may be larger than that (the enlarged view at a scale): of its
     // picture only what lies inside that item is drawn.
     property Item clipTo: null
@@ -31,10 +36,27 @@ Item {
     // is, and has no such panel.
     readonly property bool isServer: server.power !== undefined
     readonly property bool small: width <= 250
+    // With a picture that has not the height for all of what is said, the sentence is left out: the sign, the heading
+    // and the button, where there is one, matter more. The card shown large has it, and a screen reader is told it
+    // (Tile.qml). And of a KVM that needs a two-factor code up to a width of 390 px, as the web app's tiles (app.css).
+    readonly property bool wordless: small || whatIsSaid.whole > height - 16 || (status === "auth" && tone === "busy" && width <= 390)
 
     signal actionAsked
     // Another of the computers behind a KVM was chosen, by its number counted from 0.
     signal portAsked(int port)
+    // Its buttons may not be worked any more, and one of them had the keyboard.
+    signal keyboardLeft
+
+    onWorkedChanged: {
+        if (worked)
+            return;
+        // (A button that rests loses the keyboard and keeps its wish for it.)
+        let had = veilButton.focus;
+        for (let number = 0; number < portButtons.count; ++number)
+            had = had || (portButtons.itemAt(number)?.focus ?? false);
+        if (had)
+            keyboardLeft();
+    }
 
     VideoTile {
         anchors.fill: parent
@@ -67,7 +89,8 @@ Item {
     }
 
     // What a machine says when its picture is not live: an icon, a heading, a sentence, and
-    // sometimes a way out. A small one keeps the heading alone.
+    // sometimes a way out. A small one keeps the heading alone, and one that has not the room for all of it leaves out
+    // the sentence (wordless).
     Rectangle {
         objectName: "veil"
         anchors.fill: parent
@@ -77,11 +100,18 @@ Item {
         color: Theme.screenVeil
 
         Column {
+            id: whatIsSaid
+
+            // How high it is with its sentence, whether or not that is there.
+            readonly property real whole: sign.height + underSign.height + heading.height + sentence.implicitHeight + 3 * spacing + (screen.action !== "" ? overWayOut.height + veilButton.implicitHeight + 2 * spacing : 0)
+
             anchors.centerIn: parent
             width: Math.min(parent.width - 28, 290)
             spacing: 4
 
             Rectangle {
+                id: sign
+
                 anchors.horizontalCenter: parent.horizontalCenter
                 visible: !screen.small
                 width: 38
@@ -97,7 +127,7 @@ Item {
                     visible: screen.status !== "connecting"
                     size: 18
                     name: screen.status === "no_signal" ? "system" : screen.status === "offline" ? "wifiOff" : screen.status === "auth" ? "lock" : screen.status === "busy" ? "eye" : "alert"
-                    color: screen.status === "no_signal" || screen.status === "busy" ? "#f59e0b" : Theme.screenBad
+                    color: screen.tone === "no_signal" || screen.tone === "busy" ? "#f59e0b" : Theme.screenBad
                 }
                 // A machine that is on its way (connecting, restarting) is waited for, as on the
                 // page: no sign of trouble.
@@ -110,11 +140,15 @@ Item {
                 }
             }
             Item {
+                id: underSign
+
                 visible: !screen.small
                 width: 1
                 height: 4
             }
             Text {
+                id: heading
+
                 textFormat: Text.PlainText
                 width: parent.width
                 horizontalAlignment: Text.AlignHCenter
@@ -125,9 +159,11 @@ Item {
                 elide: Text.ElideRight
             }
             Text {
+                id: sentence
+
                 textFormat: Text.PlainText
                 width: parent.width
-                visible: !screen.small && screen.text !== ""
+                visible: !screen.wordless && screen.text !== ""
                 horizontalAlignment: Text.AlignHCenter
                 text: screen.text
                 color: Theme.screenMuted
@@ -135,6 +171,8 @@ Item {
                 wrapMode: Text.WordWrap
             }
             Item {
+                id: overWayOut
+
                 visible: veilButton.visible
                 width: 1
                 height: 8
@@ -147,7 +185,10 @@ Item {
                 visible: !screen.small && screen.action !== ""
                 implicitWidth: veilWords.implicitWidth + 24
                 implicitHeight: 28
+                enabled: screen.worked
                 text: screen.action
+                Keys.onReturnPressed: clicked()
+                Keys.onEnterPressed: clicked()
                 onClicked: screen.actionAsked()
 
                 contentItem: Text {
@@ -164,8 +205,8 @@ Item {
                 background: Rectangle {
                     radius: Theme.radius
                     color: veilButton.hovered ? "#334155" : "#1e293b"
-                    border.width: 1
-                    border.color: Theme.screenLine
+                    border.width: veilButton.visualFocus ? 2 : 1
+                    border.color: veilButton.visualFocus ? Theme.accentText : Theme.screenLine
                 }
             }
         }
@@ -191,6 +232,8 @@ Item {
             spacing: 2
 
             Repeater {
+                id: portButtons
+
                 model: screen.ports
 
                 delegate: T.Button {
@@ -202,6 +245,7 @@ Item {
                     objectName: "port"
                     implicitWidth: screen.small ? 20 : 24
                     implicitHeight: screen.small ? 18 : 22
+                    enabled: screen.worked
                     opacity: modelData.empty && !modelData.shown ? 0.45 : 1
                     Accessible.name: modelData.hint
                     onClicked: screen.portAsked(index)

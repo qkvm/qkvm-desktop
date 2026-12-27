@@ -22,6 +22,7 @@
 #include <QSslConfiguration>
 #include <QThread>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/tls.h>
 
 #include <qkvm/core/kvm_adding.h>
@@ -72,7 +73,9 @@ base::Error lineNotAllowed()
 // What a refused password is said as.
 base::Error passwordRefused()
 {
-    return {"auth_failed", "Login rejected - check the username and password"};
+    // (kvmd refuses a missing two-factor code with the same words as a wrong password: only a person can know.)
+    return {"auth_failed", "Login rejected - check the username and password, and whether this KVM asks for a "
+                           "two-factor code"};
 }
 // What stands against a KVM that is there and does not sign this program in, for another reason than
 // the password (the web's `not_signing_in`): whatever waited for that sign-in was never sent, and is
@@ -80,24 +83,6 @@ base::Error passwordRefused()
 base::Error notSigningIn(const std::string& why)
 {
     return {"no_sign_in", "The device does not sign qKVM in (" + why + "). It is asked again shortly."};
-}
-
-// Over plain HTTP, why no password goes to what answered the question asked before a sign-in with nothing to sign in
-// with: what is not kvmd answering it (200, 401 or 403, in kvmd's own shape, as the probe asks it). A gateway that says
-// that what is behind it does not answer is said as a KVM that is away; anything else as what is no KVM.
-std::optional<base::Error> notKvmd(int status, const QByteArray& body)
-{
-    const bool kvmdSpeaks = kvmd::isKvmd(body);
-    if (kvmdSpeaks && (status == 200 || status == 401 || status == 403)) {
-        return std::nullopt;
-    }
-    if (!kvmdSpeaks && status >= 502 && status <= 504) {
-        return base::Error{"unreachable", "Only a gateway answers at this address, and it says that what is behind it "
-                                          "does not answer just now. No password was sent."};
-    }
-    base::Error other = kvm::whyNotSignedInTo(KvmProbe::Kind::SomethingElse);
-    other.message += ". No password was sent to it.";
-    return other;
 }
 
 // Failures that mean "the KVM is not there, or is not the KVM", and not "it said no".
@@ -143,6 +128,24 @@ struct KvmdDevice::SignInCame {
     QByteArray token;
 };
 
+// Over plain HTTP, why no password goes to what answered the question asked before a sign-in with nothing to sign in
+// with: what is not kvmd answering it (200, 401 or 403, in kvmd's own shape, as the probe asks it). A gateway that says
+// that what is behind it does not answer is said as a KVM that is away; anything else as what is no KVM.
+std::optional<base::Error> KvmdDevice::notKvmd(int status, const QByteArray& body)
+{
+    const bool kvmdSpeaks = kvmd::isKvmd(body);
+    if (kvmdSpeaks && (status == 200 || status == 401 || status == 403)) {
+        return std::nullopt;
+    }
+    if (!kvmdSpeaks && status >= 502 && status <= 504) {
+        return base::Error{"unreachable", "Only a gateway answers at this address, and it says that what is behind it "
+                                          "does not answer just now. No password was sent."};
+    }
+    base::Error other = kvm::whyNotSignedInTo(KvmProbe::Kind::SomethingElse);
+    other.message += ". No password was sent to it.";
+    return other;
+}
+
 KvmdDevice::KvmdDevice(Where where, QString password, QObject* parent)
     : KvmdDevice(std::move(where), std::move(password), Pace{}, parent)
 {}
@@ -160,6 +163,14 @@ KvmdDevice::KvmdDevice(Where where, QString password, Pace pace, QObject* parent
     }
     // The KVM showed the certificate it is known by: said as every driver says it (own_device.h), once.
     connect(&m_asker, &DeviceAsker::showedItsCertificate, this, &KvmdDevice::showed);
+    if (m_where.address.scheme() == "https"_L1 && !m_where.knownByCertificate) {
+        connect(&RevokedCertificates::all(), &RevokedCertificates::another, this, [this] { m_toBeAskedAnew = true; });
+    }
+    if (m_where.twoFactor) {
+        m_codesOf = KvmdCodes::what(m_where.address, m_where.user, m_password.view(), m_where.knownByCertificate,
+                                    m_where.certificate);
+        codes().use(m_codesOf);
+    }
     m_clock.start();
     m_awakeTimer.setInterval(std::clamp(m_pace.restAfterMs / 6, 50, 5000));
     connect(&m_awakeTimer, &QTimer::timeout, this, [this] {
@@ -206,9 +217,15 @@ KvmdDevice::~KvmdDevice()
     // A sign-in that is out goes on without this driver: its line is the program's from now on, and what it comes to
     // is told to the pacing there (cameOf), which ends its hold for whoever waits for it, and a driver made anew. (Gone
     // with this, it was never heard: the hold lasted as long as it could be out, and a Save after Cancel waited 49.5
-    // s.)
+    // s.) One of which nothing has gone, its line still being made, goes no more once this is gone, and is told there
+    // as one that never went (DeviceAsker::Ask::wantedBy).
     if (m_signInOut && m_signInOut->line != nullptr) {
         m_signInOut->line->setParent(QCoreApplication::instance());
+    }
+    // The same of a code that is out: what the KVM says to it is heard, and its session held for whoever is made next.
+    letGoOfTheCode();
+    if (m_where.twoFactor) {
+        codes().useNoMore(m_codesOf);
     }
     // A press of its board whose click is out, and whose answer nobody will hear now: the board may take it as late as
     // the KVM goes on with it, and hold the button. Left alone from now for as long as an answer is waited for and the
@@ -357,12 +374,7 @@ void KvmdDevice::request(const Ask& question, std::function<void(base::Result<Re
             // lately the KVM was heard, says it again or finds kvmd there (the merged review of 0.2.0, B-M1: the pass
             // went in the clear at every look, to an address that only sends everybody on).
             if (std::optional<base::Error> onto = sentOn(reply.value().status, reply.value().location)) {
-                m_sentOnToHttps = true;
-                if (m_token == used) {
-                    m_token.clear();
-                    m_signInError = *onto;
-                    m_signInRetryAt = now() + m_pace.signInRetryMs;
-                }
+                sentOnUnder(used, *onto);
                 done(std::move(*onto));
                 return;
             }
@@ -370,14 +382,22 @@ void KvmdDevice::request(const Ask& question, std::function<void(base::Result<Re
                 done(std::move(reply));
                 return;
             }
-            if (const std::optional<base::Error> keeps = sessionRefused(used, tries)) {
-                done(*keeps);
-                return;
-            }
-            // (Read again first, where it is read first: what that read said may be no longer so. The second security
-            // review of 0.3.0, 4-C2: a mount's connect went again on the read before.)
-            tries.read = false;
-            request(question, std::move(done), tries);
+            judge(used, tries,
+                  [this, question, reply = std::move(reply),
+                   done = std::move(done)](Refusal came, const base::Error& why, Tries after) mutable {
+                      if (came == Refusal::Over) {
+                          done(why);
+                          return;
+                      }
+                      if (came == Refusal::OnlyThat) {
+                          done(std::move(reply));
+                          return;
+                      }
+                      // (Read again first, where it is read first: what that read said may be no longer so. The second
+                      // security review of 0.3.0, 4-C2: a mount's connect went again on the read before.)
+                      after.read = false;
+                      request(question, std::move(done), after);
+                  });
         });
     });
 }
@@ -466,6 +486,11 @@ void KvmdDevice::tryAfresh(const Where& where, const QString& password, const Pa
 
 void KvmdDevice::withToken(std::function<void(base::Result<QByteArray>)> done)
 {
+    if (m_where.twoFactor) {
+        // (The password alone is never sent to it: below this is the sign-in with that.)
+        withTheHeldSession(std::move(done));
+        return;
+    }
     if (!m_token.isEmpty()) {
         later([done = std::move(done), token = m_token] { done(token); });
         return;
@@ -529,6 +554,23 @@ void KvmdDevice::afterTheOtherSignIn()
     });
 }
 
+DeviceAsker* KvmdDevice::lineForASignIn()
+{
+    auto* line =
+        new DeviceAsker(DeviceAsker::Where{m_where.address, m_where.knownByCertificate, m_where.certificate},
+                        DeviceAsker::Times{m_pace.connectWithinMs, m_pace.quietMs, m_pace.transferMs}, "auth_token"_ba,
+                        this); // NOLINT(cppcoreguidelines-owning-memory): this driver's, or the program's (~KvmdDevice)
+    if (m_where.address.scheme() == u"http"_s) {
+        line->keepToOneConnection();
+    }
+    // (Held as its own line is: Where::at, T30.)
+    if (!m_where.at.isNull()) {
+        static_cast<void>(line->onlyTo(m_where.at));
+    }
+    connect(line, &DeviceAsker::showedItsCertificate, this, &KvmdDevice::showed);
+    return line;
+}
+
 void KvmdDevice::signIn()
 {
     m_signingIn = true;
@@ -548,7 +590,8 @@ void KvmdDevice::signIn()
     // A password goes only on a line shown to be up (DeviceAsker::whenUp): where nothing of the KVM's was heard just
     // now, whether it signs this program in is asked first with nothing to sign in with, under the guess that tells
     // a KVM that is not there. Nothing is counted or sent where that is not answered. Both go on a line made for this
-    // sign-in, held to what the KVM is known by, which outlives this driver while the sign-in is out (~KvmdDevice).
+    // sign-in, held to what the KVM is known by, which outlives this driver while the sign-in is out (~KvmdDevice): to
+    // hear what it comes to, or to say that it never went.
     Ask up;
     up.path = u"/api/auth/check"_s;
     // (And where it says to go: a plain address that sends everybody on to HTTPS is said before the password goes the
@@ -561,18 +604,7 @@ void KvmdDevice::signIn()
     const bool plain = m_where.address.scheme() == u"http"_s;
     up.beforeAPassword = plain;
     login.onItsLine = plain;
-    auto* line =
-        new DeviceAsker(DeviceAsker::Where{m_where.address, m_where.knownByCertificate, m_where.certificate},
-                        DeviceAsker::Times{m_pace.connectWithinMs, m_pace.quietMs, m_pace.transferMs}, "auth_token"_ba,
-                        this); // NOLINT(cppcoreguidelines-owning-memory): this driver's, or the program's (~KvmdDevice)
-    if (plain) {
-        line->keepToOneConnection();
-    }
-    // (Held as its own line is: Where::at, T30.)
-    if (!m_where.at.isNull()) {
-        static_cast<void>(line->onlyTo(m_where.at));
-    }
-    connect(line, &DeviceAsker::showedItsCertificate, this, &KvmdDevice::showed);
+    DeviceAsker* line = lineForASignIn();
     const auto then = [this, line, login](const std::optional<base::Error>& down, bool heard) {
         heardOn(*line, heard);
         if (down && down->code == "https_only") {
@@ -643,6 +675,7 @@ void KvmdDevice::sendSignIn(DeviceAsker* line, const Ask& login)
     Ask sent = login;
     sent.body = secretForm({{"user", m_where.user}, {"passwd", m_password.view()}});
     const WipedOnLeaving overTheBody(sent.body);
+    sent.wantedBy = this; // (let go of before it went: never sent)
     line->send(sent, {}, [out](const base::Result<DeviceAsker::Reply>& reply) {
         if (out->line != nullptr) {
             out->line->deleteLater();
@@ -917,6 +950,14 @@ std::optional<base::Error> KvmdDevice::heldBack() const
 
 void KvmdDevice::identify(std::function<void(base::Result<Identity>)> done)
 {
+    if (m_where.twoFactor && !m_password.isEmpty() && session().isEmpty()) {
+        // A person is about to be asked for a code: not for a KVM that is refused (its certificate was withdrawn, or is
+        // another), or that is not there. Asked with no password and no session.
+        stillThere([this, done = std::move(done)](const std::optional<base::Error>& gone) {
+            later([done, why = gone.value_or(codeNeeded())] { done(why); });
+        });
+        return;
+    }
     Ask check;
     check.path = u"/api/auth/check"_s;
     check.urgent = true;
@@ -994,7 +1035,8 @@ void KvmdDevice::look()
             return;
         }
         const base::Error& why = said.error();
-        if (why.code == "auth_failed" || why.code == "no_sign_in" || why.code == "https_only") {
+        if (why.code == "auth_failed" || why.code == "no_sign_in" || why.code == "https_only" ||
+            why.code == "code_needed") {
             // Nothing was asked that needs a sign-in, and so nothing said whether the KVM is there. (Not
             // where no password is saved, as the web does: a KVM of this wall that has none hears
             // nothing at all, withoutAPasswordNothingIsSent.)
@@ -1008,7 +1050,7 @@ void KvmdDevice::look()
 void KvmdDevice::lookFailed(const base::Error& why)
 {
     Status status;
-    if (why.code == "auth_failed" || why.code == "no_password") {
+    if (why.code == "auth_failed" || why.code == "no_password" || why.code == "code_needed") {
         status.state = u"auth"_s;
     } else if (why.code == "no_sign_in" || why.code == "https_only" || why.code == "not_a_kvm" ||
                why.code == "cert_mismatch" || why.code == "cert_invalid" || why.code == tlsDamaged) {
@@ -1029,8 +1071,9 @@ void KvmdDevice::stillThere(std::function<void(std::optional<base::Error>)> then
     // hour, nothing that needs a sign-in is asked, and so nothing said that the KVM went away: its
     // card went on saying that the sign-in failed. This asks what anybody may ask, with no password
     // and no session; what it answers does not matter, only that it does. Not at every look: one
-    // that answered of late (with the no, for one) is there.
-    if (m_heardAt >= 0 && now() - m_heardAt < m_pace.stillThereEveryMs) {
+    // that answered of late (with the no, for one) is there. (But where a certificate was found withdrawn since, it is
+    // asked at once: it may be this KVM's, and nobody is to be asked for a code for it then.)
+    if (!m_toBeAskedAnew && m_heardAt >= 0 && now() - m_heardAt < m_pace.stillThereEveryMs) {
         then(std::nullopt);
         return;
     }
@@ -1041,16 +1084,25 @@ void KvmdDevice::stillThere(std::function<void(std::optional<base::Error>)> then
     Ask check;
     check.path = u"/api/auth/check"_s;
     send(check, {}, [this, then = std::move(then)](const base::Result<Reply>& reply) {
-        if (!reply && meansAway(reply.error().code)) {
+        // (Nor is anybody to be asked for a code where nothing goes out of this program at all: its TLS is not Windows'
+        // own. The merged review of 0.6.0, a-3: a card without a session said that it needed one.)
+        if (!reply && (meansAway(reply.error().code) || reply.error().code == tlsDamaged)) {
             then(failed(reply.error(), false));
             return;
         }
         if (reply) {
+            m_toBeAskedAnew = false;
             answered();
             // (A redirect heard here is heard as one a question with a pass heard: the next sign-in asks first with no
             // password, however lately this answer came. Round 2 of the merged review of 0.2.0, L1.)
-            if (sentOn(reply.value().status, reply.value().location)) {
+            if (std::optional<base::Error> onto = sentOn(reply.value().status, reply.value().location)) {
                 m_sentOnToHttps = true;
+                if (m_where.twoFactor) {
+                    // (Nothing is asked of it after this that would say so.)
+                    sentOnUnder({}, *onto);
+                    then(std::move(onto));
+                    return;
+                }
             }
         }
         then(std::nullopt);
@@ -1072,6 +1124,7 @@ void KvmdDevice::lookFurther(const QJsonObject& streamer)
     m_lookPartsOut = 0;
     gathered->looked.streamer = streamer;
     gathered->looked.about = m_about;
+    gathered->looked.isStock = m_glinet == std::optional<bool>(false);
     gathered->switchRead = m_switchAsked;
     const auto came = [this, gathered] {
         if (--m_lookPartsOut > 0) {
@@ -1157,7 +1210,8 @@ void KvmdDevice::lookFurther(const QJsonObject& streamer)
     } else {
         detail(u"/api/atx"_s, &kvmd::Looked::atx);
     }
-    if (!m_aboutAt || now() - *m_aboutAt > m_pace.aboutFreshMs) {
+    const qint64 aboutMs = m_aboutUnsaid ? std::min(m_pace.aboutAgainMs, m_pace.aboutFreshMs) : m_pace.aboutFreshMs;
+    if (!m_aboutAt || now() - *m_aboutAt > aboutMs) {
         ++m_lookPartsOut;
         Ask version;
         version.path = u"/api/upgrade/version"_s;
@@ -1165,9 +1219,13 @@ void KvmdDevice::lookFurther(const QJsonObject& streamer)
         request(version, [this, gathered, came](const base::Result<Reply>& reply) {
             // (A KVM of the maker that has no such thing says so every time: asked rarely, too.)
             if (const base::Result<std::optional<QJsonObject>> said = familyFrom(reply)) {
-                m_about = said.value() ? kvmd::aboutFrom(*said.value()) : kvmd::About{};
+                m_aboutUnsaid = !said.value() && m_glinet != std::optional<bool>(false);
+                if (!m_aboutUnsaid) {
+                    m_about = said.value() ? kvmd::aboutFrom(*said.value()) : kvmd::About{};
+                }
                 m_aboutAt = now();
                 gathered->looked.about = m_about;
+                gathered->looked.isStock = m_glinet == std::optional<bool>(false);
             }
             came();
         });
@@ -1227,8 +1285,16 @@ base::Result<std::optional<QJsonObject>> KvmdDevice::familyFrom(const base::Resu
     if (!reply) {
         return reply.error();
     }
-    // Stock kvmd has none of GL.iNet's routes, and says so before it asks who asks (kvmd 4.226).
+    // Stock kvmd has none of GL.iNet's routes, and says so before it asks who asks (kvmd 4.226). One known for
+    // GL.iNet's that says so is one still for a while (Pace::glinetHeldMs): taken for a PiKVM at the first, a Comet
+    // whose program was starting was told of a PiKVM's holes, and to update as one, for ten minutes.
     if (reply.value().status == 404) {
+        if (m_glinet == std::optional<bool>(true)) {
+            m_glinetGoneAt = m_glinetGoneAt.value_or(now());
+            if (now() - *m_glinetGoneAt < m_pace.glinetHeldMs) {
+                return std::optional<QJsonObject>();
+            }
+        }
         m_glinet = false;
         return std::optional<QJsonObject>();
     }
@@ -1242,6 +1308,7 @@ base::Result<std::optional<QJsonObject>> KvmdDevice::familyFrom(const base::Resu
         return std::optional<QJsonObject>();
     }
     m_glinet = true;
+    m_glinetGoneAt.reset();
     return std::optional<QJsonObject>(said.value());
 }
 
@@ -2102,7 +2169,10 @@ base::Error KvmdDevice::resting()
 
 void KvmdDevice::keepAwake()
 {
-    if (m_awake || m_token.isEmpty()) {
+    // (Of a KVM that asks for a code, the session is kept while its plain address sends everybody on to HTTPS, and
+    // goes there no more: sentOnUnder.)
+    const QByteArray pass = session();
+    if (m_awake || pass.isEmpty() || (m_where.twoFactor && m_sentOnToHttps)) {
         return;
     }
     AwakeLine::Where where;
@@ -2110,8 +2180,8 @@ void KvmdDevice::keepAwake()
     // GL.iNet's own page hands the pass over both ways, and so does this to a KVM known to be GL.iNet's; to any other
     // in the cookie alone (stock kvmd writes the address of every request into its log: SPEC.md section 8).
     where.asking =
-        "/api/ws?stream=1"_ba + (m_glinet == std::optional<bool>(true) ? "&auth_token="_ba + m_token : QByteArray());
-    where.cookie = "auth_token="_ba + m_token;
+        "/api/ws?stream=1"_ba + (m_glinet == std::optional<bool>(true) ? "&auth_token="_ba + pass : QByteArray());
+    where.cookie = "auth_token="_ba + pass;
     where.knownByCertificate = m_where.knownByCertificate;
     where.certificate = m_where.certificate;
     m_awake = std::make_unique<AwakeLine>(std::move(where), m_pace.connectWithinMs);
@@ -2421,26 +2491,31 @@ void KvmdDevice::keysFor(std::optional<int> input, const QString& inputName, con
                 if (std::optional<base::Error> onto = sentOn(reply.status, reply.location)) {
                     // (As request() hears it: nothing more goes the plain way, and nothing of these went.)
                     letGoOf(line);
-                    m_sentOnToHttps = true;
-                    if (m_token == used) {
-                        m_token.clear();
-                        m_signInError = *onto;
-                        m_signInRetryAt = now() + m_pace.signInRetryMs;
-                    }
+                    sentOnUnder(used, *onto);
                     finish(std::move(*onto));
                     return;
                 }
                 if (reply.status == 401 || reply.status == 403) {
                     // (The session ran out: once more, signed in afresh, its switch asked again after that.)
                     letGoOf(line);
-                    if (const std::optional<base::Error> keeps = sessionRefused(used, tries)) {
-                        finish(*keeps);
-                        return;
-                    }
-                    m_typingsWaiting.removeOne(typing);
-                    if (*typing) {
-                        keysFor(input, inputName, keys, std::exchange(*typing, {}), tries);
-                    }
+                    judge(used, tries,
+                          [this, input, inputName, keys, typing, finish,
+                           status = reply.status](Refusal came, const base::Error& why, Tries after) {
+                              if (came == Refusal::Over) {
+                                  finish(why);
+                                  return;
+                              }
+                              if (came == Refusal::OnlyThat) {
+                                  finish(inputRefused(
+                                      input, std::nullopt,
+                                      u"its switch did not answer: /api/switch failed (HTTP %1)"_s.arg(status)));
+                                  return;
+                              }
+                              m_typingsWaiting.removeOne(typing);
+                              if (*typing) {
+                                  keysFor(input, inputName, keys, std::exchange(*typing, {}), after);
+                              }
+                          });
                     return;
                 }
                 const std::optional<kvmd::SwitchSaid> switchSays = kvmd::switchSaid(reply.status, reply.body);
@@ -2545,31 +2620,35 @@ void KvmdDevice::keysFor(std::optional<int> input, const QString& inputName, con
                                   answered();
                                   Reply answer = replyOf(std::move(came).value());
                                   if (std::optional<base::Error> onto = sentOn(answer.status, answer.location)) {
-                                      m_sentOnToHttps = true;
-                                      if (m_token == used) {
-                                          m_token.clear();
-                                          m_signInError = *onto;
-                                          m_signInRetryAt = now() + m_pace.signInRetryMs;
-                                      }
+                                      sentOnUnder(used, *onto);
                                       finish(std::move(*onto));
                                       return;
                                   }
                                   if (answer.status == 401 || answer.status == 403) {
                                       // (Refused for the session, and not done: asked again signed in afresh, and its
                                       // switch with them.)
-                                      if (const std::optional<base::Error> keeps = sessionRefused(used, tries)) {
-                                          finish(*keeps);
-                                          return;
-                                      }
-                                      if (m_typingStops != stopsBefore) {
-                                          // (And a stop was said since they were handed over: not signed in anew for,
-                                          // nor sent again. The outside review of 0.2.1, 2.4.)
-                                          finish(stoppedTyping());
-                                          return;
-                                      }
-                                      if (*typing) {
-                                          keysFor(input, inputName, keys, std::exchange(*typing, {}), tries);
-                                      }
+                                      judge(used, tries,
+                                            [this, input, inputName, keys, typing, finish, stopsBefore,
+                                             answer = std::move(answer)](Refusal cameTo, const base::Error& why,
+                                                                         Tries after) mutable {
+                                                if (cameTo == Refusal::Over) {
+                                                    finish(why);
+                                                    return;
+                                                }
+                                                if (cameTo == Refusal::OnlyThat) {
+                                                    finish(std::move(answer));
+                                                    return;
+                                                }
+                                                if (m_typingStops != stopsBefore) {
+                                                    // (And a stop was said since they were handed over: not signed in
+                                                    // anew for, nor sent again. The outside review of 0.2.1, 2.4.)
+                                                    finish(stoppedTyping());
+                                                    return;
+                                                }
+                                                if (*typing) {
+                                                    keysFor(input, inputName, keys, std::exchange(*typing, {}), after);
+                                                }
+                                            });
                                       return;
                                   }
                                   finish(std::move(answer));
@@ -2700,9 +2779,13 @@ void KvmdDevice::openVideoLine(std::function<void(base::Result<std::unique_ptr<D
         connect(line.get(), &DeviceLine::ended, this, [this, pass](DeviceLine::End why) {
             // (The web's _line: a session refused as not signed in, or as not allowed, is replaced once.)
             const bool refused = why == DeviceLine::End::SignedOut || why == DeviceLine::End::Refused;
-            if (refused && m_token == pass && now() >= m_videoAuthRetryAt) {
-                m_token.clear();
+            if (refused && session() == pass && now() >= m_videoAuthRetryAt) {
                 m_videoAuthRetryAt = now() + m_pace.refusedHoldMs;
+                if (m_where.twoFactor) {
+                    askWhetherItHolds(pass, {});
+                } else {
+                    m_token.clear();
+                }
             }
         });
         connect(this, &QObject::destroyed, line.get(), &DeviceLine::cut);
@@ -2778,7 +2861,18 @@ std::optional<base::Error> KvmdDevice::passWasRefused(const QByteArray& pass)
 {
     // Only the one that is held: a line that was made with an older pass says nothing of the
     // one that replaced it.
-    if (pass.isEmpty() || m_token != pass) {
+    if (pass.isEmpty() || session() != pass) {
+        return std::nullopt;
+    }
+    if (m_where.twoFactor && pass != m_lineRefusedUnder) {
+        // (Whether it is the pass or the line that the KVM refuses is asked of the KVM, and no pass is given up for
+        // the asking: the next line asked for is told what it said.)
+        askWhetherItHolds(pass, [this, pass](SessionIs is, const base::Error& /*why*/) {
+            if (is == SessionIs::Held) {
+                m_lineRefusedUnder = pass;
+                m_lineRefusedUntil = now() + m_pace.signInRetryMs;
+            }
+        });
         return std::nullopt;
     }
     // Refused under a pass the KVM has only just given, or under which it refused the line in

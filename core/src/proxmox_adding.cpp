@@ -8,7 +8,9 @@
 #include <QPointer>
 #include <QTimer>
 
+#include <qkvm/core/calls_out.h>
 #include <qkvm/core/kvm_adding.h>
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/proxmox_device.h>
 #include <qkvm/core/tls.h>
 
@@ -47,6 +49,7 @@ struct ProxmoxAdding::Out {
     QList<DeviceAsker::Where> ways;
     bool ofTheWall = false;
     std::unique_ptr<ProxmoxDevice> lister;
+    CallsOut listersCalls; // (of the lister that is there now: each has its own)
     std::unique_ptr<OneSignIn> signIn;
     bool over = false;
 };
@@ -70,13 +73,9 @@ void ProxmoxAdding::ended()
     m_busy = false;
     if (m_out) {
         m_out->over = true;
-        // (Let go of a turn of the loop later: one of them may be in the middle of handing its answer over.)
-        if (m_out->lister) {
-            m_out->lister.release()->deleteLater();
-        }
-        if (m_out->signIn) {
-            m_out->signIn.release()->deleteLater();
-        }
+        // (At once, so that the token goes out no more; or once it has handed its answer over: CallsOut.)
+        m_out->listersCalls.letGo(std::move(m_out->lister));
+        OneSignIn::letGo(std::move(m_out->signIn));
     }
     m_out.reset();
 }
@@ -152,10 +151,9 @@ QList<DeviceAsker::Where> ProxmoxAdding::knownByTheWall(const QUrl& origin) cons
 
 void ProxmoxAdding::listAt(const std::shared_ptr<Out>& out, const DeviceAsker::Where& known, bool firstUse)
 {
-    // (The lister before it may be in the middle of handing its answer over: let go of a turn of the loop later.)
-    if (out->lister) {
-        out->lister.release()->deleteLater();
-    }
+    // (The lister before it may be in the middle of handing its answer over: CallsOut.)
+    out->listersCalls.letGo(std::move(out->lister));
+    out->listersCalls = CallsOut();
     ProxmoxDevice::Where where{known.address,     {}, 0,           out->typed.tokenId, known.knownByCertificate,
                                known.certificate, {}, std::nullopt};
     // A person typed this token just now: tried as for the first time, whatever was said to it before.
@@ -163,7 +161,9 @@ void ProxmoxAdding::listAt(const std::shared_ptr<Out>& out, const DeviceAsker::W
     QString secret = out->typed.secret;
     out->lister = std::make_unique<ProxmoxDevice>(where, secret, m_paces.proxmox);
     ProxmoxDevice* lister = out->lister.get();
+    const CallsOut::Open working(out->listersCalls);
     lister->listing([this, out, known, firstUse, lister](const base::Result<proxmox::Listing>& listing) {
+        const CallsOut::Open handingOver(out->listersCalls);
         if (out->over) {
             return;
         }
@@ -177,7 +177,8 @@ void ProxmoxAdding::listAt(const std::shared_ptr<Out>& out, const DeviceAsker::W
                 }
                 const auto listed = std::move(out->listed);
                 ended();
-                listed(shownOtherwise());
+                // (One whose maker revoked it is told as that, and not as another than its cards know.)
+                listed(listing.error().message == kvm::revokedSentence ? listing.error() : shownOtherwise());
                 return;
             }
             const QByteArray shown = lister->shownCertificate();
@@ -246,7 +247,9 @@ void ProxmoxAdding::judge(const std::shared_ptr<Out>& out, const std::shared_ptr
             node = guest.node;
         }
     }
+    const CallsOut::Open working(out->listersCalls);
     out->lister->numberOfGuest(node, vmid, [this, out, offered, toRead, vmid](const base::Result<QString>& number) {
+        const CallsOut::Open handingOver(out->listersCalls);
         if (out->over) {
             return;
         }
@@ -366,7 +369,12 @@ void ProxmoxAdding::add(const Typed& typed, const Offered& at, qint64 vmid,
             }
             QString secret = out->typed.secret;
             const WipedOnLeaving overTheSecret(secret);
+            // (The wall says aloud that it has changed, and whoever hears that may end this there and then.)
+            const QPointer<ProxmoxAdding> here(this);
             const base::Result<QString> id = m_wall.add(kvm, secret);
+            if (here == nullptr) {
+                return;
+            }
             ended();
             if (!id) {
                 added(id.error());

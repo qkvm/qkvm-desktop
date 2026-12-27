@@ -22,6 +22,9 @@ public:
         QString key;
         QString name;
         QString state;
+        // Of "auth": nothing was rejected, it needs a two-factor code to be signed in to again (Status::errorCode,
+        // "code_needed").
+        bool needsACode = false;
     };
     struct Entry {
         QString id;
@@ -36,11 +39,15 @@ public:
         bool removed = false;
         // Of a screen watch's alert (screenAlert): what the watch waits, in minutes.
         int minutes = 0;
+        // Of "auth": it needs, or needed, a two-factor code, and nothing was rejected. (In the file `code`, a word of
+        // its own beside the state and only where so: a program that does not know it reads a rejected login.)
+        bool needsACode = false;
     };
     struct Change {
         QString key;
         QString name;
         QString state;
+        bool needsACode = false;
     };
     // How the alerts are told at this moment (0.5.0, quiet_hours.h): not at all within the quiet hours, and again after
     // so many minutes of what is still wrong; 0: never.
@@ -55,6 +62,7 @@ public:
         QString state;
         QDateTime opened;
         int minutes = 0;
+        bool needsACode = false;
     };
     static constexpr int mostTracked = 10000;
     static constexpr int mostClosed = 1000;
@@ -135,6 +143,8 @@ private:
         bool endOwed = false;
         // When the trouble it is in was last told, or reminded of; none: it is in none that was.
         QDateTime told;
+        // Of "auth", as the last look saw it: it needs a code (Observation::needsACode).
+        bool needsACode = false;
     };
     void load();
     void dirty();

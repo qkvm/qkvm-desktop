@@ -286,7 +286,8 @@ AmtAsker::~AmtAsker()
     }
     // Its sign-in's answer, or its command's, is still to come: the line goes once it came, and the pacing is told what
     // a sign-in came to (cameAfterwards); a command's answer, nobody. Nothing else of this asker's is asked on it. (One
-    // question is out at a time: never both.)
+    // question is out at a time: never both.) A sign-in of which nothing has gone, its line still being made, goes no
+    // more once this is gone (DeviceAsker::Ask::wantedBy); a command goes on, as ever (sendCommand).
     if (m_out != nullptr) {
         m_out->asker.clear();
     }
@@ -903,7 +904,9 @@ void AmtAsker::sendSignIn(const std::shared_ptr<SignInOut>& out, SignedIn done)
         done(m_challenge ? unsignedWhy() : DeviceAsker::notFitToBeSent());
         return;
     }
-    m_line->send(asking(amt::getOf(amt::generalSettings), m_pace.signInQuietMs, true, true, true), authorization,
+    DeviceAsker::Ask answer = asking(amt::getOf(amt::generalSettings), m_pace.signInQuietMs, true, true, true);
+    answer.wantedBy = this; // (let go of before it went: never sent)
+    m_line->send(answer, authorization,
                  [out, done = std::move(done)](const base::Result<DeviceAsker::Reply>& reply) mutable {
                      if (AmtAsker* const asker = out->asker) {
                          asker->signInCame(out, reply, std::move(done));

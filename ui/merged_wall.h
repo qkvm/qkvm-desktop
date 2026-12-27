@@ -217,6 +217,9 @@ private:
     void settle(const Side& side);
     // Whether whoever sits here may act on this source's machines just now.
     bool mayAt(const Side& side) const;
+    // Whether whoever sits here is an admin of this source's wall, signed in in person, and the program does more than
+    // show it: what is an admin's alone goes by it (a machine's virtual media, what is known of its firmware).
+    bool isAdminAt(const Side* side) const;
     // Where whether the program only shows is otherwise now: everybody is told who may act, and
     // where it only shows from now on, nobody is in the middle of making an order and every window
     // shows the wall and nothing else.

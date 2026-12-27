@@ -28,6 +28,11 @@ QtObject {
     readonly property string theseLibraries: qsTr("These libraries ship with it, each under its own licence, and their source is offered where each says.")
     readonly property string sourceAt: qsTr("Source: %1")
 
+    // What is told of a machine whose firmware has publicly known holes (its menu).
+    readonly property string firmwareHasHoles: qsTr("This firmware has publicly known holes.")
+    readonly property string whatIsKnown: qsTr("What is known")
+    readonly property string whatIsKnownOfTheFirmware: qsTr("What is known of this firmware")
+
     // Which QKVM, and who.
     readonly property string addressOfYourQkvm: qsTr("Address of your qKVM")
     readonly property string orADisplayLink: qsTr("Or paste a display link here, for a screen nobody sits at.")
@@ -62,6 +67,14 @@ QtObject {
     // review c9a-4, M1. And of a PC's Intel AMT engine over http://, whose signed questions anything on the way can use
     // for questions of its own: the second security review of 0.3.0, 3-C1.)
     readonly property string notEncryptedHintOwnWall: qsTr("A KVM or VNC server of this wall is spoken to unencrypted: what is seen and typed there can be read on the way, and its password read or worked out from what goes. Anything on the way can make a PC's Intel AMT engine over http:// do whatever its account may, and work out a weak password from what it sees. Its card says which, with http:// or vnc:// before its address.")
+    // (0.6.0) Of a certificate taken on Windows' word, known only where a list could be had: that the authority that
+    // made it was revoked itself, which is said and let in; and in the settings, that it was itself, which is refused
+    // (what the card and the naming of a server say then is core's: revokedSentence of kvm and of ServerClient).
+    readonly property string certificateRevoked: qsTr("Authority revoked")
+    readonly property string certificateRevokedHint: qsTr("The authority that issued the certificate of this qKVM was itself revoked, so what answers at its address may not be your qKVM. Ask whoever runs it, and give it a certificate from another authority.")
+    readonly property string certificateRevokedHintOwnWall: qsTr("The authority that issued the certificate of a KVM of this wall was itself revoked, so what answers at its address may not be your KVM. Settings, KVMs says which one. Give it a certificate from another authority.")
+    readonly property string certificateRevokedOn: qsTr("Certificate revoked on %1, not connected")
+    readonly property string authorityRevokedOn: qsTr("Its certificate's authority was revoked on %1")
     readonly property string restartedLocked: qsTr("This qKVM was restarted locked, and reaches no machine until somebody has signed in.")
     // (0.5.0) The sign-in in the browser, for every account and the only one for an identity provider's; and what is said
     // where the qKVM takes none.
@@ -72,6 +85,10 @@ QtObject {
     readonly property string providerAccountsOlder: qsTr("An account that signs in through an identity provider cannot sign in here yet: this qKVM is older than 0.5.0. Update it, or ask an admin of it for an account with a password.")
     readonly property string providerAccountsLocked: qsTr("An account that signs in through an identity provider can sign in here once somebody has signed in with a password.")
     readonly property string signInCode: qsTr("Code")
+    readonly property string copyTheCode: qsTr("Copy")
+    readonly property string copyTheCodeHint: qsTr("Copies the code")
+    readonly property string codeCopied: qsTr("Copied")
+    readonly property string codeNotCopied: qsTr("Failed")
     readonly property string typeTheCode: qsTr("Sign in on the page that opened in your browser, and type this code there. Type this code only on the page this program opened.")
     // (The page says the first of the two in the same words, with the address the qKVM was told. Another there: a machine
     // in between has said something else. The same, and not this qKVM's: this program is connected to that machine.)
@@ -187,6 +204,15 @@ QtObject {
     readonly property string itsCertificateIsRemembered: qsTr("It is contacted to check the login. Over HTTPS its certificate is remembered, so qKVM will refuse to send the password to anything else at that address.")
     readonly property string rememberedSha256: qsTr("Remembered SHA-256: %1")
     readonly property string checkAndAdd: qsTr("Check and add")
+    // A KVM that asks for a two-factor code, in both boxes, and the box its code is typed in (the page's words, held
+    // the same in both: API-CHANGES-0.6.0, pikvm2fa).
+    readonly property string asksForACode: qsTr("This KVM asks for a two-factor code")
+    readonly property string asksForACodeHint: qsTr("For a KVM with two-factor login switched on. qKVM then never sends the password alone: somebody types the code from the authenticator app when one is needed.")
+    readonly property string twoFactorCode: qsTr("Two-factor code")
+    readonly property string twoFactorCodeAdding: qsTr("Six digits from the authenticator app. Used once, and not kept.")
+    readonly property string twoFactorCodeEditing: qsTr("Six digits from the authenticator app, needed only where qKVM has to sign in again. Used once, and not kept.")
+    readonly property string typeItsCodeHere: qsTr("This KVM asks for a two-factor code. Type the one its authenticator app shows now. It is used once, and is not kept.")
+    readonly property string typeItsCodeForAServer: qsTr("This KVM asks for a two-factor code. Type the one its authenticator app shows now. It signs in the whole wall, and is not kept.")
     // Virtual machines on Proxmox VE (wave 2), in the page's words (app.js addDevicesForm, fromProxmox).
     readonly property string addressOfAProxmoxHint: qsTr("The address of a Proxmox VE host (its port after a colon where it is not 8006). The virtual machines the API token may see are listed to pick from; to add one at once, put its ID after the address (192.168.1.5/100).")
     readonly property string apiTokenId: qsTr("API token ID")
@@ -543,11 +569,16 @@ QtObject {
     readonly property var serverStates: ({
             "no_signal": qsTr("Powered off")
         })
+    // The troubles that have a label of their own, in place of their state's.
+    readonly property var codeStates: ({
+            "code_needed": qsTr("Needs a code")
+        })
     readonly property var codes: ({
             "unreachable": "offline",
             "timeout": "offline",
             "dropped": "offline",
             "auth_failed": "auth",
+            "code_needed": "auth",
             "no_password": "auth",
             "no_stream": "connecting",
             "in_use": "busy",
@@ -593,7 +624,7 @@ QtObject {
             "not_found": [404],
             "method_not_allowed": [405],
             "timeout": [408, 504],
-            "busy": [409, 429, 503],
+            "busy": [409, 422, 429, 503],
             "cert_mismatch": [409, 502],
             "changed": [409],
             "conflict": [409],
@@ -637,6 +668,8 @@ QtObject {
             "too_large": [413, 422],
             "another_machine": [422, 502],
             "https_only": [422, 502],
+            "code_needed": [422, 502],
+            "code_refused": [422],
             "damaged": [422],
             "invalid": [422],
             "name_required": [422],
@@ -647,7 +680,7 @@ QtObject {
             "password_needed": [422],
             "wrong_key": [422],
             "wrong_passphrase": [422],
-            "rate_limited": [429],
+            "rate_limited": [422, 429],
             "internal": [500],
             "missing_driver": [501],
             "action_failed": [409, 502],
@@ -665,7 +698,7 @@ QtObject {
             "update_failed": [502],
             "activity_unavailable": [503],
             "history_unavailable": [503],
-            "no_sign_in": [503],
+            "no_sign_in": [422, 503],
             "no_stream": [503],
             "no_video": [503],
             "no_certificate": [507],

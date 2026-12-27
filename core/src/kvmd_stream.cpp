@@ -204,6 +204,22 @@ void KvmdStream::answered()
     m_device->answered(); // whatever it says, it is there
     if (status == 401 || status == 403) {
         dropQuestion();
+        if (m_device->m_where.twoFactor) {
+            // (Its session costs a person a code: whether it is that or the stream that the KVM refuses is asked of
+            // the KVM, and the stream asked for anew only under another session, which came meanwhile.)
+            KvmdDevice::Tries tries;
+            tries.relogged = m_relogged;
+            m_device->judge(m_used, tries,
+                            [stream = QPointer<KvmdStream>(this)](KvmdDevice::Refusal came, const base::Error& why,
+                                                                  KvmdDevice::Tries /*after*/) {
+                                if (stream && !stream->m_over && stream->m_device != nullptr) {
+                                    stream->judged(came == KvmdDevice::Refusal::AskAgain,
+                                                   came == KvmdDevice::Refusal::Over ? std::optional(why)
+                                                                                     : std::nullopt);
+                                }
+                            });
+            return;
+        }
         // Refused under a session the KVM has only just given: this stream signed in anew for
         // it, or was refused under this session before. Then it is not the session that the KVM
         // refuses, but its stream: whoever is signed in may watch none, or what stands before
@@ -262,6 +278,23 @@ void KvmdStream::answered()
     // Silence is counted anew from the beginning of the answer.
     quietAnew();
     read();
+}
+
+void KvmdStream::judged(bool again, const std::optional<base::Error>& why)
+{
+    if (again) {
+        m_relogged = true;
+        open();
+        return;
+    }
+    if (why) {
+        end(*why);
+        return;
+    }
+    // The session holds: it is the stream that the KVM refuses, as below for one just given (answered()).
+    m_device->m_streamRefusedUnder = m_used;
+    m_device->m_streamRefusedUntil = m_device->now() + m_device->m_pace.signInRetryMs;
+    end(notAllowed());
 }
 
 base::Error KvmdStream::refusedIn(int status, const QByteArray& words)

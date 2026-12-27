@@ -39,7 +39,7 @@
 using namespace Qt::StringLiterals;
 using namespace qkvm;
 using core::testing::FarAwayFile;
-using core::testing::ThreadWatch;
+using core::testing::Stillness;
 using core::testing::UploadByHand;
 
 namespace {
@@ -316,18 +316,11 @@ private slots:
         fileOf(u"slow.iso"_s, 6'000'000, path);
         QElapsedTimer clock;
         clock.start();
-        qint64 last = 0;
-        qint64 longest = 0;
-        QTimer beat;
-        QObject::connect(&beat, &QTimer::timeout, &beat, [&] {
-            longest = std::max(longest, clock.elapsed() - last);
-            last = clock.elapsed();
-        });
-        beat.start(10);
+        const Stillness watched;
         Heard<std::optional<core::MediaUploading>> meanwhile;
-        QTimer::singleShot(1000, &beat, [&] { client.askUpload(u"kvm"_s, meanwhile.taker()); });
+        QTimer::singleShot(1000, &client, [&] { client.askUpload(u"kvm"_s, meanwhile.taker()); });
         const base::Result<core::MediaUploaded> done = upload(client, opened(path), u"slow.iso"_s);
-        beat.stop();
+        const qint64 longest = watched.longestMs();
         QVERIFY2(done.ok(), done.ok() ? "" : done.error().message.c_str());
         QVERIFY2(clock.elapsed() > 2000, qPrintable(QString::number(clock.elapsed())));
         QVERIFY2(longest < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(longest)));
@@ -347,13 +340,13 @@ private slots:
         sessionFor(client, server);
         QString path;
         const QByteArray sha = fileOf(u"far.iso"_s, 600'000, path);
-        const ThreadWatch watched;
+        const Stillness watched;
         const base::Result<core::MediaUploaded> done =
             upload(client, std::make_unique<FarAwayFile>(600'000, 2000), u"far.iso"_s, 30000);
         QVERIFY2(done.ok(), done.ok() ? "" : done.error().message.c_str());
         QCOMPARE(server.received(), qint64{600'000});
         QCOMPARE(server.sha256(), sha);
-        QVERIFY2(watched.longest < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longest)));
+        QVERIFY2(watched.longestMs() < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
     }
 
     void aFileThatCannotBeReadOnTheWayEndsItWithWhy()
@@ -361,7 +354,7 @@ private slots:
         UploadByHand server({});
         core::ServerClient client;
         sessionFor(client, server);
-        const ThreadWatch watched;
+        const Stillness watched;
         const base::Result<core::MediaUploaded> done =
             upload(client, std::make_unique<FarAwayFile>(2'000'000, 0, 700'000), u"gone.iso"_s, 30000);
         QVERIFY(!done.ok());
@@ -369,7 +362,7 @@ private slots:
         QVERIFY2(QString::fromStdString(done.error().message)
                      .contains(u"The specified network name is no longer available."_s),
                  done.error().message.c_str());
-        QVERIFY2(watched.longest < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longest)));
+        QVERIFY2(watched.longestMs() < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
     }
 
     void aShareThatStopsAnsweringLeavesTheProgramGoingAndTheUploadIsCutOff()
@@ -386,18 +379,20 @@ private slots:
             std::this_thread::sleep_for(std::chrono::seconds(8));
             gate->letGo();
         });
-        const ThreadWatch watched;
+        const Stillness watched;
         QElapsedTimer clock;
         clock.start();
         const base::Result<core::MediaUploaded> done =
             upload(client, std::make_unique<FarAwayFile>(4'000'000, 0, -1, 1'000'000, gate), u"stops.iso"_s, 30000);
         const qint64 took = clock.elapsed();
+        // (Before this thread waits for the other below.)
+        const qint64 stood = watched.longestMs();
         gate->letGo();
         later.join();
         QVERIFY(!done.ok());
         QCOMPARE(done.error().code, std::string(core::ServerClient::unreachable));
         QVERIFY2(took < 7000, qPrintable(QString::number(took)));
-        QVERIFY2(watched.longest < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longest)));
+        QVERIFY2(stood < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(stood)));
         QVERIFY(server.received() < 1'000'000);
     }
 

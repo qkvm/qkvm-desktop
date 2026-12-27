@@ -1029,6 +1029,7 @@ private slots:
     {
         const QHostAddress itsOwn(u"127.0.0.3"_s);
         JetKvmByHand jet;
+        jet.sku = u"jetkvm-mini-ethernet"_s;
         jet.password.clear();
         QVERIFY(jet.stand->alsoAt(itsOwn));
         QList<QHostAddress> linesAt; // where each asking for its signalling line came
@@ -1052,6 +1053,8 @@ private slots:
         QVERIFY2(what, what ? "" : what.error().message.c_str());
         QCOMPARE(linesAt, QList<QHostAddress>{itsOwn});
         QCOMPARE(jet.asked("/device"), 1);
+        // (Its model too: asked by its name, it was another JetKVM's that answers to it at another address.)
+        QCOMPARE(what.value().model, u"JetKVM Mini"_s);
         for (const qkvm::core::testing::Asked& one : std::as_const(jet.stand->asked)) {
             QCOMPARE(one.at, itsOwn);
         }
@@ -1239,6 +1242,59 @@ private slots:
         QCOMPARE(what.value().number, std::optional<QString>(fit ? digestOf(given.toString()) : QString()));
         // (Nothing of the number itself is kept.)
         QVERIFY(given.toString().isEmpty() || !what.value().number.value_or(QString()).contains(given.toString()));
+    }
+
+    // Which JetKVM it is, by its own word to anybody: the two count their versions each by itself, so that the version
+    // alone does not tell what is in it.
+    void whichJetKvmItIsItSaysItself_data()
+    {
+        QTest::addColumn<QJsonValue>("sku");
+        QTest::addColumn<QString>("model");
+        const QString plain = u"JetKVM"_s;
+        const QString mini = u"JetKVM Mini"_s;
+        const QString begins = u"jetkvm-mini-"_s;
+        QTest::newRow("an older one, which does not say") << QJsonValue(QJsonValue::Undefined) << plain;
+        QTest::newRow("a JetKVM") << QJsonValue(u"jetkvm-v2"_s) << plain;
+        QTest::newRow("a Mini") << QJsonValue(u"jetkvm-mini-ethernet"_s) << mini;
+        QTest::newRow("a Mini of another kind") << QJsonValue(u"jetkvm-mini-wireless"_s) << mini;
+        QTest::newRow("a word that goes on another way") << QJsonValue(u"jetkvm-minimal"_s) << plain;
+        QTest::newRow("in capitals") << QJsonValue(u"JetKVM-Mini-Ethernet"_s) << plain;
+        QTest::newRow("a list") << QJsonValue(QJsonArray{u"jetkvm-mini-ethernet"_s}) << plain;
+        QTest::newRow("null") << QJsonValue() << plain;
+        QTest::newRow("an empty one") << QJsonValue(QString()) << plain;
+        QTest::newRow("of 64 characters") << QJsonValue(begins + QString(64 - begins.size(), u'x')) << mini;
+        QTest::newRow("of 65") << QJsonValue(begins + QString(65 - begins.size(), u'x')) << plain;
+    }
+
+    void whichJetKvmItIsItSaysItself()
+    {
+        QFETCH(QJsonValue, sku);
+        QFETCH(QString, model);
+        JetKvmByHand jet;
+        jet.sku = sku;
+        JetKvmDevice device(at(jet), u"secret"_s, quick());
+        QCOMPARE(lookedAt(device).model, model);
+        const auto what = identified(device);
+        QVERIFY2(what, what ? "" : what.error().message.c_str());
+        QCOMPARE(what.value().model, model);
+        QCOMPARE(what.value().version, u"0.4.8"_s);
+        QCOMPARE(lookedAt(device).model, model);
+    }
+
+    // One that does not say it in time is taken for no Mini, and is told what else it is all the same.
+    void oneThatDoesNotSayWhichItIsInTimeIsAJetKvm()
+    {
+        JetKvmByHand jet;
+        jet.sku = u"jetkvm-mini-ethernet"_s;
+        jet.statusAfterMs = 2500; // (well within what any other question may take)
+        JetKvmDevice::Pace pace = quick();
+        pace.quietMs = 6000;
+        pace.modelWithinMs = 300;
+        JetKvmDevice device(at(jet), u"secret"_s, pace);
+        const auto what = identified(device);
+        QVERIFY2(what, what ? "" : what.error().message.c_str());
+        QCOMPARE(what.value().model, u"JetKVM"_s);
+        QCOMPARE(what.value().version, u"0.4.8"_s);
     }
 
     void aLookAsksWhatAnybodyMayAndTakesNobodysPicture()

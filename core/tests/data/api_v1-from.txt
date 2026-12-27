@@ -1,15 +1,22 @@
-core/tests/data/api_v1.json is a copy, byte for byte, of the web app's app/qkvm/api_v1.json as it is being built for
-qKVM 0.5.0 (web branch w050-handoff, b38999887, 2026-12-22; to be copied again from the released 0.5.0). SHA-256:
-316b43a0de3d9c5a105e2a2feb056cbd8e50ba7a3e22df40e93b26abefacaf15
+core/tests/data/api_v1.json is a copy, byte for byte, of the web app's app/qkvm/api_v1.json as qKVM 0.6.0 has it (web
+branch web-060, copied at abecfe4e3). SHA-256:
+bbffcb497b1fbe4cb01038182e58239d07c26196a8037fc68d36f9fbb13529b1
 
-Against 0.4.0's copy (web-040 95056b25, the public tag v0.4.0) it adds the sign-in in the browser: POST
+Against the copy made for 0.5.0 (web branch w050-handoff, b38999887) it adds the two-factor code of a KVM that asks for
+one: POST /api/v1/devices/{id}/code, the code `code_needed` that any request to a device may be answered with, and
+`two_factor` among the fields an administrator reads of a machine of the wall; and what an administrator is told of a
+machine's firmware with publicly known holes: `firmware` in its row of the status, with the records `known_holes` and
+`known_hole`.
+
+Against 0.4.0's copy (web-040 95056b25, the public tag v0.4.0) 0.5.0's added the sign-in in the browser: POST
 /api/v1/handoff/begin and /api/v1/handoff/poll, and `handoff` in GET /api/v1/session's answer.
 
 It is what a client of a qKVM wall may rely on under /api/v1/: each request with its method, path, query, body fields
 and codes; within v1 things are only added. core/tests/test_server_api.cpp (test_core_server_api) has every request
 the program's server client can send made against a stand-in, and fails on one that is not in this file as it is sent
-(its method and path, a query or body field the file does not name, or one it names as needed left out), and on a code
-of a server's that the program treats specially which the file does not list.
+(its method and path, a query or body field the file does not name, or one it names as needed left out), on a code of a
+server's that the program treats specially which the file does not list, and on a word of `known_holes` and `known_hole`
+the program does not read.
 
 When the web's file changes for a release this program is to speak to, it is copied here again whole, and this note
 says from where.

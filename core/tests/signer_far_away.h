@@ -11,7 +11,8 @@
 // meanwhile, and a manager that ends then waits up to five seconds for it (seen: 5000 ms, every time). And it listens
 // at its address as well, where nothing of this program's is to come (reached).
 //
-// And a server that shows that certificate, and a watch on the thread that runs a test: the longest it was held still.
+// And a server that shows that certificate, and a watch on the thread that runs a test: the longest it was held still
+// (thread_held.h).
 
 #include <QCoreApplication>
 #include <QElapsedTimer>
@@ -29,9 +30,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QThread>
-#include <QTimer>
 
-#include <algorithm>
 #include <array>
 #include <atomic>
 #include <condition_variable>
@@ -41,6 +40,7 @@
 #include <qkvm/core/tls.h>
 
 #include "stand_in.h"
+#include "thread_held.h"
 
 namespace qkvm::core::testing {
 
@@ -387,37 +387,6 @@ private:
     std::atomic<quint16> m_port{0};
     std::atomic<int> m_letIn{0};
     std::atomic<qint64> m_heard{0};
-};
-
-// Looks every 10 ms whether the thread it was made on runs, and keeps the longest it did not.
-class Stillness : public QObject {
-public:
-    Stillness()
-    {
-        m_clock.start();
-        m_tick.setInterval(10);
-        m_tick.setTimerType(Qt::PreciseTimer);
-        connect(&m_tick, &QTimer::timeout, this, [this] {
-            const qint64 now = m_clock.elapsed();
-            m_longest = std::max(m_longest, now - m_last);
-            m_last = now;
-        });
-        m_tick.start();
-    }
-
-    // From now on.
-    void again()
-    {
-        m_last = m_clock.elapsed();
-        m_longest = 0;
-    }
-    qint64 longestMs() const { return std::max(m_longest, m_clock.elapsed() - m_last); }
-
-private:
-    QElapsedTimer m_clock;
-    QTimer m_tick;
-    qint64 m_last = 0;
-    qint64 m_longest = 0;
 };
 
 } // namespace qkvm::core::testing

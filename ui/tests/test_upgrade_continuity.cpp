@@ -60,8 +60,8 @@ using core::testing::StandIn;
 namespace {
 
 // Every version that was published: a fixture of each, of a person at the PC and of a wall screen, and none may go.
-const QStringList published{u"0.1.0"_s, u"0.1.1"_s, u"0.1.2"_s, u"0.2.0"_s,
-                            u"0.2.1"_s, u"0.3.0"_s, u"0.4.0"_s, u"0.5.0"_s};
+const QStringList published{u"0.1.0"_s, u"0.1.1"_s, u"0.1.2"_s, u"0.2.0"_s, u"0.2.1"_s,
+                            u"0.3.0"_s, u"0.4.0"_s, u"0.5.0"_s, u"0.6.0"_s};
 const QString wallScreen = u"-wall-screen"_s;
 
 QJsonObject jsonIn(const QString& file)
@@ -547,6 +547,8 @@ private slots:
             QVERIFY2(kvm.openIn == (core::OpenIn{links["meshcentral"_L1].toString(), links["rustdesk"_L1].toString(),
                                                  links["rdp"_L1].toString()}),
                      qPrintable(kvm.name));
+            // That it asks for a two-factor code (from 0.6.0's fixture on; none does before it).
+            QCOMPARE(kvm.twoFactor, made["two_factor"_L1].toBool());
             QCOMPARE(kvm.askedWhatItIs, old["kvms"_L1][index]["asked"_L1].toBool());
             QVERIFY(now.kvmPasswordsKept.contains(kvm.id));
             // And the certificate itself, where a file of the wall brought it.
@@ -754,6 +756,57 @@ private slots:
         set.quietHours = {};
         set.remindAfter = 0;
         QVERIFY(core::Settings(profile.settingsFile).remembered() == set);
+    }
+
+    // That a KVM asks for a two-factor code (OwnKvm::twoFactor, `two_factor`, from 0.6.0): none does in a profile of
+    // before, whose KVMs are as they were; set, it is there at the next start, in one key of that KVM's and nothing
+    // else of the settings another. The way back to 0.5.0, whose written() knows no such key, drops it and nothing else
+    // (it then tries the password alone, as before): up again, the KVM asks for none and the rest is as it was; and the
+    // settings as this version left them are kept beside them by 0.5.0's own start (recordStart).
+    void thatAKvmAsksForACodeIsKeptAndTheWayBackTo050DropsItAlone_data() { fixtures(); }
+    void thatAKvmAsksForACodeIsKeptAndTheWayBackTo050DropsItAlone()
+    {
+        const Fixture fixture = TestUpgradeContinuity::fixture();
+        QVERIFY2(fixture.whole(), "the fixture of a published version is missing or incomplete");
+        Profile profile(fixture);
+        QList<core::OwnKvm> noted;
+        QJsonObject before;
+        qsizetype set = -1;
+        {
+            core::Settings settings(profile.settingsFile);
+            core::Remembered with = settings.remembered();
+            for (qsizetype one = 0; one < with.kvms.size() && set < 0; ++one) {
+                set = with.kvms.at(one).kind == "kvmd"_L1 ? one : -1;
+            }
+            QVERIFY(set >= 0);
+            with.kvms[set].twoFactor = false;
+            QVERIFY(settings.remember(with).ok());
+            before = jsonIn(profile.settingsFile);
+            with.kvms[set].twoFactor = true;
+            QVERIFY(settings.remember(with).ok());
+            noted = with.kvms;
+        }
+        QVERIFY(core::Settings(profile.settingsFile).remembered().kvms == noted);
+        QJsonObject file = jsonIn(profile.settingsFile);
+        QJsonArray kvms = file["kvms"_L1].toArray();
+        const QString id = noted.at(set).id;
+        const auto there =
+            std::ranges::find_if(kvms, [&id](const QJsonValue& one) { return one["id"_L1].toString() == id; });
+        QVERIFY(there != kvms.end());
+        QJsonObject one = there->toObject();
+        QCOMPARE(one["two_factor"_L1], QJsonValue(true));
+        // Taken off again, as 0.5.0 writes the entry: the file is what it was before it was set.
+        one.remove(u"two_factor"_s);
+        *there = one;
+        file.insert(u"kvms"_s, kvms);
+        QCOMPARE(file, before);
+        QFile back(profile.settingsFile);
+        QVERIFY(back.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QVERIFY(back.write(QJsonDocument(file).toJson()) > 0);
+        back.close();
+        const QList<core::OwnKvm> up = core::Settings(profile.settingsFile).remembered().kvms;
+        noted[set].twoFactor = false;
+        QVERIFY(up == noted);
     }
 
     // Every KVM's password, and every saved action's typed text, is read by the code that uses it: none is missing.

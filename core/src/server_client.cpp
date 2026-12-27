@@ -25,6 +25,7 @@
 #include <QTimer>
 #include <QUrlQuery>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/kept_with.h>
 #include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/network_end.h>
@@ -60,6 +61,8 @@ constexpr int setupWithinMs = 240'000;
 constexpr int powerReadWithinMs = 4'000;
 // A controller takes its time to make out a pass into its console. As long as the page waits.
 constexpr int consoleWithinMs = 30'000;
+// A two-factor code: the server waits up to 25 seconds for its KVM.
+constexpr int codeWithinMs = 40'000;
 // Virtual media (0.3.0). A list is asked of the machine there and then: as long as the page waits for it. A mount, an
 // unmount and a deletion: a server's mount may wait for its drive to show (90 s), its answer (60 s) and its task
 // (120 s), and one that restarts the machine for it to stop and to start again; as long as the page waits (its
@@ -424,6 +427,7 @@ bool refusesTheMark(QObject* context, const QString& target, std::function<void(
 ServerClient::ServerClient(QObject* parent) : QObject(parent)
 {
     prepare(*m_network);
+    connect(&RevokedCertificates::all(), &RevokedCertificates::another, this, &ServerClient::lookAtWhatWasLetIn);
     m_clock.start();
     m_historyReads.later.setSingleShot(true);
     connect(&m_historyReads.later, &QTimer::timeout, this, [this] { nextInTurn(m_historyReads); });
@@ -461,9 +465,35 @@ ServerLines& ServerClient::lines()
     return *m_lines;
 }
 
-QNetworkReply* ServerClient::asked(const QNetworkRequest& request)
+const char* ServerClient::signerUnknownSentence(const QString& host)
 {
-    return isEncrypted() ? m_network->get(request) : lines().get(request);
+    // (As of a device: kvm::bySignerSentence.)
+    return kvm::nobodysName(host).isEmpty()
+               ? "This qKVM's certificate was signed by a maker of certificates that Windows does not know. Have "
+                 "Windows trust that maker, and this qKVM is let in by that."
+               : "This qKVM's certificate was signed by a maker of certificates, so it cannot be trusted by itself: "
+                 "Windows has to trust that maker, and the certificate has to have this IPv6 address in it. If it has "
+                 "not, use the server's name as the address, or give the server a certificate with the address in it.";
+}
+
+QNetworkReply* ServerClient::asked(QNetworkRequest request)
+{
+    if (!isEncrypted()) {
+        return lines().get(request);
+    }
+    if (!m_knownCertificate.isEmpty()) {
+        return m_network->get(request);
+    }
+    QNetworkReply* const question = m_onWindowsWord.forTheNext(m_address, request).get(request);
+    m_onWindowsWord.asked(question);
+    // (It may have gone on a line that nobody looked at, or whose certificate was learnt to be revoked since.)
+    connect(question, &QNetworkReply::metaDataChanged, this, [this, question] {
+        if (!m_onWindowsWord.mayAnswer(m_address, question)) {
+            question->setProperty("certificate", QByteArray(certificateRevoked));
+            question->abort();
+        }
+    });
+    return question;
 }
 
 QNetworkReply* ServerClient::sent(const QByteArray& method, const QNetworkRequest& request, const QByteArray& body,
@@ -488,7 +518,13 @@ QNetworkReply* ServerClient::sentFrom(QNetworkRequest request, QIODevice& file, 
     }
     request.setHeader(QNetworkRequest::ContentLengthHeader, size);
     request.setAttribute(QNetworkRequest::DoNotBufferUploadDataAttribute, true);
-    return onALineOfItsOwn([&](QNetworkAccessManager& line) { return line.post(request, &file); });
+    QNetworkReply* const reply =
+        onALineOfItsOwn([&](QNetworkAccessManager& line) { return line.post(request, &file); });
+    if (m_knownCertificate.isEmpty()) {
+        m_uploads.removeIf([](const QPointer<QNetworkReply>& one) { return one == nullptr || one->isFinished(); });
+        m_uploads.append(reply);
+    }
+    return reply;
 }
 
 QNetworkReply* ServerClient::onALineOfItsOwn(const std::function<QNetworkReply*(QNetworkAccessManager&)>& send)
@@ -511,18 +547,62 @@ QNetworkReply* ServerClient::onALineOfItsOwn(const std::function<QNetworkReply*(
     return reply;
 }
 
+void ServerClient::lookAtWhatWasLetIn()
+{
+    // Those on the client's own lines, which all only ask, and the uploads, each by what its own line showed: a server
+    // whose certificate was renewed, and the one before it revoked, is not told of for it.
+    QList<LinesOnWindowsWord::ToEnd> out = m_onWindowsWord.outOnARevokedOne();
+    for (const QPointer<QNetworkReply>& upload : std::as_const(m_uploads)) {
+        if (upload == nullptr) {
+            continue;
+        }
+        const QSslCertificate shown = upload->sslConfiguration().peerCertificate();
+        if (!shown.isNull() && RevokedCertificates::all().has(shown.digest(QCryptographicHash::Sha256))) {
+            out.append({upload, true});
+        }
+    }
+    if (m_onWindowsWord.haveARevokedOne()) {
+        m_onWindowsWord.goOnNewLines();
+    }
+    // (A turn later: whoever is told may ask again there and then.)
+    for (const auto& [reply, shown] : std::as_const(out)) {
+        // (New lines end none of those that are out: network_end.h. Looked at all the same.)
+        if (reply == nullptr) {
+            continue;
+        }
+        QMetaObject::invokeMethod(
+            reply.data(),
+            [reply = reply.data(), shown = shown] {
+                if (!reply->isFinished() && reply->error() == QNetworkReply::NoError) {
+                    if (shown) {
+                        reply->setProperty("certificate", QByteArray(certificateRevoked));
+                    } else {
+                        // (Asked anew by itself, as what is taken back where contact is lost: sendOut, and
+                        // askWhatItIs. On a new line, where a server that has a new certificate answers, and one that
+                        // has not is refused.)
+                        reply->setProperty("takenBack", true);
+                    }
+                    reply->abort();
+                }
+            },
+            Qt::QueuedConnection);
+    }
+}
+
 void ServerClient::endItsLines()
 {
-    // From here on, a manager made anew, as the first was: whoever is told below and asks again asks on it.
-    const std::shared_ptr<QNetworkAccessManager> old(m_network.release(), EndedOffThisThread{});
-    m_network = ownNetwork();
-    prepare(*m_network);
+    // (Those on lines given up on before among them: LinesOnWindowsWord.)
+    QList<QPointer<QNetworkReply>> out = m_onWindowsWord.out();
+    // From here on, a manager made anew, as the first was: whoever is told below and asks again asks on it. (And what
+    // the lines before showed is nothing to whoever is asked from here on.)
+    const auto old = std::make_shared<std::vector<OwnNetwork>>(m_onWindowsWord.leave());
     // A turn later, as the end of Qt's own thread under them had it: whoever is told may ask again there and then, and
     // is told only once whatever was being changed here is changed (another server named: its turn, its address). And
     // in turn with what Qt's thread has said of them by now: what it says later is said to a reply that is over.
-    QList<QPointer<QNetworkReply>> out;
-    for (QNetworkReply* reply : old->findChildren<QNetworkReply*>()) {
-        out.append(reply);
+    for (const OwnNetwork& network : *old) {
+        for (QNetworkReply* reply : network->findChildren<QNetworkReply*>()) {
+            out.append(reply);
+        }
     }
     // And those over plain HTTP: what only asks is ended with Qt's, what sends something goes on, or is held back as it
     // would go (sendOut), and they go with the last of it.
@@ -539,7 +619,7 @@ void ServerClient::endItsLines()
                     reply->abort();
                 }
             }
-            // (The old manager ends as the last of these goes: here, or with the client.)
+            // (The old managers end as the last of these goes: here, or with the client.)
         },
         Qt::QueuedConnection);
 }
@@ -825,8 +905,15 @@ void ServerClient::watchCertificate(QNetworkReply* reply)
             if (!held.isEmpty() && shownBy(reply) != held) {
                 reply->setProperty("certificate", QByteArray(anotherCertificate));
                 reply->abort();
+                return;
             }
-            return; // (one that Windows trusts for its name)
+            // One that Windows trusts for its name: let in, but where its maker is known to have revoked it. (Whether
+            // one did is asked beside the lines, and none waits for it.) Nobody is asked to say yes to it.
+            if (!m_onWindowsWord.letIn(m_address, reply)) {
+                reply->setProperty("certificate", QByteArray(certificateRevoked));
+                reply->abort();
+            }
+            return;
         }
         const QByteArray sha256 = shownBy(reply);
         if (sha256 != m_knownCertificate) {
@@ -907,6 +994,8 @@ void ServerClient::sendOut(const std::function<QNetworkReply*()>& send, qsizetyp
     // A question that only asks, and that was taken back before it left this PC because contact
     // was lost (lostContact), is not over for whoever asked: it is asked anew, which puts it
     // behind the question for what answers there now, and it goes out where that is a QKVM.
+    // (So is one whose line nobody had looked at as the certificate before was learnt to be
+    // revoked: lookAtWhatWasLetIn. Contact was not lost then, and it goes out at once.)
     // Whoever asked is told then, as of any call that was held back. Not where another server
     // was named meanwhile, or whoever was signed in was signed out (`send` makes the question
     // for the server and with the session there are when it is called); not where the question
@@ -1098,7 +1187,8 @@ void ServerClient::askWhatAnswersNow()
             // says where a server is named. Anything else is "not sent", with what was found.
             const std::string& code = health.error().code;
             const bool toldAsItIs = code == certificateUnknown || code == certificateChanged ||
-                                    code == certificateSignerUnknown || code == otherVersion;
+                                    code == certificateSignerUnknown || code == certificateRevoked ||
+                                    code == otherVersion;
             why = toldAsItIs ? health.error() : notThere(health.error().message);
         } else if (m_unsure) {
             // A QKVM answered, to a question that somebody else's answer has overtaken: contact
@@ -1215,17 +1305,12 @@ void ServerClient::finish(QNetworkReply* reply, qsizetype largest, bool signInCa
                 sentence = "This qKVM shows another certificate than the one it is known by.";
             } else if (certificate == anotherCertificate) {
                 sentence = "This qKVM shows another certificate than when this sign-in was begun. Begin again.";
+            } else if (certificate == certificateRevoked) {
+                sentence = revokedSentence;
             } else if (certificate == certificateUnknown && reply->property("chainNotSent").toBool()) {
                 sentence = chainNotSentSentence;
             } else if (certificate == certificateSignerUnknown) {
-                // (As of a device: kvm::bySignerSentence.)
-                sentence = kvm::nobodysName(m_address.host()).isEmpty()
-                               ? "This qKVM's certificate was signed by a maker of certificates that Windows does not "
-                                 "know. Have Windows trust that maker, and this qKVM is let in by that."
-                               : "This qKVM's certificate was signed by a maker of certificates, so it cannot be "
-                                 "trusted by itself: Windows has to trust that maker, and the certificate has to have "
-                                 "this IPv6 address in it. If it has not, use the server's name as the address, or "
-                                 "give the server a certificate with the address in it.";
+                sentence = signerUnknownSentence(m_address.host());
             }
             done(base::Error{certificate.toStdString(), sentence}, reply);
         } else if (reply->property("stopped").toBool()) {
@@ -1313,6 +1398,11 @@ void ServerClient::finish(QNetworkReply* reply, qsizetype largest, bool signInCa
 
 void ServerClient::askHealth(std::function<void(base::Result<Health>)> done)
 {
+    askWhatItIs(std::move(done), false);
+}
+
+void ServerClient::askWhatItIs(std::function<void(base::Result<Health>)> done, bool onceMore)
+{
     // (Its 401 would not be the news that a session is gone: none went with the question. Marked with its visit, whose
     // end since takes no contact by what it finds: finish, and below.)
     // (Always on a line made for it, over plain HTTP: what answers at the address now. Its answer is that line's own
@@ -1321,8 +1411,16 @@ void ServerClient::askHealth(std::function<void(base::Result<Health>)> done)
     question.setAttribute(visitMark, QVariant::fromValue(m_visits));
     QNetworkReply* const reply = isEncrypted() ? asked(question) : lines().whatItIsNow(question);
     finish(boundAtOnce(reply, largestHealthBytes), largestHealthBytes, true,
-           [this, of = m_serverTurn, lost = m_lost, word = ++m_wordsAsked, visit = m_visits,
-            done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply*) {
+           [this, of = m_serverTurn, lost = m_lost, word = ++m_wordsAsked, visit = m_visits, onceMore,
+            done = std::move(done)](const base::Result<QByteArray>& answer, QNetworkReply* from) {
+               // (Taken back before anybody saw who is there: it goes once more, on a new line. It comes ahead of a
+               // password and of whatever waits for contact, and a server that is there would be told as one that is
+               // not, or one that still shows the revoked certificate as one that did not answer: lookAtWhatWasLetIn.)
+               if (!onceMore && from != nullptr && from->property("takenBack").toBool() &&
+                   from->property("certificate").toByteArray().isEmpty() && of == m_serverTurn && visit == m_visits) {
+                   askWhatItIs(done, true);
+                   return;
+               }
                if (!answer && isOwnFinding(answer.error())) {
                    done(answer.error());
                    return;
@@ -2327,6 +2425,45 @@ void ServerClient::setView(const QString& machine, const QString& view, const QS
                 heardOfAChange(answer.error());
             }
             done(answer ? amtViewFrom(answer.value()) : base::Result<QString>(answer.error()));
+        },
+        0, target.isEmpty(), true, target.isEmpty() ? Aim::none : Aim::byTarget, false, machine);
+}
+
+// NOLINTNEXTLINE(performance-unnecessary-value-param): its own copy of the code, which is written over
+void ServerClient::typeCode(const QString& machine, QString code, const QString& target, const QString& /*ownMark*/,
+                            std::function<void(base::Result<void>)> done)
+{
+    const WipedOnLeaving overIt(code);
+    if (refusesTheMark(this, target, done)) {
+        return;
+    }
+    const auto said = std::make_shared<const SecretBody>(secretJson({{"code", code}, {"target", target}}));
+    ask(
+        [this, machine, said] {
+            return sent("POST"_ba, asJson(request(ofMachine(machine, u"code"_s), codeWithinMs)), said->bytes(), said);
+        },
+        largestAnswerBytes, false,
+        [this, of = m_serverTurn, done = std::move(done)](const base::Result<QByteArray>& answer,
+                                                          QNetworkReply* reply) {
+            if (answer) {
+                if (QJsonDocument::fromJson(answer.value()).object().value("ok"_L1).toBool()) {
+                    done({});
+                    return;
+                }
+                // (A QKVM's yes to this reads as one: said by something else, and contact is lost, as in act.)
+                lostContact(of);
+                done(base::Error{unreachable, "qKVM said yes, and what it said with that is not understood."});
+                return;
+            }
+            heardOfAChange(answer.error());
+            // Only the server's own no is a no: whatever else came of a question that went leaves open whether the code
+            // reached the KVM.
+            if (reply != nullptr && reply->property("wentOut").toBool() && !reply->property("itsOwnWords").toBool()) {
+                done(base::Error{answer.error().code,
+                                 answer.error().message + " The code may have been used: type the next one."});
+                return;
+            }
+            done(answer.error());
         },
         0, target.isEmpty(), true, target.isEmpty() ? Aim::none : Aim::byTarget, false, machine);
 }

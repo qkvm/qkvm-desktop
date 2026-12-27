@@ -16,6 +16,7 @@
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/kvm_probe.h>
+#include <qkvm/core/kvmd_codes.h>
 #include <qkvm/core/kvmd_console_line.h>
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/kvmd_stream.h>
@@ -172,6 +173,36 @@ private slots:
         QTRY_COMPARE(noConsole.size(), 1);
         QCOMPARE(noConsole.constFirst(), std::string(core::tlsDamaged));
         QVERIFY(!device.isKeptAwake());
+        QVERIFY(listener.heardNothing());
+    }
+
+    void aKvmThatAsksForACodeSaysWhatIsAmissWithItsTlsAndNotThatItNeedsOne()
+    {
+        // (Without a session its driver asks only whether it is there, before anybody is asked for a code: somebody
+        // walked to their phone for one that could not go.)
+        const Listener listener;
+        KvmdDevice::Where where;
+        where.address = listener.encrypted();
+        where.twoFactor = true;
+        KvmdDevice::Pace pace = quick();
+        pace.codes = std::make_shared<core::KvmdCodes>();
+        KvmdDevice device(where, u"secret"_s, pace);
+        // What a box asks as it signs in without a code.
+        const auto who = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); });
+        QVERIFY(!who.ok());
+        QCOMPARE(codeOf(who.error()), std::string(core::tlsDamaged));
+        QCOMPARE(who.error().message, std::string(core::tlsDamagedSentence));
+        // And what its card says.
+        QSignalSpy looked(&device, &KvmdDevice::looked);
+        device.look();
+        QVERIFY(looked.wait(20000));
+        QCOMPARE(device.status().state, u"error"_s);
+        QCOMPARE(device.status().errorCode, QLatin1StringView(core::tlsDamaged));
+        QCOMPARE(device.status().errorMessage, QLatin1StringView(core::tlsDamagedSentence));
+        // One that is typed all the same goes nowhere, and does not count.
+        const auto typed = answerTo<void>([&](auto done) { device.signInWithCode(u"123456"_s, std::move(done)); });
+        QVERIFY(!typed.ok());
+        QCOMPARE(codeOf(typed.error()), std::string(core::tlsDamaged));
         QVERIFY(listener.heardNothing());
     }
 

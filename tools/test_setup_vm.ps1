@@ -1193,11 +1193,14 @@ function Test-Earlier($Earlier, [System.Collections.ArrayList] $Failures) {
 function Test-AnyUpdateCheckAt([string] $Path) {
     <# Whether the file at $Path is an update check of qKVM Setup's, of either kind: a Windows program of at most 4 MiB,
     where the program is some 13 MB, and not a file of either version's package. Where one must not be (the new program
-    in its place), any kind of it fails. #>
+    in its place), any kind of it fails. (Asked while a setup runs too, which may move the file aside between the look and
+    its opening: gone by then, it is not there. Any other error stands. On a slow VM that one ended the whole suite,
+    2026-12-23.) #>
     $file = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
     if (-not $file -or $file.PSIsContainer -or $file.Length -gt 4MB -or $file.Length -lt 2) { return $false }
     $head = New-Object byte[] 2
-    $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+    try { $stream = [IO.File]::Open($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete)) }
+    catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { return $false }
     try { [void] $stream.Read($head, 0, 2) } finally { $stream.Dispose() }
     return ($head[0] -eq 0x4D -and $head[1] -eq 0x5A)
 }
@@ -2381,6 +2384,28 @@ function Test-StartedAgain([string] $LogName, [System.Collections.ArrayList] $Fa
     elseif ($refused) { [void] $Failures.Add("whether the setup started the program could not be seen: Windows refused a look at its mutex ($refused)") }
 }
 
+# What a step needs of a program it has just started, each waited for by itself and named where it does not come. Its
+# mutex is there from the first moment of its start, its windows seconds later on a slow machine: a step that went by a
+# fixed wait asked, closed or looked at a program that was still starting, and failed though the program does right (step
+# 18, the 0.6.0 list, 2026-12-23: its window was not there yet, so nothing was closed).
+$AnswerWindow = 'qKVM Desktop quit answer'
+function Get-ShownWindows([int] $Id) { return [QkvmVm]::VisibleWindowsOf([uint32] $Id) }
+function Test-HearsSetup([int] $Id) { return [bool] [QkvmVm]::TitleOf([uint32] $Id, $AnswerWindow) }
+function Wait-Started([int] $Id, [System.Collections.ArrayList] $Failures, [string] $What = 'the program', [switch] $HearsNobody) {
+    <# Waits until a start is over: the program shows a window and, but for a copy that Setup cannot ask (-HearsNobody),
+    has the window that answers Setup; 30 s each. Then two seconds more: the steps are about a program that runs, and not
+    about one that has shown its window this moment. #>
+    if (-not (Wait-Until { (Get-ShownWindows $Id) -gt 0 } 30)) { [void] $Failures.Add("$What showed no window within 30 s of its start") }
+    if (-not $HearsNobody -and -not (Wait-Until { Test-HearsSetup $Id } 30)) { [void] $Failures.Add("$What had no window that answers Setup within 30 s of its start") }
+    Start-Sleep -Seconds 2
+}
+function Close-ByItsWindow($Process, [System.Collections.ArrayList] $Failures, [string] $What = 'the program') {
+    <# Asks a program to close as a person does, by its window, and says so where Windows found none to ask. (A Process
+    remembers what it found first, no window too: so it looks anew.) #>
+    $Process.Refresh()
+    if (-not $Process.CloseMainWindow()) { [void] $Failures.Add("$What was not asked to close: Windows found no window of it to close (CloseMainWindow answered False)") }
+}
+
 # (The new version first: 17 left nothing installed.)
 $installed = Invoke-Setup $Setup "$SilentArguments /LOG=`"$(Get-Log '18-install-first')`""
 $firstFailures = New-Object System.Collections.ArrayList
@@ -2395,11 +2420,17 @@ if (-not (Set-StaysInTray $true)) { [void] $failures.Add('the program''s setting
 $started = Start-Program
 $trayId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
+Wait-Started $trayId $failures
+Close-ByItsWindow $started.Process $failures
+# (Waited for until it is so, 15 s; and looked at once more 3 s later, each by itself: a program that ends for its window's
+# close is there, with its icon and no window, for a moment too.)
+[void] (Wait-Until { (Get-Process -Id $trayId -ErrorAction SilentlyContinue) -and (Get-ShownWindows $trayId) -eq 0 -and [QkvmVm]::HasWindowOfKind($trayId, $IconWindow) } 15)
 Start-Sleep -Seconds 3
-[void] $started.Process.CloseMainWindow()
-Start-Sleep -Seconds 3
-$onlyTray = (Get-Process -Id $trayId -ErrorAction SilentlyContinue) -and [QkvmVm]::VisibleWindowsOf($trayId) -eq 0 -and [QkvmVm]::HasWindowOfKind($trayId, $IconWindow)
-if (-not $onlyTray) { [void] $failures.Add('the program did not go on in the tray alone, with no window to be seen') }
+$inTheTray = [ordered]@{ runs = [bool] (Get-Process -Id $trayId -ErrorAction SilentlyContinue); windows = (Get-ShownWindows $trayId); icon = [QkvmVm]::HasWindowOfKind($trayId, $IconWindow) }
+if (-not $inTheTray.runs) { [void] $failures.Add('the program ended as its window was closed, where it was to go on in the tray') }
+if ($inTheTray.windows -ne 0) { [void] $failures.Add("the program was to go on in the tray alone, and shows $($inTheTray.windows) window(s) 15 s after its window was closed") }
+if ($inTheTray.runs -and -not $inTheTray.icon) { [void] $failures.Add('the program goes on with no icon in the notification area 15 s after its window was closed') }
+$onlyTray = $inTheTray.runs -and $inTheTray.windows -eq 0 -and $inTheTray.icon
 $run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 180
 if ($run.Exit -ne 0) { [void] $failures.Add("the setup ended with $($run.Exit)") }
 $said = Read-Log '18-tray-only-closed'
@@ -2413,7 +2444,7 @@ Test-StartedAgain '18-tray-only-closed' $failures $true
 $how = Stop-Program
 if (-not (Set-StaysInTray $false)) { [void] $failures.Add('the program''s setting stay_in_tray could not be put back') }
 Test-Data $failures -ProgramStarted
-Write-Step '18' 'tray-only-closed' $began $failures ([ordered]@{ run = $run; firstInstall = $installed; onlyInTheTray = [bool] $onlyTray; files = $state.Files.Count; ended = $how })
+Write-Step '18' 'tray-only-closed' $began $failures ([ordered]@{ run = $run; firstInstall = $installed; onlyInTheTray = [bool] $onlyTray; inTheTray = $inTheTray; files = $state.Files.Count; ended = $how })
 
 # --- 19 the program holding what its end would cut: nothing changed, its sentence in the result line; and a record left
 # from before whose doubt is over holds nothing (B12)
@@ -2441,11 +2472,11 @@ $named19 = { (Test-Path -LiteralPath $OverridesFile) -and ([IO.File]::ReadAllTex
 $started = Start-Program
 $overId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
+Wait-Started $overId $failures
 if (-not (Wait-Until { -not (& $named19) } 10)) {
     [void] $failures.Add('the program did not let go at its start of the record of a server on no card whose doubt was over (SetupOverrides::prune)')
 }
 $prunedBytes = if (Test-Path -LiteralPath $OverridesFile) { [IO.File]::ReadAllBytes($OverridesFile) } else { [byte[]] @() }
-Start-Sleep -Seconds 5
 $over = Invoke-Setup $Setup "$SilentArguments /LOG=`"$(Get-Log '19-doubt-over')`"" 180
 if ($over.Exit -ne 0) { [void] $failures.Add("with a note whose doubt is over, the setup ended with $($over.Exit), not 0") }
 if (Get-Process -Id $overId -ErrorAction SilentlyContinue) { [void] $failures.Add('with a note whose doubt is over, the program was not closed') }
@@ -2463,7 +2494,7 @@ $noted = '{"version":1,"servers":[{"address":"https://127.0.0.1:9/","machine":""
 $started = Start-Program
 $busyId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $busyId $failures
 $before = Get-Installed
 $run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 180
 if ($run.Exit -ne 7) { [void] $failures.Add("the setup ended with $($run.Exit), not 7") }
@@ -2492,7 +2523,7 @@ $failures = New-Object System.Collections.ArrayList
 $started = Start-Program
 $hungId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $hungId $failures
 $suspended = [QkvmVm]::NtSuspendProcess($started.Process.Handle) -eq 0
 if (-not $suspended) { [void] $failures.Add('the program could not be suspended') }
 try {
@@ -2528,7 +2559,7 @@ Copy-Item -LiteralPath $App -Destination $zip -Recurse
 foreach ($own in 'qkvm-desktop.installed', 'unins000.exe', 'unins000.dat') { Remove-Item -LiteralPath (Join-Path $zip $own) -Force -ErrorAction SilentlyContinue }
 $other = Start-Process -FilePath (Join-Path $zip 'qkvm-desktop.exe') -WorkingDirectory $zip -PassThru
 if (-not (Wait-Until { Test-ProgramRunning } 30)) { [void] $failures.Add('the copy from another folder did not start') }
-Start-Sleep -Seconds 3
+Wait-Started $other.Id $failures 'the copy from another folder' -HearsNobody
 if (@(Get-ProgramProcesses).Count) { [void] $failures.Add('the installed program runs beside the other copy') }
 $run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$(Get-Log '21-zip-copy-beside')`"" 180
 if ($run.Exit -ne 0) { [void] $failures.Add("the setup ended with $($run.Exit)") }
@@ -2538,7 +2569,7 @@ if (-not (Get-Process -Id $other.Id -ErrorAction SilentlyContinue)) { [void] $fa
 $state = Test-Installed $newVersion $failures
 Start-Sleep -Seconds 3
 if (@(Get-ProgramProcesses).Count) { [void] $failures.Add('the setup started the installed program') }
-[void] $other.CloseMainWindow()
+Close-ByItsWindow $other $failures 'the copy from another folder'
 if (-not $other.WaitForExit(10000)) { Stop-ById $other.Id }
 [void] (Wait-Until { -not (Test-ProgramRunning) } 10)
 Remove-Item -LiteralPath $zip -Recurse -Force -ErrorAction SilentlyContinue
@@ -2551,7 +2582,7 @@ $failures = New-Object System.Collections.ArrayList
 $started = Start-Program
 $hungId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $hungId $failures
 if ([QkvmVm]::NtSuspendProcess($started.Process.Handle) -ne 0) { [void] $failures.Add('the program could not be suspended') }
 $waitedForIt = $null
 try {
@@ -2589,7 +2620,7 @@ $asksIt = [version] $oldVersion -ge [version] '0.1.2'
 $started = Start-Program
 $olderId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the older program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $olderId $failures 'the older program' -HearsNobody:(-not $asksIt)
 $before = Get-Installed
 $hand = $null
 try {
@@ -2631,11 +2662,10 @@ Write-Step '23' 'older-running' $began $failures ([ordered]@{ olderAsked = $asks
 # --- 24 a request Setup gave up on: the program's interface stalled past Setup's wait, then answering again (review M1)
 $began = [DateTime]::UtcNow
 $failures = New-Object System.Collections.ArrayList
-$AnswerWindow = 'qKVM Desktop quit answer'
 $started = Start-Program
 $stallId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $stallId $failures
 $before = Get-Installed
 # Silent: the interface stalls (its thread alone suspended, the rest of the program running), the setup gives up and
 # changes nothing; the interface answers again, and the program, hearing the request now, stays.
@@ -2654,7 +2684,9 @@ if ($resultLines.Count -ne 1 -or $resultLines[0] -cne 'qKVM-RESULT: 7 nothing wa
 }
 if ((Read-Log '24-stalled-given-up') -notmatch 'Withdrew the request to close\.') { [void] $failures.Add('the setup''s log does not say it withdrew its request') }
 Test-Unchanged $before $failures
-Start-Sleep -Seconds 15
+# (Its word that the request came too late is waited for; and that it stays, looked at 10 s after that.)
+[void] (Wait-Until { [QkvmVm]::TitleOf([uint32] $stallId, $AnswerWindow) -match '^1\* .*too late' } 30)
+Start-Sleep -Seconds 10
 $silentAlive = [bool] (Get-Process -Id $stallId -ErrorAction SilentlyContinue)
 if (-not $silentAlive) { [void] $failures.Add('once its interface answered again, the program closed for a setup that had given up') }
 $silentAnswer = [QkvmVm]::TitleOf([uint32] $stallId, $AnswerWindow)
@@ -2670,7 +2702,8 @@ try {
             Start-Sleep -Seconds 2
             [QkvmVm]::ResumeAndLetGo($script:stalled24)
             $script:stalled24 = [IntPtr]::Zero
-            Start-Sleep -Seconds 15
+            [void] (Wait-Until { [QkvmVm]::TitleOf([uint32] $stallId, $AnswerWindow) -match '^2\* .*too late' } 30)
+            Start-Sleep -Seconds 10
             $script:alive24 = [bool] (Get-Process -Id $stallId -ErrorAction SilentlyContinue)
             $script:answer24 = [QkvmVm]::TitleOf([uint32] $stallId, $AnswerWindow)
         }, 'Cancel', 'Yes')
@@ -2702,7 +2735,7 @@ if ($fresh.Exit -ne 0) { [void] $failures.Add("the fresh install ended with $($f
 $state = Test-Installed $newVersion $failures
 $started = Start-Program
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $started.Process.Id $failures
 $before = Get-Installed
 $run = Invoke-Setup (Join-Path $App 'unins000.exe') "$SilentArguments /LOG=`"$(Get-Log '25-uninstall-refused')`"" 120
 if ($run.Exit -eq 0) { [void] $failures.Add('the uninstaller ended with 0 while the program ran') }
@@ -2745,7 +2778,7 @@ $failures = New-Object System.Collections.ArrayList
 $started = Start-Program
 $closedId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $closedId $failures
 $before = Get-Installed
 # (A file of the package that the program does not load, held so that it cannot be replaced: the setup finds it only
 # once it has closed the program, which holds the program's own files.)
@@ -2783,8 +2816,8 @@ try {
     $started = Start-Program
     $deafId = $started.Process.Id
     if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-    Start-Sleep -Seconds 5
-    if ([QkvmVm]::TitleOf([uint32] $deafId, 'qKVM Desktop quit answer')) { [void] $failures.Add('a copy whose request was taken first has an answer window') }
+    Wait-Started $deafId $failures -HearsNobody
+    if (Test-HearsSetup $deafId) { [void] $failures.Add('a copy whose request was taken first has an answer window') }
     $before = Get-Installed
     $run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$(Get-Log '27-cannot-be-asked')`"" 180
     if ($run.Exit -ne 7) { [void] $failures.Add("the setup ended with $($run.Exit), not 7") }
@@ -2823,8 +2856,7 @@ try {
     $started = Start-Program
     $ownId = $started.Process.Id
     if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-    Start-Sleep -Seconds 5
-    if (-not [QkvmVm]::TitleOf([uint32] $ownId, 'qKVM Desktop quit answer')) { [void] $failures.Add('a copy beside another account''s names has no answer window') }
+    Wait-Started $ownId $failures 'a copy beside another account''s names'
     $run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$(Get-Log '27a-names-of-the-account')`"" 180
     if ($run.Exit -ne 0) { [void] $failures.Add("the setup ended with $($run.Exit)") }
     $said = Read-Log '27a-names-of-the-account'
@@ -2850,7 +2882,7 @@ $failures = New-Object System.Collections.ArrayList
 $started = Start-Program
 $busyId = $started.Process.Id
 if (-not $started.Up) { [void] $failures.Add('the program did not start') }
-Start-Sleep -Seconds 5
+Wait-Started $busyId $failures
 $script:stalled28 = [QkvmVm]::SuspendFirstThread($busyId)
 if ($script:stalled28 -eq [IntPtr]::Zero) { [void] $failures.Add('the program''s interface could not be stalled') }
 $script:resumedAt28 = $null
@@ -3416,9 +3448,13 @@ $run = Invoke-Setup $Setup "$SilentArguments /LOG=`"$log`"" 300 {
     param($process, $gone)
     if ($script:madeReadOnly38 -eq 0 -and (Read-Shared $log).Contains('Dest filename:')) {
         foreach ($name in Get-SetAside) {
-            $file = Get-Item -LiteralPath (Join-Path $App $name) -Force
-            $file.Attributes = $file.Attributes -bor [IO.FileAttributes]::ReadOnly
-            $script:madeReadOnly38++
+            # (One that the setup has removed since the list was made is passed by: where this look comes late, the copy may
+            # be over. How many were made read-only is judged below.)
+            try {
+                $file = Get-Item -LiteralPath (Join-Path $App $name) -Force
+                $file.Attributes = $file.Attributes -bor [IO.FileAttributes]::ReadOnly
+                $script:madeReadOnly38++
+            } catch [Management.Automation.ItemNotFoundException], [IO.FileNotFoundException], [IO.DirectoryNotFoundException] { }
         }
     }
     return $false

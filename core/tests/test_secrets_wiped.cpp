@@ -33,6 +33,7 @@
 #include <qkvm/core/jetkvm_device.h>
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_editing.h>
+#include <qkvm/core/kvmd_codes.h>
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/pacing_file.h>
@@ -664,7 +665,7 @@ struct AQkvm {
         if (asked.path == "/api/v1/export") {
             return core::testing::Answered{200, R"({"format": "qkvm-export", "sealed": {}})"};
         }
-        if (asked.path == "/api/v1/devices/m1/actions") {
+        if (asked.path == "/api/v1/devices/m1/actions" || asked.path == "/api/v1/devices/m1/code") {
             return core::testing::Answered{200, R"({"ok": true})"};
         }
         if (asked.path == "/api/v1/import/read") {
@@ -963,6 +964,28 @@ private slots:
             return answerTo<core::KvmdDevice::Identity>([&device](auto done) { device.identify(std::move(done)); })
                 .ok();
         });
+        // (And of one that asks for a two-factor code: the code as somebody typed it, and the password it went behind.)
+        for (const bool theCode : {true, false}) {
+            lookAtWhatIsGivenBack(
+                wrong, theCode ? u"a kvmd's two-factor code"_s : u"the password a code went behind"_s,
+                theCode ? "739164" : "kvmdThree6Tz9w", [theCode](QString secret) {
+                    const OnItsOwnThread<core::testing::MadeUpKvm> kvm([theCode](core::testing::MadeUpKvm& made) {
+                        made.password = theCode ? u"another"_s : u"kvmdThree6Tz9w"_s;
+                        made.asksForACode = true;
+                        made.codes = {u"739164"_s};
+                    });
+                    core::KvmdDevice::Where where;
+                    where.address = kvm.address();
+                    where.twoFactor = true;
+                    core::KvmdDevice::Pace pace;
+                    pace.pacing = std::make_shared<core::SignInPacing>();
+                    pace.codes = std::make_shared<core::KvmdCodes>();
+                    QString password = theCode ? u"another"_s : std::exchange(secret, u"739 164"_s);
+                    core::KvmdDevice device(where, std::move(password), pace);
+                    return answerTo<void>([&](auto done) { device.signInWithCode(std::move(secret), std::move(done)); })
+                        .ok();
+                });
+        }
         lookAtWhatIsGivenBack(wrong, u"a JetKVM's sign-in"_s, "jetkvmTwo8Ry5c", [](QString password) {
             const OnItsOwnThread<core::testing::JetKvmByHand> jet(
                 [](core::testing::JetKvmByHand& made) { made.password = u"jetkvmTwo8Ry5c"_s; });
@@ -1198,6 +1221,14 @@ private slots:
                             [&](auto done) { client.pollHandoff(begun, verifier, std::move(done)); })
                      .ok();
              });
+        // (And a two-factor code typed for a KVM of the server's.)
+        road(u"a two-factor code"_s, "846205", [](core::ServerClient& client, const QString& code) {
+            return answerTo<void>([&](auto done) {
+                       client.typeCode(u"m1"_s, QString(code.constData(), code.size()),
+                                       QString::fromLatin1(core::testing::aTarget), QString(), std::move(done));
+                   })
+                .ok();
+        });
         // (And a text typed on a machine through the server, which may be a password: the second security review of
         // 0.3.0, as 1-C4 was checked.)
         road(u"a text typed on a machine"_s, "qkvmSix8Nb4r", [](core::ServerClient& client, const QString& text) {
@@ -1253,6 +1284,35 @@ private slots:
             }
             const auto& result = told.constFirst().result;
             return !result.ok() && result.error().code == "auth_failed";
+        });
+        // (And the two-factor code typed in either, refused here.)
+        const OnItsOwnThread<core::testing::MadeUpKvm> asksForACode(
+            [](core::testing::MadeUpKvm& made) { made.asksForACode = true; });
+        lookAtWhatIsGivenBack(wrong, u"a code in the Add box"_s, "517283", [&wall, &asksForACode](QString code) {
+            core::KvmAdding adding(wall, core::KvmAdding::Pace{});
+            core::KvmAdding::Typed typed;
+            typed.address = asksForACode.address().toString();
+            typed.password = u"secret"_s;
+            typed.twoFactor = true;
+            typed.code = std::move(code);
+            const auto added = answerTo<core::KvmAdding::Added>(
+                [&adding, &typed](auto done) { adding.add(std::move(typed), std::move(done)); });
+            return !added.ok() && added.error().code == "code_refused";
+        });
+        lookAtWhatIsGivenBack(wrong, u"a code in the Change box"_s, "628394", [&wall, &id](QString code) {
+            core::KvmEditing editing(wall, core::KvmEditing::Pace{});
+            core::KvmEditing::Typed typed;
+            typed.address = wall.kvms().constFirst().address;
+            typed.twoFactor = true;
+            typed.code = std::move(code);
+            QList<core::KvmEditing::Outcome> told;
+            editing.change(id.value(), std::move(typed),
+                           [&told](const core::KvmEditing::Outcome& outcome) { told.append(outcome); });
+            if (!QTest::qWaitFor([&told] { return !told.isEmpty(); }, 20000)) {
+                return false;
+            }
+            const auto& result = told.constFirst().result;
+            return !result.ok() && result.error().code == "code_refused";
         });
         QVERIFY2(wrong.isEmpty(), qPrintable(wrong.join(u"; "_s)));
 #endif

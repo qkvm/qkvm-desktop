@@ -63,6 +63,8 @@ Said saidOf(DeviceLine::End why, const QString& host)
         return {"cert_invalid", "The device's certificate is not trusted"};
     case DeviceLine::End::CertificateChainNotSent:
         return {"cert_invalid", kvm::chainNotSentSentence};
+    case DeviceLine::End::CertificateRevoked:
+        return {"cert_invalid", kvm::revokedSentence};
     case DeviceLine::End::CertificateOfUnknownSigner:
         return {"cert_invalid", kvm::bySignerSentence(host)};
     case DeviceLine::End::Silent:

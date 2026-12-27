@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include <cwchar>
 #include <filesystem>
+#include <memory>
 #include <thread>
 #include <vector>
 
@@ -558,12 +559,15 @@ private slots:
         QFETCH(int, wholeMs);
         QFETCH(bool, afterTheGoodbyes);
         std::atomic<int> deletions{0};
-        StandIn controller([&deletions](const Asked& asked) {
+        // (Where the end is to come before the goodbyes are over, they are over only once it has come.)
+        const auto held = std::make_shared<std::atomic<bool>>(!afterTheGoodbyes);
+        StandIn controller([&deletions, held](const Asked& asked) {
             if (asked.method == "DELETE") {
                 ++deletions;
             }
             Answered later{204, QByteArray()};
             later.afterMs = 1500;
+            later.held = held;
             return later;
         });
         QTemporaryDir folder;
@@ -574,7 +578,10 @@ private slots:
         clock.start();
         std::atomic<qint64> endedAt{-1};
         ui::HandOverEnd end({std::chrono::milliseconds(wholeMs), std::chrono::milliseconds(300)},
-                            [&endedAt, &clock] { endedAt = clock.elapsed(); });
+                            [&endedAt, &clock, held] {
+                                endedAt = clock.elapsed();
+                                held->store(false);
+                            });
         const auto stop = qScopeGuard([&end] { end.cancel(); });
         end.begin();
         core::ControllerGoodbyes::program().giveBack({QUrl(controller.address()), false, {}}, 5000,
@@ -590,15 +597,26 @@ private slots:
                      qPrintable(u"%1 after %2"_s.arg(endedAt.load()).arg(goodbyesOver)));
         } else {
             QVERIFY(endedAt.load() >= 0);
-            QVERIFY2(endedAt.load() >= 500 && endedAt.load() < goodbyesOver,
+            QVERIFY2(endedAt.load() >= 500 && endedAt.load() <= goodbyesOver,
                      qPrintable(u"%1 before %2"_s.arg(endedAt.load()).arg(goodbyesOver)));
         }
     }
 
     // The program that has handed over to Setup ends within its time, whatever holds up its quit: its mutex (as the
     // program's single-instance one) goes with it, and Setup, which waits for that, goes on.
+    // So does one whose own is all over, and whose very last is held up: Qt's end, by a name that Windows is looking up
+    // on a network that answers nothing. It ends with the code it was to end with.
+    void aProgramThatHandedOverEndsInTimeEvenWhereItsQuitIsStuck_data()
+    {
+        QTest::addColumn<QString>("more");
+        QTest::addColumn<int>("code");
+        QTest::newRow("handed over, its quit stuck") << QString() << 0;
+        QTest::newRow("its very last stuck") << u" 7"_s << 7;
+    }
     void aProgramThatHandedOverEndsInTimeEvenWhereItsQuitIsStuck()
     {
+        QFETCH(const QString, more);
+        QFETCH(const int, code);
         const QString mutex = u"Local\\qkvm-test-stuck-"_s + QString::number(QCoreApplication::applicationPid()) +
                               u'-' + QString::number(QDateTime::currentMSecsSinceEpoch());
         STARTUPINFOW start{};
@@ -607,7 +625,7 @@ private slots:
         const std::wstring program =
             QDir::toNativeSeparators(QCoreApplication::applicationDirPath() + u"/qkvm-test-stuck-program.exe"_s)
                 .toStdWString();
-        std::wstring line = L"\"" + program + L"\" \"" + mutex.toStdWString() + L"\" 500";
+        std::wstring line = L"\"" + program + L"\" \"" + mutex.toStdWString() + L"\" 500" + more.toStdWString();
         QVERIFY(CreateProcessW(program.c_str(), line.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &start,
                                &made) != FALSE);
         CloseHandle(made.hThread);
@@ -624,11 +642,11 @@ private slots:
             TerminateProcess(made.hProcess, 1);
             WaitForSingleObject(made.hProcess, 5000);
         }
-        DWORD code = 1;
-        GetExitCodeProcess(made.hProcess, &code);
+        DWORD with = 1;
+        GetExitCodeProcess(made.hProcess, &with);
         CloseHandle(made.hProcess);
-        QVERIFY2(ended, "The program that handed over did not end within its time.");
-        QCOMPARE(code, DWORD{0});
+        QVERIFY2(ended, "The program did not end within its time.");
+        QCOMPARE(with, static_cast<DWORD>(code));
         QVERIFY(!held());
     }
 

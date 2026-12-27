@@ -4,7 +4,7 @@
 // 127.0.0.1, of a server whose maker is trusted for as long as a case runs.
 //
 // The certificates are signed here by Windows, with a maker's key that is in this program's memory alone; the server's
-// own key is tls\second's (tools/make_testdata.ps1).
+// own key is tls\comet's (tools/make_testdata.ps1).
 
 #include <algorithm>
 #include <atomic>
@@ -43,6 +43,7 @@
 #include <qkvm/core/vnc_device.h>
 
 #include "stand_in.h"
+#include "turns_of_this_thread.h"
 
 #include <qt_windows.h>
 
@@ -127,13 +128,14 @@ public:
 
     const QSslCertificate& certificate() const { return m_certificate; }
 
-    // For a server that has tls\second's key. `policiesNobodyReads`: and with something for its policies that is none,
-    // which Windows objects to without naming a certificate.
+    // For a server that has tls\comet's key: that certificate is called "localhost" as some of these are, and what is
+    // called the same has one key (certificates_by_hand.h). `policiesNobodyReads`: and with something for its policies
+    // that is none, which Windows objects to without naming a certificate.
     QSslCertificate certifies(const Whom& whom, bool policiesNobodyReads = false) const
     {
-        const QByteArray second = StandIn::certificateIn(QStringLiteral(QKVM_TESTDATA "/tls/second.crt")).toDer();
+        const QByteArray comet = StandIn::certificateIn(QStringLiteral(QKVM_TESTDATA "/tls/comet.crt")).toDer();
         const CERT_CONTEXT* const its = CertCreateCertificateContext(
-            X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(second.constData()), static_cast<DWORD>(second.size()));
+            X509_ASN_ENCODING, reinterpret_cast<const BYTE*>(comet.constData()), static_cast<DWORD>(comet.size()));
         if (its == nullptr) {
             return QSslCertificate();
         }
@@ -408,8 +410,9 @@ Came goes(Kind kind, const QString& address, const QByteArray& knownBy = {})
         QUrl live(address + u"/api/v1/live"_s);
         live.setScheme(u"wss"_s);
         LiveLink link(QNetworkRequest(live), "a-pass"_ba, Live::Need{}, knownBy, LiveLink::Watch{});
-        QObject::connect(&link, &Live::closed, &link, [&](const QString& code, const QString& /*message*/) {
+        QObject::connect(&link, &Live::closed, &link, [&](const QString& code, const QString& message) {
             came.why = code.toStdString();
+            came.said = message.toStdString();
             over = true;
         });
         turnUntil([&] { return over || link.isOpen(); }, 30'000);
@@ -705,6 +708,9 @@ private slots:
         const Came asked = goes(Kind::ServerQuestions, address, kept);
         QCOMPARE(asked.why, ServerClient::certificateSignerUnknown);
         QCOMPARE(QString::fromStdString(asked.said), ofAServer);
+        const Came live = goes(Kind::ServerWebsocket, address, kept);
+        QCOMPARE(live.why, ServerClient::certificateSignerUnknown);
+        QCOMPARE(QString::fromStdString(live.said), ofAServer);
         // A KVM's line for keyboard and mouse.
         KvmdConsoleLine::Where console;
         console.address = QUrl(address);
@@ -721,8 +727,21 @@ private slots:
         VncDevice::Pace pace;
         pace.pacing = pacing;
         VncDevice vnc({QString(address).replace(u"https://"_s, u"vncs://"_s), true, kept}, u"secret"_s, pace);
-        vnc.look();
-        QTRY_COMPARE_WITH_TIMEOUT(vnc.status().errorCode, u"cert_invalid"_s, 20'000);
+        // (Looked at until it says so: a PC that stands still for a quarter of a second ends the line of a look,
+        // DeviceLine::Limits::lateAfterMs, and the next look has one of its own.)
+        QString before;
+        QVERIFY2(QTest::qWaitFor(
+                     [&vnc, &before] {
+                         vnc.look();
+                         const QString said = vnc.status().errorCode;
+                         if (said != before && said != u"cert_invalid"_s) {
+                             qInfo().noquote() << "begun anew: a look said" << said;
+                         }
+                         before = said;
+                         return said == u"cert_invalid"_s;
+                     },
+                     20'000),
+                 qPrintable(vnc.status().errorCode));
         QCOMPARE(vnc.status().errorMessage, ofADevice);
         // And the wall's own words, before a KVM of its has said what it is.
         KvmProbe::Found found;
@@ -799,13 +818,17 @@ private slots:
         way.holds = false;
         way.to = device.serverPort();
         QTRY_VERIFY(another.lines > 0 || way.waiting() == 0);
-        QTest::qWait(500); // (up, or fallen: the case is about either)
+        TurnsOfThisThread turns;
+        turns.wait(500); // (up, or fallen: the case is about either)
         // Two at once: one on each line, were both there.
         const qsizetype before = heardBy(device);
+        const int overBefore = over;
         hold->store(true);
         asks();
         asks();
-        QTRY_COMPARE(heardBy(device) + heardBy(another), before + 2);
+        // (Each is heard, or over unheard: one that was to go on the line that shows another name, where that was still
+        // being made.)
+        QTRY_COMPARE(heardBy(device) + heardBy(another) + (over - overBefore), before + 2);
         hold->store(false);
         QTRY_COMPARE(over, asked);
         QCOMPARE(heardBy(another), 0);
@@ -945,7 +968,7 @@ private slots:
     }
 
 private:
-    // The certificate as a file, its maker's behind it, with tls\second's key.
+    // The certificate as a file, its maker's behind it, with tls\comet's key.
     Tls filesOf(const QSslCertificate& certificate)
     {
         const QString file = m_files.filePath(u"%1.crt"_s.arg(++m_count));
@@ -953,7 +976,7 @@ private:
         if (kept.open(QIODevice::WriteOnly)) {
             kept.write(certificate.toPem() + m_maker.certificate().toPem());
         }
-        return {file, QStringLiteral(QKVM_TESTDATA "/tls/second.key")};
+        return {file, QStringLiteral(QKVM_TESTDATA "/tls/comet.key")};
     }
 
     Maker m_maker;

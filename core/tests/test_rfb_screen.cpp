@@ -23,6 +23,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include <qkvm/base/screen_still.h>
@@ -160,6 +161,12 @@ struct VncRig {
                          [this](const QString& code, const QString& message) { ended.emplace_back(code, message); });
     }
 
+    void keepLooking()
+    {
+        looks.start(100);
+        QObject::connect(&looks, &QTimer::timeout, screen.get(), [this] { static_cast<void>(screen->look()); });
+    }
+
     // Keeps the session every 100 ms while it lives, as the wall's look at its status does, nobody watching.
     void keepKeeping()
     {
@@ -179,6 +186,7 @@ struct VncRig {
     aspeed::Picture last;
     std::vector<std::pair<QString, QString>> ended;
     QTimer keeps;
+    QTimer looks;
     std::unique_ptr<RfbScreen> screen;
 };
 
@@ -318,6 +326,53 @@ std::string codeIn(const std::optional<qkvm::base::Result<T>>& answer)
 std::span<const std::uint8_t> spanOf(const QByteArray& bytes)
 {
     return {reinterpret_cast<const std::uint8_t*>(bytes.data()), static_cast<std::size_t>(bytes.size())};
+}
+
+// What came on a session, and all of a wire for a check that failed.
+using rfbt::cameOn;
+using Said = std::vector<std::string>;
+const char* listed(const Said& wire)
+{
+    static std::string all;
+    all.clear();
+    for (const std::string& one : wire) {
+        all += (all.empty() ? "" : ", ") + one;
+    }
+    return all.c_str();
+}
+
+// The turn for keys and the pointer, asked for until it is given (a session that ended soon has the next wait a while,
+// and an asking is refused till then); none where it did not come.
+std::optional<ServerConsole::Turn> turnOf(RfbScreen& screen, int withinMs = 15000)
+{
+    QElapsedTimer took;
+    took.start();
+    while (took.elapsed() < withinMs) {
+        auto given = std::make_shared<std::optional<qkvm::base::Result<ServerConsole::Turn>>>();
+        screen.askForInput([given](qkvm::base::Result<ServerConsole::Turn> turn) { given->emplace(std::move(turn)); });
+        if (!QTest::qWaitFor([&given] { return given->has_value(); }, withinMs)) {
+            return std::nullopt;
+        }
+        if (const ServerConsole::Turn turn = turnIn(*given); turn >= 0) {
+            return turn;
+        }
+        QTest::qWait(50);
+    }
+    return std::nullopt;
+}
+
+// Whether the screen was asked for at its own pace on that session after one pixel of it was: that pixel was answered.
+bool askedOnAfterThePixel(int session, const Said& wire)
+{
+    const Said asked = cameOn(session, wire, {"asks"});
+    const auto pixel = std::ranges::find(asked, "asks for a pixel");
+    return pixel != asked.end() && std::ranges::find(pixel, asked.end(), "asks for what changed") != asked.end();
+}
+
+// Looked at until that session of the console's shows its first frame.
+bool looksUntilShown(RfbScreen& screen, int session, const RfbConsoleByHand& console)
+{
+    return QTest::qWaitFor([&] { return screen.look().ok() && console.sessions == session; }, 10000);
 }
 
 } // namespace
@@ -1693,6 +1748,406 @@ private slots:
         QCOMPARE(codeIn(typed), std::string("ok"));
         QTRY_COMPARE_WITH_TIMEOUT(rig.console.keys.size(), std::size_t{4}, 3000);
         QVERIFY(rig.console.keys.front() == (std::pair<std::uint32_t, bool>{0x64, true}));
+    }
+
+    // --- What a session left down (0.6.0) -----------------------------------------------------------------------
+    //
+    // A line that falls, or a session its server ends, while a key or a button is down: the finger that lets go
+    // afterwards says it to nobody, and the server may well keep it down (until 0.6.0 the next session began as if
+    // nothing were). The next session lets go of it first.
+
+    void whatAFallenLineLeftDownIsLetGoOfFirstOnTheNextSession_data()
+    {
+        QTest::addColumn<bool>("pressedAgain");
+        QTest::addColumn<bool>("quiet");
+        QTest::newRow("nothing pressed after it") << false << false;
+        QTest::newRow("the same pressed again after it") << true << false;
+        QTest::newRow("nothing pressed after it, a still screen") << false << true;
+        QTest::newRow("the same pressed again after it, a still screen") << true << true;
+    }
+    void whatAFallenLineLeftDownIsLetGoOfFirstOnTheNextSession()
+    {
+        QFETCH(bool, pressedAgain);
+        QFETCH(bool, quiet);
+        VncRig rig;
+        rig.server.answersChanges = !quiet;
+        rig.keepKeeping();
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok()); // left Ctrl
+        QVERIFY(rig.screen->mouse(1, 16383, 16383, 0, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(1, rig.server.wire).size(), std::size_t{2}, 5000);
+        const Said down = cameOn(1, rig.server.wire);
+        QCOMPARE(down.front(), std::string("key ffe3 down"));
+        QVERIFY2(down.back().starts_with("pointer 1 at "), down.back().c_str());
+        const std::string there = down.back().substr(std::string_view("pointer 1 at ").size());
+        rig.server.hangUp();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+
+        // The next: let go of first, the keys and then the pointer, at the place it was, before anything of whoever has
+        // the next turn.
+        const std::optional<ServerConsole::Turn> next = turnOf(*rig.screen);
+        QVERIFY(next.has_value());
+        Said wanted{"key ffe3 up", "pointer 0 at " + there};
+        if (pressedAgain) {
+            QVERIFY(rig.screen->keyboard({0x01, {}}, next.value_or(-1)).ok());
+            QVERIFY(rig.screen->mouse(1, 16383, 16383, 0, next.value_or(-1)).ok());
+            wanted.insert(wanted.end(), down.begin(), down.end());
+        } else {
+            QVERIFY(rig.screen->keyboard({}, next.value_or(-1)).ok());
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(2, rig.server.wire).size(), wanted.size(), 5000);
+        QVERIFY2(cameOn(2, rig.server.wire) == wanted, listed(rig.server.wire));
+        // Whether that was read is asked for behind it, once or twice, and it is said no more: once the screen is asked
+        // for at its own pace again, the server has answered.
+        QTRY_VERIFY2_WITH_TIMEOUT(askedOnAfterThePixel(2, rig.server.wire), listed(rig.server.wire), 10000);
+        QVERIFY2(cameOn(2, rig.server.wire) == wanted, listed(rig.server.wire));
+        if (pressedAgain) {
+            QVERIFY(rig.screen->keyboard({}, next.value_or(-1)).ok());
+            QVERIFY(rig.screen->mouse(0, 16383, 16383, 0, next.value_or(-1)).ok());
+            wanted.insert(wanted.end(), {"key ffe3 up", "pointer 0 at " + there});
+            QTRY_COMPARE_WITH_TIMEOUT(cameOn(2, rig.server.wire).size(), wanted.size(), 5000);
+            return;
+        }
+        // The one after that has nothing to let go of.
+        rig.server.hangUp();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{2}, 5000);
+        QVERIFY(turnOf(*rig.screen).has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(!cameOn(3, rig.server.wire, {"asks"}).empty(), 5000);
+        QTest::qWait(300);
+        QVERIFY2(cameOn(3, rig.server.wire).empty(), listed(rig.server.wire));
+    }
+
+    void aLettingGoTheServerNeverReadIsSaidOnceMore()
+    {
+        // The finger lets go as the line is falling: what is said then goes into a line nobody reads any more, and
+        // counts for nothing. (RFB answers no key.)
+        VncRig rig;
+        rig.server.hangsUpAfterKeys = 1; // (the key's going down is the last it reads on that line)
+        rig.keepKeeping();
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QVERIFY(rig.screen->keyboard({}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QCOMPARE(rig.server.stillDown().size(), std::size_t{1});
+        rig.server.hangsUpAfterKeys = 0;
+        QTRY_VERIFY2_WITH_TIMEOUT(rig.server.stillDown().empty(), listed(rig.server.wire), 10000);
+        QVERIFY2(cameOn(2, rig.server.wire) == Said{"key ffe3 up"}, listed(rig.server.wire));
+    }
+
+    void whatWasLetGoOfAndReadIsSaidNoMore()
+    {
+        // The usual case: let go of on the session it was pressed on, and the screen asked for and answered since.
+        VncRig rig;
+        rig.keepKeeping();
+        rig.keepLooking();
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {0x04}}, first.value_or(-1)).ok());
+        QVERIFY(rig.screen->mouse(1, 100, 100, 0, first.value_or(-1)).ok());
+        QVERIFY(rig.screen->keyboard({}, first.value_or(-1)).ok());
+        QVERIFY(rig.screen->mouse(0, 100, 100, 1, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.server.pointers.size(), std::size_t{3}, 5000);
+        const std::size_t requests = rig.server.requests.size();
+        // (The second request after it says that the first after it was answered.)
+        QTRY_VERIFY_WITH_TIMEOUT(rig.server.requests.size() >= requests + 2, 10000);
+        rig.server.hangUp();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QVERIFY(turnOf(*rig.screen).has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(cameOn(2, rig.server.wire, {"asks"}).size() >= 2, 10000);
+        QVERIFY2(cameOn(2, rig.server.wire).empty(), listed(rig.server.wire));
+        QVERIFY(cameOn(2, rig.server.wire, {"asks for a pixel"}).empty());
+    }
+
+    void aSessionForAPictureAloneLetsGoOfItTooAndStaysUntilThatIsRead()
+    {
+        // obmc-ikvm, which takes keys a while after a client came: whoever only looked gives the session back before
+        // that. It is held until what was left down is let go of and read, and goes then by itself, and the next time
+        // it goes at once.
+        RfbScreen::Limits limits = quick();
+        limits.inputAfterMs = 2000;
+        limits.inputWaitMs = 20'000;
+        limits.idleMs = 60'000;
+        limits.settledMs = 100;
+        Rig rig(limits);
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x04, {}}, first.value_or(-1)).ok()); // left Alt
+        QVERIFY(rig.screen->mouse(2, 100, 100, 0, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(1, rig.console.wire).size(), std::size_t{2}, 5000);
+        rig.console.cutEveryLine();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QVERIFY2(looksUntilShown(*rig.screen, 2, rig.console), "no picture of the next session");
+        QVERIFY(!rig.screen->letGo()); // (the two seconds have not passed: the picture came first)
+        QVERIFY2(cameOn(2, rig.console.wire).empty(), listed(rig.console.wire));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{2}, 10000);
+        QCOMPARE(rig.ended.back().first, QString()); // (given back, no failure)
+        QCOMPARE(cameOn(2, rig.console.wire).size(), std::size_t{2});
+        QCOMPARE(cameOn(2, rig.console.wire).front(), std::string("key ffe9 up"));
+        QVERIFY(cameOn(2, rig.console.wire).back().starts_with("pointer 0 at "));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.watching, 0, 5000);
+        // Nothing is owed: given back as soon as nobody has it.
+        QVERIFY2(looksUntilShown(*rig.screen, 3, rig.console), "no picture of the session after it");
+        QVERIFY(rig.screen->letGo());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.watching, 0, 5000);
+        QVERIFY2(cameOn(3, rig.console.wire).empty(), listed(rig.console.wire));
+        // None is opened for it either: looked at by nobody, there were these three.
+        QCOMPARE(rig.console.sessions, 3);
+    }
+
+    void aSessionIsNotHeldForItWithoutEnd()
+    {
+        // A server that answers nothing: whether it read the letting go stays unknown, the session is given back in its
+        // time (Limits::lettingGoWithinMs) all the same, and the next one says it once more.
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = 60'000;
+        limits.messageWithinMs = 60'000;
+        limits.idleMs = 60'000;
+        limits.lettingGoWithinMs = 1000;
+        Rig rig(limits);
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.keys.size(), std::size_t{1}, 5000);
+        rig.console.answersChanges = false;
+        rig.console.answersWhole = false;
+        rig.console.cutEveryLine();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QTRY_VERIFY_WITH_TIMEOUT(
+            (static_cast<void>(rig.screen->look()), rig.console.initAtMs >= 0) && rig.console.sessions == 2, 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(cameOn(2, rig.console.wire, {"asks"}).size() == 1, 5000);
+        QVERIFY(!rig.screen->letGo());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{2}, 10000);
+        QCOMPARE(rig.ended.back().first, QString());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.watching, 0, 5000);
+        QVERIFY2(cameOn(2, rig.console.wire) == Said{"key ffe3 up"}, listed(rig.console.wire));
+        rig.console.answersWhole = true;
+        QTRY_VERIFY2_WITH_TIMEOUT(
+            (static_cast<void>(rig.screen->look()), cameOn(3, rig.console.wire) == Said{"key ffe3 up"}),
+            listed(rig.console.wire), 10000);
+    }
+
+    void noSessionIsOpenedForWhatWasLeftDown()
+    {
+        VncRig rig;
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.server.keys.size(), std::size_t{1}, 5000);
+        rig.server.hangUp();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QTest::qWait(1000);
+        QCOMPARE(rig.server.connections, 1);
+    }
+
+    void aTypingCutInTheMiddleOfAShiftLeavesNoShiftDown()
+    {
+        // "aB", cut once Shift and B went down: the next session lets go of B and then of Shift, whatever it is there
+        // for, and nothing goes down on it. (The letting go of the a, read as it was, is said once more: no asking
+        // after it was answered. It does nothing there.)
+        Rig rig;
+        rig.console.cutsAfterKeys = 4;
+        rig.keepLooking();
+        std::optional<qkvm::base::Result<void>> typed;
+        rig.screen->type(u"aB"_s, [] { return true; }, [&typed](const qkvm::base::Result<void>& how) { typed = how; });
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QVERIFY2(cameOn(1, rig.console.wire) == (Said{"key 61 down", "key 61 up", "key ffe1 down", "key 42 down"}),
+                 listed(rig.console.wire));
+        rig.console.cutsAfterKeys = 0;
+        QTRY_VERIFY2_WITH_TIMEOUT(askedOnAfterThePixel(2, rig.console.wire), listed(rig.console.wire), 10000);
+        QVERIFY2(cameOn(2, rig.console.wire) == (Said{"key 42 up", "key ffe1 up", "key 61 up"}),
+                 listed(rig.console.wire));
+    }
+
+    void aServerThatHangsUpAtTheLettingGoIsShownAgain()
+    {
+        // A server that ends its line at just that, whatever it has against it: told on three sessions, and shown on
+        // the fourth.
+        VncRig rig;
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.server.keys.size(), std::size_t{1}, 5000);
+        rig.server.hangsUpAfterKeys = 1;
+        rig.server.hangUp();
+        rig.keepLooking();
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(5, rig.server.wire, {"asks"}).size() >= 5, listed(rig.server.wire), 30000);
+        for (const int session : {2, 3, 4}) {
+            QVERIFY2(cameOn(session, rig.server.wire) == Said{"key ffe3 up"}, listed(rig.server.wire));
+        }
+        QVERIFY2(cameOn(5, rig.server.wire).empty(), listed(rig.server.wire));
+        QCOMPARE(rig.server.connections, 5);
+    }
+
+    void aLineThatThisProgramEndsBeforeTheAnswerIsNoServerThatHangsUpAtIt()
+    {
+        // A server that answers nothing: three sessions in a row are given back from here before anybody can know that
+        // the letting go was read, in their time or at once. That is no word of the server's against it: the fourth
+        // says it as well.
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = 60'000;
+        limits.messageWithinMs = 60'000;
+        limits.idleMs = 60'000;
+        limits.lettingGoWithinMs = 1000;
+        Rig rig(limits);
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.keys.size(), std::size_t{1}, 5000);
+        rig.console.answersChanges = false;
+        rig.console.answersWhole = false;
+        rig.console.cutEveryLine();
+        for (const int session : {2, 3, 4}) {
+            QTRY_COMPARE_WITH_TIMEOUT(rig.console.watching, 0, 5000);
+            QTRY_VERIFY2_WITH_TIMEOUT(
+                (static_cast<void>(rig.screen->look()), cameOn(session, rig.console.wire) == Said{"key ffe3 up"}),
+                listed(rig.console.wire), 10000);
+            QCOMPARE(rig.screen->letGo(session == 3), session == 3);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.watching, 0, 5000);
+        QTRY_VERIFY2_WITH_TIMEOUT(
+            (static_cast<void>(rig.screen->look()), cameOn(5, rig.console.wire) == Said{"key ffe3 up"}),
+            listed(rig.console.wire), 10000);
+    }
+
+    void whatWentDownSinceIsLetGoOfAsOftenAsAny()
+    {
+        // The server hangs up at the letting go of Ctrl. On the session after that somebody presses Shift, and it hangs
+        // up again: Shift has been let go of on no session yet, and is on three from there, with Ctrl.
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = 60'000;
+        limits.messageWithinMs = 60'000;
+        limits.idleMs = 60'000;
+        Rig rig(limits);
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.keys.size(), std::size_t{1}, 5000);
+        // (Each session's line is cut at its first key event, the third's at its second.)
+        rig.console.cutsAfterKeys = 1;
+        QObject::connect(rig.screen.get(), &ServerConsole::ended, rig.screen.get(),
+                         [&rig] { rig.console.cutsAfterKeys = rig.console.sessions == 2 ? 2 : 1; });
+        rig.console.answersChanges = false;
+        rig.console.answersWhole = false;
+        rig.console.cutEveryLine();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        rig.keepLooking();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.sessions, 3, 15000);
+        const std::optional<ServerConsole::Turn> third = turnOf(*rig.screen);
+        QVERIFY(third.has_value());
+        QVERIFY(rig.screen->keyboard({0x02, {}}, third.value_or(-1)).ok()); // left Shift
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(3, rig.console.wire) == (Said{"key ffe3 up", "key ffe1 down"}),
+                                  listed(rig.console.wire), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.sessions, 7, 30000);
+        for (const int session : {4, 5, 6}) {
+            QVERIFY2(cameOn(session, rig.console.wire) == Said{"key ffe1 up"}, listed(rig.console.wire));
+        }
+        // And the seventh is let alone.
+        QTest::qWait(1000);
+        QVERIFY2(cameOn(7, rig.console.wire).empty(), listed(rig.console.wire));
+        QCOMPARE(rig.console.sessions, 7);
+    }
+
+    void manyKeysThatWereLeftDownAreLetGoOfInPiecesAndAllBeforeTheNextTurn()
+    {
+        // A text cut short, whose letting go nobody can say was read: as a typing goes, in messages of at the most
+        // Limits::keysAtOnce, and all of them ahead of whoever has the next turn.
+        Rig rig;
+        rig.keepLooking();
+        std::optional<qkvm::base::Result<void>> typed;
+        const QString text = u"abcdefghijklmnopqrstuvwxyz0123456789"_s;
+        rig.console.cutsAfterKeys = 2 * static_cast<int>(text.size());
+        rig.screen->type(text, [] { return true; }, [&typed](const qkvm::base::Result<void>& how) { typed = how; });
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 10000);
+        rig.console.cutsAfterKeys = 0;
+        const std::optional<ServerConsole::Turn> next = turnOf(*rig.screen);
+        QVERIFY(next.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, next.value_or(-1)).ok());
+        QTRY_VERIFY2_WITH_TIMEOUT(!cameOn(2, rig.console.wire, {"key ffe3 down"}).empty(), listed(rig.console.wire),
+                                  5000);
+        const Said said = cameOn(2, rig.console.wire);
+        QCOMPARE(said.back(), std::string("key ffe3 down"));
+        QVERIFY2(std::ranges::all_of(said.begin(), said.end() - 1,
+                                     [](const std::string& one) { return one.ends_with(" up"); }),
+                 listed(rig.console.wire));
+        QVERIFY(said.size() > 1);
+        QVERIFY2(rig.console.mostKeysInOneMessage <= RfbScreen::Limits{}.keysAtOnce,
+                 qPrintable(QString::number(rig.console.mostKeysInOneMessage)));
+    }
+
+    void aButtonIsLetGoOfWhereTheFingerLetItGoNotWhereThePointerWentAfter()
+    {
+        // A drag on a line that is dead, and nobody has noticed: its press arrived; that it was drawn on, let go of,
+        // and the pointer moved away, did not. The next session lets go of it where the finger did: a drop where the
+        // pointer went after that is one nobody chose.
+        VncRig rig;
+        rig.server.hangsUpAfterKeys = 1; // (Ctrl, right behind the press, is the last it reads on that line)
+        rig.keepKeeping();
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        const ServerConsole::Turn mine = first.value_or(-1);
+        QVERIFY(rig.screen->mouse(1, 0, 0, 0, mine).ok());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, mine).ok());
+        QVERIFY(rig.screen->mouse(1, 16383, 16383, 0, mine).ok());
+        QVERIFY(rig.screen->mouse(0, 16383, 16383, 0, mine).ok());
+        QVERIFY(rig.screen->mouse(0, 32767, 32767, 0, mine).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QVERIFY2(cameOn(1, rig.server.wire) == (Said{"pointer 1 at 0,0", "key ffe3 down"}), listed(rig.server.wire));
+        rig.server.hangsUpAfterKeys = 0;
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(2, rig.server.wire).size(), std::size_t{2}, 10000);
+        QVERIFY2(cameOn(2, rig.server.wire) == (Said{"key ffe3 up", "pointer 0 at 79,49"}), listed(rig.server.wire));
+    }
+
+    void aSessionGivenBackBeforeItTakesInputSaysItAllTheSame()
+    {
+        // Ended from here before its time for keys has come (Intel AMT set to health only, or a power cut): said then,
+        // as no other may follow, and once more on the next, as nobody can say whether the server took it so soon.
+        RfbScreen::Limits limits = quick();
+        limits.inputAfterMs = 2000;
+        limits.inputWaitMs = 20'000;
+        limits.idleMs = 60'000;
+        limits.settledMs = 100;
+        Rig rig(limits);
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.keys.size(), std::size_t{1}, 5000);
+        rig.console.cutEveryLine();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QVERIFY2(looksUntilShown(*rig.screen, 2, rig.console), "no picture of the next session");
+        QVERIFY(rig.screen->letGo(true));
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.watching, 0, 5000);
+        QVERIFY2(cameOn(2, rig.console.wire) == Said{"key ffe3 up"}, listed(rig.console.wire));
+        QTRY_VERIFY2_WITH_TIMEOUT(
+            (static_cast<void>(rig.screen->look()), cameOn(3, rig.console.wire) == Said{"key ffe3 up"}),
+            listed(rig.console.wire), 10000);
+    }
+
+    void whoeverPressesNextWaitsForNoAnswerToIt()
+    {
+        // The keys that are let go of go in the same breath as the turn is given: it waits as long as a session takes
+        // to take keys (Limits::inputAfterMs), and not for the server to read them. This one answers no request at all.
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = 60'000;
+        limits.messageWithinMs = 60'000;
+        limits.idleMs = 60'000;
+        Rig rig(limits);
+        rig.console.answersChanges = false;
+        rig.console.answersWhole = false;
+        rig.keepLooking();
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.keys.size(), std::size_t{1}, 5000);
+        rig.console.cutEveryLine();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        const std::optional<ServerConsole::Turn> next = turnOf(*rig.screen);
+        QVERIFY(next.has_value());
+        QVERIFY(rig.screen->keyboard({0x00, {0x04}}, next.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(2, rig.console.wire).size(), std::size_t{2}, 5000);
+        QVERIFY2(cameOn(2, rig.console.wire) == (Said{"key ffe3 up", "key 61 down"}), listed(rig.console.wire));
+        QCOMPARE(rig.shown, 0);
     }
 
     void aLiveOfItHasKeyboardAndMouseThroughTheServersLive()

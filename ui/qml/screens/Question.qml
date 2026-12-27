@@ -120,7 +120,7 @@ Dialog {
                         width: 8
                         height: 8
                         radius: 4
-                        color: Theme.stateColor(target.modelData.state)
+                        color: Theme.stateColor(target.modelData.tone)
                     }
                     Text {
                         id: targetName

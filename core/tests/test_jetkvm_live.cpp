@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -24,6 +25,7 @@
 
 #include "jetkvm_by_hand.h"
 #include "jetkvm_viewer_by_hand.h"
+#include "turns_of_this_thread.h"
 
 using namespace Qt::StringLiterals;
 namespace base = qkvm::base;
@@ -36,6 +38,7 @@ using qkvm::core::Status;
 using qkvm::core::testing::JetKvmByHand;
 using qkvm::core::testing::JetKvmPeerByHand;
 using qkvm::core::testing::JetKvmViewerByHand;
+using qkvm::core::testing::TurnsOfThisThread;
 
 namespace {
 
@@ -128,12 +131,13 @@ struct Refusing {
             while (QTcpSocket* one = server.nextPendingConnection()) {
                 ++connections;
                 if (cameAt.isEmpty()) {
-                    clock.start();
-                    cameAt.append(0);
-                } else if (clock.elapsed() - last > 100) {
-                    cameAt.append(clock.elapsed());
+                    clock.again();
                 }
-                last = clock.elapsed();
+                if (cameAt.isEmpty() || clock.ms() - last > 100) {
+                    cameAt.append(clock.pcMs());
+                    cameAtItsOwn.append(clock.ms());
+                }
+                last = clock.ms();
                 one->abort();
                 one->deleteLater();
             }
@@ -159,8 +163,9 @@ struct Refusing {
         return u"%1 connections, the steps between them %2 ms"_s.arg(cameAt.size()).arg(each.join(u", "));
     }
     QTcpServer server;
-    QElapsedTimer clock;
-    QList<qint64> cameAt;
+    TurnsOfThisThread clock;
+    QList<qint64> cameAt;       // by the PC's clock, which the program's own holds run by
+    QList<qint64> cameAtItsOwn; // by this thread's own time: a PC that stands still is no program that waits
     qint64 last = 0;
     int connections = 0;
 };
@@ -648,6 +653,47 @@ private slots:
         QTRY_COMPARE(lookedAt(rig.device).state, u"no_signal"_s);
     }
 
+    // Which JetKVM it is, is not said over its connection: asked beside it, of what it says to anybody, once a
+    // connection, and every look over that connection says it.
+    void whichJetKvmItIsIsAskedOnceAConnection()
+    {
+        JetKvmDevice::Pace pace = quick();
+        pace.viewer.unwatchedMs = 1500;
+        Rig rig(pace);
+        rig.jet.sku = u"jetkvm-mini-ethernet"_s;
+        QVERIFY(pictureOf(rig.device));
+        for (int look = 0; look < 3; ++look) {
+            const Status status = lookedAt(rig.device);
+            QCOMPARE(status.model, u"JetKVM Mini"_s);
+            QCOMPARE(status.version, u"0.5.9"_s);
+        }
+        QVERIFY(rig.device.viewer().isOpen());
+        QCOMPARE(rig.jet.asked("/device/status"), 1);
+        // Another connection, and another JetKVM behind its address by now: asked again.
+        QTRY_VERIFY_WITH_TIMEOUT(!rig.device.viewer().isOpen(), 5000);
+        rig.jet.sku = u"jetkvm-v2"_s;
+        QVERIFY(pictureOf(rig.device));
+        QCOMPARE(lookedAt(rig.device).model, u"JetKVM"_s);
+        QVERIFY(rig.device.viewer().isOpen());
+        QCOMPARE(rig.jet.asked("/device/status"), 2);
+    }
+
+    // What it says of its input while it is asked which it is is newer than how it was before: that stands.
+    void anEventWhileItIsAskedWhichItIsStands()
+    {
+        Rig rig;
+        rig.jet.sku = u"jetkvm-mini-ethernet"_s;
+        QVERIFY(pictureOf(rig.device));
+        rig.jet.statusAfterMs = 800;
+        QSignalSpy over(&rig.device, &JetKvmDevice::looked);
+        rig.device.look();
+        QTest::qWait(250);
+        rig.viewer.saySignal(false);
+        QVERIFY(over.wait(10000));
+        QCOMPARE(rig.device.status().state, u"no_signal"_s);
+        QCOMPARE(rig.device.status().model, u"JetKVM Mini"_s);
+    }
+
     // 10f: an answer to getVideoState asked before a videoInputState event that came since is older than the event:
     // what the event said stands.
     void aVideoStateAskedBeforeAnEventIsOlderThanIt()
@@ -846,8 +892,8 @@ private slots:
         const QString said = refusing.said();
         QVERIFY2(refusing.cameAt.size() >= 4 && refusing.cameAt.size() <= 8, qPrintable(said));
         // The steps grow, up to the longest hold.
-        QVERIFY2(refusing.steps().last() >= 1500, qPrintable(said));
-        QVERIFY2(refusing.steps().first() < 1000, qPrintable(said));
+        QVERIFY2(std::ranges::max(refusing.steps()) >= 1500, qPrintable(said));
+        QVERIFY2(refusing.cameAtItsOwn.at(1) < 1000, qPrintable(said));
         // (And no connection is begun meanwhile: a card that asks while it is held makes none.)
         QVERIFY2(kept->serials <= static_cast<quint64>(refusing.cameAt.size()) + 1,
                  qPrintable(QString::number(kept->serials)));
@@ -871,7 +917,7 @@ private slots:
         const Window window(live->open({}));
         QTest::qWait(6000);
         QVERIFY2(refusing.cameAt.size() >= 4 && refusing.cameAt.size() <= 8, qPrintable(refusing.said()));
-        QVERIFY2(refusing.steps().last() >= 1500, qPrintable(refusing.said()));
+        QVERIFY2(std::ranges::max(refusing.steps()) >= 1500, qPrintable(refusing.said()));
         QVERIFY(window.closed.isEmpty());
     }
 
@@ -942,21 +988,24 @@ private slots:
         auto kept = std::make_shared<JetKvmKept>();
         Rig rig(pace, kept);
         rig.jet.saysInsteadOfAnAnswer = R"({"error":"not now"})";
-        QElapsedTimer asking;
-        asking.start();
+        // By the PC's clock, which the driver's pauses run by; and by this thread's own time, by which a PC that stands
+        // still is not taken for a driver that waits longer than it says.
+        TurnsOfThisThread asking;
         QList<qint64> offeredAt;
+        QList<qint64> offeredAtItsOwn;
         QString told;
         const auto ask = [&] {
             const base::Result<Snapshot> card = cardOf(rig.device);
             while (offeredAt.size() < rig.jet.offersHeard.size()) {
-                offeredAt.append(asking.elapsed());
+                offeredAt.append(asking.pcMs());
+                offeredAtItsOwn.append(asking.ms());
             }
             QVERIFY2(card || card.error().code != "not_through", card ? "" : card.error().message.c_str());
             if (!card && card.error().code == "bad_response") {
                 told = QString::fromStdString(card.error().message);
             }
         };
-        while (asking.elapsed() < 8000) {
+        while (asking.pcMs() < 8000) {
             ask();
             QTest::qWait(50);
         }
@@ -971,7 +1020,12 @@ private slots:
         for (qsizetype at = 1; at < offeredAt.size(); ++at) {
             const qint64 pause = pauses.at(std::min<qsizetype>(at - 1, pauses.size() - 1));
             const qint64 step = offeredAt.at(at) - offeredAt.at(at - 1);
-            QVERIFY2(step >= pause - pause / 10 && step <= pause + 1000, said.constData());
+            const qint64 itsOwn = offeredAtItsOwn.at(at) - offeredAtItsOwn.at(at - 1);
+            // (An offer heard late, as the PC stood still, leaves the step after it shorter by as much.)
+            const qint64 heardLate = at < 2 ? 0
+                                            : (offeredAt.at(at - 1) - offeredAt.at(at - 2)) -
+                                                  (offeredAtItsOwn.at(at - 1) - offeredAtItsOwn.at(at - 2));
+            QVERIFY2(step >= pause - pause / 10 - heardLate && itsOwn <= pause + 1000, said.constData());
         }
         QVERIFY2(told.startsWith(u"No video connection to the JetKVM came about (The JetKVM refused the request for "
                                  u"video: not now). Its card tries again by itself, less often each time"_s),
@@ -987,11 +1041,10 @@ private slots:
         rig.viewer.dropCurrent();
         QTRY_VERIFY_WITH_TIMEOUT(!rig.device.viewer().isOpen(), 15'000);
         QTRY_VERIFY_WITH_TIMEOUT((ask(), rig.jet.offersHeard.size() >= before + 1), 15'000);
-        offeredAt = {asking.elapsed()};
+        asking.again();
         const qsizetype refusedOnce = rig.jet.offersHeard.size();
         QTRY_VERIFY_WITH_TIMEOUT((ask(), rig.jet.offersHeard.size() >= refusedOnce + 1), 5000);
-        const qint64 again = asking.elapsed() - offeredAt.constFirst();
-        QVERIFY2(again >= 300 && again < 1200, QByteArray::number(again).constData());
+        QVERIFY2(asking.pcMs() >= 300 && asking.ms() < 1200, QByteArray::number(asking.pcMs()).constData());
     }
 
     // F14 of the outside code review of 0.4.0: the same pauses by a clock the case holds, which no load on the PC

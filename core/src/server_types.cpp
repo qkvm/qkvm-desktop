@@ -297,6 +297,8 @@ std::optional<Status> statusOf(const QJsonObject& said)
     status.temperature = number(said["health"_L1].toObject()["temp"_L1]);
     status.model = text(said["about"_L1].toObject()["model"_L1]);
     status.version = text(said["about"_L1].toObject()["version"_L1]);
+    status.saysFirmware = said.contains("firmware"_L1);
+    status.firmware = firmwareSaid(said["firmware"_L1]);
     status.opensSignedIn = said["console"_L1].toBool(false);
 
     const QJsonValue portsSaid = said["ports"_L1];

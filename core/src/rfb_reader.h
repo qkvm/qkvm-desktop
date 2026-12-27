@@ -86,6 +86,9 @@ public:
     // its size is another).
     Taken take(bmc::aspeed::Picture& into);
     void detach();
+    // From now on read for another, on the same thread: what was read and not taken yet is told to it (the session's
+    // own last words, once its screen has done with it).
+    void goesTo(QObject* home, std::function<void()> ready);
     // Whether it still holds the password VNC authentication is answered with: from its making until it has answered,
     // or the handshake is over or the session has ended without that (for a test; on any thread).
     bool holdsAPassword() const noexcept { return m_holdsAPassword.load(std::memory_order_relaxed); }

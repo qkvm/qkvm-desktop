@@ -1971,6 +1971,54 @@ private slots:
         keptAsItStands(shouted, "AMT");
     }
 
+    void thatAKvmAsksForACodeIsKeptWithIt()
+    {
+        // From 0.6.0: `two_factor`, written only where it is so. What is neither true nor false is no "no" (the
+        // password would be sent alone where somebody said that it is not to be): the entry is kept as it stands. Of
+        // any other family it is neither read nor written.
+        const QTemporaryDir folder;
+        const QString file = folder.filePath(u"settings.json"_s);
+        core::OwnKvm asks;
+        asks.id = u"0a1b2c3d"_s;
+        asks.kind = u"kvmd"_s;
+        asks.address = u"https://192.168.1.40"_s;
+        asks.user = u"qkvm"_s;
+        asks.twoFactor = true;
+        core::OwnKvm none = asks;
+        none.id = u"0a1b2c3e"_s;
+        none.address = u"https://192.168.1.41"_s;
+        none.twoFactor = false;
+        core::Remembered what;
+        what.kvms = {asks, none};
+        QVERIFY(core::Settings(file).remember(what).ok());
+        const QJsonArray written = QJsonDocument::fromJson(read(file)).object()[u"kvms"_s].toArray();
+        QCOMPARE(written.at(0).toObject().value(u"two_factor"_s), QJsonValue(true));
+        QVERIFY(!written.at(1).toObject().contains(u"two_factor"_s));
+        QCOMPARE(core::Settings(file).remembered().kvms, what.kvms);
+        const auto readWith = [&](const QString& kind, const QJsonValue& said) {
+            QJsonObject kvm = written.at(0).toObject();
+            kvm.insert(u"kind"_s, kind);
+            kvm.insert(u"two_factor"_s, said);
+            write(file, QJsonDocument(QJsonObject{{u"kvms"_s, QJsonArray{kvm}}}).toJson());
+            return core::Settings(file).remembered();
+        };
+        QCOMPARE(readWith(u"kvmd"_s, false).kvms.size(), 1);
+        QVERIFY(!readWith(u"kvmd"_s, false).kvms.constFirst().twoFactor);
+        for (const QJsonValue& odd :
+             {QJsonValue(u"true"_s), QJsonValue(1), QJsonValue(QJsonValue::Null), QJsonValue(QJsonArray{true})}) {
+            const core::Remembered kept = readWith(u"kvmd"_s, odd);
+            QVERIFY(kept.kvms.isEmpty());
+            QCOMPARE(kept.kvmsItDoesNotRead.size(), 1);
+            QCOMPARE(kept.kvmsItDoesNotRead.at(0).toObject().value(u"two_factor"_s), odd);
+        }
+        QCOMPARE(readWith(u"jetkvm"_s, true).kvms.size(), 1);
+        QVERIFY(!readWith(u"jetkvm"_s, true).kvms.constFirst().twoFactor);
+        asks.kind = u"jetkvm"_s;
+        what.kvms = {asks};
+        QVERIFY(core::Settings(file).remember(what).ok());
+        QVERIFY(!read(file).contains("two_factor"));
+    }
+
     void whereAServersControllerKeepsItsComputerIsKeptWithItsCard()
     {
         // From 0.2.0 (outside review of 0.2.0's Redfish fixes, M1): where its controller keeps the server's computer

@@ -57,6 +57,13 @@ inline constexpr const char* chainNotSentSentence =
     "Windows cannot complete this device's certificate chain from what it sends, and no part of it is fetched from "
     "elsewhere. Have the device send its whole chain, or know it by its certificate.";
 
+// And of one that Windows trusts, and that its maker is known to have revoked (certificate_revocation.h), with the
+// same code: what was found, and the two ways on. (Known by a certificate of its own making: one that somebody else
+// signed is none a KVM is known by here, objectedTo.)
+inline constexpr const char* revokedSentence =
+    "This device's certificate was revoked by the authority that issued it, so qKVM does not connect. Give the device "
+    "a new one from that authority, or one it makes itself, and know it here by that.";
+
 // Decides that, from what the KVM showed, what Windows objects to in it, and what the KVM is known
 // by (`certificate`: the SHA-256 of the one it is known by). Only `PassedOver` lets a line go on,
 // and whoever asks then tells Qt to pass over exactly these objections. Of one known by none: ChainNotSent

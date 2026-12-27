@@ -51,7 +51,7 @@ Dialog {
     // last: it is there again when the asking is over and nothing was added (a click on a button
     // of the box takes the keyboard away).
     property bool asking: false
-    property Field typedInLast: null
+    property var typedInLast: null
     // The address a search found a JetKVM at, which has no user name: while that address stands in
     // its line, the line for one is not shown, and none is sent.
     property string chosen: ""
@@ -73,7 +73,7 @@ Dialog {
     // The ticked guests of the list, by number.
     property var ticked: ({})
     // Something was typed that is not added yet: an update that would close the program waits for it.
-    readonly property bool unsaved: opened && (address.text !== "" || user.text !== "" || password.text !== "" || group.text !== "")
+    readonly property bool unsaved: opened && (address.text !== "" || user.text !== "" || password.text !== "" || group.text !== "" || twoFactor.typed !== "")
 
     // A Proxmox's guests are listed in a list of one height of its own, from the moment the box is for a Proxmox on,
     // whatever it lists: only that list scrolls, and the box holds still, its buttons where they were (review c9b-1,
@@ -113,6 +113,11 @@ Dialog {
     function typedUser() {
         return forAJetKvm || forAVncServer ? "" : user.text;
     }
+    // The switch, and the code as it was typed for the KVM in the address line.
+    function typeTheTwoFactor() {
+        twoFactor.askedAt = address.text;
+        adding.typeTwoFactor(twoFactor.wanted, twoFactor.typed);
+    }
     function submit() {
         // (What is sent is on show no longer, as on the page.)
         password.conceal();
@@ -124,6 +129,7 @@ Dialog {
             adding.listGuests(address.text, user.text, password.text, group.text);
             return;
         }
+        typeTheTwoFactor();
         adding.add(typedAddress(), typedUser(), password.text, group.text);
     }
     function addTicked() {
@@ -134,14 +140,19 @@ Dialog {
     }
     function keepBoth() {
         password.conceal();
-        if (!adding.busy && ofWhatIsTyped)
+        if (!adding.busy && ofWhatIsTyped) {
+            typeTheTwoFactor();
             adding.addKeepingBoth(typedAddress(), typedUser(), password.text, group.text);
+        }
     }
     // Its plain address sends everybody on to HTTPS: added at the HTTPS address it named, as on the page, once the person
     // says so (never by itself). The address line shows what is added.
     function useInstead() {
         if (adding.busy || adding.useInstead === "" || !ofWhatIsTyped)
             return;
+        // (The same KVM: a code that nothing was sent of yet goes with it.)
+        if (twoFactor.askedAt !== "")
+            twoFactor.askedAt = adding.useInstead;
         address.text = adding.useInstead;
         submit();
     }
@@ -169,6 +180,8 @@ Dialog {
         user.text = "";
         password.text = "";
         group.text = "";
+        twoFactor.asked = false;
+        twoFactor.letGo();
         askedAddress = "";
         chosen = "";
         what = "auto";
@@ -184,6 +197,12 @@ Dialog {
         // It is on the wall: the next one is typed over what stood there, with the same sign-in.
         // (Only then: what was typed for one that was refused or given up stands.)
         function onChanged() {
+            // (A code is typed for one asking. It stands only where nothing was sent it yet: where the KVM's own HTTPS
+            // address is offered instead, and that was found before the code went.)
+            if (box.asking && !box.adding.busy && (box.adding.useInstead === "" || box.adding.wantsCode))
+                twoFactor.letGo();
+            if (box.asking && !box.adding.busy && box.adding.wantsCode)
+                box.typedInLast = twoFactor;
             if (box.adding.count > box.counted) {
                 address.text = "";
                 address.takeFocus();
@@ -362,6 +381,20 @@ Dialog {
                     secret: true
                     onAccepted: box.submit()
                     onHasKeyboardChanged: box.bringIntoSight(password)
+                }
+                // (Of a KVM kvmd runs on, which what is typed here may be: not of a VNC server, a Proxmox's guests or a
+                // JetKVM that was found.)
+                TwoFactor {
+                    id: twoFactor
+
+                    called: "kvm"
+                    at: address.text
+                    width: parent.width
+                    offered: !box.forAVncServer && !box.forProxmox && !box.forAJetKvm
+                    free: !box.adding.busy
+                    hint: Words.twoFactorCodeAdding
+                    onAccepted: box.submit()
+                    onHasKeyboardChanged: box.bringIntoSight(twoFactor)
                 }
                 Field {
                     id: group

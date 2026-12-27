@@ -1122,6 +1122,8 @@ namespace {
 // The two parts of the one sentence of "https_only", around the address it says twice.
 constexpr QLatin1StringView sentOnHead("This KVM answers on HTTPS: its plain address sends everybody to ");
 constexpr QLatin1StringView sentOnMiddle(". To use it there, type ");
+// What stands before it where a two-factor code went out first.
+constexpr QLatin1StringView codeWentHead("The code may have been used: type the next one. ");
 
 } // namespace
 
@@ -1131,9 +1133,21 @@ base::Error httpsOnly(const QUrl& to)
     return {"https_only", (QString(sentOnHead) + at + sentOnMiddle + at).toStdString()};
 }
 
+base::Error httpsOnlyAfterACode(const QUrl& to)
+{
+    base::Error said = httpsOnly(to);
+    said.message.insert(0, codeWentHead.data(), static_cast<size_t>(codeWentHead.size()));
+    return said;
+}
+
+bool saysACodeWent(const base::Error& refusal)
+{
+    return refusal.code == "https_only" && QString::fromStdString(refusal.message).startsWith(codeWentHead);
+}
+
 std::optional<QUrl> httpsOffered(const base::Error& refusal)
 {
-    const QString said = QString::fromStdString(refusal.message);
+    const QString said = QString::fromStdString(refusal.message).mid(saysACodeWent(refusal) ? codeWentHead.size() : 0);
     if (refusal.code != "https_only" || !said.startsWith(sentOnHead)) {
         return std::nullopt;
     }

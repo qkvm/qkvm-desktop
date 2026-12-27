@@ -718,6 +718,7 @@ KvmdDevice::Where kvmdWhereOf(const OwnKvm& kvm)
     where.user = kvm.user;
     where.knownByCertificate = kvm.knownByCertificate;
     where.certificate = kvm.certificate;
+    where.twoFactor = kvm.twoFactor;
     return where;
 }
 
@@ -1578,6 +1579,18 @@ template std::function<void(base::Result<MediaDone>)>
 LocalWall::owedBy<MediaDone>(Held& one, std::function<void(base::Result<MediaDone>)> done);
 template std::function<void(base::Result<MediaUploaded>)>
 LocalWall::owedBy<MediaUploaded>(Held& one, std::function<void(base::Result<MediaUploaded>)> done);
+
+void LocalWall::endItsSession(OwnDevice* was) const
+{
+    auto* const kvmd = qobject_cast<KvmdDevice*>(was);
+    const bool shared = kvmd == nullptr || std::ranges::any_of(m_held, [kvmd](const Held& one) {
+                            const auto* other = qobject_cast<const KvmdDevice*>(one.device.get());
+                            return other != nullptr && other != kvmd && kvmd->sharesItsSessionWith(*other);
+                        });
+    if (!shared) {
+        kvmd->forgetTheSession();
+    }
+}
 
 void LocalWall::letGo(Held& one, const base::Error& why)
 {
@@ -2701,6 +2714,9 @@ base::Result<void> LocalWall::remove(QString id)
     // sign-in to it that is out still, which its line's end settles.
     forgetSignInsAt(address);
     const auto gone = std::ranges::find_if(m_held, [&id](const Held& one) { return one.id == id; });
+    // (Nor is anything held of its session, of one that asks for a two-factor code. How many codes were not taken at
+    // its address stays counted there.)
+    endItsSession(gone->device.get());
     letGo(*gone, unknown());
     m_held.erase(gone);
     // (And whether it showed several inputs, kept across a start.)
@@ -2806,6 +2822,8 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     kvm.id = id;
     // (Its family is what it is: no change makes a KVM of another.)
     kvm.kind = known->kind;
+    // (And only a kvmd's asks for a two-factor code.)
+    kvm.twoFactor = kvm.twoFactor && runsKvmd(kvm);
     // The server a controller is kept by stays the one it was, unless its password is typed with the change: whoever
     // types it says "this is the server" (the web's `take`), and the box hands the mark it signed in to then. No box
     // sets a mark it did not sign in for.
@@ -2915,7 +2933,8 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     }
     // What its driver is made of. A new name or group is none of it.
     const bool anew = password.has_value() || kvm.address != known->address || kvm.user != known->user ||
-                      kvm.knownByCertificate != known->knownByCertificate || kvm.certificate != known->certificate;
+                      kvm.knownByCertificate != known->knownByCertificate || kvm.certificate != known->certificate ||
+                      kvm.twoFactor != known->twoFactor;
     if (!anew && kvm == *known) {
         return {};
     }
@@ -3184,8 +3203,14 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
     if (written && !notKept) {
         ++one->secretWrites;
     }
+    if (runsKvmd(kvm)) {
+        // The codes it did not take count at its new address too: an edit does not begin them anew.
+        KvmdCodes& codes = m_paces.kvmd.codes ? *m_paces.kvmd.codes : KvmdCodes::program();
+        codes.moved(KvmdCodes::placeOf(QUrl(was.address)), KvmdCodes::placeOf(QUrl(kvm.address)));
+    }
     if (anew) {
         // Whoever waits for a picture of it asks again, and is answered by the new driver.
+        OwnDevice* const driverBefore = one->device.get(); // (there until the next turn of the loop)
         letGo(*one, connecting());
         // (Which has no password where the KVM was not asked yet what it is, or is to be asked
         // again under a certificate somebody said yes to: the one that is kept, or was given,
@@ -3193,6 +3218,7 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
         one->asked = askedFromNowOn;
         const QString& forIt = fromNowOn.isEmpty() ? storedForIt : fromNowOn;
         one->device = driverFor(*one, kvm, one->asked && !notKept ? forIt : QString());
+        endItsSession(driverBefore);
         listenTo(*one);
         if (!one->asked) {
             // It is another to ask from now on: what an asking that is under way finds was
@@ -3214,7 +3240,8 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
 
 base::Result<std::unique_ptr<OneSignIn>> LocalWall::signerIn(const QString& id, const QUrl& address,
                                                              const QString& user, const DriverPaces& paces,
-                                                             const std::optional<KvmProbe::Found>& overHttps)
+                                                             const std::optional<KvmProbe::Found>& overHttps,
+                                                             std::optional<bool> twoFactor)
 {
     const auto known = std::ranges::find_if(kvms(), [&id](const OwnKvm& one) { return one.id == id; });
     if (known == kvms().end()) {
@@ -3259,9 +3286,15 @@ base::Result<std::unique_ptr<OneSignIn>> LocalWall::signerIn(const QString& id, 
     // By a driver of its family, held to what the KVM is known by: its certificate, a JetKVM's number (J5), and a
     // controller's to the server it is kept by (another server there is not sent the kept password where its
     // controller's number tells it).
-    const OneSignIn::Where where{
-        address,     user,        known->knownByCertificate, known->certificate, markHeldTo(*known),
-        known->node, known->vmid, known->serverPlace};
+    const OneSignIn::Where where{address,
+                                 user,
+                                 known->knownByCertificate,
+                                 known->certificate,
+                                 markHeldTo(*known),
+                                 known->node,
+                                 known->vmid,
+                                 known->serverPlace,
+                                 twoFactor.value_or(known->twoFactor)};
     // (What was read is written over once the sign-in's driver has its own copy. F5.)
     QString kept = keptPasswordOf(m_secrets, *known);
     const WipedOnLeaving overKept(kept);
@@ -3707,6 +3740,38 @@ void LocalWall::setOpenIn(const QString& machine, const OpenIn& typed, const QSt
     later([done = std::move(done), kept = links.value()] { done(kept); });
 }
 
+// NOLINTNEXTLINE(performance-unnecessary-value-param): its own copy of the code, which is written over
+void LocalWall::typeCode(const QString& machine, QString code, const QString& /*target*/, const QString& ownMark,
+                         std::function<void(base::Result<void>)> done)
+{
+    const WipedOnLeaving overIt(code);
+    const auto refuse = [this, &done](base::Error why) {
+        later([done = std::move(done), why = std::move(why)] { done(why); });
+    };
+    const auto kvm = std::ranges::find_if(kvms(), [&machine](const OwnKvm& known) { return known.id == machine; });
+    const Held* one = held(machine);
+    if (kvm == kvms().end() || one == nullptr) {
+        refuse(unknown());
+        return;
+    }
+    // (The KVM its box was opened for: where an edit has made it another since, its code goes nowhere.)
+    if (!ownMark.isEmpty() && markOf(*kvm) != ownMark) {
+        refuse({notWhereItWas, notWhereItWasSaid});
+        return;
+    }
+    auto* const driver = qobject_cast<KvmdDevice*>(one->device.get());
+    if (driver == nullptr) {
+        refuse({"not_offered", "This KVM is not set to ask for a two-factor code."});
+        return;
+    }
+    if (!one->asked) {
+        // (Nothing of a sign-in goes to what was never asked what it is.)
+        refuse(whyNothingYet(*one));
+        return;
+    }
+    driver->signInWithCode(std::exchange(code, QString()), std::move(done));
+}
+
 void LocalWall::sawNote(const QString& machine)
 {
     Remembered with = m_settings.remembered();
@@ -4097,6 +4162,7 @@ LocalWall::AsAFile LocalWall::asAFile(bool withPasswords)
         device.vmid = kvm.vmid;
         device.amtView = kvm.amtView;
         device.openIn = kvm.openIn;
+        device.twoFactor = kvm.twoFactor;
         const bool encrypted = kvm.address.startsWith("https://"_L1) || kvm.address.startsWith("vncs://"_L1);
         // Over HTTPS (or vncs://) by its certificate, or by Windows' word. (Over plain HTTP there is nothing
         // to check, and a file says "pinned" of that.)

@@ -75,6 +75,7 @@ qt_add_qml_module(qkvm_ui
         picture_scale.h picture_scale.cpp
         win/display_awake.h win/display_awake.cpp
         win/hand_over_end.h win/hand_over_end.cpp
+        win/last_end.h win/last_end.cpp
         win/own_temp.h win/own_temp.cpp
         win/setup_wait.h win/setup_wait.cpp
         win/shell_start.h win/shell_start.cpp
@@ -144,6 +145,7 @@ qt_add_qml_module(qkvm_ui
         qml/screens/ExportBox.qml
         qml/screens/AddKvm.qml
         qml/screens/ImportBox.qml
+        qml/screens/FirmwareBox.qml
         qml/screens/MachineMenu.qml
         qml/screens/MediaBox.qml
         qml/screens/NoticeList.qml
@@ -167,6 +169,8 @@ qt_add_qml_module(qkvm_ui
         qml/screens/SettingsKvms.qml
         qml/screens/Tile.qml
         qml/screens/TopBar.qml
+        qml/screens/TwoFactor.qml
+        qml/screens/TypeCode.qml
         qml/screens/TypeText.qml
         qml/screens/ViewMenu.qml
         qml/screens/Wall.qml
@@ -240,7 +244,11 @@ qkvm_add_test(test_ui_discovery_view SOURCES tests/test_discovery_view.cpp
     LIBRARIES qkvm_ui qkvm_uiplugin)
 qkvm_add_test(test_ui_about_model SOURCES tests/test_about_model.cpp LIBRARIES qkvm_ui)
 qkvm_add_test(test_ui_cache_paths SOURCES tests/test_cache_paths.cpp LIBRARIES qkvm_ui)
-add_executable(qkvm-crash-test-child tests/crash_child.cpp win/crash_report.cpp win/cache_paths.cpp)
+# The program's end by force (ui::LastEnd) beside a file that is still being written: this program, started by itself,
+# ends as main() does.
+qkvm_add_test(test_ui_last_end SOURCES tests/test_last_end.cpp LIBRARIES qkvm_ui)
+target_include_directories(test_ui_last_end PRIVATE ../core/tests)
+add_executable(qkvm-crash-test-child tests/crash_child.cpp win/crash_report.cpp win/cache_paths.cpp win/last_end.cpp)
 target_include_directories(qkvm-crash-test-child PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 target_compile_definitions(qkvm-crash-test-child PRIVATE QKVM_DESKTOP_VERSION="${PROJECT_VERSION}")
 target_link_libraries(qkvm-crash-test-child PRIVATE qkvm_build qkvm_base windowsapp shell32 ole32)
@@ -249,6 +257,7 @@ add_dependencies(test_ui_crash_report qkvm-crash-test-child)
 qkvm_add_test(test_ui_app_lock SOURCES tests/test_app_lock.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
 # (And a VNC server by hand, for a typing that stops at Lock: 6.18.)
 target_include_directories(test_ui_app_lock PRIVATE ../rfb/tests)
+target_compile_definitions(test_ui_app_lock PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 qkvm_add_test(test_ui_bulk_run SOURCES tests/test_bulk_run.cpp LIBRARIES qkvm_ui)
 # (And a JetKVM by hand on this PC's own address, for its pointer in the fitted view.)
 qkvm_add_test(test_ui_control SOURCES tests/test_control.cpp
@@ -260,9 +269,14 @@ target_compile_options(test_ui_control PRIVATE /bigobj)
 # How large a machine's picture is in its enlarged view, and where the pointer is in it, in numbers (b10).
 qkvm_add_test(test_ui_picture_scale SOURCES tests/test_picture_scale.cpp LIBRARIES qkvm_ui)
 # And a machine shown large at a scale as a person sees it and points at it: laid out by the pictures that come, its
-# whole screen within the pointer's reach wherever it is scrolled (a screens program of its own, of a few rows).
-qkvm_add_test(test_ui_scaled_screens SOURCES tests/test_scaled_screens.cpp tests/screens_test.h
-    LIBRARIES qkvm_ui qkvm_uiplugin qkvm_ui_pretend qkvm_core_stand_in TIMEOUT 300)
+# whole screen within the pointer's reach wherever it is scrolled (a screens program of its own, of a few rows). And the
+# wall's cards at every width and at Windows' scales, in another: the two were one, whose 247 to 261 s in Debug with
+# five programs at once on a builder VM were up to 87% of its 300. And the page before there is a wall, its card and the
+# buttons at the foot of the window, at Windows' scales.
+foreach(screens IN ITEMS scaled scaled_card start_page)
+    qkvm_add_test(test_ui_${screens}_screens SOURCES tests/test_${screens}_screens.cpp tests/screens_test.h
+        LIBRARIES qkvm_ui qkvm_uiplugin qkvm_ui_pretend qkvm_core_stand_in TIMEOUT 300)
+endforeach()
 # Explicit integration runner: only tools/test_web_compat.py supplies a disposable server.
 qt_add_executable(qkvm-web-compat-tests tests/test_web_compat.cpp)
 target_link_libraries(qkvm-web-compat-tests PRIVATE qkvm_ui qkvm_test_quiet Qt6::Test)
@@ -372,8 +386,9 @@ qkvm_add_test(test_ui_settings_view SOURCES tests/test_settings_view.cpp LIBRARI
 qkvm_add_test(test_ui_updates_view SOURCES tests/test_updates_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in bcrypt)
 target_include_directories(test_ui_updates_view PRIVATE ../core/tests)
 # A program that has handed over to Setup and whose quit is stuck: only ui::HandOverEnd ends it.
-add_executable(qkvm-test-stuck-program WIN32 tests/stuck_program.cpp win/hand_over_end.cpp)
-target_link_libraries(qkvm-test-stuck-program PRIVATE qkvm_build qkvm_test_quiet shell32)
+# (And one whose very last, after all of its own, is: only ui::LastEnd does.)
+add_executable(qkvm-test-stuck-program WIN32 tests/stuck_program.cpp win/hand_over_end.cpp win/last_end.cpp)
+target_link_libraries(qkvm-test-stuck-program PRIVATE qkvm_build qkvm_base qkvm_test_quiet shell32)
 set_target_properties(qkvm-test-stuck-program PROPERTIES AUTOMOC OFF AUTOUIC OFF AUTORCC OFF)
 # Where a program started with an environment keeps its data: the program itself is started by a test only with a
 # scratch home, and only where this says so.
@@ -384,7 +399,7 @@ set_target_properties(qkvm-test-where-data PROPERTIES AUTOMOC OFF AUTOUIC OFF AU
 add_dependencies(test_ui_updates_view qkvm-test-stand-in-setup qkvm-test-stuck-program qkvm-test-where-data qkvm-desktop)
 # The KVMs of this PC's wall as the settings box lists them, over a wall whose KVMs are at ports of this
 # PC's own address where nothing answers.
-qkvm_add_test(test_ui_own_kvms_view SOURCES tests/test_own_kvms_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
+qkvm_add_test(test_ui_own_kvms_view SOURCES tests/test_own_kvms_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in bcrypt)
 # And the settings box itself, in its sections, by the buttons and keys a person presses, over the same
 # kind of wall. (Measured whole on the slow cores of a loaded PC, 2026-11-16, with the VNC servers by hand, 84
 # cases: 394.05 and 441.11 s in the debug preset, and 315.16 s under the address sanitizer, the asan preset's
@@ -410,16 +425,16 @@ target_compile_definitions(test_ui_amt_screens PRIVATE
 # (It speaks to stand-in servers through whole sessions, eighty times over: four minutes now, 238.52 to
 # 243.93 s in all three presets of 2026-10-26, which was 80% of the 300 it had: 420.)
 qkvm_add_test(test_ui_server_session SOURCES tests/test_server_session.cpp
-    LIBRARIES qkvm_ui qkvm_core_stand_in TIMEOUT 500)
+    LIBRARIES qkvm_ui qkvm_core_stand_in bcrypt TIMEOUT 500)
 target_compile_definitions(test_ui_server_session PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # (Five thousand lines and the made-up kvmd beside them, whose drive's read-backs a later case set: more sections than
 # an object file holds by default in Debug, C1128.)
 target_compile_options(test_ui_server_session PRIVATE /bigobj)
-# The screens, in four programs by area (one was the slowest program by far, and grew with every step):
-# the wall and its cards, the bar's room at every width, a machine shown large, and the boxes. Each opens
-# its windows one after another; what they share is in tests/screens_test.h. (The larger files hold more
-# tests than the compiler's usual kind of object file has room for.)
-foreach(screens IN ITEMS wall bar console box)
+# The screens, in five programs by area (one was the slowest program by far, and grew with every step):
+# the wall and its cards, the bar's room at every width, a machine shown large, the boxes that add and change a KVM of
+# this PC's own wall, and the other boxes. Each opens its windows one after another; what they share is in
+# tests/screens_test.h. (The larger files hold more tests than the compiler's usual kind of object file has room for.)
+foreach(screens IN ITEMS wall bar console box kvm_box)
     qkvm_add_test(test_ui_${screens}_screens SOURCES tests/test_${screens}_screens.cpp tests/screens_test.h
         LIBRARIES qkvm_ui qkvm_uiplugin qkvm_ui_pretend qkvm_core_stand_in TIMEOUT 600)
     target_compile_options(test_ui_${screens}_screens PRIVATE /bigobj)
@@ -429,10 +444,12 @@ endforeach()
 # and 363.13 s: 700 (2026-10-29). The wall's program took 1000.89 and 1080.45 s on 2026-10-30, with six
 # builders on those cores, over the 1000 it had, and was split by area: the wall's part 429.36 and 531.85 s:
 # 840; the bar's room at every width, the most of it one test of 99 rows of widths and walls, 664.89 and
-# 530.33 s: 1050. The address sanitizer's are not measured yet: the one program they were took about as long
+# 530.33 s: 1050. The boxes' had grown to 601.53 s by 2026-12-22, and those that add and change a KVM became a program
+# of their own: 302.10 and 337.64 s in Debug on a quiet builder VM, under half of the 700 that both have.
+# The address sanitizer's are not measured yet: the one program they were took about as long
 # there as in Debug (684.85 and 693.09 s, gate 21), so each has its Debug limit there until a gate has
-# measured it. Release: 600, as the one program had (198.45 s for all). (The boxes' and the console's anew by the gates
-# of 0.5.0 on the VM, 593.42 and 679.74 s in Debug: 950 and 1100.)
+# measured it. Release: 600, as the one program had (198.45 s for all). (The console's anew by the gates of 0.5.0 on
+# the VM, 679.74 s in Debug: 1100. The boxes' took 593.42 s there, still in one program: it had 950.)
 # (tools/test_review_guards.ps1 holds each preset to these, as CTest applies them.)
 set_tests_properties(test_ui_wall_screens PROPERTIES
     TIMEOUT "$<IF:$<CONFIG:Debug>,840,$<IF:$<CONFIG:RelWithDebInfo>,840,600>>")
@@ -441,7 +458,9 @@ set_tests_properties(test_ui_bar_screens PROPERTIES
 set_tests_properties(test_ui_console_screens PROPERTIES
     TIMEOUT "$<IF:$<CONFIG:Debug>,1100,$<IF:$<CONFIG:RelWithDebInfo>,1100,600>>")
 set_tests_properties(test_ui_box_screens PROPERTIES
-    TIMEOUT "$<IF:$<CONFIG:Debug>,950,$<IF:$<CONFIG:RelWithDebInfo>,950,600>>")
+    TIMEOUT "$<IF:$<CONFIG:Debug>,700,$<IF:$<CONFIG:RelWithDebInfo>,700,600>>")
+set_tests_properties(test_ui_kvm_box_screens PROPERTIES
+    TIMEOUT "$<IF:$<CONFIG:Debug>,700,$<IF:$<CONFIG:RelWithDebInfo>,700,600>>")
 
 qkvm_add_test(test_ui_alerts_view SOURCES tests/test_alerts_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in)
 # This PC's own screen watches in the alerts, in Details and in the Change box (c7).

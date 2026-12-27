@@ -339,7 +339,7 @@ Item {
                     height: 8
                     radius: 4
                     anchors.verticalCenter: machineName.verticalCenter
-                    color: Theme.stateColor(enlarged.status)
+                    color: Theme.stateColor(enlarged.card.tone ?? "")
                     Accessible.name: enlarged.card.label ?? ""
                 }
                 Text {
@@ -895,6 +895,7 @@ Item {
             // Its live pictures where they come, and its snapshots where they do not.
             stream: enlarged.view.liveStream !== 0 ? enlarged.view.liveStream : (enlarged.card.stream ?? 0)
             status: enlarged.status
+            tone: enlarged.card.tone ?? ""
             title: enlarged.card.title ?? ""
             text: enlarged.card.text ?? ""
             action: enlarged.card.action ?? ""

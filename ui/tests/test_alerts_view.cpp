@@ -168,6 +168,66 @@ private slots:
         QCOMPARE(view.entries().size(), 1);
     }
 
+    // (0.6.0) A KVM that is signed out and needs a two-factor code is told in the web's words for it, by the same
+    // switches as a refused login, and is called "Needs a code" wherever its state is said: nothing was rejected.
+    void aKvmThatNeedsATwoFactorCodeIsToldInTheWebsWords()
+    {
+        const QTemporaryDir dir;
+        core::testing::MemorySecrets secrets;
+        ui::AppLock lock(secrets, fast, [] { return 1000; });
+        unlock(lock);
+        QDateTime now = QDateTime::currentDateTimeUtc();
+        core::Incidents incidents(dir.filePath(u"history"_s), [&now] { return now; });
+        ui::AlertsView view(incidents, lock);
+        core::Incidents::Telling how{.quiet = false, .remindAfter = 120};
+        view.tellAs([&how] { return how; });
+        const QSignalSpy told(&view, &ui::AlertsView::notification);
+        view.watch(u"pc"_s, true, u"This PC"_s);
+        view.choose(u"pc"_s);
+        view.inventoryFor(u"pc"_s, {machine(u"a"_s, u"Rack KVM"_s), machine(u"b"_s, u"NAS"_s)});
+        core::Status needing = status(u"auth"_s);
+        needing.errorCode = u"code_needed"_s;
+        core::Status rejected = status(u"auth"_s);
+        rejected.errorCode = u"auth_failed"_s;
+        const auto look = [&view](const core::Status& a, const core::Status& b) {
+            for (int looks = 0; looks < 2; ++looks) {
+                view.observeFor(u"pc"_s, {{u"a"_s, a}, {u"b"_s, b}}, true);
+            }
+        };
+        const auto inTheTree = [&view](int row) {
+            return view.treeSource(u"pc"_s).value(u"rows"_s).toList().value(row).toMap().value(u"status"_s).toString();
+        };
+        look(status(u"online"_s), status(u"online"_s));
+        look(needing, status(u"online"_s));
+        QCOMPARE(told.size(), 1);
+        QCOMPARE(told.at(0).at(0).toString(), u"Rack KVM needs a two-factor code"_s);
+        QCOMPARE(told.at(0).at(1).toString(),
+                 u"This PC - The KVM answers, and qKVM is not signed in to it any more. Type "
+                 "the code from its authenticator app in qKVM."_s);
+        QVERIFY(told.at(0).at(2).toBool());
+        QCOMPARE(told.at(0).at(4).toString(), u"a"_s);
+        QCOMPARE(view.entries().value(0).toMap().value(u"state"_s).toString(), u"Needs a code"_s);
+        // (The rows by name: "Ungrouped", NAS, Rack KVM.)
+        QCOMPARE(inTheTree(2), u"Needs a code"_s);
+        // Still so, two hours on.
+        now = now.addSecs(7800);
+        look(needing, status(u"online"_s));
+        QCOMPARE(told.size(), 2);
+        QCOMPARE(told.at(1).at(0).toString(), u"Still: Rack KVM: Needs a code"_s);
+        // Two at one look are one message, each called what it is.
+        look(status(u"online"_s), status(u"online"_s));
+        QCOMPARE(told.size(), 3);
+        look(needing, rejected);
+        QCOMPARE(told.size(), 4);
+        const QString both = told.at(3).at(1).toString();
+        QVERIFY2(both.contains(u"Rack KVM: Needs a code"_s) && both.contains(u"NAS: Login rejected"_s),
+                 qPrintable(both));
+        // The one that was refused needs a code now: seen in the tree at once, and told to nobody again.
+        look(needing, needing);
+        QCOMPARE(told.size(), 4);
+        QCOMPARE(inTheTree(1), u"Needs a code"_s);
+    }
+
     // Quiet hours and reminders as they are told: nothing within the hours, what is still wrong when they end, and
     // again after as long as was chosen, for how long it is so; none while the program is locked.
     void quietHoursAndRemindersAreToldInTheWebsWords()

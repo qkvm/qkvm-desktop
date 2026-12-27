@@ -13,11 +13,13 @@
 #include <qkvm/core/amt_asker.h>
 #include <qkvm/core/amt_device.h>
 #include <qkvm/core/amt_identity.h>
+#include <qkvm/core/calls_out.h>
 #include <qkvm/core/jetkvm_device.h>
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/proxmox_device.h>
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/vnc_device.h>
+#include <qkvm/core/wiped.h>
 
 namespace qkvm::core {
 
@@ -64,9 +66,8 @@ struct DriverPaces {
 // wall's own driver does once the KVM is on the wall (own_device.h).
 //
 // On the interface thread, as its driver is. identify() comes back at once; what it found is handed
-// to `done` later, exactly once, unless this is gone by then. Whoever is handed it does not end this
-// there and then, but a turn of the loop later (deleteLater): its driver is in the middle of handing
-// it over.
+// to `done` later, exactly once, unless this is gone by then. Whoever made it lets go of it by letGo(),
+// and not by ending it: its driver may be in the middle of handing something over (CallsOut).
 class OneSignIn : public QObject {
     Q_OBJECT
 
@@ -92,6 +93,10 @@ public:
         // A server's controller's: where its controller keeps the server's computer, as the card keeps it
         // (OwnKvm::serverPlace, RedfishDevice::Where), beside the mark; none with no mark.
         ServerPlace serverPlace;
+        // Of a KVM kvmd runs on: it asks for a two-factor code (OwnKvm::twoFactor). Its password alone is then never
+        // sent: signed in to with the code handed over (withCode), or under a session the program holds of that very
+        // sign-in already (KvmdCodes); with neither, "code_needed", and nothing of the password went.
+        bool twoFactor = false;
     };
 
     // What it says it is, in the words of both families.
@@ -138,8 +143,19 @@ public:
     const QString& family() const { return m_family; }
     const Where& where() const { return m_where; }
 
+    // The code somebody typed for this sign-in, of a KVM that asks for one (Where::twoFactor): sent once, by
+    // identify(), and not where a session is held that holds. Of any other, let go of unread. `before`: the address
+    // the KVM's card has yet, where this sign-in is an edit's (KvmdDevice::signInWithCode).
+    void withCode(SecretText code, const QUrl& before = {});
+
     // Signs in, and reads what the KVM says of itself.
     void identify(std::function<void(base::Result<Said>)> done);
+
+    // Whoever made it wants nothing of it any more. It goes at once, so that no answer that is on its way yet has it
+    // send the password or the code somebody typed; and in the middle of its own work, once that is over (CallsOut:
+    // how that is known). (A sign-in that was given to an open line goes on without it, as each family's driver ends:
+    // nothing calls it back. One whose line is still being made does not go.)
+    static void letGo(std::unique_ptr<OneSignIn> over);
 
 signals:
     // Its sign-in waits for another's with the same password to that KVM to be answered (another window's, the
@@ -148,7 +164,12 @@ signals:
 
 private:
     OneSignIn(QString family, Where where);
+    // identify(), with `done` marked as a call out of the driver.
+    void ask(std::function<void(base::Result<Said>)> done);
 
+    // Every call its driver makes out of itself is marked here: what it answers (identify), that it waits, and what it
+    // asks of its own HTTPS (of).
+    CallsOut m_calls;
     QString m_family;
     Where m_where;
     // Its family's driver: the one of the three.
@@ -158,6 +179,8 @@ private:
     std::unique_ptr<VncDevice> m_vnc; // (a VNC server's, desktop 0.2.0)
     std::unique_ptr<ProxmoxDevice> m_proxmox;
     std::unique_ptr<AmtIdentity> m_amt; // (a PC's Intel AMT engine's, desktop 0.3.0: what it is, asked once)
+    SecretText m_code;                  // (of a kvmd that asks for one, until identify() sends it)
+    QUrl m_codeBefore;                  // (withCode: `before`)
 };
 
 } // namespace qkvm::core

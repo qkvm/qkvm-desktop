@@ -9,6 +9,7 @@
 #include <QString>
 #include <QUrl>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/secrets.h>
 #include <qkvm/core/settings.h>
@@ -96,6 +97,9 @@ public:
     // After useOwnWall and before begin: observations from every saved source.
     void useAlerts(AlertsView& alerts);
     void useQuickAccess(QuickAccess& shortcuts);
+    // What the program learnt of certificates that were revoked: said of the wall that is shown. Before begin; it
+    // outlives the session.
+    void useRevocation(const core::CertificateRevocation& revocation);
     // A notification's identity is checked against the account and fresh inventory before opening.
     void openIncident(const QString& scope, const QString& machine, WallView& wall);
     void stopForReset();
@@ -148,6 +152,9 @@ private:
     // before anything is asked of the server. (Once.)
     void takeTheServer();
     void refreshMonitoring();
+    // The alerts of each server a window is at, by the window that hears it (observesServer): another of two windows
+    // hears it from now on where the first one left or was closed, which had them stop.
+    void watchTheWindowsServers();
     void finishOpeningIncident();
     void stopBackgroundAt(const QString& address);
     void rememberAlertAddress(const QString& scope, const QString& address);
@@ -186,6 +193,7 @@ private:
     AppLock* m_appLock = nullptr;
     QPointer<AlertsView> m_alerts;
     QPointer<QuickAccess> m_shortcuts;
+    QPointer<const core::CertificateRevocation> m_revocation;
     QString m_serverScope;
     // The same of the server whose wall this window is at, for the sizes its machines are shown at
     // large (b10), whether or not alerts are watched.

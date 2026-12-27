@@ -1000,8 +1000,12 @@ void KvmdDevice::written(const std::shared_ptr<Upload>& upload, const QByteArray
     const int status = reply.value().status;
     const std::optional<qint64> written = kvmd::writtenOf(reply.value().body);
     if (status != 200 || written != std::optional<qint64>(upload->size)) {
-        if ((status == 401 || status == 403) && m_token == token) {
-            m_token.clear();
+        if ((status == 401 || status == 403) && session() == token) {
+            if (m_where.twoFactor) {
+                askWhetherItHolds(token, {});
+            } else {
+                m_token.clear();
+            }
         }
         discard(upload->name,
                 [this, upload, status, written, detail = kvmd::errorOf(reply.value().body)](

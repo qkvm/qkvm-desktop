@@ -221,7 +221,10 @@ KvmEditing::KvmEditing(LocalWall& wall, Pace pace, QObject* parent)
     m_probe.askAtEachAddress();
 }
 
-KvmEditing::~KvmEditing() = default;
+KvmEditing::~KvmEditing()
+{
+    letTheDriverGo();
+}
 
 void KvmEditing::later(std::function<void()> what)
 {
@@ -334,7 +337,13 @@ void KvmEditing::change(const QString& id, Typed typed, std::function<void(Outco
         m_after.unchangedMinutes = ScreenWatch::minutesFrom(*typed.unchangedMinutes);
     }
     m_after.address = m_address.toString(QUrl::FullyEncoded);
+    m_after.twoFactor = m_before.kind == "kvmd"_L1 && typed.twoFactor.value_or(m_before.twoFactor);
     m_password = SecretText::takenFrom(typed.password);
+    // (A code of one that asks for none is let go of unread.)
+    m_code = SecretText::takenFrom(typed.code);
+    if (!m_after.twoFactor) {
+        m_code = SecretText();
+    }
     m_keepBoth = typed.keepBoth;
     m_saidYesTo = std::move(typed.saidYesTo);
     m_saidYesOnWindowsWord = typed.saidYesOnWindowsWord;
@@ -392,7 +401,9 @@ void KvmEditing::goOn(bool moved)
     const QString id = m_before.id;
     const bool aJetKvm = m_before.kind == "jetkvm"_L1;
     // (A VNC server has no user name: one typed for it is kept, and signs nothing in.)
-    if (!moved && m_password.isEmpty() && (m_after.user == m_before.user || m_before.kind == "vnc"_L1)) {
+    // (That a code is needed or not any more is something a sign-in goes by; and a code typed is one to sign in with.)
+    if (!moved && m_password.isEmpty() && (m_after.user == m_before.user || m_before.kind == "vnc"_L1) &&
+        m_after.twoFactor == m_before.twoFactor && m_code.isEmpty()) {
         // The name or the group, and nothing a sign-in guards: saved with nothing asked of the
         // KVM, which may be away. (The server signs in at every edit; why not here is said in
         // the header.)
@@ -647,7 +658,8 @@ void KvmEditing::signInWhereItIs(bool moved)
         // With the password that is kept: under another user name, or at another address. The
         // wall makes the driver for that, of the KVM's family, and says where that password may go.
         m_keptElsewhere = moved;
-        base::Result<std::unique_ptr<OneSignIn>> signer = m_wall.signerIn(id, m_address, m_after.user, paces);
+        base::Result<std::unique_ptr<OneSignIn>> signer =
+            m_wall.signerIn(id, m_address, m_after.user, paces, std::nullopt, m_after.twoFactor);
         if (!signer) {
             finish(signer.error());
             return;
@@ -657,9 +669,15 @@ void KvmEditing::signInWhereItIs(bool moved)
         // A password typed for the KVM at the address it has: to the KVM as it is known there,
         // and to nothing that shows another certificate in its place; by a driver of its family.
         // (Of a Proxmox guest, its node and number: its token's secret typed takes the VM that has the number now.)
-        const OneSignIn::Where where{
-            m_address,    m_after.user, m_before.knownByCertificate, m_before.certificate, QString(), m_after.node,
-            m_after.vmid, ServerPlace{}};
+        const OneSignIn::Where where{m_address,
+                                     m_after.user,
+                                     m_before.knownByCertificate,
+                                     m_before.certificate,
+                                     QString(),
+                                     m_after.node,
+                                     m_after.vmid,
+                                     ServerPlace{},
+                                     m_after.twoFactor};
         base::Result<std::unique_ptr<OneSignIn>> made = signInWithWhatWasTyped(where, paces);
         if (!made) {
             finish(made.error());
@@ -950,9 +968,9 @@ void KvmEditing::probed(const KvmProbe::Found& found)
     // One sign-in, by a driver of its family of its own: on lines of its own, none of them the
     // probe's, and each looked at for the certificate before a byte goes out on it. So what was
     // said yes to is all that hears the password: something else that answers by now hears nothing.
-    const OneSignIn::Where where{m_address,           m_after.user, m_after.knownByCertificate,
-                                 m_after.certificate, QString(),    m_after.node,
-                                 m_after.vmid,        ServerPlace{}};
+    const OneSignIn::Where where{m_address,           m_after.user,  m_after.knownByCertificate,
+                                 m_after.certificate, QString(),     m_after.node,
+                                 m_after.vmid,        ServerPlace{}, m_after.twoFactor};
     base::Result<std::unique_ptr<OneSignIn>> made = signInWithWhatWasTyped(where, m_pace.drivers());
     if (!made) {
         finish(made.error());
@@ -1004,10 +1022,10 @@ void KvmEditing::askedAsKnown(const KvmProbe::Found& found)
 void KvmEditing::askWhoItIs()
 {
     heedItsSignIn();
-    // The driver that is let go of when this is given up is there for one more pass of the loop (letTheDriverGo), and
-    // an answer that was on its way already is still said in it. By then this may be gone: Windows' events are handed
-    // over back to back, so that a box given up and its window closed right after it end this in the same pass, before
-    // that answer. So it is asked first whether this is there, and only then whose answer it is.
+    // The driver that is let go of when this is given up may be in the middle of its work, and ends that first
+    // (letTheDriverGo): what it comes to is still said then. By that time this may be gone, as where a box is given up
+    // and its window closed right after it. So it is asked first whether this is there, and only then whose answer it
+    // is.
     m_device->identify([here = QPointer<KvmEditing>(this), turn = m_turn](const base::Result<OneSignIn::Said>& who) {
         if (here != nullptr && turn == here->m_turn) {
             here->identified(who);
@@ -1023,6 +1041,9 @@ void KvmEditing::heedItsSignIn()
             emit signInWaits();
         }
     });
+    // The two-factor code typed in the box, for the sign-in that is about to begin: sent once, and kept here no longer.
+    // (Weighed with the codes the address its card has yet did not take: they come along with the change.)
+    m_device->withCode(std::exchange(m_code, SecretText()), QUrl(m_before.address));
 }
 
 void KvmEditing::identified(const base::Result<OneSignIn::Said>& who)
@@ -1149,11 +1170,9 @@ void KvmEditing::save(bool signedIn)
 
 void KvmEditing::letTheDriverGo()
 {
-    // The driver that signed in was made for this, and goes with it: a turn of the loop later,
-    // since it may be in the middle of handing over what it found.
-    if (OneSignIn* over = m_device.release()) {
-        over->deleteLater();
-    }
+    // The driver that signed in was made for this, and goes with it: no password and no code goes out once this is
+    // given up (CallsOut).
+    OneSignIn::letGo(std::move(m_device));
 }
 
 void KvmEditing::giveUp()
@@ -1176,6 +1195,7 @@ void KvmEditing::finish(Outcome outcome)
     // Nothing of what was typed is kept here any longer, the password least of all.
     letTheDriverGo();
     m_password = SecretText();
+    m_code = SecretText();
     m_saidYesTo.clear();
     m_saidYesOnWindowsWord = false;
     m_heldToAYes = false;

@@ -49,6 +49,7 @@ struct Fixture {
     bool sensors = false;
     bool unknownUnit = false;
     bool auditUnavailable = false;
+    QByteArray auditRefusal = R"({"code":"busy","message":"Activity unavailable"})";
     bool forbidden = false;
     QString deniedCode = u"not_allowed"_s;
     // When each question for a history summary came, by this clock.
@@ -64,7 +65,7 @@ struct Fixture {
             return alertPicture;
         if (asked.path.startsWith("/api/v1/audit")) {
             if (auditUnavailable)
-                return Answered(503, R"({"code":"busy","message":"Activity unavailable"})");
+                return Answered(503, auditRefusal);
             Answered answer(
                 200,
                 !audit.isEmpty()
@@ -129,6 +130,79 @@ private slots:
         QCOMPARE(second.historyProblem(), QString());
         QVERIFY(!first.summary().isEmpty());
         QVERIFY(!second.summary().isEmpty());
+    }
+
+    // (0.6.0) A KVM that needs a two-factor code did not fail to be signed in to, and its alert does not say so; who
+    // typed a code, and whose was not taken, is in the same list. What a server says there in another shape is no code.
+    void aKvmThatNeedsATwoFactorCodeIsCalledThatInItsHistory()
+    {
+        Fixture fixture;
+        fixture.audit = R"({"entries":[
+            {"time":300,"user":"anna","event":"code_taken"},
+            {"time":290,"user":"ben","event":"code_refused","error":"The KVM did not take it."},
+            {"time":280,"event":"alert","state":"auth","was":"online","code":"code_needed"},
+            {"time":270,"event":"alert","state":"auth","was":"online","code":"auth_failed"},
+            {"time":260,"event":"alert","state":"auth","was":"online"},
+            {"time":250,"event":"alert","state":"auth","was":"online","code":7}],
+            "more":false,"missing":null})";
+        ui::DetailsView view;
+        view.bind(&fixture.client, u"m 1"_s, u"account-a"_s, true, true);
+        view.setOpened(true);
+        QTRY_VERIFY(!view.busy());
+        QStringList said;
+        for (const QVariant& row : view.activity()) {
+            said.append(row.toMap()[u"what"_s].toString());
+        }
+        QCOMPARE(said, (QStringList{u"code taken"_s, u"code refused"_s, u"Alert: Online to Needs a code"_s,
+                                    u"Alert: Online to Login failed"_s, u"Alert: Online to Login failed"_s,
+                                    u"Alert: Online to Login failed"_s}));
+    }
+
+    // (0.6.0) Entries that the server has only not written yet, its disk being slow, were said to be ones that could
+    // not be recorded, as those a full disk refused are. They are there at the next look, and the note goes.
+    void entriesThatAreOnlyNotWrittenYetAreNotSaidToBeLost()
+    {
+        Fixture fixture;
+        const auto shortOf = [](int count, const QByteArray& why) -> QByteArray {
+            // (The end escaped, not raw: moc loses its way at a raw text with an odd number of quotes.)
+            return R"({"entries":[{"time":300,"user":"anna","event":"action","name":"Restart"}],"more":false,)"
+                   R"("missing":{"count":)" +
+                   QByteArray::number(count) + ",\"since\":100,\"why\":\"" + why + "\"}}";
+        };
+        const QByteArray late = "not written yet: the disk or the computer is slow just now";
+        fixture.audit = shortOf(3, late);
+        ui::DetailsView view;
+        view.bind(&fixture.client, u"m 1"_s, u"account-a"_s, true, true);
+        view.setOpened(true);
+        QTRY_VERIFY(!view.busy());
+        QCOMPARE(view.activity().size(), 1);
+        QCOMPARE(view.activityNote(), u"The server has not written 3 activity entries yet. Look again in a moment."_s);
+        QCOMPARE(view.activityProblem(), QString()); // (a note, and no fault)
+        const auto looksAgain = [&view] {
+            view.refresh();
+            return QTest::qWaitFor([&view] { return !view.busy(); });
+        };
+        fixture.audit = shortOf(1, late);
+        QVERIFY(looksAgain());
+        QCOMPARE(view.activityNote(), u"The server has not written 1 activity entry yet. Look again in a moment."_s);
+        // Written by the next look.
+        fixture.audit.clear();
+        QVERIFY(looksAgain());
+        QCOMPARE(view.activityNote(), QString());
+        // Lost ones, and lost ones with late ones among them, as ever.
+        const QString lost = u"The server reports 3 activity entries could not be recorded."_s;
+        fixture.audit = shortOf(3, "No space left on device");
+        QVERIFY(looksAgain());
+        QCOMPARE(view.activityNote(), lost);
+        fixture.audit = shortOf(3, "No space left on device; 2 of them " + late);
+        QVERIFY(looksAgain());
+        QCOMPARE(view.activityNote(), lost);
+        // And where the server cannot read its log in time, its own sentence for that is shown.
+        fixture.auditUnavailable = true;
+        fixture.auditRefusal =
+            R"({"code":"activity_unavailable","message":"The activity log could not be read in time. Try again."})";
+        QVERIFY(looksAgain());
+        QCOMPARE(view.activityProblem(), u"The activity log could not be read in time. Try again."_s);
     }
 
     // b7: a screen watch's alert says in the page's words what went off, or that it is over; an admin

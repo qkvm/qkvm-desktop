@@ -141,6 +141,7 @@ ServerSource::ServerSource(const QString& id, core::Settings& settings, core::Se
         m_displayKey.clear();
         leaveWall(Event::Left, sentence);
     });
+    connect(&m_feed, &core::WallFeed::certificateRevoked, this, &ServerSource::leaveForRevoked);
 }
 
 ServerSource::~ServerSource()
@@ -343,6 +344,12 @@ void ServerSource::become(Event event, const QString& problem)
     emit changed();
     // (Whether a machine may be had live goes by where the connection is.)
     emit stateChanged();
+}
+
+bool ServerSource::isTakenOnWindowsWord() const
+{
+    return m_client.isEncrypted() &&
+           m_settings.remembered().certificates.value(m_client.address().authority()).isEmpty();
 }
 
 SessionView::Shown ServerSource::shown() const
@@ -570,12 +577,8 @@ void ServerSource::handTheLinkInAgain()
             // taking that did not hold said "in contact" for the length of one question, and
             // began "away since" anew each time.)
             m_linkTakenUnproven = true;
-            m_account = screen.value().name;
-            m_manages = screen.value().role == "admin"_L1;
-            m_role = roleOf(screen.value());
             m_locked = false;
-            noteWhoIsThere(screen.value());
-            emit whoChanged(screen.value());
+            nowThereIs(screen.value());
             m_feed.start();
             return;
         }
@@ -694,8 +697,20 @@ void ServerSource::connectTo(const QString& address)
     askWhatAnswersThere();
 }
 
+void ServerSource::leaveForRevoked(const QString& sentence)
+{
+    if (m_state != Connection::Connecting) {
+        leaveWall(Event::Left, sentence);
+    }
+    notComeTo(sentence, true);
+}
+
 bool ServerSource::stoppedForItsCertificate(const base::Error& error)
 {
+    if (error.code == core::ServerClient::certificateRevoked) {
+        leaveForRevoked(sentence(error));
+        return true;
+    }
     if (error.code != core::ServerClient::certificateUnknown && error.code != core::ServerClient::certificateChanged) {
         return false;
     }
@@ -789,11 +804,7 @@ void ServerSource::askWhoItIsNow()
                 leaveWall(Event::Left, words("Open this display wall to use its saved link."));
                 return;
             }
-            m_account = account.name;
-            m_manages = account.role == "admin"_L1;
-            m_role = roleOf(account);
-            noteWhoIsThere(account);
-            emit whoChanged(account);
+            nowThereIs(account);
             emit changed();
         });
 }
@@ -816,11 +827,7 @@ void ServerSource::verifyAccount(std::function<void(const QString&)> done, bool 
             done({});
             return;
         }
-        m_account = account.name;
-        m_manages = account.role == "admin"_L1;
-        m_role = roleOf(account);
-        noteWhoIsThere(account);
-        emit whoChanged(account);
+        nowThereIs(account);
         emit changed();
         done(account.id);
     });
@@ -1052,6 +1059,7 @@ void ServerSource::enterWall(Event event, const core::Account& account)
     // bar, in every window; and this PC is a wall screen from now on, before anybody hears that
     // the wall was come to.)
     noteWhoIsThere(account);
+    m_who = account;
     emit entered(account);
     become(event);
     m_feed.start();
@@ -1061,6 +1069,22 @@ void ServerSource::noteWhoIsThere(const core::Account& account)
 {
     if (account.isDisplay && m_screen != nullptr) {
         m_screen->becameOneFor(m_client.address().toString());
+    }
+}
+
+void ServerSource::nowThereIs(const core::Account& account)
+{
+    m_account = account.name;
+    m_manages = account.role == "admin"_L1;
+    m_role = roleOf(account);
+    noteWhoIsThere(account);
+    // (Said each time it was asked, once a minute, it put the alerts page back to the open wall and cleared "Include
+    // history" there. Another name of the same person is shown and changes nothing else.)
+    const bool same = m_who && m_who->id == account.id && m_who->role == account.role &&
+                      m_who->isDisplay == account.isDisplay && m_who->mustEnroll == account.mustEnroll;
+    m_who = account;
+    if (!same) {
+        emit whoChanged(account);
     }
 }
 
@@ -1084,6 +1108,7 @@ void ServerSource::leaveWall(Event event, const QString& problem)
 void ServerSource::emptyTheWall()
 {
     emit left();
+    m_who.reset();
     m_account.clear();
     m_manages = false;
     m_role.clear();

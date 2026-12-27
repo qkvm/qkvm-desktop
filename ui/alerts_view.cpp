@@ -15,6 +15,12 @@ QString when(const QDateTime& at)
 {
     return at.isValid() ? QLocale().toString(at.toLocalTime(), QLocale::ShortFormat) : QString();
 }
+
+// It is signed out and needs a two-factor code: nothing was rejected.
+bool needsACode(const core::Status& status)
+{
+    return status.state == "auth"_L1 && status.errorCode == "code_needed"_L1;
+}
 } // namespace
 
 AlertsView::AlertsView(core::Incidents& incidents, AppLock& lock, QObject* parent)
@@ -143,9 +149,10 @@ QVariantMap AlertsView::treeSource(const QString& scope) const
                                         {u"scope"_s, scope},
                                         {u"machine"_s, machine.id},
                                         {u"label"_s, machine.name},
-                                        {u"status"_s, !channel.inContact     ? tr("Status unavailable")
-                                                      : state == u"online"_s ? tr("Online")
-                                                                             : label(state)}});
+                                        {u"status"_s, !channel.inContact ? tr("Status unavailable")
+                                                      : state == u"online"_s
+                                                          ? tr("Online")
+                                                          : label(state, channel.needACode.contains(machine.id))}});
             }
         }
     }
@@ -242,10 +249,16 @@ void AlertsView::observeFor(const QString& scope, const QHash<QString, core::Sta
     const bool contactChanged = channel.inContact != inContact;
     channel.inContact = inContact;
     QHash<QString, QString> states;
-    for (auto it = status.cbegin(); it != status.cend(); ++it)
+    QSet<QString> needACode;
+    for (auto it = status.cbegin(); it != status.cend(); ++it) {
         states.insert(it.key(), it->state);
-    const bool statesChanged = channel.states != states;
+        if (needsACode(*it)) {
+            needACode.insert(it.key());
+        }
+    }
+    const bool statesChanged = channel.states != states || channel.needACode != needACode;
     channel.states = states;
+    channel.needACode = needACode;
     if (contactChanged || statesChanged)
         emit changed();
     QList<core::Incidents::Observation> observations;
@@ -269,7 +282,7 @@ void AlertsView::observeFor(const QString& scope, const QHash<QString, core::Sta
                 else if (server->health == "Warning"_L1)
                     state = u"health-warning"_s;
             }
-            observations.append({it.key(), it->name, state});
+            observations.append({it.key(), it->name, state, needsACode(*found)});
         }
     }
     const QString sourceName = channel.name;
@@ -281,13 +294,21 @@ void AlertsView::observeFor(const QString& scope, const QHash<QString, core::Sta
         for (const auto& change : changes) {
             warning = warning || change.state != "online"_L1;
             if (names.size() < 3)
-                names.append(change.name.left(60) + u": "_s + label(change.state));
+                names.append(change.name.left(60) + u": "_s + label(change.state, change.needsACode));
         }
-        emit notification(
-            changes.size() == 1 ? tr("%1: %2").arg(changes.front().name.left(40), label(changes.front().state))
+        const auto& first = changes.front();
+        const bool one = changes.size() == 1;
+        // (A KVM signed out that needs a code, in the web's words for it: nothing was rejected.)
+        const bool aCode = one && first.needsACode;
+        emit notification(aCode ? tr("%1 needs a two-factor code").arg(first.name.left(40))
+                          : one ? tr("%1: %2").arg(first.name.left(40), label(first.state))
                                 : tr("%1 alert changes").arg(changes.size()),
-            sourceName.left(80) + u" - "_s + (changes.size() == 1 ? tr("Click to open in qKVM.") : names.join(u"; "_s)),
-            warning, scope, changes.size() == 1 ? changes.front().key : QString());
+                          sourceName.left(80) + u" - "_s +
+                              (aCode ? tr("The KVM answers, and qKVM is not signed in to it any more. Type the code "
+                                          "from its authenticator app in qKVM.")
+                               : one ? tr("Click to open in qKVM.")
+                                     : names.join(u"; "_s)),
+                          warning, scope, one ? first.key : QString());
     }
     if (!m_lock.restricted()) {
         remind(scope, sourceName, telling);
@@ -316,7 +337,7 @@ void AlertsView::remind(const QString& scope, const QString& sourceName, const c
     if (due.size() == 1) {
         const auto& one = due.front();
         emit notification(
-            tr("Still: %1").arg(tr("%1: %2").arg(one.name.left(40), stateText(one.state, one.minutes))),
+            tr("Still: %1").arg(tr("%1: %2").arg(one.name.left(40), stateText(one.state, one.minutes, one.needsACode))),
             sourceName.left(80) + u" - "_s +
                 tr("For %1 now. Click to open in qKVM.").arg(lasted(one.opened.secsTo(m_incidents.now()))),
             true, scope, one.key);
@@ -324,7 +345,7 @@ void AlertsView::remind(const QString& scope, const QString& sourceName, const c
     }
     QStringList names;
     for (const auto& one : due.first(std::min(due.size(), qsizetype{3}))) {
-        names.append(one.name.left(60) + u": "_s + stateText(one.state, one.minutes));
+        names.append(one.name.left(60) + u": "_s + stateText(one.state, one.minutes, one.needsACode));
     }
     emit notification(tr("Still: %1 machines need attention").arg(due.size()),
                       sourceName.left(80) + u" - "_s + names.join(u"; "_s), true, scope, QString());
@@ -362,9 +383,9 @@ QString AlertsView::watchText(const QString& watch, bool back, int minutes)
                          : tr("Screen unchanged");
 }
 
-QString AlertsView::stateText(const QString& state, int minutes)
+QString AlertsView::stateText(const QString& state, int minutes, bool needsACode)
 {
-    return core::Incidents::isScreenState(state) ? watchText(state.mid(7), false, minutes) : label(state);
+    return core::Incidents::isScreenState(state) ? watchText(state.mid(7), false, minutes) : label(state, needsACode);
 }
 
 QString AlertsView::lasted(qint64 seconds)
@@ -380,7 +401,7 @@ QString AlertsView::lasted(qint64 seconds)
     return hours % 24 > 0 ? tr("%1 d %2 h").arg(hours / 24).arg(hours % 24) : tr("%1 d").arg(hours / 24);
 }
 
-QString AlertsView::label(const QString& state)
+QString AlertsView::label(const QString& state, bool needsACode)
 {
     if (state == "online"_L1)
         return tr("Recovered");
@@ -389,7 +410,7 @@ QString AlertsView::label(const QString& state)
     if (state == "no_signal"_L1)
         return tr("No video signal / powered off");
     if (state == "auth"_L1)
-        return tr("Login rejected");
+        return needsACode ? tr("Needs a code") : tr("Login rejected");
     if (state == "health-warning"_L1)
         return tr("Server health warning");
     if (state == "health-critical"_L1)
@@ -419,7 +440,7 @@ QVariantList AlertsView::entries() const
         result.append(QVariantMap{
             {u"id"_s, entry.id},
             {u"name"_s, entry.name},
-            {u"state"_s, stateText(entry.state, entry.minutes)},
+            {u"state"_s, stateText(entry.state, entry.minutes, entry.needsACode)},
             {u"opened"_s, when(entry.opened)},
             {u"changed"_s, when(entry.changed)},
             {u"closed"_s, when(entry.closed)},

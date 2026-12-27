@@ -178,6 +178,9 @@ private:
     void open();
     void ask(const base::Result<QByteArray>& token);
     void answered();
+    // What a refusal under a session came to, of a KVM that asks for a two-factor code (KvmdDevice::judge): asked for
+    // anew under the session that came meanwhile; over (`why`); or refused under a session that holds (neither).
+    void judged(bool again, const std::optional<base::Error>& why);
     // What a refusal means by what came with it: kvmd's own words, or somebody else's.
     base::Error refusedIn(int status, const QByteArray& words);
     // And what somebody else's means: that the video rests, or that there is no stream here.

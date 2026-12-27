@@ -211,6 +211,12 @@ bool MergedWall::mayAt(const Side& side) const
     return side.who && MachineActions::mayActAs(*side.who) && !onlyShows();
 }
 
+bool MergedWall::isAdminAt(const Side* side) const
+{
+    return side != nullptr && side->who && side->answered && !onlyShows() && side->who->role == "admin"_L1 &&
+           !side->who->isDisplay && !side->who->mustEnroll;
+}
+
 void MergedWall::listenTo(Source& added)
 {
     // (By the source, which stays the same, and not by its side here, which goes with it.)
@@ -784,12 +790,9 @@ void MergedWall::add(WallView& wall, ActionsView& actions, Engine drawsIn)
     // whose whoever is one (PcSource::whoever) and which has them itself; and not while the program only shows.
     screen.actions->useMedia([this](const QString& source) -> core::MediaPlace* {
         const Side* side = sideNamed(source);
-        if (side == nullptr || !side->who || !side->answered || onlyShows() || side->who->role != "admin"_L1 ||
-            side->who->isDisplay || side->who->mustEnroll) {
-            return nullptr;
-        }
-        return side->source->mediaPlace();
+        return isAdminAt(side) ? side->source->mediaPlace() : nullptr;
     });
+    screen.actions->useAdministers([this](const QString& source) { return isAdminAt(sideNamed(source)); });
     connect(screen.live.get(), &LivePicture::liveChanged, this, [this, &wall] { tellControl(wall); });
     connect(&actions, &ActionsView::allowedChanged, this, [this, &wall] { tellControl(wall); });
     connect(&wall, &WallView::displayingChanged, this, [this, &wall] { tellControl(wall); });

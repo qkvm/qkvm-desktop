@@ -28,17 +28,32 @@ private:
         return process.exitCode();
     }
 private slots:
+    // Nor does one whose very last is stuck, and which is ended by force once all of its own is over (ui::LastEnd):
+    // that session did end.
+    void normalExitLeavesNoCrashRecord_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<int>("code");
+        QTest::newRow("by itself") << u"normal"_s << 0;
+        QTest::newRow("by itself, its loop over") << u"normal-after-its-loop"_s << 0;
+        QTest::newRow("its very last stuck") << u"last-stuck"_s << 7;
+    }
     void normalExitLeavesNoCrashRecord()
     {
+        QFETCH(const QString, mode);
+        QFETCH(const int, code);
         QTemporaryDir directory;
         QVERIFY(directory.isValid());
-        QCOMPARE(run(directory.path(), u"normal"_s), 0);
+        QCOMPARE(run(directory.path(), mode), code);
         QVERIFY(QDir(directory.path()).entryList(QDir::Files).isEmpty());
     }
     void abnormalExitRecordsOnlyTheBoundedSummary_data()
     {
         QTest::addColumn<QString>("mode");
-        for (const auto* mode : {"exception", "terminate", "abort", "interrupted"})
+        // (The last two: a crash after all of the program's own, inside Qt's end; and one that is still being recorded
+        // as the second that end has is over: the process is not ended under it.)
+        for (const auto* mode :
+             {"exception", "terminate", "abort", "interrupted", "last-exception", "last-exception-as-it-is-ended"})
             QTest::newRow(mode) << QString::fromLatin1(mode);
     }
     void abnormalExitRecordsOnlyTheBoundedSummary()
@@ -51,7 +66,9 @@ private slots:
         QCOMPARE(files.size(), 1);
         const auto text = read(directory.filePath(files.first()));
         QVERIFY(text.size() < 1024);
-        const auto outcome = mode == u"interrupted" ? "unfinished_session"_ba : mode.toLatin1();
+        const auto outcome = mode == u"interrupted"      ? "unfinished_session"_ba
+                             : mode.startsWith(u"last-") ? "exception"_ba
+                                                         : mode.toLatin1();
         QVERIFY(text.contains("outcome=" + outcome + '\n'));
         QVERIFY(text.contains("build_pe_timestamp="));
         QVERIFY(!text.contains(directory.path().toUtf8()));

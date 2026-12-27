@@ -296,6 +296,9 @@ std::optional<base::Error> certificateEnd(DeviceLine::End why, const QString& ho
     if (why == DeviceLine::End::CertificateChainNotSent) {
         return base::Error{"cert_invalid", kvm::chainNotSentSentence};
     }
+    if (why == DeviceLine::End::CertificateRevoked) {
+        return base::Error{"cert_invalid", kvm::revokedSentence};
+    }
     if (why == DeviceLine::End::CertificateUnread) {
         return base::Error{"cert_invalid", "The certificate saved for this device cannot be read. Look at its "
                                            "certificate and trust it again."};

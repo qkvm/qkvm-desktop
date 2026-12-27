@@ -27,7 +27,8 @@
 //   (kvm::Objected::ChainNotSent): it is to send its whole chain, or be known by its certificate;
 // - a revocation list or an OCSP answer a chain names is not fetched either (measured: Windows asks this fetcher for
 //   both); Windows then says it could not learn whether the certificate was revoked, which Qt passes over, so one
-//   revoked since is let in on Windows' word unless Windows has the answer kept from before.
+//   revoked since is let in on Windows' word unless Windows has the answer kept from before. The program asks for the
+//   list itself, on a thread that no line waits for, and refuses what it names (certificate_revocation.h).
 // One kind of address alone goes on to Windows' own fetcher, with signing on forbidden there
 // (CRYPT_NO_AUTH_RETRIEVAL): Windows' list of roots at Microsoft's fixed address (isWindowsRootList), from where
 // Windows takes a root that it trusts and does not have yet. And only where that place answers, which is asked first on

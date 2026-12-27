@@ -756,6 +756,130 @@ private slots:
         // (Two asked, and one of them once more.)
         QVERIFY(server.count("/api/v1/session") >= asked + 3);
     }
+
+    // Found in use of 0.4.0: every fifteenth look at the machines asks who is signed in, and "it is another now" was
+    // said each time, whoever it was; by it the alerts page went back to the open wall once a minute. It is said where
+    // the person is another, or may do other things now, and once each time.
+    void thatItIsAnotherAtTheWallIsSaidOnlyWhereItIs()
+    {
+        QByteArray who = R"({"id": "u1", "name": "anna", "role": "admin", "token": false})";
+        StandIn server([&who](const Asked& asked) {
+            if (asked.path == "/api/v1/session") {
+                return Answered{200, R"({"initialized": true, "authenticated": true, "ask_name": false, "user": )" +
+                                         who + "}"};
+            }
+            return aQkvm(asked, true);
+        });
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+        source.connectTo(server.address());
+        QTRY_VERIFY(source.isAtTheWall());
+        // (Nothing else is asked from here on, so that what is shown changes by the answers of who it is alone.)
+        source.feed().stop();
+        Heard heard(source);
+        const auto said = [&heard] { return heard.said.filter(u"who "_s); };
+        // Looked at so often that it asks once, until the answer was heard: what is shown is said anew by each.
+        const auto asksOnce = [&] {
+            heard.said.clear();
+            const int asked = server.count("/api/v1/session");
+            for (int look = 0; look < 15; ++look) {
+                source.looked();
+            }
+            return QTest::qWaitFor([&] { return !heard.said.filter(u"changed: "_s).isEmpty(); }, 20'000) &&
+                   server.count("/api/v1/session") == asked + 1;
+        };
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList());
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList());
+        // Other rights of the same person, once.
+        who.replace("\"admin\"", "\"operator\"");
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList{u"who anna: wall, at, anna, stopped"_s});
+        QVERIFY(!source.manages());
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList());
+        // Another name of the same person is shown, and that is all.
+        who.replace("\"anna\"", "\"Anna\"");
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList());
+        QCOMPARE(source.shown().account, u"Anna"_s);
+        // Another person, by the same name, once.
+        who.replace("\"u1\"", "\"u2\"");
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList{u"who Anna: wall, at, Anna, stopped"_s});
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList());
+        // And where it is asked as an incident is opened.
+        const auto verified = [&] {
+            heard.said.clear();
+            QStringList told;
+            source.verifyAccount([&told](const QString& id) { told.append(id); });
+            return QTest::qWaitFor([&told] { return !told.isEmpty(); }, 20'000) ? told : QStringList();
+        };
+        QCOMPARE(verified(), QStringList{u"u2"_s});
+        QCOMPARE(said(), QStringList());
+        who.replace("\"u2\"", "\"u3\"");
+        QCOMPARE(verified(), QStringList{u"u3"_s});
+        QCOMPARE(said().size(), 1);
+        // A display link's from now on: the wall only shows.
+        who.replace("\"token\": false", "\"token\": true");
+        QVERIFY(asksOnce());
+        QCOMPARE(said().size(), 1);
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList());
+        // Left, and come to again: who is there then is told as somebody who came, and not once more after it.
+        source.leave();
+        QVERIFY(!source.isAtTheWall());
+        source.connectTo(server.address());
+        QTRY_VERIFY(source.isAtTheWall());
+        source.feed().stop();
+        QVERIFY(asksOnce());
+        QCOMPARE(said(), QStringList());
+    }
+
+    // The same of a display link that is taken again once its session is gone: the screen is who it was.
+    void aDisplayLinkThatIsTakenAgainIsNobodyElse()
+    {
+        const QByteArray screen = R"({"id": "token:t1", "name": "Lobby screen", "role": "viewer", "token": true})";
+        bool signedIn = false;
+        int displays = 0;
+        StandIn server([&](const Asked& asked) {
+            if (asked.path == "/api/v1/display") {
+                signedIn = true;
+                ++displays;
+                return Answered{
+                    200,
+                    R"({"ok": true, "user": )" + screen + "}",
+                    "application/json",
+                    {"Set-Cookie: qkvm_session=shown" + QByteArray::number(displays) + "; Path=/; HttpOnly"}};
+            }
+            if (asked.path == "/api/v1/session") {
+                return Answered{200, R"({"initialized": true, "authenticated": )" +
+                                         QByteArray(signedIn ? "true" : "false") + R"(, "ask_name": false, "user": )" +
+                                         (signedIn ? screen : QByteArray("null")) + "}"};
+            }
+            if (!signedIn && asked.path != "/healthz") {
+                return Answered{401, R"({"code": "unauthorized", "message": "Sign in first"})"};
+            }
+            return aQkvm(asked, true);
+        });
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        ui::ServerSource source(u"a1b2c3d4"_s, settings, secrets, 100);
+        source.connectTo(server.address() + u"/#display&key=qkvm_"_s + QString(43, u'd'));
+        QTRY_COMPARE(source.feed().machines().size(), 1);
+        const Heard heard(source);
+        signedIn = false;
+        QTRY_COMPARE(displays, 2);
+        const int looks = server.count("/api/v1/status");
+        QTRY_VERIFY(server.count("/api/v1/status") >= looks + 2);
+        QCOMPARE(heard.said.filter(u"who "_s), QStringList());
+        source.feed().stop();
+    }
 };
 
 QTEST_GUILESS_MAIN(TestServerSource)

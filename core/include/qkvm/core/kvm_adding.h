@@ -278,6 +278,12 @@ public:
         // not of a server's controller: a server has one card on this PC's wall (the owner's word, M7 Q2). Nor of
         // a PC with Intel AMT over plain HTTP beside its card over TLS (LocalWall::notBothWays, 3-V1).
         bool keepBoth = false;
+        // It asks for a two-factor code to sign in (OwnKvm::twoFactor), and the code its authenticator app showed as
+        // somebody typed it: used once, for the sign-in that adds it, and kept nowhere. With the first and without the
+        // second: "code_needed", its password not sent (unless the program holds a session of that very sign-in).
+        // Of a KVM that turns out to be of another family than kvmd, neither is looked at.
+        bool twoFactor = false;
+        QString code;
     };
 
     // The KVM that is on the wall now.
@@ -342,9 +348,10 @@ public:
     // Gives up the adding that is under way: a KVM that answers a byte at a time is not waited
     // for to the end. Nothing is on the wall and nothing is kept; whoever asked is told so
     // ("given_up"), later and once, as of any other end. What the KVM was asked up to then it was
-    // asked (it may have been signed in to), and the driver that signs in is let go of. A question
-    // without the password that is out then may still go on (the next of a name's addresses asked
-    // in turn, an engine's TLS port asked once more), and what it answers goes nowhere (3-F10).
+    // asked (it may have been signed in to), and the driver that signs in is let go of: no
+    // password and no code goes to it any more (CallsOut). A question without the password that is
+    // out then may still go on (the next of a name's addresses asked in turn, an engine's TLS port
+    // asked once more), and what it answers goes nowhere (3-F10).
     // Nothing where no adding is under way, or one whose result is on its way already, or one that
     // the wall is being told of this moment: whoever hears the wall say that it has changed and
     // gives up then is told that the KVM was added, which it was.
@@ -385,6 +392,9 @@ private:
     QHostAddress m_answeredAt;
     // (Written over when it goes, or is given another: from the merged review, 3.)
     SecretText m_password;
+    // It asks for a two-factor code, as was typed; and the code, until the sign-in has it (Typed).
+    bool m_twoFactor = false;
+    SecretText m_code;
     // It is to be kept beside a twin it says by its number that it is (Typed::keepBoth).
     bool m_keepBoth = false;
     // What was asked both ways and what came of it, and how many of the two are still out.

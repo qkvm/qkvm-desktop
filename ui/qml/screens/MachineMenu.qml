@@ -19,6 +19,11 @@ Dialog {
 
     readonly property var menu: actions.menu
     readonly property bool there: menu.title !== undefined
+    // What is told of its firmware (machine_menu.h, shown); nothing in it: nothing is.
+    readonly property var firmware: menu.firmware ?? ({})
+
+    // What is known of its firmware is asked for: a box of its own, so that nothing here moves for it.
+    signal knownAsked
 
     function reveal(row: Item) {
         const top = row.mapToItem(all, 0, 0).y;
@@ -85,6 +90,70 @@ Dialog {
                 color: Theme.muted
                 font.pixelSize: Theme.textSize
                 wrapMode: Text.WrapAnywhere
+            }
+            // Publicly known holes of its firmware, for an admin of its wall: what to do about them, and no alarm. What
+            // is to be done before an update stands before it.
+            Note {
+                objectName: "menuFirmware"
+                width: parent.width
+                visible: box.firmware.update !== undefined
+                text: Words.firmwareHasHoles
+
+                Repeater {
+                    model: box.firmware.first ?? []
+
+                    delegate: Column {
+                        id: before
+
+                        required property var modelData
+
+                        width: parent.width
+                        spacing: 4
+
+                        Text {
+                            textFormat: Text.PlainText
+                            width: parent.width
+                            text: before.modelData.says
+                            color: Theme.text
+                            font.pixelSize: Theme.textSize
+                            wrapMode: Text.Wrap
+                        }
+                        Button {
+                            id: beforeLink
+
+                            objectName: "firmwareFirst:" + before.modelData.hole
+                            visible: text !== ""
+                            ghost: true
+                            symbol: "external"
+                            text: before.modelData.link
+                            onClicked: box.actions.openFirmwareSource(before.modelData.hole)
+                            onActiveFocusChanged: {
+                                if (activeFocus)
+                                    box.reveal(beforeLink);
+                            }
+                        }
+                    }
+                }
+                Text {
+                    textFormat: Text.PlainText
+                    objectName: "firmwareUpdate"
+                    width: parent.width
+                    text: box.firmware.update ?? ""
+                    color: Theme.text
+                    font.pixelSize: Theme.textSize
+                    wrapMode: Text.Wrap
+                }
+                Button {
+                    id: known
+
+                    objectName: "firmwareKnown"
+                    text: Words.whatIsKnown
+                    onClicked: box.knownAsked()
+                    onActiveFocusChanged: {
+                        if (activeFocus)
+                            box.reveal(known);
+                    }
+                }
             }
             Note {
                 objectName: "menuWarning"

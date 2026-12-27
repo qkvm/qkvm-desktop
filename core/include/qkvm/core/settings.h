@@ -193,6 +193,12 @@ struct OwnKvm {
     // its links by their kinds; what stands there and is no such link is left out, as the web leaves it out (its
     // open_in.kept): nothing of a machine is reached or guarded by it.
     OpenIn openIn;
+    // Of a KVM kvmd runs on ("kvmd"): it asks for a two-factor code to sign in, as whoever sits here said (the web's
+    // `two_factor`; kvmd itself never says so). Its password alone is then never sent (KvmdDevice::Where::twoFactor).
+    // In the settings' file only where it is so (`two_factor`: true, from 0.6.0). What stands there and is neither true
+    // nor false is no "no", which would have the password sent alone: the entry is one this build does not read, kept
+    // as it stands. Of anything else, false and never written. No code and no session is ever kept.
+    bool twoFactor = false;
 
     bool operator==(const OwnKvm&) const = default;
 };

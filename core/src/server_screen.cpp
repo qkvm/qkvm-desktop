@@ -84,6 +84,8 @@ std::pair<QString, QString> saidOf(DeviceLine::End why, const QString& host)
         return {u"cert_invalid"_s, u"The device's certificate is not trusted"_s};
     case DeviceLine::End::CertificateChainNotSent:
         return {u"cert_invalid"_s, QString::fromLatin1(kvm::chainNotSentSentence)};
+    case DeviceLine::End::CertificateRevoked:
+        return {u"cert_invalid"_s, QString::fromLatin1(kvm::revokedSentence)};
     case DeviceLine::End::CertificateOfUnknownSigner:
         return {u"cert_invalid"_s, QString::fromLatin1(kvm::bySignerSentence(host))};
     case DeviceLine::End::Silent:

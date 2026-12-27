@@ -270,6 +270,13 @@ bool saysNotSetUp(const QByteArray& status)
     return QJsonDocument::fromJson(status).object().value("isSetup"_L1) == QJsonValue(false);
 }
 
+QString modelFrom(const QByteArray& status)
+{
+    const QString sku = QJsonDocument::fromJson(status).object().value("sku"_L1).toString();
+    // (Counted in signs, as the web counts them.)
+    return sku.startsWith("jetkvm-mini-"_L1) && sku.toUcs4().size() <= 64 ? u"JetKVM Mini"_s : u"JetKVM"_s;
+}
+
 std::optional<QString> metadataVersion(const QByteArray& text)
 {
     const QJsonObject heard = QJsonDocument::fromJson(text).object();

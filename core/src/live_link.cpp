@@ -146,9 +146,13 @@ LiveLink::LiveLink(const QNetworkRequest& request, QByteArray pass, Need need, c
             end(QString::fromLatin1(ServerClient::certificateUnknown),
                 QString::fromLatin1(ServerClient::chainNotSentSentence));
             return;
+        case DeviceLine::End::CertificateRevoked:
+            end(QString::fromLatin1(ServerClient::certificateRevoked),
+                QString::fromLatin1(ServerClient::revokedSentence));
+            return;
         case DeviceLine::End::CertificateOfUnknownSigner:
             end(QString::fromLatin1(ServerClient::certificateSignerUnknown),
-                u"Windows does not trust the signer of the server's certificate."_s);
+                QString::fromLatin1(ServerClient::signerUnknownSentence(m_socket.host())));
             return;
         default:
             break;

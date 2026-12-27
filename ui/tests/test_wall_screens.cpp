@@ -3,6 +3,7 @@
 #include <QScopeGuard>
 
 #include "screens_test.h"
+#include "turns_of_this_thread.h"
 
 // The wall and its cards: the bar's menus, the cards and what lies on them, a click that shows a
 // machine large and the way back, picking, ordering, display mode, what lies over the wall, and
@@ -311,6 +312,81 @@ private slots:
         clickOn(window, update);
         QTRY_COMPARE(cardAction.count(), 1);
         QVERIFY(nothingIsShownLarge());
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // The button of what a card says, with the keyboard, on the card and in the large view: it is seen to have the
+    // keyboard, as the card's other buttons are, and Enter there is that button's and not the card's, which shows the
+    // machine large. It is the one way to the box a two-factor code is typed in: no menu has a row for it (the merged
+    // review of 0.6.0, c-3).
+    void theButtonOfWhatACardSaysIsWorkedWithTheKeyboard_data()
+    {
+        QTest::addColumn<bool>("large");
+        QTest::newRow("on its card") << false;
+        QTest::newRow("in the large view") << true;
+    }
+    void theButtonOfWhatACardSaysIsWorkedWithTheKeyboard()
+    {
+        QFETCH(bool, large);
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        QList<qkvm::ui::WallTile> tiles = fiveMachines();
+        tiles[1].state = u"auth"_s;
+        tiles[1].tone = u"busy"_s;
+        tiles[1].label = u"Needs a code"_s;
+        tiles[1].title = u"Needs a code"_s;
+        tiles[1].text = u"This KVM asks for a two-factor code to sign in."_s;
+        tiles[1].action = u"Type the code"_s;
+        wall.machines()->setTiles(tiles);
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        qkvm::ui::ActionsView actions;
+        actions.setAllowed(true);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall, &actions);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        const QSignalSpy pressed(&actions, &qkvm::ui::ActionsView::cardActionAsked);
+        if (large) {
+            wall.enlarge(u"b"_s);
+            QTRY_VERIFY(theOneSeen(window, u"enlargedScreen"_s) != nullptr);
+        }
+        const auto button = [&] {
+            return inCard(large ? theOneSeen(window, u"enlargedScreen"_s) : cardOf(window->contentItem(), u"b"_s),
+                          u"cardAction"_s);
+        };
+        QTRY_VERIFY(button() != nullptr && isSeen(button()));
+        letTheWallComeToRest(window);
+        const auto edge = [&](const char* what) {
+            return button()
+                ->property("background")
+                .value<QQuickItem*>()
+                ->property("border")
+                .value<QObject*>()
+                ->property(what);
+        };
+        QCOMPARE(edge("width").toReal(), 1.0);
+        // (Come to with Tab, as the keyboard comes to it.)
+        const auto beside = button()->parentItem()->childItems();
+        for (QQuickItem* const one : beside) {
+            if (one == button()) {
+                one->forceActiveFocus(Qt::TabFocusReason);
+            }
+        }
+        QTRY_VERIFY(button()->hasActiveFocus());
+        const QObject* colours = engine.singletonInstance<QObject*>("Qkvm", "Theme");
+        QVERIFY(colours != nullptr);
+        QCOMPARE(edge("width").toReal(), 2.0);
+        QCOMPARE(edge("color").value<QColor>(), colours->property("accentText").value<QColor>());
+        keepPictureOf(window, large ? u"card-button-keyboard-large"_s : u"card-button-keyboard"_s);
+        int times = 0;
+        for (const Qt::Key key : {Qt::Key_Return, Qt::Key_Enter, Qt::Key_Space}) {
+            QTest::keyClick(window, key);
+            ++times;
+            QTRY_COMPARE(pressed.count(), times);
+            QCOMPARE(pressed.constLast()[0].toString(), u"b"_s);
+            QCOMPARE(wall.enlarged(), large ? u"b"_s : QString());
+        }
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 
@@ -1589,7 +1665,9 @@ private slots:
         // What is over is gone.
         actions.notices()->over(underWay);
         QTRY_COMPARE(seenNamed(window, u"notice"_s), 2);
+        // (At once, not as each goes by itself some seconds later.)
         actions.notices()->clear();
+        QCOMPARE(actions.notices()->rowCount(), 0);
         QTRY_COMPARE(seenNamed(window, u"notice"_s), 0);
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
@@ -1770,7 +1848,8 @@ private slots:
         component.setData(screen, QUrl());
         const std::unique_ptr<QObject> made(component.create());
         QVERIFY2(made != nullptr, qPrintable(component.errorString()));
-        // (3 is Image.Error.)
+        // (3 is Image.Error. That it was refused here, and not fetched and failed, is told by what was asked for
+        // there, not by how soon.)
         QTRY_COMPARE(made->property("status").toInt(), 3);
         QTest::qWait(200);
         QCOMPARE(elsewhere.asked.size(), 1);
@@ -2451,8 +2530,12 @@ private slots:
         QVERIFY(scrolled != nullptr);
         auto* small = window->findChild<QQuickItem*>(u"displayBar"_s);
         QVERIFY(small != nullptr);
-        // It stays for a moment after the pointer last moved: a short one here.
-        small->setProperty("staysMs", 400);
+        // It stays for a moment after the pointer last moved: a short one here, once it was seen to be there. (Until
+        // then for long: on a PC that stands still for longer than that moment it had come and gone between two looks.)
+        const auto barStays = [small](int ms) { small->setProperty("staysMs", ms); };
+        constexpr int untilSeen = 60'000;
+        constexpr int aMoment = 400;
+        barStays(untilSeen);
         const QQuickItem* viewButton = theOne(window, u"viewButton"_s);
         QVERIFY(viewButton != nullptr);
         QVERIFY(viewButton->isVisible());
@@ -2467,7 +2550,9 @@ private slots:
         wall.setDisplaying(true);
         QCOMPARE(small->property("awake").toBool(), true);
         QTRY_COMPARE(small->opacity(), 1.0);
+        barStays(aMoment);
         QTRY_COMPARE_WITH_TIMEOUT(small->opacity(), 0.0, 3000);
+        barStays(untilSeen);
         QTest::keyClick(window, Qt::Key_D);
         QTRY_VERIFY(!wall.displaying());
         QTRY_VERIFY(viewButton->isVisible());
@@ -2496,6 +2581,7 @@ private slots:
         QVERIFY(small->isVisible());
         // (It shows for a moment as display mode begins: that is where the way out is.)
         QTRY_COMPARE(small->opacity(), 1.0);
+        barStays(aMoment);
         QTRY_COMPARE(small->opacity(), 0.0);
         QTRY_VERIFY(window->activeFocusItem() == nullptr || window->activeFocusItem()->objectName() == u"wall"_s);
         QTest::keyClick(window, Qt::Key_Space);
@@ -2507,6 +2593,7 @@ private slots:
         QVERIFY(small->mapToScene(QPointF(small->width(), 0)).x() > window->width() - 40);
         QVERIFY(small->mapToScene(QPointF(0, 0)).y() < 40);
         keepPictureOf(window, u"display"_s);
+        barStays(untilSeen);
         QTest::mouseMove(window, QPoint(300, 300));
         QTest::mouseMove(window, QPoint(320, 310));
         QTRY_COMPARE(small->opacity(), 1.0);
@@ -2515,12 +2602,14 @@ private slots:
         }
         keepPictureOf(window, u"display-awake"_s);
         // And gets out of the way again by itself.
+        barStays(aMoment);
         QTRY_COMPARE_WITH_TIMEOUT(small->opacity(), 0.0, 3000);
 
         // The groups take turns where that is ticked, and the small bar says whose turn it is.
         const QQuickItem* rotate = theOne(window, u"displayRotate"_s);
         QVERIFY(rotate != nullptr);
         QVERIFY(!wall.rotating());
+        barStays(untilSeen);
         QTest::mouseMove(window, QPoint(300, 320));
         QTest::mouseMove(window, QPoint(310, 330));
         QTRY_COMPARE(small->opacity(), 1.0);
@@ -2543,6 +2632,7 @@ private slots:
         // Unticked with the keyboard, which also keeps the small bar there while it is in it.
         // (From the wall, where the keyboard is while nobody has clicked into the small bar: a click
         // on the tick does not keep the bar there, a Tab to it does.)
+        barStays(aMoment);
         QTRY_COMPARE_WITH_TIMEOUT(small->opacity(), 0.0, 3000);
         window->findChild<QQuickItem*>(u"wall"_s)->forceActiveFocus();
         QVERIFY(tabTo(window->contentItem(), u"displayRotate"_s));
@@ -2601,6 +2691,7 @@ private slots:
             tile.group = u"Office"_s;
         }
         wall.machines()->setTiles(oneGroup);
+        barStays(untilSeen);
         QTest::mouseMove(window, QPoint(300, 340));
         QTest::mouseMove(window, QPoint(310, 350));
         QTRY_COMPARE(small->opacity(), 1.0);
@@ -2905,12 +2996,11 @@ private slots:
         QTRY_VERIFY(!menu->property("opened").toBool());
         const auto choose = [&](const QString& row) {
             clickOn(window, more);
-            if (!QTest::qWaitFor([&] { return menu->property("opened").toBool(); }, 2000) ||
-                rowOf(menu, row) == nullptr) {
+            if (!QTest::qWaitFor([&] { return menu->property("opened").toBool(); }) || rowOf(menu, row) == nullptr) {
                 return false;
             }
             clickOn(window, rowOf(menu, row));
-            return QTest::qWaitFor([&] { return !menu->property("opened").toBool(); }, 2000);
+            return QTest::qWaitFor([&] { return !menu->property("opened").toBool(); });
         };
         QVERIFY(choose(u"Rack A"_s));
         QTRY_COMPARE(wall.shown()->group(), u"Rack A"_s);
@@ -3166,18 +3256,31 @@ private slots:
         QVERIFY(window != nullptr);
         // Too narrow for the bar's clock, which is the one thing on a wall that changes by itself.
         window->resize(1280, 800);
-        QVERIFY(bringUp(window));
-        QTest::qWait(600);
         QSignalSpy drawn(window, &QQuickWindow::frameSwapped);
+        QVERIFY(bringUp(window));
+        QTRY_VERIFY(drawn.count() > 0);
+        // (What is drawn is counted from where nothing new was for 0.6 s, however long a busy PC takes over the first.)
+        const auto comesToRest = [&drawn] {
+            for (int looks = 0; looks < 50; ++looks) {
+                drawn.clear();
+                QTest::qWait(600);
+                if (drawn.isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        QVERIFY(comesToRest());
         // (Long enough for a clock to have gone on twice.)
         QTest::qWait(2600);
         QCOMPARE(drawn.count(), 0);
 
         // With room for the clock, the window is drawn when the clock goes on, and that is all.
         window->resize(1500, 800);
-        QTRY_VERIFY(says(window->contentItem(), wall.clock()));
-        QTest::qWait(600);
-        drawn.clear();
+        // (Until the first yes, and not by QTRY_VERIFY, which looks once more after it: where a second ended between
+        // those two looks the clock's text was not there yet, and the wait was said to have been 0.05 s too short.)
+        QVERIFY(QTest::qWaitFor([&] { return says(window->contentItem(), wall.clock()); }));
+        QVERIFY(comesToRest());
         QTest::qWait(2600);
         QVERIFY2(drawn.count() >= 2 && drawn.count() <= 4, qPrintable(QString::number(drawn.count())));
 
@@ -3187,7 +3290,16 @@ private slots:
         wall.setDisplaying(true);
         const auto* small = window->findChild<QQuickItem*>(u"displayBar"_s);
         QVERIFY(small != nullptr);
-        QTRY_COMPARE_WITH_TIMEOUT(small->opacity(), 0.0, 6000);
+        // (Awake first: its opacity begins at none, which on its own would be taken for a bar that has gone. By the
+        // turns of this thread: the program's own three seconds are what is looked at here, and not the PC's.)
+        const auto isAwake = [small] { return small->property("awake").toBool(); };
+        QVERIFY(isAwake());
+        qkvm::core::testing::TurnsOfThisThread turns;
+        while ((isAwake() || small->opacity() > 0) && turns.ms() < 6000) {
+            QTest::qWait(20);
+        }
+        QVERIFY2(!isAwake(), "the small bar is still there after 6 s");
+        QCOMPARE(small->opacity(), 0.0);
         int drawnAtRest = -1;
         for (int tries = 0; tries < 6 && drawnAtRest != 0; ++tries) {
             drawn.clear();

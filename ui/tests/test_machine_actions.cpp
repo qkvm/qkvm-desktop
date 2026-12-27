@@ -26,6 +26,7 @@
 #include <QUrlQuery>
 
 #include <qkvm/core/folder_rights.h>
+#include <qkvm/core/kvmd_codes.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/wall_feed.h>
@@ -37,6 +38,7 @@
 #include "memory_secrets.h"
 #include "rights_by_hand.h"
 #include "stand_in.h"
+#include "turns_of_this_thread.h"
 #include "wall_view.h"
 
 using namespace Qt::StringLiterals;
@@ -100,6 +102,10 @@ struct Pretended {
     QString kvmHost = u"192.168.1.22"_s;
     std::optional<QStringList> capabilities;
     std::optional<QStringList> serverCapabilities;
+    // What its KVM says it is (`about`), and what it says of its firmware to an admin (0.6.0: `firmware`); none: not
+    // said.
+    QJsonObject kvmAbout;
+    std::optional<QJsonValue> kvmFirmware;
     // More KVMs on the wall, after the server: "n1", "n2", … called "Node 1", "Node 2", …, each
     // with one computer and no power board; and where the server says one of them is, where a test edits that.
     int more = 0;
@@ -129,6 +135,11 @@ struct Pretended {
     // it was asked to be put in; and what is answered to that (without one, that it is in it now).
     bool amtIsThere = false;
     QString amtView = u"stills"_s;
+    // (0.6.0) The KVM needs a two-factor code: its status says so until one is taken. Every code that was typed for it,
+    // as it came; and what is answered to that (without one, that it was taken).
+    bool kvmNeedsACode = false;
+    QList<QJsonObject> codesTyped;
+    std::function<Answered()> onCode;
     // Whether its server says its view at all (0.2.2 says none: no `amt_view`, no `amt.view`).
     bool amtViewSaid = true;
     QStringList viewsAsked;
@@ -244,6 +255,12 @@ struct Pretended {
                 kvm[u"several_inputs"_s] = true;
                 all[u"kvm"_s] = kvm;
             }
+            if (kvmNeedsACode) {
+                all[u"kvm"_s] = QJsonObject{
+                    {u"state"_s, u"auth"_s},
+                    {u"error"_s, QJsonObject{{u"code"_s, u"code_needed"_s},
+                                             {u"message"_s, u"This KVM asks for a two-factor code to sign in."_s}}}};
+            }
         }
         all[u"srv"_s] = QJsonObject{
             {u"state"_s, serverIsOn ? u"online"_s : u"no_signal"_s},
@@ -261,6 +278,14 @@ struct Pretended {
         if (capabilities && kvmIsThere) {
             auto kvm = all[u"kvm"_s].toObject();
             kvm[u"can"_s] = QJsonArray::fromStringList(*capabilities);
+            all[u"kvm"_s] = kvm;
+        }
+        if (kvmIsThere) {
+            auto kvm = all[u"kvm"_s].toObject();
+            kvm[u"about"_s] = kvmAbout;
+            if (kvmFirmware) {
+                kvm[u"firmware"_s] = *kvmFirmware;
+            }
             all[u"kvm"_s] = kvm;
         }
         for (int node = 1; node <= more; ++node) {
@@ -347,6 +372,14 @@ struct Pretended {
         if (route.endsWith("/wol")) {
             ++wakeAsked;
             return onWake ? onWake() : json({{u"targets"_s, wake}});
+        }
+        if (asked.method == "POST" && asked.path == "/api/v1/devices/kvm/code") {
+            codesTyped.append(QJsonDocument::fromJson(asked.body).object());
+            if (onCode) {
+                return onCode();
+            }
+            kvmNeedsACode = false;
+            return json({{u"ok"_s, true}});
         }
         if (asked.method == "PUT" && asked.path == "/api/v1/devices/amt/view") {
             const QString view = QJsonDocument::fromJson(asked.body).object().value(u"view"_s).toString();
@@ -567,6 +600,7 @@ core::KvmdDevice::Pace quick()
     pace.freshMs = 200;
     pace.firstContactMs = 400;
     pace.patienceMs = 400;
+    pace.keysAfterReadMs = 10'000; // (a PC that stood still between the two had its keys refused)
     return pace;
 }
 
@@ -747,8 +781,18 @@ public:
         later([done = std::move(done)] { done(base::Error{"no_live", "No live picture"}); });
     }
 
+    void typeCode(const QString& machine, QString code, const QString&, const QString&,
+                  std::function<void(base::Result<void>)> done) override
+    {
+        // (Text that is somebody else's as well is written over by nobody: wipeInPlace.)
+        codes.append(machine + u':' + (code.isDetached() ? u"its own"_s : u"shared"_s));
+        const core::WipedOnLeaving overIt(code);
+        later([done = std::move(done)] { done(base::Error{"code_refused", "The KVM did not take it."}); });
+    }
+
     core::Wall wall;
     QHash<QString, core::Status> status;
+    QStringList codes; // for which machine a code came here, and whether its text was this place's alone
     // How often something was to be done to a machine, and what ("machine:kind"); what it is refused, where set.
     int acted = 0;
     QStringList actions;
@@ -2434,8 +2478,13 @@ private slots:
     {
         Pretended pretended;
         // The server's controller takes its time; the KVM answers quickly.
-        pretended.onAction = [](const QJsonObject& action) {
-            return late(action[u"machine"_s].toString() == u"srv"_s ? 700 : 100);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        pretended.onAction = [held](const QJsonObject& action) {
+            Answered answer = late(0);
+            if (action[u"machine"_s].toString() == u"srv"_s) {
+                answer.held = held;
+            }
+            return answer;
         };
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -2448,6 +2497,7 @@ private slots:
         // The menu is still waiting for its own.
         QVERIFY(desk.view.busy());
         QVERIFY(!desk.told.contains(u"ok: Rack server: locator light on"_s));
+        held->store(false);
         QTRY_VERIFY(desk.told.contains(u"ok: Rack server: locator light on"_s));
         QVERIFY(!desk.view.busy());
     }
@@ -2932,7 +2982,13 @@ private slots:
         QCOMPARE(pretended.consoleAsked, 1);
         QTRY_COMPARE(desk.feed.machines().value(1).target, pretended.markOf(u"srv"_s));
         // The KVM's likewise: its menu offers no computer to wake of the one put there, and goes when the wall comes.
-        walls = desk.server.count("/api/v1/wall");
+        // (Once no wall is on its way any more: one that was would name the new machine, and close the menu before it
+        // had read anything.)
+        core::testing::TurnsOfThisThread turns;
+        do {
+            walls = desk.server.count("/api/v1/wall");
+            turns.wait(300);
+        } while (desk.server.count("/api/v1/wall") != walls);
         pretended.marks.insert(u"kvm"_s, u"fedcba9876543210fedcba9876543210"_s);
         desk.view.open(u"kvm"_s);
         QTRY_VERIFY(desk.server.count("/api/v1/wall") > walls);
@@ -4530,6 +4586,144 @@ private slots:
         QVERIFY(desk.opened.isEmpty());
     }
 
+    // Publicly known holes in the firmware of a server's machine (0.6.0), in its open menu: judged here while the
+    // server says nothing of them, and as the server says from the look on at which it does, being updated under an
+    // open menu; null is a word too, and nothing is judged here again. An admin alone is told, and one who is an admin
+    // no longer not from then on, without a look at the machine between. The menu that is open keeps the note it was
+    // opened with, and has none where it had none, whatever is learnt under it: all its rows stand under that note,
+    // and a press meant for one of them would meet another (the merged review of 0.6.0, c-5). One opened anew has it.
+    void theHolesOfAMachinesFirmwareFollowTheServerAndWhoSitsHere()
+    {
+        Pretended pretended;
+        pretended.kvmAbout = {{u"model"_s, u"RM10"_s}, {u"version"_s, u"V1.9.0 release2"_s}};
+        Desk desk(pretended);
+        bool isAdmin = true;
+        QStringList asked;
+        desk.actions.useAdministers([&](const QString& source) {
+            asked.append(source);
+            return isAdmin;
+        });
+        QTRY_VERIFY(desk.isReady());
+        const auto told = [&desk] {
+            const QVariantMap firmware = desk.view.menu().value(u"firmware"_s).toMap();
+            return firmware.value(u"update"_s).toString().section(u" or later"_s, 0, 0);
+        };
+        // (That the open menu has the look's answer is seen by the version it says under the machine's name.)
+        const auto learnt = [&](const QString& version) {
+            pretended.kvmAbout[u"version"_s] = version;
+            desk.feed.askAnew();
+            return QTest::qWaitFor(
+                [&] { return desk.view.menu().value(u"about"_s).toString().endsWith(u" · "_s + version); });
+        };
+        const auto toldAnew = [&] {
+            desk.view.close();
+            desk.view.open(u"kvm"_s);
+            return told();
+        };
+        desk.view.open(u"kvm"_s);
+        QCOMPARE(told(), u"Update it to 1.10.3"_s);
+        QCOMPARE(asked.value(0), desk.place.reach(u"kvm"_s).source);
+        // The server is updated: it knows of another.
+        pretended.kvmFirmware =
+            QJsonObject{{u"update_to"_s, u"2.0"_s},
+                        {u"how"_s, u"Ask."_s},
+                        {u"holes"_s, QJsonArray{QJsonObject{{u"id"_s, u"new"_s},
+                                                            {u"says"_s, u"A new one."_s},
+                                                            {u"first"_s, QJsonValue()},
+                                                            {u"known_as"_s, QJsonArray{}},
+                                                            {u"source"_s, u"https://example.com/new"_s}}}}};
+        QVERIFY(learnt(u"V1.9.1 release1"_s));
+        QCOMPARE(told(), u"Update it to 1.10.3"_s);
+        QCOMPARE(toldAnew(), u"Update it to 2.0"_s);
+        // Of its firmware nothing is known: said by it, and so it is, whatever this program's list says.
+        pretended.kvmFirmware = QJsonValue();
+        QVERIFY(learnt(u"V1.9.0 release2"_s));
+        QCOMPARE(told(), u"Update it to 2.0"_s);
+        QCOMPARE(toldAnew(), QString());
+        QVERIFY(!desk.view.menu().isEmpty());
+        // And by an older one again.
+        pretended.kvmFirmware.reset();
+        QVERIFY(learnt(u"V1.9.1 release1"_s));
+        QCOMPARE(told(), QString());
+        QCOMPARE(toldAnew(), u"Update it to 1.10.3"_s);
+        // Its version is one without a known hole under the open menu, and is not said at all.
+        QVERIFY(learnt(u"V9.9.9 release1"_s));
+        QCOMPARE(told(), u"Update it to 1.10.3"_s);
+        QCOMPARE(toldAnew(), QString());
+        QVERIFY(learnt(u"V1.9.1 release1"_s));
+        QCOMPARE(toldAnew(), u"Update it to 1.10.3"_s);
+        pretended.kvmAbout = QJsonObject{{u"model"_s, u"RM10"_s}};
+        desk.feed.askAnew();
+        QTRY_VERIFY(desk.view.menu().value(u"about"_s).toString().endsWith(u"RM10"_s));
+        QCOMPARE(told(), u"Update it to 1.10.3"_s);
+        QCOMPARE(toldAnew(), QString());
+        QVERIFY(learnt(u"V1.9.1 release1"_s));
+        QCOMPARE(told(), QString());
+        QCOMPARE(toldAnew(), u"Update it to 1.10.3"_s);
+        // Whoever sits here is made an operator: they may act on, and the menu stays, but that is an admin's.
+        isAdmin = false;
+        core::Account operating;
+        operating.id = u"u1"_s;
+        operating.role = u"operator"_s;
+        desk.actions.enter(operating);
+        QVERIFY(!desk.view.menu().isEmpty());
+        QCOMPARE(told(), QString());
+        isAdmin = true;
+        desk.actions.enter(operating);
+        QCOMPARE(told(), u"Update it to 1.10.3"_s);
+        // Where nobody says who is an admin, nobody is.
+        desk.actions.useAdministers({});
+        desk.view.open(u"kvm"_s);
+        QVERIFY(!desk.view.menu().isEmpty());
+        QCOMPARE(told(), QString());
+    }
+
+    // Where a hole is public is opened by a press and by nothing else, of the hole pressed, and only over https and
+    // with no name in the address, whatever the server says.
+    void whereAHoleIsPublicIsOpenedByAPressAlone()
+    {
+        const auto hole = [](const QString& source) {
+            return QJsonObject{{u"id"_s, source},
+                               {u"says"_s, u"One."_s},
+                               {u"first"_s, u"Look first."_s},
+                               {u"known_as"_s, QJsonArray{}},
+                               {u"source"_s, source}};
+        };
+        Pretended pretended;
+        pretended.kvmFirmware = QJsonObject{
+            {u"update_to"_s, u"2.0"_s},
+            {u"how"_s, u"Ask."_s},
+            {u"holes"_s, QJsonArray{hole(u"https://example.com/a?b=c%20d"_s), hole(u"https://example.org/"_s),
+                                    hole(u"http://example.com/"_s), hole(u"https://me@example.com/"_s),
+                                    hole(u"file:///C:/Windows/notepad.exe"_s)}}};
+        Desk desk(pretended);
+        desk.actions.useAdministers([](const QString&) { return true; });
+        QTRY_VERIFY(desk.isReady());
+        desk.view.openFirmwareSource(0); // (of no menu)
+        desk.view.open(u"kvm"_s);
+        QCOMPARE(desk.view.menu().value(u"firmware"_s).toMap().value(u"holes"_s).toList().size(), 5);
+        QVERIFY(desk.opened.isEmpty());
+        desk.view.openFirmwareSource(1);
+        desk.view.openFirmwareSource(0);
+        QCOMPARE(desk.opened, (QList<QUrl>{QUrl(u"https://example.org/"_s), QUrl(u"https://example.com/a?b=c%20d"_s)}));
+        desk.view.openFirmwareSource(5);
+        desk.view.openFirmwareSource(-1);
+        QVERIFY(desk.told.isEmpty());
+        const QString none = u"error: NAS: no browser could be opened for what is known of its firmware."_s;
+        for (const int other : {2, 3, 4}) {
+            desk.view.openFirmwareSource(other);
+        }
+        QCOMPARE(desk.told, (QStringList{none, none, none}));
+        QCOMPARE(desk.opened.size(), 2);
+        desk.opens = false;
+        desk.view.openFirmwareSource(0);
+        QCOMPARE(desk.told.size(), 4);
+        desk.view.close();
+        desk.view.openFirmwareSource(0);
+        QCOMPARE(desk.opened.size(), 3);
+        QVERIFY(pretended.acted.isEmpty());
+    }
+
     void whereNoBrowserOpensThatIsSaid()
     {
         Pretended pretended;
@@ -4548,16 +4742,19 @@ private slots:
     void aPassThatComesAfterTheWallWasLeftIsNotUsed()
     {
         Pretended pretended;
-        pretended.onConsole = [] {
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        pretended.onConsole = [held] {
             Answered pass = Pretended::json({{u"url"_s, u"https://192.168.1.60/console?pass=one-use"_s}});
-            pass.afterMs = 250;
+            pass.held = held;
             return pass;
         };
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
         desk.view.openConsole(u"srv"_s);
         desk.actions.leave();
-        QTest::qWait(500);
+        QTRY_COMPARE(pretended.consoleAsked, 1);
+        held->store(false);
+        QTest::qWait(300);
         QVERIFY(desk.opened.isEmpty());
         QCOMPARE(pretended.consoleAsked, 1);
         // Whoever comes to the wall next finds the way in free.
@@ -5285,6 +5482,26 @@ private slots:
         QCOMPARE(other.savedAsked, 0);
     }
 
+    // A question about several names each with the colour its card has: one that needs a two-factor code did not fail,
+    // and has the colour of one that waits for a person, not the red of its state, which is a refused login's (the
+    // merged review of 0.6.0, c-6).
+    void aQuestionAboutSeveralColoursOneThatNeedsACodeAsItsCardIs()
+    {
+        Pretended pretended;
+        pretended.kvmNeedsACode = true;
+        Desk desk(pretended);
+        QTRY_VERIFY(desk.isReady());
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).errorCode, u"code_needed"_s);
+        desk.pick({u"kvm"_s, u"srv"_s});
+        desk.view.openPicked();
+        desk.view.choose(u"power:jiggler_on"_s);
+        const QVariantList listed = desk.view.question().value(u"targets"_s).toList();
+        QCOMPARE(listed.size(), 2);
+        QCOMPARE(listed[0].toMap().value(u"label"_s).toString(), u"Needs a code"_s);
+        QCOMPARE(listed[0].toMap().value(u"tone"_s).toString(), u"busy"_s);
+        QCOMPARE(listed[1].toMap().value(u"tone"_s).toString(), u"online"_s);
+    }
+
     void whatIsDoneToSeveralIsAskedAboutFirstAndThenShownAsItGoes()
     {
         Pretended pretended;
@@ -5304,11 +5521,11 @@ private slots:
         // The machines it is about, each with how it is, in the wall's order (and the port the key goes to).
         QCOMPARE(question.value(u"targets"_s).toList(), (QVariantList{QVariantMap{{u"name"_s, u"NAS, port 1"_s},
                                                                                   {u"host"_s, u"192.168.1.22"_s},
-                                                                                  {u"state"_s, u"online"_s},
+                                                                                  {u"tone"_s, u"online"_s},
                                                                                   {u"label"_s, u"Online"_s}},
                                                                       QVariantMap{{u"name"_s, u"Rack server"_s},
                                                                                   {u"host"_s, u"192.168.1.60"_s},
-                                                                                  {u"state"_s, u"online"_s},
+                                                                                  {u"tone"_s, u"online"_s},
                                                                                   {u"label"_s, u"Online"_s}}}));
         // Nothing is sent, and the menu holds still behind the question.
         QVERIFY(desk.view.busy());
@@ -5889,9 +6106,14 @@ private slots:
     {
         Pretended pretended;
         pretended.more = 1;
-        // (Showing another computer takes its time here.)
-        pretended.onAction = [](const QJsonObject& action) {
-            return late(action[u"action"_s].toString() == u"port"_s ? 1000 : 300);
+        // (Showing another computer takes its time here: until it is let go of.)
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        pretended.onAction = [held](const QJsonObject& action) {
+            Answered answer = late(300);
+            if (action[u"action"_s].toString() == u"port"_s) {
+                answer.held = held;
+            }
+            return answer;
         };
         Desk desk(pretended);
         QTRY_VERIFY(desk.isReady());
@@ -5932,10 +6154,13 @@ private slots:
         QVERIFY(desk.view.run().isEmpty());
         desk.view.showPort(u"kvm"_s, 1);
         QCOMPARE(desk.told, QStringList{u"working: NAS: Show Build box…"_s});
-        QTest::qWait(600);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(600);
+        QTRY_COMPARE(pretended.acted.size(), 2);
         desk.view.showPort(u"kvm"_s, 2);
         QCOMPARE(desk.told.constLast(), u"info: NAS: \"Show Build box\" is still under way. Wait for its answer."_s);
         QCOMPARE(pretended.acted.size(), 2);
+        held->store(false);
         QTRY_VERIFY(desk.told.contains(u"ok: NAS: showing Build box"_s));
         // Nothing more was sent of the run, and nothing is shown or told of it.
         QCOMPARE(pretended.acted.size(), 2);
@@ -6374,6 +6599,306 @@ private slots:
         actions.leave();
         view.cardAction(u"another"_s);
         QCOMPARE(editAsked.count(), 2);
+    }
+
+    // (0.6.0) A KVM of this PC's own wall that asks for a two-factor code: the button on its card opens the box the
+    // code is typed in, and nothing opens it by itself. What is no code goes nowhere; one the KVM does not take leaves
+    // the box there, with why; one it takes closes it, and is told. No code is ever shown or told again.
+    void theTwoFactorCodeOfAKvmOfThisPcsOwnWallIsTypedInItsBox()
+    {
+        MadeUpKvm kvm;
+        kvm.asksForACode = true;
+        kvm.codes = {u"481516"_s};
+        kvm.signInAfterMs = 200;
+        OwnDesk desk;
+        core::OwnKvm asking = known(kvm, u"Rack KVM"_s);
+        asking.twoFactor = true;
+        const QString rack = desk.own.add(asking, u"secret"_s).value();
+        desk.sitDown();
+        QTRY_COMPARE(desk.feed.status().value(rack).errorCode, u"code_needed"_s);
+        const auto form = [&desk](const QString& what) { return desk.view.form().value(what); };
+        const QSignalSpy editAsked(&desk.view, &ui::ActionsView::editAsked);
+
+        // Nobody gets the box by itself, and the KVM is sent nothing of a sign-in.
+        QTest::qWait(150);
+        QVERIFY(desk.view.form().isEmpty());
+        QCOMPARE(kvm.signIns, 0);
+        // (Nor by a code that comes with no box open.)
+        desk.view.signInWithCode(u"481516"_s);
+        QTest::qWait(100);
+        QCOMPARE(kvm.signIns, 0);
+
+        desk.view.cardAction(rack);
+        QCOMPARE(form(u"kind"_s).toString(), u"code"_s);
+        QCOMPARE(form(u"machine"_s).toString(), u"Rack KVM"_s);
+        QVERIFY(form(u"problem"_s).toString().isEmpty());
+        QVERIFY(form(u"own"_s).toBool());
+        QVERIFY(!form(u"sending"_s).toBool());
+        QCOMPARE(editAsked.count(), 0);
+        QCOMPARE(kvm.signIns, 0);
+
+        // Opened anew over itself: another opening, by which the box empties its line.
+        const int opening = form(u"opening"_s).toInt();
+        desk.view.cardAction(rack);
+        QCOMPARE(form(u"opening"_s).toInt(), opening + 1);
+
+        // Not six digits: said in the box, nothing sent.
+        desk.view.signInWithCode(u"48151"_s);
+        QCOMPARE(form(u"opening"_s).toInt(), opening + 1);
+        QTRY_COMPARE(form(u"problem"_s).toString(), QString::fromStdString(core::KvmdCodes::notSixDigits().message));
+        QVERIFY(!form(u"sending"_s).toBool());
+        QCOMPARE(kvm.signIns, 0);
+
+        // A wrong one: on its way, no second goes beside it; refused, the box stays, and says why.
+        desk.view.signInWithCode(u"000000"_s);
+        QVERIFY(form(u"sending"_s).toBool());
+        QVERIFY(form(u"problem"_s).toString().isEmpty());
+        desk.view.signInWithCode(u"481516"_s);
+        QTRY_VERIFY(!form(u"sending"_s).toBool());
+        QCOMPARE(kvm.signedInAs, QStringList{u"admin:secret000000"_s});
+        QCOMPARE(form(u"kind"_s).toString(), u"code"_s);
+        QVERIFY(!form(u"problem"_s).toString().isEmpty());
+        QVERIFY2(!form(u"problem"_s).toString().contains(u"000000"_s), qPrintable(form(u"problem"_s).toString()));
+        QVERIFY(desk.told.isEmpty());
+
+        // The right one, as its app shows it: the box goes, it is told, and the card is soon the KVM's again.
+        desk.view.signInWithCode(u"481 516"_s);
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        QCOMPARE(desk.told, QStringList{u"ok: Rack KVM is signed in"_s});
+        QTRY_COMPARE(desk.feed.status().value(rack).state, u"online"_s);
+        QCOMPARE(kvm.signedInAs, (QStringList{u"admin:secret000000"_s, u"admin:secret481516"_s}));
+        QTest::qWait(150);
+        QCOMPARE(desk.told.size(), 1);
+        // The card has no such button any more, and one pressed late opens nothing.
+        desk.view.cardAction(rack);
+        QVERIFY(desk.view.form().isEmpty());
+        QVERIFY(kvm.did.isEmpty());
+    }
+
+    // The KVM's menu, with what is known of its firmware, and the box for its code (0.6.0): the box takes the menu's
+    // place, by a press alone. A code that was on its way as its box was closed is told of in the corner, and the menu
+    // opened since stays as it is. Its firmware is told of once the KVM is signed in to and says its version, in the
+    // menu opened after that.
+    void aCodeThatIsTakenLeavesTheMenuThatIsOpenAlone()
+    {
+        MadeUpKvm kvm;
+        kvm.glinet = false;
+        kvm.asksForACode = true;
+        kvm.codes = {u"481516"_s};
+        kvm.signInAfterMs = 300;
+        OwnDesk desk;
+        core::OwnKvm asking = known(kvm, u"Rack KVM"_s);
+        asking.twoFactor = true;
+        const QString rack = desk.own.add(asking, u"secret"_s).value();
+        desk.sitDown();
+        QTRY_COMPARE(desk.feed.status().value(rack).errorCode, u"code_needed"_s);
+        const auto holes = [&desk] {
+            return desk.view.menu().value(u"firmware"_s).toMap().value(u"holes"_s).toList().size();
+        };
+
+        desk.view.open(rack);
+        QVERIFY(!desk.view.menu().isEmpty());
+        QCOMPARE(holes(), 0);
+        desk.view.cardAction(rack);
+        QVERIFY(desk.view.menu().isEmpty());
+        QCOMPARE(desk.view.form().value(u"kind"_s).toString(), u"code"_s);
+
+        desk.view.signInWithCode(u"481516"_s);
+        desk.view.closeForm();
+        desk.view.open(rack);
+        QTRY_COMPARE(desk.told, QStringList{u"ok: Rack KVM is signed in"_s});
+        QVERIFY(desk.view.form().isEmpty());
+        QVERIFY(!desk.view.menu().isEmpty());
+        // (Not in the menu that was opened before its version was known: its rows stand under that note.)
+        QTRY_VERIFY(!desk.feed.status().value(rack).version.isEmpty());
+        QCOMPARE(holes(), 0);
+        desk.view.close();
+        desk.view.open(rack);
+        QVERIFY(holes() > 0);
+
+        // Its session is over: the menu stays, and no box comes by itself.
+        kvm.forgetsEverySession();
+        QTRY_COMPARE(desk.feed.status().value(rack).errorCode, u"code_needed"_s);
+        QTest::qWait(150);
+        QVERIFY(desk.view.form().isEmpty());
+        QVERIFY(!desk.view.menu().isEmpty());
+        QCOMPARE(desk.told.size(), 1);
+    }
+
+    // Somebody else types it first, in another window: whoever has the box open is told, and it closes. And a box that
+    // is closed while its code is on its way is told in the corner what came of that.
+    void aCodeTypedElsewhereClosesTheBoxAndOneOutAsItsBoxClosesIsTold()
+    {
+        MadeUpKvm kvm;
+        kvm.asksForACode = true;
+        kvm.codes = {u"481516"_s};
+        OwnDesk desk;
+        core::OwnKvm asking = known(kvm, u"Rack KVM"_s);
+        asking.twoFactor = true;
+        const QString rack = desk.own.add(asking, u"secret"_s).value();
+        desk.sitDown();
+        QTRY_COMPARE(desk.feed.status().value(rack).errorCode, u"code_needed"_s);
+
+        desk.view.cardAction(rack);
+        QVERIFY(!desk.view.form().isEmpty());
+        std::optional<bool> taken;
+        desk.own.typeCode(rack, u"481516"_s, QString(), QString(),
+                          [&taken](const base::Result<void>& said) { taken = said.ok(); });
+        QTRY_COMPARE(taken, std::optional<bool>(true));
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        // (With no word of who: the one who typed it in another window or box is told the same.)
+        QCOMPARE(desk.told, QStringList{u"ok: Rack KVM is signed in"_s});
+
+        // Its session is over. The box closed with a code on its way: refused, and told; taken, and told.
+        const auto closedWhileOneIsOut = [&](const QString& code) {
+            desk.view.cardAction(rack);
+            desk.view.signInWithCode(code);
+            desk.view.closeForm();
+        };
+        kvm.forgetsEverySession();
+        QTRY_COMPARE(desk.feed.status().value(rack).errorCode, u"code_needed"_s);
+        kvm.signInAfterMs = 300;
+        closedWhileOneIsOut(u"000000"_s);
+        QVERIFY(desk.view.form().isEmpty());
+        QCOMPARE(desk.told.size(), 1);
+        QTRY_COMPARE(desk.told.size(), 2);
+        QVERIFY2(desk.told.constLast().startsWith(u"error: Rack KVM: "_s), qPrintable(desk.told.constLast()));
+        QVERIFY(!desk.told.constLast().contains(u"000000"_s));
+        closedWhileOneIsOut(u"481516"_s);
+        QTRY_COMPARE(desk.told.size(), 3);
+        QCOMPARE(desk.told.constLast(), u"ok: Rack KVM is signed in"_s);
+        QVERIFY(desk.view.form().isEmpty());
+
+        // The box is for a KVM that was taken off the wall meanwhile: what is typed goes nowhere, it closes, and says
+        // so.
+        kvm.forgetsEverySession();
+        QTRY_COMPARE(desk.feed.status().value(rack).errorCode, u"code_needed"_s);
+        desk.view.cardAction(rack);
+        QVERIFY(!desk.view.form().isEmpty());
+        const int before = kvm.signIns;
+        core::OwnKvm moved = *std::ranges::find(desk.own.kvms(), rack, &core::OwnKvm::id);
+        moved.user = u"operator"_s;
+        QVERIFY(desk.own.change(rack, moved, u"secret"_s).ok());
+        desk.view.signInWithCode(u"481516"_s);
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        QTRY_COMPARE(desk.told.size(), 4);
+        QVERIFY2(desk.told.constLast().startsWith(u"error: Rack KVM: "_s), qPrintable(desk.told.constLast()));
+        QCOMPARE(kvm.signIns, before);
+    }
+
+    // What is typed is the box's own text no longer than it takes to hand it on: the place is given a copy that is its
+    // alone, and writes that over (SPEC.md section 8). Shared with the line it was typed in, it would be left as it is.
+    void theCodeIsHandedOnAsTextOfItsOwn()
+    {
+        ToldSource source;
+        source.add(u"nas"_s, true, u"auth"_s, u"code_needed"_s);
+        core::WallFeed feed(source, 50);
+        ui::OnePlace place(source, feed);
+        ui::WallView wall;
+        ui::ActionsView view;
+        ui::UnderWay underWay;
+        ui::MachineActions actions(view, wall, place, underWay);
+        core::Account account;
+        account.role = u"admin"_s;
+        actions.enter(account);
+        feed.start();
+        QTRY_COMPARE(feed.status().size(), 1);
+        view.cardAction(u"nas"_s);
+        QCOMPARE(view.form().value(u"kind"_s).toString(), u"code"_s);
+        const QString typed = u"481516"_s + QString();
+        const QString line(typed.constData(), typed.size()); // (its own, as the line's in the box)
+        view.signInWithCode(line);
+        QCOMPARE(source.codes, QStringList{u"nas:its own"_s});
+        QCOMPARE(line, u"481516"_s);
+    }
+
+    // One of a server's wall: the code goes to the server, once, for the machine the box was opened for, and what the
+    // server says of it is said. It signs in the whole wall there, and the box says so. Whoever may only look has none.
+    void theTwoFactorCodeOfAServersKvmGoesToTheServer()
+    {
+        Pretended pretended;
+        pretended.kvmNeedsACode = true;
+        {
+            Desk viewer(pretended, u"viewer"_s);
+            QTRY_VERIFY(viewer.isReady());
+            viewer.view.cardAction(u"kvm"_s);
+            QVERIFY(viewer.view.form().isEmpty());
+            viewer.view.signInWithCode(u"481516"_s);
+            QTest::qWait(100);
+            QVERIFY(pretended.codesTyped.isEmpty());
+        }
+        Desk desk(pretended, u"operator"_s, 50);
+        QTRY_VERIFY(desk.isReady());
+        const auto form = [&desk](const QString& what) { return desk.view.form().value(what); };
+        desk.view.cardAction(u"kvm"_s);
+        QCOMPARE(form(u"kind"_s).toString(), u"code"_s);
+        QCOMPARE(form(u"machine"_s).toString(), u"NAS"_s);
+        QVERIFY(!form(u"own"_s).toBool());
+
+        // Not taken: the server's own words, in the box.
+        pretended.onCode = [] {
+            return Answered{422, R"({"code": "code_refused", "message": "The KVM did not take it."})"};
+        };
+        desk.view.signInWithCode(u"000000"_s);
+        QTRY_COMPARE(form(u"problem"_s).toString(), u"The KVM did not take it."_s);
+        QCOMPARE(pretended.codesTyped,
+                 (QList<QJsonObject>{{{u"code"_s, u"000000"_s}, {u"target"_s, pretended.markOf(u"kvm"_s)}}}));
+        QVERIFY(desk.told.isEmpty());
+
+        // Taken: the box goes, it is told, and the machine is asked after soon.
+        pretended.onCode = {};
+        desk.view.signInWithCode(u"481516"_s);
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        QCOMPARE(desk.told, QStringList{u"ok: NAS is signed in"_s});
+        QCOMPARE(pretended.codesTyped.size(), 2);
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).state, u"online"_s);
+
+        // Taken there, and the server's answer is lost on its way: the box says that it may have been used. The next
+        // look says that the KVM is signed in to; the box goes, and does not tell whoever typed it that somebody else
+        // did.
+        pretended.kvmNeedsACode = true;
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).errorCode, u"code_needed"_s);
+        pretended.onCode = [] {
+            Answered lost;
+            lost.hangUp = true;
+            return lost;
+        };
+        desk.view.cardAction(u"kvm"_s);
+        desk.view.signInWithCode(u"481516"_s);
+        QTRY_VERIFY(!form(u"problem"_s).toString().isEmpty());
+        QVERIFY2(form(u"problem"_s).toString().endsWith(u"The code may have been used: type the next one."_s),
+                 qPrintable(form(u"problem"_s).toString()));
+        pretended.kvmNeedsACode = false;
+        QTRY_VERIFY(desk.view.form().isEmpty());
+        QCOMPARE(desk.told, (QStringList{u"ok: NAS is signed in"_s, u"ok: NAS is signed in"_s}));
+
+        // Its switch was turned off there meanwhile, its tile points elsewhere, or the right to type it was lost: there
+        // is nothing to type into the box any more, which goes, and why is told.
+        for (const QString& code : {u"not_offered"_s, u"machine_changed"_s, u"stopped"_s}) {
+            pretended.kvmNeedsACode = true;
+            QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).errorCode, u"code_needed"_s);
+            pretended.onCode = [code] {
+                const QJsonObject why{{u"code"_s, code}, {u"message"_s, u"Look at it again."_s}};
+                return Answered{409, QJsonDocument(why).toJson()};
+            };
+            const qsizetype before = desk.told.size();
+            desk.view.cardAction(u"kvm"_s);
+            QCOMPARE(form(u"kind"_s).toString(), u"code"_s);
+            desk.view.signInWithCode(u"481516"_s);
+            QTRY_VERIFY(desk.view.form().isEmpty());
+            QTRY_COMPARE(desk.told.size(), before + 1);
+            QCOMPARE(desk.told.constLast(), u"error: NAS: Look at it again."_s);
+            pretended.kvmNeedsACode = false;
+            QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).state, u"online"_s);
+        }
+        // The wall is left with the box open: it goes with it.
+        pretended.kvmNeedsACode = true;
+        QTRY_COMPARE(desk.feed.status().value(u"kvm"_s).errorCode, u"code_needed"_s);
+        desk.view.cardAction(u"kvm"_s);
+        QVERIFY(!desk.view.form().isEmpty());
+        desk.actions.leave();
+        QVERIFY(desk.view.form().isEmpty());
+        QVERIFY(pretended.acted.isEmpty());
     }
 
     // M6 2h: "Show here" on the card of a machine in use elsewhere (a JetKVM whose one viewer somebody else has),

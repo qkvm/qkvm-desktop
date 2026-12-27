@@ -62,6 +62,7 @@ private slots:
 
     void everyStateIsCalledWhatTheServerCallsIt() { sameLabels("states", "states"); }
     void aServerThatIsOffIsCalledWhatTheServerCallsIt() { sameLabels("server_states", "serverStates"); }
+    void aTroubleWithALabelOfItsOwnIsCalledWhatTheServerCallsIt() { sameLabels("code_states", "codeStates"); }
     void everyKindIsCalledWhatTheServerCallsIt() { sameLabels("kinds", "kinds"); }
     void everyWordOfCanIsCalledWhatTheServerCallsIt() { sameLabels("can", "can"); }
 
@@ -122,6 +123,16 @@ private slots:
             core::Status status;
             status.state = state.key();
             QCOMPARE(ui::cardFor(kvm, &status, 0, false).label, asWritten(state.value().toString()));
+        }
+        // (A trouble with a label of its own: that one, and not its state's.)
+        const QJsonObject codeStates = m_server["code_states"_L1].toObject();
+        QVERIFY(!codeStates.isEmpty());
+        for (auto code = codeStates.begin(); code != codeStates.end(); ++code) {
+            core::Status status;
+            status.state = m_server["codes"_L1][code.key()].toString();
+            QVERIFY2(!status.state.isEmpty(), qPrintable(code.key()));
+            status.errorCode = code.key();
+            QCOMPARE(ui::cardFor(kvm, &status, 0, false).label, asWritten(code.value().toString()));
         }
         core::Machine server = kvm;
         server.hasPicture = false;

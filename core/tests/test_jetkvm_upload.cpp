@@ -579,13 +579,16 @@ private slots:
         QCOMPARE(asking.headers.value("cookie"), post.headers.value("cookie"));
         QVERIFY(post.headers.value("cookie").startsWith("authToken=jet."));
         // Nothing went to the other. Before them, its sign-in went by its name, as ever, and the asking of which it is
-        // on the road to its card's connection went to where its name was found for that.
+        // on the road to its card's connection, and of its model once that was there, went to where its name was found
+        // for that.
         QVERIFY(other.asked.isEmpty());
         QCOMPARE(other.lines, 0);
+        bool signedIn = false;
         for (const Asked& one : asked.first(asked.size() - 2)) {
-            const bool whichItIs = one.path == "/device" && one.headers.contains("cookie");
-            QCOMPARE(one.at, whichItIs ? its : QHostAddress(QHostAddress::LocalHost));
+            signedIn = signedIn || (one.path == "/device" && one.headers.contains("cookie"));
+            QCOMPARE(one.at, signedIn ? its : QHostAddress(QHostAddress::LocalHost));
         }
+        QVERIFY(signedIn);
         QVERIFY(rig.images.has(u"named.iso"_s));
     }
 
@@ -926,7 +929,8 @@ private slots:
     void itsConnectionIsKeptWhileTheBytesGo()
     {
         JetKvmDevice::Pace pace = quick();
-        pace.viewer.unwatchedMs = 1000;
+        // (More than a PC stands still for: what is looked at is that the bytes keep it.)
+        pace.viewer.unwatchedMs = 2500;
         pace.uploadQuietMs = answerAfterBytesMs;
         Rig rig(pace);
         QVERIFY(rig.connected());
@@ -949,7 +953,7 @@ private slots:
             }
         };
         const base::Result<MediaUploaded> done =
-            rig.upload(ReadAhead::of(std::make_unique<FarAwayFile>(size, 30)), u"far.iso"_s);
+            rig.upload(ReadAhead::of(std::make_unique<FarAwayFile>(size, 75)), u"far.iso"_s);
         qInfo() << "the bytes went for" << wentForMs << "ms; done"
                 << (sinceTheLast.isValid() ? sinceTheLast.elapsed() : -1)
                 << "ms after the JetKVM by hand had the last byte";

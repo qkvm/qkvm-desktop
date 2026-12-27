@@ -52,6 +52,7 @@ void WallFeed::start()
     m_inContact = true;
     m_wallAsked = false;
     m_wallAskedAnew = false;
+    m_hasTheWall = false;
     m_statusAsked = false;
     m_statusAskedAnew = false;
     m_statusAskedAnewAt.clear();
@@ -70,6 +71,7 @@ void WallFeed::stop()
 {
     ++m_run;
     m_running = false;
+    m_hasTheWall = false;
     m_statusTimer.stop();
     m_pictureTimer.stop();
     m_lookTimer.stop();
@@ -295,6 +297,12 @@ bool WallFeed::isGone(const base::Error& error)
         emit certificateRefused();
         return true;
     }
+    if (error.code == ServerClient::certificateRevoked) {
+        // Nothing to say yes to: said, and not asked about.
+        stop();
+        emit certificateRevoked(QString::fromStdString(error.message));
+        return true;
+    }
     if (error.code == ServerClient::otherVersion) {
         // A QKVM came back that speaks another version of its API: no wall of "contact lost"
         // for as long as it is left standing, since one of the two has to be updated first.
@@ -353,6 +361,7 @@ void WallFeed::askWall()
         }
         m_pictureOf = std::move(pictures);
         m_machines = answer.value().machines;
+        m_hasTheWall = true;
         m_targets.clear();
         for (const Machine& machine : std::as_const(m_machines)) {
             m_targets.insert(machine.id, machine.target);

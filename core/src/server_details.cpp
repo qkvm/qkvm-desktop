@@ -220,6 +220,9 @@ base::Result<DeviceActivity> deviceActivityFrom(const QByteArray& bytes)
             !number(gap["since"_L1], since, 0, 1e11) || !text(gap["why"_L1], why, 1024, true)) {
             return badDetails();
         }
+        // (Known by these first words, up to the colon: the server's promise. What follows them is for people, and may
+        // change. Where others are lost, it begins with why those are.)
+        result.notWrittenYet = why.startsWith("not written yet:"_L1);
     }
     result.more = value["more"_L1].toBool();
     const auto entries = value["entries"_L1].toArray();
@@ -247,6 +250,9 @@ base::Result<DeviceActivity> deviceActivityFrom(const QByteArray& bytes)
         }
         if (!screenWatchOf(entry, parsed)) {
             return badDetails();
+        }
+        if (const QJsonValue code = entry["code"_L1]; code.isString()) {
+            parsed.code = code.toString().left(100);
         }
         // (A sentence of the server's, where it is one: no more than a line can say.)
         for (const char* field : {"error", "note"}) {

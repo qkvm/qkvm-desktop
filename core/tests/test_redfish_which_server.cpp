@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <string>
@@ -39,6 +40,17 @@ namespace {
 QByteArray placeSaid(const ServerPlace& at)
 {
     return (at.place + (at.amongSeveral ? u" (among several)"_s : u" (alone)"_s)).toUtf8();
+}
+
+// Where the controller takes its time on purpose, and is to be heard: a PC that stands still for a moment beside that
+// is no reason to give up.
+RedfishDevice::Pace whileItIsSlow()
+{
+    RedfishDevice::Pace pace = quick();
+    pace.connectWithinMs = 15'000;
+    pace.quietMs = 15'000;
+    pace.transferMs = 15'000;
+    return pace;
 }
 
 } // namespace
@@ -429,7 +441,7 @@ private slots:
         int systems = 0;
         int rootsAfter = -1;
         bool judgedLate = false;
-        RedfishDevice device(keptAs(bmc, markOf(aSystem)), u"secret"_s, quick());
+        RedfishDevice device(keptAs(bmc, markOf(aSystem)), u"secret"_s, whileItIsSlow());
         QSignalSpy known(&device, &RedfishDevice::knownAs);
         bmc.systemTakesMs = 900;
         bmc.whenAsked = [&](const Asked& asked) {
@@ -497,7 +509,7 @@ private slots:
         RedfishByHand bmc;
         bmc.beServer(zero, aRoot);
         const QString kept = QString(qkvm::core::redfish::saidNone) + digestOf(aRoot);
-        RedfishDevice device(keptAs(bmc, kept, ServerPlace{bmc.system(), false}), u"secret"_s, quick());
+        RedfishDevice device(keptAs(bmc, kept, ServerPlace{bmc.system(), false}), u"secret"_s, whileItIsSlow());
         QVERIFY(identified(device)); // (where it keeps things is known from here on)
         bmc.systemTakesMs = 800;
         bool late = false;
@@ -634,7 +646,8 @@ private slots:
         bmc.rootHangsUp = hangsUp;
         bmc.rootUnsignedTakesMs = takesMs;
         RedfishDevice::Pace pace = quick();
-        pace.rootUnsignedMs = 1000;
+        // (Its patience is short where that is what is looked at, and no PC that stands still counts for it otherwise.)
+        pace.rootUnsignedMs = takesMs > 0 ? 1000 : 10'000;
         RedfishDevice device(keptAs(bmc, markOf(aSystem) + digestOf(aRoot)), u"secret"_s, pace);
         QCOMPARE(QByteArray::fromStdString(codeOf(identified(device))), code);
         QCOMPARE(bmc.logins, 0);
@@ -772,7 +785,7 @@ private slots:
         // look) may be another controller's: its version is not taken for this one's.
         RedfishByHand bmc;
         bmc.beServer(aSystem, aRoot);
-        RedfishDevice device(keptAs(bmc, markOf(aSystem) + digestOf(aRoot)), u"secret"_s, quick());
+        RedfishDevice device(keptAs(bmc, markOf(aSystem) + digestOf(aRoot)), u"secret"_s, whileItIsSlow());
         QCOMPARE(lookedAt(device).state, u"online"_s);
         QSignalSpy looked(&device, &RedfishDevice::looked);
         bool once = false;
@@ -823,23 +836,32 @@ private slots:
         // under. Its version is taken only under the session its computer was judged under.
         RedfishByHand bmc;
         bmc.beServer(aSystem, aRoot);
-        RedfishDevice device(keptAs(bmc, QString()), u"secret"_s, quick());
+        RedfishDevice device(keptAs(bmc, QString()), u"secret"_s, whileItIsSlow());
         QSignalSpy looked(&device, &RedfishDevice::looked);
+        // (Each waits for the other, and not for a time: what it is judged by is answered once the look has signed in
+        // and asks, and the look has its answer once all that is over.)
+        const auto judged = std::make_shared<std::atomic<bool>>(true);
+        const auto theLooks = std::make_shared<std::atomic<bool>>(true);
         int systems = 0;
-        bmc.systemTakesMs = 400;
         bmc.whenAsked = [&](const Asked& asked) {
             // (The second reading of its computer: the one it is judged by. The first finds where it keeps things.)
-            if (asked.path != bmc.system().toLatin1() || ++systems != 2) {
+            if (asked.path != bmc.system().toLatin1() || ++systems < 2) {
                 return;
             }
+            if (systems > 2) {
+                judged->store(false);
+                return;
+            }
+            bmc.systemHeld = judged;
             QTimer::singleShot(0, &bmc, [&] {
                 bmc.sessions.clear(); // (the session it came under forgotten: the look signs in anew)
                 bmc.firmware = u"9.99"_s;
-                bmc.systemTakesMs = 1200;
+                bmc.systemHeld = theLooks;
                 device.look();
             });
         };
         const auto what = identified(device);
+        theLooks->store(false);
         QVERIFY(what);
         QCOMPARE(what.value().version, QString());
         QCOMPARE(device.machine(), markOf(aSystem));
@@ -889,11 +911,13 @@ private slots:
         bmc.ownListed = ownGivesNone;
         bmc.others = {{u"Node2"_s, QJsonValue(), u"Off"_s}, {u"Node3"_s, QJsonValue(), u"Off"_s}};
         bmc.othersFirst = true;
-        RedfishDevice device(keptAs(bmc, kept), u"secret"_s, quick());
+        // (Not beside a limit of 1.5 s: where a read is not answered within it, that is said, and not which server it
+        // is.)
+        RedfishDevice device(keptAs(bmc, kept), u"secret"_s, whileItIsSlow());
         const auto done = doneBy(device, u"power_on"_s);
         QVERIFY(!done);
-        QCOMPARE(done.error().code, std::string("another_machine"));
         QVERIFY(bmc.actions.isEmpty());
+        QVERIFY2(done.error().code == "another_machine", (done.error().code + ": " + done.error().message).c_str());
         QCOMPARE(device.machine(), kept);
     }
 

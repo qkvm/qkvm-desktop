@@ -137,6 +137,8 @@ public:
         // Its signalling line: let in within this, and once in, its version said within this.
         int lineWithinMs = 6000;
         int versionWithinMs = 3000;
+        // Its model (askItsModel), which a look over its connection waits for once a connection, within this.
+        int modelWithinMs = 3000;
         // Where a JetKVM's other way is (kvm::otherWayOf): for the wall, which takes a JetKVM onto HTTPS
         // at its own host only there (LocalWall::ontoHttps). A test has two stand-ins at two ports be one
         // JetKVM's two ways.
@@ -176,7 +178,7 @@ public:
 
     // What it says it is.
     struct Identity {
-        QString model;   // "JetKVM"
+        QString model;   // "JetKVM", or "JetKVM Mini" where it says it is one
         QString version; // as it says it; empty where it said none in time
         // "jetkvm:" and a digest of its own number; empty where it gives none (none fit to be one, or an older one with
         // no GET /device). A number that could not be read is no identity: identify says why.
@@ -359,6 +361,9 @@ private:
     SignInPacing::Steps steps() const;
     // What stands against offering the password now, noted by any driver of this JetKVM.
     std::optional<base::Error> heldSignIn() const;
+    // Its model, by what it says to anybody, asked with no session where its line went last (m_lineAt): one that does
+    // not say in time is taken for no Mini (the web's _which).
+    void askItsModel(std::function<void(const QString& model)> then);
     // Whether nobody has chosen yet, at its own page, how it is signed in to (`isSetup` false).
     void freshFromItsBox(std::function<void(bool fresh)> then);
     // Why its signalling line refuses the session it was given: in that sentence.
@@ -443,6 +448,8 @@ private:
     static bool isAway(const std::string& code);
     // Asks its other way, where that is due (`down`: it has not answered just now).
     void lookTheOtherWay(bool down);
+    // How it is, asked over its connection; with none open, the plain way.
+    void lookOverItsConnection();
     // Its status, which anybody may ask, and what its viewer last showed or stands for (busy while aside).
     void lookThePlainWay();
     // What a look came to; `overItsConnection`: it went over its connection, and asked its drive too.
@@ -557,6 +564,10 @@ private:
     std::optional<base::Error> m_other;
 
     QString m_version; // as it last said it
+    // Its model (askItsModel), for the looks over its connection; none: not asked since that was begun.
+    std::optional<QString> m_model;
+    // The address of its name that its line went to last (openTheLine); null: it is held to one, or its address is one.
+    QHostAddress m_lineAt;
     std::optional<Status> m_status;
     bool m_drivesLook = false; // the last look went over its connection, and asked what is in its drive
     qint64 m_statusAt = 0;

@@ -16,6 +16,7 @@
 #include <qkvm/core/wall_feed.h>
 
 #include "stand_in.h"
+#include "turns_of_this_thread.h"
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
@@ -100,6 +101,67 @@ private slots:
         QVERIFY(feed.isInContact());
         // And how it is, again and again.
         QTRY_VERIFY(statusChanged.count() >= 3);
+    }
+
+    // The feed has a wall once its place has said one since it was started: an empty one counts, and those of before
+    // do not. (Whoever ended what stands at machines that are gone took a feed that had only just been started for a
+    // wall with none: last-changes, 1.)
+    void aFeedHasAWallOnceItsPlaceHasSaidOneSinceItWasStarted()
+    {
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        bool empty = true;
+        StandIn server([&held, &empty](const Asked& asked) {
+            Answered answer = ordinary(asked);
+            if (empty && asked.path == "/api/v1/status") {
+                answer.body = "{}";
+            }
+            if (asked.path == "/api/v1/wall") {
+                if (empty) {
+                    answer.body = R"({"interval": 0.25, "devices": []})";
+                }
+                answer.held = held;
+            }
+            return answer;
+        });
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        core::WallFeed feed(client, 60'000);
+        QList<bool> toldWithIt;
+        connect(&feed, &core::WallFeed::wallChanged, &feed, [&] { toldWithIt.append(feed.hasTheWall()); });
+        const QSignalSpy looked(&feed, &core::WallFeed::statusChanged);
+        QVERIFY(!feed.hasTheWall());
+        // Asked, and not answered yet.
+        feed.start();
+        QTRY_COMPARE(server.count("/api/v1/wall"), 1);
+        QTest::qWait(100);
+        QVERIFY(!feed.hasTheWall());
+        QVERIFY(toldWithIt.isEmpty());
+        // A wall without machines is one. (Whoever is told of a wall is told of one the feed has.)
+        held->store(false);
+        QTRY_VERIFY(feed.hasTheWall());
+        QVERIFY(feed.machines().isEmpty());
+        QCOMPARE(toldWithIt, QList<bool>{true});
+
+        // Stopped, it has none; and started again, not before its place has said one, though the machines of before
+        // stand there still.
+        feed.stop();
+        QVERIFY(!feed.hasTheWall());
+        empty = false;
+        feed.start();
+        QTRY_VERIFY(feed.hasTheWall());
+        QCOMPARE(feed.machines().size(), 3);
+        QTRY_VERIFY(looked.count() >= 1);
+        held->store(true);
+        const int asked = server.count("/api/v1/wall");
+        feed.start(); // (as it runs: begun anew)
+        QVERIFY(!feed.hasTheWall());
+        QTRY_COMPARE(server.count("/api/v1/wall"), asked + 1);
+        QTest::qWait(100);
+        QCOMPARE(feed.machines().size(), 3);
+        QVERIFY(!feed.hasTheWall());
+        held->store(false);
+        QTRY_VERIFY(feed.hasTheWall());
+        QVERIFY(!toldWithIt.contains(false));
     }
 
     void afterSomethingWasDoneTheMachinesAreLookedAtSoonerThanAtTheUsualPace()
@@ -480,6 +542,8 @@ private slots:
         QByteArray wallNames = first;
         QByteArray serverHas = first;
         bool slowFirst = true;
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/api/v1/wall") {
                 return Answered{200, R"({"interval": 0.25, "devices": [{"id": "a", "name": "Build server", )"
@@ -496,7 +560,7 @@ private slots:
             }
             Answered picture{200, core::testing::aPicture() + named, "image/jpeg"};
             if (std::exchange(slowFirst, false)) {
-                picture.afterMs = 600;
+                picture.held = held;
             }
             return picture;
         });
@@ -524,6 +588,7 @@ private slots:
         serverHas = other;
         feed.askAnew();
         QTRY_COMPARE(feed.machines().value(0).target, QString::fromLatin1(other));
+        held->store(false);
         QTRY_VERIFY(askedFor(other) >= 2);
         QTRY_VERIFY(!shown.isEmpty());
         QVERIFY2(std::ranges::all_of(shown, [&](const QByteArray& one) { return one == other; }),
@@ -991,14 +1056,15 @@ private slots:
         feed.start();
         QTRY_COMPARE(pictures(), 1);
         QCOMPARE(feed.serverPaceMs(), 250);
-        QTest::qWait(1600);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(1600);
         // (At the server's pace it would have been six or seven.)
-        QVERIFY2(pictures() >= 2 && pictures() <= 3, qPrintable(QString::number(pictures())));
+        QVERIFY2(pictures() >= 2 && pictures() <= turns.pcMs() / 1000 + 2, qPrintable(QString::number(pictures())));
 
         // As the server names, again.
         feed.setPictureEvery(std::nullopt);
         int before = pictures();
-        QTest::qWait(1100);
+        turns.wait(1100);
         QVERIFY2(pictures() - before >= 3, qPrintable(QString::number(pictures() - before)));
 
         // Paused: none are asked for, and how the machines are is asked as ever.
@@ -1006,7 +1072,7 @@ private slots:
         QTest::qWait(300);
         before = pictures();
         const int looks = server.count("/api/v1/status");
-        QTest::qWait(900);
+        turns.wait(900);
         QCOMPARE(pictures(), before);
         QVERIFY(server.count("/api/v1/status") >= looks + 3);
         // A machine that comes into sight meanwhile has no picture to keep: it is given one, so
@@ -1028,7 +1094,9 @@ private slots:
 
         // The pause ends: a picture is asked for at once, and then at the pace that was chosen.
         feed.setPictureEvery(5000);
-        QTRY_COMPARE_WITH_TIMEOUT(pictures(), before + 1, 1000);
+        turns.again();
+        QTRY_COMPARE(pictures(), before + 1);
+        QVERIFY2(turns.ms() < 1000, qPrintable(QString::number(turns.ms())));
         QTest::qWait(800);
         QCOMPARE(pictures(), before + 1);
     }
@@ -1051,12 +1119,15 @@ private slots:
         feed.start();
         // The second KVM is shown as it is now, once.
         QTRY_COMPARE(server.count("/api/v1/devices/b/snapshot"), 1);
-        QTest::qWait(800);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(800);
         QCOMPARE(server.count("/api/v1/devices/b/snapshot"), 1);
         // The first has no picture yet, and is asked for one until one comes.
         QVERIFY(server.count("/api/v1/devices/a/snapshot") >= 3);
+        const QSignalSpy shown(&feed, &core::WallFeed::pictureCame);
         refuses = false;
-        QTest::qWait(600);
+        QTRY_VERIFY(std::ranges::any_of(shown, [](const QVariantList& one) { return one.at(0).toString() == u"a"_s; }));
+        QTest::qWait(300);
         const int asked = server.count("/api/v1/devices/a/snapshot");
         QTest::qWait(700);
         QCOMPARE(server.count("/api/v1/devices/a/snapshot"), asked);
@@ -1065,6 +1136,7 @@ private slots:
         feed.stop();
         feed.start();
         QTRY_COMPARE(server.count("/api/v1/devices/b/snapshot"), 2);
+        QTRY_COMPARE(server.count("/api/v1/devices/a/snapshot"), asked + 1);
         QTest::qWait(700);
         QCOMPARE(server.count("/api/v1/devices/b/snapshot"), 2);
         QCOMPARE(server.count("/api/v1/devices/a/snapshot"), asked + 1);
@@ -1097,11 +1169,17 @@ private slots:
         clock.start();
         QList<qint64> arrived;
         QStringList whose;
+        int besideFour = 0;
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/api/v1/wall") {
                 return Answered{200, wallSaid};
             }
             if (asked.path == "/api/v1/status") {
+                // (A picture is answered 300 ms after it was asked for: one of the last 250 is still on its way.)
+                const qint64 now = clock.elapsed();
+                if (std::ranges::count_if(arrived, [now](qint64 at) { return now - at < 250; }) == 4) {
+                    ++besideFour;
+                }
                 return Answered{200, statusSaid};
             }
             // (What is done to a machine is done at once.)
@@ -1142,9 +1220,9 @@ private slots:
         // Every machine has its turn before any has a second one.
         const QStringList firstRound = whose.mid(0, 12);
         QCOMPARE(QSet<QString>(firstRound.begin(), firstRound.end()).size(), 12);
-        // And how the machines are was asked as ever meanwhile: two of the six questions a program
-        // has out to one server stay free for it, and for what somebody does.
-        QVERIFY2(server.count("/api/v1/status") >= 8, qPrintable(QString::number(server.count("/api/v1/status"))));
+        // And how the machines are is asked as ever meanwhile, while four pictures are on their way: two of the six
+        // questions a program has out to one server stay free for it, and for what somebody does.
+        QTRY_VERIFY_WITH_TIMEOUT(besideFour >= 4, 10000);
 
         // What somebody does to a machine while the pictures flow does not wait behind them: it is
         // answered in less time than one picture takes, the server's word of what it is asked first among it. (The
@@ -1233,11 +1311,13 @@ private slots:
         slow = false;
         // What was on its way comes in; and from then on each machine is asked at the wall's pace,
         // four times a second, and not once for every look it had waited through.
-        QTest::qWait(600);
+        core::testing::TurnsOfThisThread turns;
+        turns.wait(600);
         const qint64 from = clock.elapsed();
-        QTest::qWait(1000);
+        turns.wait(1000);
         const qsizetype within = std::ranges::count_if(arrived, [&](qint64 at) { return at >= from; });
-        QVERIFY2(within >= 30 && within <= 60, qPrintable(u"%1 pictures were asked for in a second"_s.arg(within)));
+        QVERIFY2(within >= 30 && within <= 60 * turns.pcMs() / 1000,
+                 qPrintable(u"%1 pictures were asked for in %2 ms"_s.arg(within).arg(turns.pcMs())));
     }
 
     void aMachineThatWentOutOfSightWhileItWaitedIsNotAskedAfterAll()

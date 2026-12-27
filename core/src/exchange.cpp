@@ -1149,6 +1149,12 @@ std::optional<Device> deviceFrom(const json::Value& entry, Certificates& certifi
     if (machine != nullptr && ofAPc && !machine->text.isEmpty() && !amt::isOwnNumber(machine->text)) {
         return no("the number its machine gave for itself is not one");
     }
+    // That it asks for a two-factor code (from 0.6.0): true, false, or none said (null too), which is false. What is
+    // none of these is no "no", which would have its password sent alone.
+    const json::Value* asksForACode = entry.find(u"two_factor");
+    if (asksForACode != nullptr && asksForACode->kind != json::Value::Kind::Null && !asksForACode->isFlag()) {
+        return no("whether it asks for a two-factor code is not said in a way this version knows");
+    }
     const base::Result<OpenIn> links = linksFrom(entry.find(u"open_in"));
     if (!links) {
         said.why = QString::fromStdString(links.error().message);
@@ -1213,6 +1219,7 @@ std::optional<Device> deviceFrom(const json::Value& entry, Certificates& certifi
     if (ofAPc && isOneOf(view, viewsOfAPc)) {
         device.amtView = view->text;
     }
+    device.twoFactor = device.kind == "kvmd"_L1 && flagOr(asksForACode, false);
     // A Proxmox guest: its url names its Proxmox (over HTTPS alone), its node and its number, as the web keeps one.
     // Read as a wall keeps it, which is what both writers mean (each keeps 443 unwritten): a url without a port is a
     // guest of a Proxmox at 443, and not at the 8006 the Add box takes for an address typed without one. Read that way,
@@ -1964,6 +1971,12 @@ void writeParts(Script& script, const Content& content, bool secrets)
                     }
                 }
                 script.close('}');
+            }
+            // (From the server's 0.6.0, and where it is so alone, for the same reason. A version before leaves it out
+            // and tries the password alone, which the KVM refuses.)
+            if (device.kind == "kvmd"_L1 && device.twoFactor) {
+                script.name("two_factor");
+                script.flag(true);
             }
             script.close('}');
         }

@@ -394,6 +394,14 @@ KvmEntry kvmFrom(const QJsonValue& said)
         }
         kvm.amtView = view.toString();
     }
+    // That it asks for a two-factor code (from 0.6.0). What is neither true nor false is no "no": the password would be
+    // sent alone to a KVM of which somebody said that it is not to be. Kept as it stands.
+    if (const QJsonValue asks = is["two_factor"_L1]; kvm.kind == "kvmd"_L1 && !asks.isUndefined()) {
+        if (!asks.isBool()) {
+            return keptAsItStands();
+        }
+        kvm.twoFactor = asks.toBool();
+    }
     // ...and where its controller keeps that server's computer, of a server's controller (from 0.2.0).
     if (const QJsonValue at = is["server_place"_L1]; kvm.kind == "redfish"_L1 && !at.isUndefined()) {
         kvm.serverPlace = serverPlaceFrom(at);
@@ -483,6 +491,9 @@ QJsonObject written(const OwnKvm& kvm)
             }
         }
         said.insert(u"open_in"_s, links);
+    }
+    if (kvm.kind == "kvmd"_L1 && kvm.twoFactor) {
+        said.insert(u"two_factor"_s, true);
     }
     if (kvm.kind == "redfish"_L1 && kvm.serverPlace != ServerPlace{}) {
         said.insert(u"server_place"_s, QJsonObject{{u"place"_s, kvm.serverPlace.place},

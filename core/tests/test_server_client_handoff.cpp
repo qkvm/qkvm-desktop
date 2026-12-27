@@ -15,12 +15,14 @@
 #include <qkvm/core/handoff.h>
 #include <qkvm/core/server_client.h>
 
+#include "slow_way.h"
 #include "stand_in.h"
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
 using core::testing::Answered;
 using core::testing::Asked;
+using core::testing::SlowWay;
 using core::testing::StandIn;
 
 namespace {
@@ -842,6 +844,43 @@ private slots:
         const base::Result<core::Handoff> again = begin(client, verifier);
         QCOMPARE(codeOf(again), std::string("ok"));
         QCOMPARE(codeOf(poll(client, again.value(), verifier)), std::string("ok"));
+        QCOMPARE(client.session(), QByteArray("given-1"));
+    }
+
+    // A line is looked at for the question it is made for: /healthz, which is held to no certificate, may leave one
+    // open to somebody else whom Windows trusts as well. No poll goes there: each has a line of its own.
+    void aPollGoesOnNoLineThatWasMadeForAnotherQuestion()
+    {
+        const TwinsVouchedFor vouched;
+        const auto answers = [](const Asked& asked) {
+            if (asked.path == "/healthz") {
+                return Answered{200, aQkvm};
+            }
+            return asked.path == "/api/v1/handoff/begin" ? Answered{200, json(begun())}
+                                                         : Answered{200, signedIn(), "application/json", {itsCookie}};
+        };
+        StandIn server(answers, tls("twin-one"));
+        StandIn other(answers, tls("twin-two"));
+        QVERIFY(server.isListening() && other.isListening());
+        server.keepsLines = true;
+        other.keepsLines = true;
+        SlowWay way;
+        way.to = server.serverPort();
+        core::ServerClient client;
+        QVERIFY(client.setAddress(way.address()).ok());
+        const core::HandoffVerifier verifier = aVerifier();
+        const base::Result<core::Handoff> made = begin(client, verifier);
+        QCOMPARE(codeOf(made), std::string("ok"));
+        QCOMPARE(made.value().certificate, sha256Of("twin-one"));
+
+        way.to = other.serverPort();
+        QCOMPARE(codeOf(answerTo<core::Health>([&](const auto& done) { client.askHealth(done); })), std::string("ok"));
+        QCOMPARE(other.asked.size(), 1);
+        way.to = server.serverPort();
+        QVERIFY(other.lineOpen(other.asked.constFirst().line));
+        QCOMPARE(codeOf(poll(client, made.value(), verifier)), std::string("ok"));
+        QCOMPARE(other.asked.size(), 1);
+        QCOMPARE(server.asked.constLast().path, QByteArray("/api/v1/handoff/poll"));
         QCOMPARE(client.session(), QByteArray("given-1"));
     }
 

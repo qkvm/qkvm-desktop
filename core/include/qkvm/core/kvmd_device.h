@@ -28,6 +28,7 @@
 #include <qkvm/core/device_asker.h>
 #include <qkvm/core/kvm_times.h>
 #include <qkvm/core/kvmd_answers.h>
+#include <qkvm/core/kvmd_codes.h>
 #include <qkvm/core/kvmd_console_line.h>
 #include <qkvm/core/kvmd_stream.h>
 #include <qkvm/core/own_device.h>
@@ -110,6 +111,9 @@ struct KvmdKept {
 //   no back on purpose). A KVM that does not answer is asked less and less often while it stays
 //   away, and a password it refused is not sent again for a minute, then longer after each no in
 //   a row (SignInPacing): a KVM locks an account out.
+// * One that asks for a two-factor code (Where::twoFactor) is never sent the password alone: its session comes only of
+//   a code somebody typed (signInWithCode), is held in memory only (KvmdCodes), and is given up only once the KVM
+//   itself, asked by it, says that it is over. Without one the KVM is asked only whether it is there.
 // * TLS is Windows' own (tls.h). Where that is not what the program speaks, nothing goes out to
 //   a KVM at an HTTPS address: every question ends with the one code and sentence there is for
 //   that (damagedTls), and how the KVM is, is told as something to look at ("error"), not as a
@@ -135,15 +139,21 @@ public:
         // be held to it, nothing of them goes. Nothing else of it is held to it (keys, pictures, events): such a
         // driver is asked who the KVM is, and nothing more. Null: where the name is found, as ever.
         QHostAddress at = {};
+        // It asks for a two-factor code to sign in (OwnKvm::twoFactor, a person's word: kvmd never says so). The
+        // password alone is then never sent to it, not once: a session comes only of a code somebody typed
+        // (signInWithCode), and without one every question is answered "code_needed", nothing sent.
+        bool twoFactor = false;
     };
 
     // The times it keeps. A test makes them short. (The first three are also what an asking of
     // what answers at a KVM's address is given, which goes before every sign-in: kvm_times.h has
     // them for both, and KvmProbe::Pace::beforeASignInWith makes an asking's of a driver's.)
     struct Pace {
-        int connectWithinMs = kvm::letInWithinMs; // to be let in at all
-        int quietMs = kvm::quietMs;               // the longest nothing may come while an answer is waited for
-        int transferMs = kvm::transferMs;         // and how much longer than that a whole answer may take
+        int connectWithinMs = kvm::letInWithinMs;       // to be let in at all
+        int quietMs = kvm::quietMs;                     // the longest nothing may come while an answer is waited for
+        int transferMs = kvm::transferMs;               // and how much longer than that a whole answer may take
+        int codeWithinMs = kvm::codeWithinMs;           // a two-factor code typed, until what came of it is told
+        int codeAskedWithinMs = kvm::codeAskedWithinMs; // and of that, the question before the code goes
         int holdMs = 1000; // after a failure it is left alone this long; doubled while it stays away
         int longestHoldMs = 15'000;
         // After a refused password, the first wait: longer for each no in a row after it (five,
@@ -155,6 +165,10 @@ public:
         // Where they are kept: none, the program's own (SignInPacing::program()). A test hands the
         // drivers of one of its walls one of their own.
         std::shared_ptr<SignInPacing> pacing;
+        // Where the sessions of the KVMs that ask for a two-factor code are held, and the codes they did not take
+        // counted: none, the program's own (KvmdCodes::program()), which outlives every driver. A test hands the
+        // drivers of one of its walls one of their own.
+        std::shared_ptr<KvmdCodes> codes;
         // While a password waits to be offered again, how often the KVM is asked whether it is there
         // at all (with no password and no session): nothing that needs a sign-in is asked meanwhile,
         // and a KVM that went away went on saying that its sign-in failed.
@@ -173,6 +187,12 @@ public:
         int firstContactMs = 600;   // how long a picture waits for a KVM nothing is known of yet
         int patienceMs = 1500;      // how long a picture waits for the KVM before its card asks again
         int restAfterMs = 30'000;   // nobody has asked for a picture this long: it is not kept awake
+        // One whose answer did not say what it is (GL.iNet's firmware, or known for that; not stock kvmd, which says it
+        // elsewhere) is asked again after this long. And one known for GL.iNet's is taken for a stock one only once it
+        // has said for so long that it has none of its routes: its program behind them may be starting (the web's
+        // ABOUT_RETRY and GLINET_HELD).
+        int aboutAgainMs = 60'000;
+        int glinetHeldMs = 180'000;
         // For a test: the device's own clock and its streams', in milliseconds, in the place of the PC's (what is kept
         // awake and how long, how fresh a picture is, when a KVM was last heard, the pictures of a stream a second),
         // so that a test moves time on where it likes, which no load then stretches. None: the PC's, as in the
@@ -330,6 +350,33 @@ public:
         QString hostname;
     };
     void identify(std::function<void(base::Result<Identity>)> done);
+
+    // Signs in to a KVM that asks for a two-factor code (Where::twoFactor) with the code somebody has just typed: six
+    // digits, blanks among them left out. It goes once, behind the password in the one sign-in (kvmd's own way: it has
+    // no field for it), and is forgotten: nothing of it is kept, logged or in any error, what it stood in is written
+    // over, and it is never sent again by this program, not where no answer came either ("type the next one").
+    //
+    // Asked first is whether kvmd is there to take it (GET /api/auth/check, with the session where one is held): under
+    // a session that holds nothing is sent and the answer is yes; where anything but kvmd's 200, 401 or 403 comes
+    // back, that is said, and the code is not sent. One code at a time ("busy"), and none while the KVM did not take
+    // five within ten minutes ("rate_limited") or said itself when to come back ("no_sign_in"): KvmdCodes.
+    //
+    // `before`: the address the KVM's card has yet, where it is being changed to this one by an edit; the codes that
+    // went there and were not taken are weighed as well (KvmdCodes::against). None: no edit, or none of the address.
+    //
+    // `typed` is written over. `done` is told once, later, whatever becomes of this driver: one that is let go of
+    // before the code went answers "machine_changed", and after it went what the KVM says is heard and kept all the
+    // same. Where the KVM was taken off the wall or is signed in to otherwise by then (forgetTheSession), nothing is
+    // kept, and "dropped" says that this program let go of it. Codes beside those above: "not_offered" (it is not set
+    // to ask for one), "invalid", "no_password", "code_refused" (a wrong or old code, its clock, or the password: it
+    // does not say which), and what any question to it may come to.
+    void signInWithCode(QString typed, std::function<void(base::Result<void>)> done, const QUrl& before = {});
+    // Nothing is held of its session any more: its KVM was taken off the wall, or is signed in to otherwise from now
+    // on. (One that asks for no code: nothing.)
+    void forgetTheSession();
+    // Whether two are signed in to by the same: the same address, user name, password, certificate and way it is
+    // checked, both asking for a code. (A session is one of both then.)
+    bool sharesItsSessionWith(const KvmdDevice& other) const;
 
     // How it is, as last known: "connecting" until it has answered or failed once. Read anew by
     // look(), which does nothing while a look is under way; isStale() says when one is due.
@@ -687,6 +734,37 @@ private:
     // The KVM refused the session `used`. Nothing: it is forgotten, and the question is asked
     // once more, signed in afresh. Or why not: that was done already, and it refuses still.
     std::optional<base::Error> sessionRefused(const QByteArray& used, Tries& tries);
+    // What a refusal (401, 403) of a question asked under a session came to: the question is asked again; the session
+    // holds, and only that question was refused; or it is not asked again, and why.
+    enum class Refusal { AskAgain, OnlyThat, Over };
+    using Judged = std::function<void(Refusal came, const base::Error& why, Tries tries)>;
+    // Judges it. Of a KVM that is signed in to by its password alone at once, as sessionRefused says. Of one that asks
+    // for a code, whose session costs a person a code, by asking it once whether that session holds
+    // (askWhetherItHolds): one odd answer throws none away.
+    void judge(const QByteArray& used, Tries tries, Judged then);
+    enum class SessionIs { Held, Over, NotKnown };
+    // Of a KVM that asks for a code: GET /api/auth/check with the session `used`. 200: it holds. 401 or 403: it is
+    // over, and "code_needed" from now on. Anything else: not known, kept, and `why` is what the answer was. Those
+    // that ask while it is out hear the same answer.
+    void askWhetherItHolds(const QByteArray& used, std::function<void(SessionIs, const base::Error& why)> then);
+    // Its plain address sends everybody on to HTTPS (`onto`: "https_only"), heard of a question that went under the
+    // session `used`: nothing more goes there the plain way until its sign-in is asked anew, or, of a KVM that asks
+    // for a code, whose session is kept, until kvmd answers there again a question that carries none.
+    void sentOnUnder(const QByteArray& used, const base::Error& onto);
+    // The session every question goes under now; empty: none.
+    QByteArray session() const;
+    // Of a KVM that asks for a code: where its session is held, by what, and the session handed on or "code_needed".
+    KvmdCodes& codes() const;
+    base::Error codeNeeded() const;
+    void withTheHeldSession(std::function<void(base::Result<QByteArray>)> done);
+    // A code somebody typed, on its way: what outlives this driver of it (kvmd_two_factor.cpp).
+    struct CodeOut;
+    void sendTheCode(const std::shared_ptr<CodeOut>& out);
+    void overWithTheCode(const std::shared_ptr<CodeOut>& out, const base::Result<void>& came);
+    void letGoOfTheCode();
+    static base::Result<void> codeCameTo(CodeOut& out, const base::Result<DeviceAsker::Reply>& reply);
+    // A line of its own for a sign-in, made as every line of this driver is held; over plain HTTP one connection.
+    DeviceAsker* lineForASignIn();
     // The KVM says that its video rests: the line that keeps it awake is asked for, and whoever
     // wanted a picture is told to ask again soon.
     base::Error resting();
@@ -695,6 +773,8 @@ private:
     // to is heard all the same and told to the pacing (cameOf), which ends its hold.
     struct SignInOut;
     struct SignInCame;
+    // Why no password goes to what answered the question asked before a sign-in over plain HTTP: it is not kvmd.
+    static std::optional<base::Error> notKvmd(int status, const QByteArray& body);
     void signIn();
     void sendSignIn(DeviceAsker* line, const Ask& login);
     static SignInCame cameOf(const SignInOut& out, const base::Result<DeviceAsker::Reply>& reply);
@@ -1059,7 +1139,13 @@ private:
     DeviceAsker m_asker;
     QElapsedTimer m_clock;
 
+    // (Of a KVM that asks for a two-factor code: none here. Its session is held where a driver made anew finds it.)
     QByteArray m_token;
+    // What its session is held by, where it asks for a two-factor code; and the code that is on its way (none: none).
+    KvmdCodes::SignIn m_codesOf;
+    std::shared_ptr<CodeOut> m_codeOut;
+    // Who waits to hear whether a session holds (askWhetherItHolds), by the session that was asked about.
+    QHash<QByteArray, QList<std::function<void(SessionIs, const base::Error&)>>> m_holdsAsked;
     qint64 m_videoAuthRetryAt = 0;
     QList<QPointer<DeviceLine>> m_videoLines;
     bool m_signingIn = false;
@@ -1090,6 +1176,9 @@ private:
     std::optional<SignInPacing::Kept> m_heldAs;
     qint64 m_signInRetryAt = 0;
     qint64 m_heardAt = -1; // by m_clock: when the KVM last answered anything
+    // A certificate came to be known as withdrawn (RevokedCertificates), and this KVM, let in on Windows' word, has not
+    // answered since whether it is there: that it was heard a moment ago says nothing of it (stillThere).
+    bool m_toBeAskedAnew = false;
 
     int m_failures = 0; // attempts in a row that found it away
     qint64 m_downUntil = 0;
@@ -1143,8 +1232,9 @@ private:
     int m_looksNamingNoInput = 0;
     quint64 m_awaitedLook = 0; // the look a picture last waited for
     int m_sourceWidth = 0;
-    kvmd::About m_about;
+    kvmd::About m_about; // as it last said it: where its newest answer does not, what it said before stands
     std::optional<qint64> m_aboutAt;
+    bool m_aboutUnsaid = false; // its newest answer did not say it, and it is asked again soon (Pace::aboutAgainMs)
     std::optional<qint64> m_onePortAt; // when it last said that it has one computer
     // Which computer is on its screen as far as this driver knows: by its last look, or by having
     // put another there itself since.
@@ -1196,11 +1286,13 @@ private:
     bool m_usbUnsure = false;            // another one is than was, and it has not found its keyboard there yet
     std::optional<bool> m_mouseAbsolute; // mouseAbsolute()
     // Whether it is GL.iNet's firmware (it answered /api/upgrade/version in GL.iNet's shape: true), stock kvmd (it
-    // answered 404 there: false), or not known (not asked yet, or what it answered said neither, which leaves what was
-    // known as it was). Only to a GL.iNet KVM does its session go in the address of a line to /api/ws as well as in
+    // answered 404 there: false; one known for GL.iNet's only once it has said so for Pace::glinetHeldMs, from
+    // m_glinetGoneAt on), or not known (not asked yet, or what it answered said neither, which leaves what was known as
+    // it was). Only to a GL.iNet KVM does its session go in the address of a line to /api/ws as well as in
     // the cookie, as GL.iNet's own page sends it (SPEC.md section 8): stock kvmd writes the address of every request
     // into its log, where the session would stand for whoever reads it.
     std::optional<bool> m_glinet;
+    std::optional<qint64> m_glinetGoneAt;
     // When its power board last said that it is there, and what it said then of the computer (keepTheBoard).
     std::optional<qint64> m_boardAt;
     std::optional<bool> m_boardPower;

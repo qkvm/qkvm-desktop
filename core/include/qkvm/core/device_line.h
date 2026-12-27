@@ -16,6 +16,8 @@
 
 #include <qkvm/core/tls.h>
 
+class QSslCertificate;
+
 class QThread;
 
 namespace qkvm::core {
@@ -158,6 +160,8 @@ public:
         CertificateChanged,         // it is known by a certificate, and showed another
         CertificateUntrusted,       // it is known by none, and Windows does not trust what it showed
         CertificateChainNotSent,    // known by none, and its chain as sent stops short (kvm::Objected::ChainNotSent)
+        CertificateRevoked,         // known by none, and its maker is known to have revoked what it showed: at the look
+                                    // before anything goes out, or since (certificate_revocation.h)
         CertificateOfUnknownSigner, // it showed the one it is known by, with a signer's that Windows does not know
         Silent,                     // it took the asking for the line and did not answer in time
         SignedOut,                  // it answered that whoever asks is not signed in (HTTP 401)
@@ -237,6 +241,9 @@ public:
     // socket was up; null before that. For a question that may go once on a line made anew only to where an answer on
     // this one came from, and not to wherever its name is found then (DeviceAsker::Ask::anewToItsPeer).
     const QHostAddress& reached() const { return m_reached; }
+    // The SHA-256 of the certificate it was let in with on Windows' word; empty: it was not (yet), or is known by its
+    // certificate, or in the clear. (For whoever goes on without the line: RevokedCertificates.)
+    const QByteArray& letInWith() const { return m_letInWith; }
     // The KVM said WebSocket's goodbye on it (of its own accord, or in answer to one from here): a line that ended so
     // (End::Fell) was closed by the KVM, and did not fall without a word. For whoever tells the two apart (a Proxmox
     // guest's console, whose line that falls is a failure of contact, and whose goodbye is none: review cx3-3, L3).
@@ -414,7 +421,8 @@ private:
 
     // What the socket's thread comes to, handed here (each a turn of this thread's loop after it, in its order).
     void wireConnected();
-    void wireEncrypted(const QByteArray& der, bool changed);
+    // `onWindowsWord`: the chain it was let in by, where it is known by no certificate; empty where it is.
+    void wireEncrypted(const QByteArray& der, bool changed, const QList<QSslCertificate>& onWindowsWord);
     void wireCame();
     void wireLate();
     void wireUnasked();
@@ -480,6 +488,7 @@ private:
     bool m_saidGoodbye = false; // saidGoodbye
     bool m_fellUnread = false;  // fellUnread
     QHostAddress m_reached;     // reached
+    QByteArray m_letInWith;     // letInWith
     qint64 m_toSkip = 0;        // what is left of the message under way, which is thrown away unread
     bool m_heldBack = false;    // holdBack
     // The second that is being counted in, and the messages and bytes that came in it.

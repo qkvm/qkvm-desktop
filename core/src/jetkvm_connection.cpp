@@ -11,8 +11,10 @@
 #include "rtc_sdp.h"
 
 #include <qkvm/base/clock.h>
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/device_line.h>
 #include <qkvm/core/jetkvm_device.h>
+#include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/video_diagnostics.h>
 
 using namespace Qt::StringLiterals;
@@ -120,8 +122,20 @@ void JetKvmConnection::lineCame(DeviceLine* line)
     line->setParent(this);
     m_line = line;
     connect(line, &DeviceLine::textCame, this, &JetKvmConnection::read);
-    connect(line, &DeviceLine::ended, this, [this, line](DeviceLine::End /*why*/) {
+    // (The connection lives on without its line, and ends with it all the same where the certificate it was arranged
+    // under came to be known as revoked: certificate_revocation.h.)
+    const auto revoked = [this] { finish(u"cert_invalid"_s, QString::fromLatin1(kvm::revokedSentence)); };
+    connect(&RevokedCertificates::all(), &RevokedCertificates::another, this, [with = line->letInWith(), revoked] {
+        if (RevokedCertificates::all().has(with)) {
+            revoked();
+        }
+    });
+    connect(line, &DeviceLine::ended, this, [this, line, revoked](DeviceLine::End why) {
         line->deleteLater();
+        if (why == DeviceLine::End::CertificateRevoked) {
+            revoked();
+            return;
+        }
         // The line falling after the answer ends nothing: the connection lives on without it (web :917-920).
         if (!m_answered) {
             finish(u"dropped"_s, u"The JetKVM closed the connection"_s);

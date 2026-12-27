@@ -38,9 +38,19 @@ QString titleOf(const QString& state)
     return state == "online"_L1 ? QString() : words("Problem");
 }
 
+// It is signed out, and signs in with a code somebody types: a trouble with a label of its own (words.json,
+// code_states), since nothing was rejected.
+bool needsACode(const core::Status& status)
+{
+    return status.state == "auth"_L1 && status.errorCode == "code_needed"_L1;
+}
+
 // A state in a word, as the page says it beside a machine's name.
 QString labelOf(const QString& state, const core::Status* status)
 {
+    if (status != nullptr && needsACode(*status)) {
+        return words("Needs a code");
+    }
     if (state == "online"_L1) {
         return words("Online");
     }
@@ -259,6 +269,8 @@ QString actionOf(CardWay way)
         return words("Show here");
     case CardWay::ConfirmServer:
         return words("Is it this server?");
+    case CardWay::TypeCode:
+        return words("Type the code");
     case CardWay::None:
         break;
     }
@@ -281,6 +293,10 @@ CardWay cardWayOf(const core::Machine& machine, const core::Status* status)
     // veilContent: state "busy", "Show here").
     if (status->state == "busy"_L1) {
         return CardWay::ShowHere;
+    }
+    // (On a server's wall the session is the server's: the code is typed for it, through it.)
+    if (needsACode(*status)) {
+        return CardWay::TypeCode;
     }
     if (!machine.own) {
         return CardWay::None;
@@ -321,6 +337,7 @@ bool whileRestarting(WallTile& card, Restart& restart, qint64 nowMs, bool isServ
     restart.wentDown = true;
     // However it is away (unreachable, refusing the login while it starts), it is restarting.
     card.state = u"connecting"_s;
+    card.tone.clear();
     card.label = words("Rebooting…");
     card.title = words("Rebooting…");
     card.text = isServer ? words("Back in a minute or two.") : words("Back in about a minute.");
@@ -410,6 +427,7 @@ WallTile cardFor(const core::Machine& machine, const core::Status* status, quint
         return tile;
     }
     tile.state = status->state;
+    tile.tone = needsACode(*status) ? u"busy"_s : QString();
     tile.label = labelOf(status->state, status);
     // (Whether a server's screen is on its card in place of its panel, below: its line says what the panel would.)
     const bool runs = status->state == "online"_L1 || status->state == "error"_L1;
@@ -435,7 +453,7 @@ WallTile cardFor(const core::Machine& machine, const core::Status* status, quint
         }
         return tile;
     }
-    tile.title = titleOf(status->state);
+    tile.title = needsACode(*status) ? tile.label : titleOf(status->state);
     tile.text = status->state == "online"_L1 ? QString() : sentenceOf(*status);
     if (machine.own && status->errorCode == "not_through"_L1) {
         // It answers (its state and its alerts say so), and its picture does not come: said plainly over it.

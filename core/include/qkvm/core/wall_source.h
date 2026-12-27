@@ -13,6 +13,7 @@
 #include <qkvm/base/result.h>
 #include <qkvm/core/live.h>
 #include <qkvm/core/server_types.h>
+#include <qkvm/core/wiped.h>
 
 namespace qkvm::core {
 
@@ -104,6 +105,16 @@ public:
     // a turn later: a qKVM server's machines have theirs set on its own page.
     virtual void setOpenIn(const QString& machine, const OpenIn& typed, const QString& ownMark,
                            std::function<void(base::Result<OpenIn>)> done);
+    // Signs in to a KVM that asks for a two-factor code (its status says "code_needed") with the one its authenticator
+    // app shows now, as somebody typed it: sent once, kept nowhere, and written over here. Yes: this place is signed in
+    // to it, by this code or already. `target` (Machine::target) and `ownMark` (Machine::ownMark): the KVM the box was
+    // opened for, as a server and as this PC's own wall know it, each of which holds the code to its own.
+    //
+    // Refused in the place's words. "code_refused" and "invalid": it is asked for again, the box stays. The others are
+    // the web's ("rate_limited", "no_sign_in", "busy", "not_offered", "machine_changed", and what any question to a KVM
+    // may come to); after "timeout" and "dropped" the code may have been used.
+    virtual void typeCode(const QString& machine, QString code, const QString& target, const QString& ownMark,
+                          std::function<void(base::Result<void>)> done);
 
 protected:
     WallSource() = default;
@@ -121,6 +132,15 @@ inline void WallSource::setOpenIn(const QString& /*machine*/, const OpenIn& /*ty
 {
     QTimer::singleShot(0, [done = std::move(done)] {
         done(base::Error{"not_found", "The Open in links of a qKVM server's machine are set on its own page."});
+    });
+}
+
+inline void WallSource::typeCode(const QString& /*machine*/, QString code, const QString& /*target*/,
+                                 const QString& /*ownMark*/, std::function<void(base::Result<void>)> done)
+{
+    const WipedOnLeaving overIt(code);
+    QTimer::singleShot(0, [done = std::move(done)] {
+        done(base::Error{"not_offered", "This KVM is not set to ask for a two-factor code."});
     });
 }
 

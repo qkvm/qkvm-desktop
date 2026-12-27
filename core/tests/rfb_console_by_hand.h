@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -88,6 +89,8 @@ public:
     std::string greeting = "RFB 003.008\n";
     bool silent = false;
     int hangsUpAfterMs = 0;
+    int mostKeysInOneMessage = 0; // of its WebSocket, over all its sessions
+    int cutsAfterKeys = 0;        // a session's line cut, with no goodbye, once it was sent this many key events
     bool garbles = false;
     bool refuses = false; // answers the upgrade 403 (this account may not open the console)
 
@@ -119,8 +122,9 @@ public:
         qint64 atMs = 0;
     };
     std::vector<Pointer> pointers;
-    rfb::tests::Bytes handshake; // what the last session's client said before its first message
-    qint64 initAtMs = -1;        // when the last session's handshake ended (its ServerInit said)
+    std::vector<std::string> wire; // the keys, the pointer and the requests, in the order they came (rfbt::inWords)
+    rfb::tests::Bytes handshake;   // what the last session's client said before its first message
+    qint64 initAtMs = -1;          // when the last session's handshake ended (its ServerInit said)
     std::vector<std::int32_t> encodings;
     int formats = 0;
     std::unique_ptr<StandIn> stand;
@@ -186,6 +190,8 @@ private:
         int stage = 0; // 0 its version, 1 its choice, 5 its answer to the challenge, 2 its init, 3 its messages
         std::array<std::uint8_t, vnc::challengeBytes> challenge{};
         std::size_t next = 0;
+        int number = 0;           // which session (1 the first)
+        int keys = 0;             // the key events it was sent
         qint64 stalledSince = -1; // its pushes standing still since (-1: they are not)
     };
 
@@ -303,6 +309,7 @@ private:
         mostWatching = std::max(mostWatching, ++watching);
         m_lines.append(line);
         auto seat = std::make_shared<Seat>();
+        seat->number = sessions;
         connect(line, &QWebSocket::disconnected, this, [this, line] {
             --watching;
             ++clientClosed;
@@ -317,7 +324,9 @@ private:
         send(line, rfb::tests::text(greeting));
         connect(line, &QWebSocket::binaryMessageReceived, this, [this, line, seat](const QByteArray& message) {
             seat->heard.insert(seat->heard.end(), message.begin(), message.end());
+            const std::size_t before = keys.size();
             take(line, *seat);
+            mostKeysInOneMessage = std::max(mostKeysInOneMessage, static_cast<int>(keys.size() - before));
         });
         if (pushEveryMs > 0) {
             auto* pushes = new QTimer(line); // NOLINT(cppcoreguidelines-owning-memory): the line's
@@ -439,6 +448,9 @@ private:
                 return;
             }
             const auto at16 = [&heard](std::size_t at) { return (heard[at] << 8) | heard[at + 1]; };
+            if (kind >= 3) {
+                wire.push_back(rfb::tests::inWords(seat.number, std::span(heard).first(length)));
+            }
             if (kind == 0) {
                 ++formats;
             } else if (kind == 2) {
@@ -462,6 +474,11 @@ private:
             } else if (kind == 4) {
                 keys.emplace_back(static_cast<std::uint32_t>(at16(4)) << 16 | static_cast<std::uint32_t>(at16(6)),
                                   heard[1] != 0);
+                if (cutsAfterKeys > 0 && ++seat.keys >= cutsAfterKeys) {
+                    heard.clear();
+                    line->abort();
+                    return;
+                }
             } else {
                 pointers.push_back({at16(2), at16(4), heard[1], sinceMs()});
             }

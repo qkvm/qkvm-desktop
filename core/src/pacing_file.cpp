@@ -21,6 +21,7 @@
 #include <QSaveFile>
 #include <QThreadPool>
 
+#include <qkvm/base/write_under_way.h>
 #include <qkvm/core/data_folder.h>
 #include <qkvm/core/sealing.h>
 
@@ -386,11 +387,14 @@ void PacingFile::write()
     }
     m_writing = true;
     // On this thread, only what is kept is copied out (as many as the pacing keeps); the rest on a thread of the pool.
+    // (Counted from here until it is done, for the program's very end, where this has waited for it as long as it does:
+    // base::WriteUnderWay.)
     auto writing = std::make_shared<Writing>();
     m_writingNow = writing;
     QThreadPool::globalInstance()->start([here = QPointer<PacingFile>(this), file = m_file,
                                           lines = linesOf(m_pacing.saved(), wallNow()), overflow = overflowUntil(),
-                                          key = std::make_shared<SecretKey>(m_key->copy()), writing] {
+                                          key = std::make_shared<SecretKey>(m_key->copy()), writing,
+                                          atTheEnd = std::make_shared<const base::WriteUnderWay>()] {
         writeDown(file, lines, overflow, *key);
         {
             const std::lock_guard<std::mutex> over(writing->mutex);

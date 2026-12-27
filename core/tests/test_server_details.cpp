@@ -140,6 +140,33 @@ private slots:
             !deviceActivityFrom(R"({"entries":[{"time":"yesterday","event":"action"}],"more":false,"missing":null})"));
     }
 
+    // (0.6.0) What the log is short of is either lost, or only not written yet, which the server says by the first
+    // words of its `why`, up to the colon. Where some are lost and some are late, it begins with why those are lost.
+    void whatIsOnlyNotWrittenYetIsNotTakenForLost_data()
+    {
+        QTest::addColumn<QByteArray>("why");
+        QTest::addColumn<bool>("late");
+        QTest::newRow("late") << "not written yet: the disk or the computer is slow just now"_ba << true;
+        QTest::newRow("late, in other words after the colon") << "not written yet: ask again"_ba << true;
+        QTest::newRow("lost") << "No space left on device"_ba << false;
+        QTest::newRow("some lost, some late")
+            << "No space left on device; 2 of them not written yet: the disk or the computer is slow just now"_ba
+            << false;
+        QTest::newRow("words that only begin alike") << "not written yet another way"_ba << false;
+    }
+    void whatIsOnlyNotWrittenYetIsNotTakenForLost()
+    {
+        QFETCH(const QByteArray, why);
+        QFETCH(const bool, late);
+        // (Escaped, not raw: moc loses its way at a raw text with an odd number of quotes.)
+        const QByteArray answer =
+            "{\"entries\":[],\"more\":false,\"missing\":{\"count\":3,\"since\":100,\"why\":\"" + why + "\"}}";
+        const auto found = deviceActivityFrom(answer);
+        QVERIFY(found);
+        QCOMPARE(found.value().missing, 3);
+        QCOMPARE(found.value().notWrittenYet, late);
+    }
+
     // b7: an alert of a machine's screen watch says which watch, after how many minutes, whether it
     // is over, and the stamp of the picture that set it off where one was kept: only a stamp of the
     // server's shape, which goes into an address. A watch this program does not know is kept as the server

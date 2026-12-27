@@ -40,8 +40,9 @@ class ActionsView : public QObject {
     Q_PROPERTY(qkvm::ui::Notices* notices READ notices CONSTANT)
     // The box that is open for keys of one's own choosing ("keys"), for a text to type ("text"), or for where else a
     // KVM of this PC's own wall is opened ("openIn"), for which machine, and what is amiss with what was put into it:
-    // {kind, machine, problem}, and of "openIn" the links it has as the box opens (meshCentral, rustDesk, rdp); empty:
-    // none is open.
+    // {kind, machine, problem}, and of "openIn" the links it has as the box opens (meshCentral, rustDesk, rdp); or for
+    // the two-factor code of a KVM that asks for one ("code": also whether it is of this PC's own wall, `own`, and
+    // whether one is on its way, `sending`); empty: none is open.
     Q_PROPERTY(QVariantMap form READ form NOTIFY formChanged)
     // What the box for keys offers (see machine_menu.h): each {value, label}.
     Q_PROPERTY(QVariantList heldKeys READ heldKeys CONSTANT)
@@ -90,6 +91,9 @@ public:
     // The machine's own console, in the browser of whoever sits here. Also for whoever may only
     // look: that one is sent to the console's door, and signs in there.
     Q_INVOKABLE void openConsole(const QString& machine);
+    // Where a hole of the open menu's firmware is public, in the same browser: by its place among those the menu tells
+    // of (machine_menu.h, shown).
+    Q_INVOKABLE void openFirmwareSource(int hole);
     // The button on a machine's card, where it has one: where it leads is the program's to say.
     Q_INVOKABLE void cardAction(const QString& machine);
     // And of the open box: that these keys be sent, that this text be typed, that these links be kept (each as typed,
@@ -107,6 +111,8 @@ public:
     }
     Q_INVOKABLE void typeText(const QString& text, bool enter);
     Q_INVOKABLE void saveOpenIn(const QString& meshCentral, const QString& rustDesk, const QString& rdp);
+    // That the KVM be signed in to with this two-factor code, as typed: passed on once, and kept nowhere.
+    Q_INVOKABLE void signInWithCode(const QString& code);
     Q_INVOKABLE void openText(const QString& machine) { emit textFormAsked(machine); }
     Q_INVOKABLE void loadClipboard();
     void readClipboardWith(std::function<QString()> read) { m_clipboard = std::move(read); }
@@ -153,9 +159,11 @@ signals:
     void portAsked(const QString& machine, int port);
     void consoleAsked(const QString& machine);
     void cardActionAsked(const QString& machine);
+    void firmwareSourceAsked(int hole);
     void keysAsked(const QString& keys);
     void textAsked(const QString& text, bool enter);
     void openInAsked(const QString& meshCentral, const QString& rustDesk, const QString& rdp);
+    void codeAsked(const QString& code);
     void clipboardLoaded(const QString& text);
     void formCloseAsked();
 

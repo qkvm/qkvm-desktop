@@ -5,8 +5,10 @@
 #include <utility>
 
 #include <QCryptographicHash>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QHash>
 #include <QMutex>
 #include <QMutexLocker>
 #include <QRegularExpression>
@@ -488,6 +490,28 @@ private slots:
                  std::string("This copy of qKVM is damaged and speaks to nothing over HTTPS: install qKVM "
                              "anew."));
         QCOMPARE(said.message, std::string(core::tlsDamagedSentence));
+    }
+
+    // The tests' own certificates (tools\make_testdata.ps1) that servers in many of these programs show, some beside
+    // each other: Qt's servers have Windows keep their key among the user's, under the certificate's common name and in
+    // place of any that is there. Two of one name with different keys, and one program would answer with the other's
+    // key. (Those made by hand as a test runs have the program's name in theirs: certificates_by_hand.h.)
+    void noTwoOfTheTestsCertificatesHaveOneNameAndDifferentKeys()
+    {
+        QHash<QString, QByteArray> keyOf;
+        const QDir folder(QStringLiteral(QKVM_TESTDATA "/tls"));
+        const QStringList files = folder.entryList({u"*.crt"_s}, QDir::Files);
+        QVERIFY(files.size() > 2);
+        for (const QString& file : files) {
+            const QSslCertificate certificate = StandIn::certificateIn(folder.filePath(file));
+            const QStringList names = certificate.subjectInfo(QSslCertificate::CommonName);
+            QVERIFY2(names.size() == 1 && !names.constFirst().isEmpty(), qPrintable(file));
+            const QByteArray key = certificate.publicKey().toDer();
+            QVERIFY2(!key.isEmpty(), qPrintable(file));
+            const QString name = names.constFirst().toLower();
+            QVERIFY2(keyOf.value(name, key) == key, qPrintable(file + u": another key under the name "_s + name));
+            keyOf.insert(name, key);
+        }
     }
 };
 

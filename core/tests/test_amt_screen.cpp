@@ -31,6 +31,7 @@
 #include <qkvm/core/sign_in_pacing.h>
 
 #include "amt_by_hand.h"
+#include "busy_far_end.h"
 
 // The screen of a PC with Intel AMT on this PC's own wall (docs/amt-design.md section 5, step 5, and step 9's
 // refusal): its stills, its live, keys through it, its three views and its KVM switch, against the stand-in engine
@@ -280,6 +281,34 @@ Opened liveOf(AmtDevice& device)
     made.closed = std::make_unique<QSignalSpy>(made.live.get(), &core::Live::closed);
     made.pictures = std::make_unique<QSignalSpy>(made.live.get(), &core::Live::pictureCame);
     return made;
+}
+
+// Left Ctrl, as a live's keys are named (its place on a USB keyboard).
+constexpr int leftCtrl = 0xE0;
+
+// What came on a session (rfb_by_hand.h), and all of a wire for a check that failed.
+using qkvm::rfb::tests::cameOn;
+const char* listed(const std::vector<std::string>& wire)
+{
+    static std::string all;
+    all.clear();
+    for (const std::string& one : wire) {
+        all += (all.empty() ? "" : ", ") + one;
+    }
+    return all.c_str();
+}
+
+// Keyboard and mouse of a live, asked for until it has them.
+bool takesControl(core::Live& live, int withinMs = 15'000)
+{
+    QElapsedTimer took;
+    took.start();
+    while (!live.hasControl() && took.elapsed() < withinMs) {
+        const QSignalSpy said(&live, &core::Live::controlChanged);
+        live.askControl(true);
+        static_cast<void>(QTest::qWaitFor([&said] { return !said.isEmpty(); }, withinMs));
+    }
+    return live.hasControl();
 }
 
 const QString healthOnly =
@@ -1689,6 +1718,250 @@ private slots:
         QTRY_COMPARE(live.closed->size(), 1);
         QCOMPARE(live.closed->first().at(0).toString(), u"another_machine"_s);
         QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 3000);
+    }
+
+    // --- What a session the engine ended left down (0.6.0) ------------------------------------------------------
+
+    // The engine ends a session at its own time, every few minutes, whatever is down then: the finger that lets go
+    // afterwards says it to nobody, and what the engine does with a key its client left down nobody has tried. The next
+    // session lets go of it first, once the engine takes keys. Nobody holds it by then: keyboard and mouse went with
+    // the session, and whoever takes them again and presses has that after it.
+    void whatAnEndedSessionLeftDownIsLetGoOfFirstOnTheNext_data()
+    {
+        QTest::addColumn<bool>("pressedAgain");
+        QTest::newRow("nothing pressed after it") << false;
+        QTest::newRow("the same pressed again after it") << true;
+    }
+    void whatAnEndedSessionLeftDownIsLetGoOfFirstOnTheNext()
+    {
+        QFETCH(bool, pressedAgain);
+        AmtByHand engine;
+        engine.sessionTimeoutMinutes = 1;
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.timeoutSlackMs = 60'000; // (whenever it ends one, that is its time)
+        const auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        const int first = engine.kvmSessions;
+        QVERIFY(takesControl(*live.live));
+        live.live->pointerAt(16384, 16384);
+        live.live->button(1, true);
+        live.live->key(leftCtrl, true);
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(first, engine.wire).size(), std::size_t{3}, 10000);
+        const std::vector<std::string> down = cameOn(first, engine.wire);
+        QVERIFY2(down.at(1).starts_with("pointer 1 at "), down.at(1).c_str());
+        const std::string there = down.at(1).substr(std::string_view("pointer 1 at ").size());
+        QCOMPARE(down.at(2), std::string("key ffe3 down"));
+        const QSignalSpy control(live.live.get(), &core::Live::controlChanged);
+        engine.endsItsSessions();
+        QTRY_VERIFY_WITH_TIMEOUT(!control.isEmpty() && !control.constLast().at(0).toBool(), 10000);
+        std::vector<std::string> wanted{"key ffe3 up", "pointer 0 at " + there};
+        if (pressedAgain) {
+            QVERIFY(takesControl(*live.live));
+            live.live->key(leftCtrl, true);
+            live.live->button(1, true);
+            wanted.insert(wanted.end(), {"key ffe3 down", "pointer 1 at " + there});
+        } else {
+            live.live->button(1, false);
+            live.live->key(leftCtrl, false);
+        }
+        const int next = first + 1;
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(next, engine.wire).size() >= wanted.size(), listed(engine.wire), 10000);
+        QVERIFY2(cameOn(next, engine.wire) == wanted, listed(engine.wire));
+        QCOMPARE(engine.keysDropped, 0);
+    }
+
+    // The engine says its screen's size first, and alone; its picture is asked for a second after that, and what was
+    // left down is let go of between the two. Whether that was read is asked for with the whole screen then, never with
+    // one pixel: that would be the first of its picture, and the still made of it black, for minutes, of a PC that
+    // runs.
+    void aStillIsNoBlackPictureWhereSomethingWasLeftDown()
+    {
+        AmtByHand engine;
+        engine.sessionTimeoutMinutes = 1;
+        engine.pixelForAPixel = true;
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.timeoutSlackMs = 60'000;
+        times.screen.limits.lookPaceMs = 1500; // (keys are taken at 500 ms)
+        times.screen.limits.liveForMs = 500;
+        const auto device = driverOf(engine, run, u"stills"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        int first = 0;
+        {
+            const Opened live = liveOf(*device);
+            QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+            first = engine.kvmSessions;
+            QVERIFY(takesControl(*live.live));
+            live.live->key(leftCtrl, true);
+            QTRY_COMPARE_WITH_TIMEOUT(cameOn(first, engine.wire).size(), std::size_t{1}, 10000);
+            engine.endsItsSessions();
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 10000);
+        QTest::qWait(1000); // (no live had it for a while: its picture is asked for at the looking pace)
+        const base::Result<core::Snapshot> still = stillOf(*device);
+        QVERIFY2(still && still.value().still, qPrintable(wordsOf(still)));
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 10000);
+        QCOMPARE(engine.kvmSessions, first + 1);
+        QVERIFY2(cameOn(first + 1, engine.wire) == std::vector<std::string>{"key ffe3 up"}, listed(engine.wire));
+        QCOMPARE(blackRowsOf(still.value().picture), 0);
+        const std::vector<std::string> asked = cameOn(first + 1, engine.wire, {"asks", "key"});
+        QVERIFY2(asked.size() >= 3 && asked.at(1) == "key ffe3 up" && asked.at(2) == "asks for the whole screen",
+                 listed(engine.wire));
+    }
+
+    // "ls" typed as the engine ends the session between the two: the l went down, the s and both goings up came when
+    // no session took them. A key belongs to the turn it is pressed in, and none waits for the next one: the l is let
+    // go of there, and no letter is typed twice, nor late.
+    void whatIsPressedBetweenTwoSessionsGoesToNone()
+    {
+        AmtByHand engine;
+        engine.sessionTimeoutMinutes = 1;
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.timeoutSlackMs = 60'000;
+        const auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        const int first = engine.kvmSessions;
+        QVERIFY(takesControl(*live.live));
+        live.live->key(0x0F, true); // l
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(first, engine.wire).size(), std::size_t{1}, 10000);
+        engine.endsItsSessions();
+        live.live->key(0x16, true); // s, before this program can have heard that the session ended
+        live.live->pointerAt(100, 100);
+        const QSignalSpy control(live.live.get(), &core::Live::controlChanged);
+        QTRY_VERIFY_WITH_TIMEOUT(!control.isEmpty() && !control.constLast().at(0).toBool(), 10000);
+        live.live->key(0x0F, false);
+        live.live->key(0x16, false);
+        live.live->pointerAt(200, 200);
+        QVERIFY(takesControl(*live.live));
+        live.live->key(0x04, true); // a, the mark of the end
+        live.live->key(0x04, false);
+        const int next = first + 1;
+        QTRY_VERIFY2_WITH_TIMEOUT(!cameOn(next, engine.wire, {"key 61 up"}).empty(), listed(engine.wire), 10000);
+        const std::vector<std::string> came = cameOn(next, engine.wire, {"key"});
+        // (The s went into a line that had ended: whether it was read nobody here can know, so it is let go of too.)
+        QVERIFY2(came == (std::vector<std::string>{"key 73 up", "key 6c up", "key 61 down", "key 61 up"}) ||
+                     came == (std::vector<std::string>{"key 6c up", "key 61 down", "key 61 up"}),
+                 listed(engine.wire));
+        QCOMPARE(cameOn(first, engine.wire, {"key"}).size(), std::size_t{1});
+    }
+
+    // A session for a still alone does it too: it stays until the engine takes keys and has read them, and goes by
+    // itself then (its border is on the PC's monitor meanwhile). The still after it has nothing to let go of, and
+    // between them no session is opened for it.
+    void aSessionForAStillAloneLetsGoOfItAndGoes()
+    {
+        AmtByHand engine;
+        engine.sessionTimeoutMinutes = 1;
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.timeoutSlackMs = 60'000;
+        times.screen.stillEveryMs = 1000;
+        const auto device = driverOf(engine, run, u"stills"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        int first = 0;
+        {
+            const Opened live = liveOf(*device);
+            QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+            first = engine.kvmSessions;
+            QVERIFY(takesControl(*live.live));
+            live.live->key(leftCtrl, true);
+            QTRY_COMPARE_WITH_TIMEOUT(cameOn(first, engine.wire).size(), std::size_t{1}, 10000);
+            engine.endsItsSessions();
+        } // (the live goes in the same breath: what it lets go of comes nowhere)
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 10000);
+        QTest::qWait(500);
+        QCOMPARE(engine.kvmSessions, first);
+        const base::Result<core::Snapshot> still = stillOf(*device);
+        QVERIFY2(still && still.value().still, qPrintable(wordsOf(still)));
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 10000);
+        QCOMPARE(engine.kvmSessions, first + 1);
+        QVERIFY2(cameOn(first + 1, engine.wire) == std::vector<std::string>{"key ffe3 up"}, listed(engine.wire));
+        QCOMPARE(engine.keysDropped, 0);
+        // The next still, as it is due.
+        QTRY_VERIFY_WITH_TIMEOUT((static_cast<void>(snapshotOf(*device)), engine.kvmSessions == first + 2), 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 10000);
+        QVERIFY2(cameOn(first + 2, engine.wire).empty(), listed(engine.wire));
+    }
+
+    // A key held as this program ends the session itself, where none comes after it: its "up" is read by an engine that
+    // reads nothing while it sends a picture, and is in the middle of one. (The line ended in the same breath as the
+    // "up" was reset by Windows over the rest of that picture, and the "up", not read yet, was gone with it.)
+    void aKeyHeldAsItsLastSessionEndsComesUpAtAnEngineInTheMiddleOfAPicture_data()
+    {
+        QTest::addColumn<bool>("takenOffTheWall");
+        QTest::newRow("set to health only") << false;
+        QTest::newRow("taken off the wall") << true;
+    }
+    void aKeyHeldAsItsLastSessionEndsComesUpAtAnEngineInTheMiddleOfAPicture()
+    {
+        QFETCH(bool, takenOffTheWall);
+        AmtByHand engine;
+        BusyFarEnd farEnd(engine.redirectionPort());
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.redirectionPorts = {{engine.port(), farEnd.port()}};
+        times.screen.limits.goodbyeWithinMs = 10'000;
+        auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        QVERIFY(takesControl(*live.live));
+        live.live->key(leftCtrl, true);
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(1, engine.wire) == std::vector<std::string>{"key ffe3 down"},
+                                  listed(engine.wire), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!farEnd.isSending(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(farEnd.isSending(), 10000);
+        if (takenOffTheWall) {
+            // (As the wall lets go of a card: its driver a turn of the loop later, its live here and now.)
+            device.release()->deleteLater();
+            live.own->end(base::Error{"removed", "The PC was taken off the wall"});
+        } else {
+            device->setView(u"health"_s);
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 0, 10000);
+        QCOMPARE(farEnd.read.count(BusyFarEnd::keyEvent(0xFFE3, false)), 1);
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 10000);
+        QCOMPARE(engine.kvmSessions, 1);
+    }
+
+    // An engine that answers nothing any more is waited for no longer than its limit, and the next session has its
+    // seat then.
+    void anEngineThatAnswersNothingIsNotWaitedForAtTheLast()
+    {
+        AmtByHand engine;
+        BusyFarEnd farEnd(engine.redirectionPort());
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.redirectionPorts = {{engine.port(), farEnd.port()}};
+        times.screen.limits.goodbyeWithinMs = 700;
+        const auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        QVERIFY(takesControl(*live.live));
+        live.live->key(leftCtrl, true);
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(1, engine.wire) == std::vector<std::string>{"key ffe3 down"},
+                                  listed(engine.wire), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!farEnd.isSending(), 10000);
+        farEnd.keepsTheAnswers = true;
+        QElapsedTimer took;
+        took.start();
+        device->setView(u"health"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 10000);
+        QVERIFY2(took.elapsed() >= 650, qPrintable(QString::number(took.elapsed())));
+        QCOMPARE(farEnd.read.count(BusyFarEnd::keyEvent(0xFFE3, false)), 1);
+        farEnd.keepsTheAnswers = false;
+        device->setView(u"live"_s);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const base::Result<core::Snapshot> shown = shownOf(*device);
+        QVERIFY2(shown, qPrintable(wordsOf(shown)));
+        QCOMPARE(engine.kvmSessions, 2);
     }
 
     // --- Power while its session is open ------------------------------------------------------------------------

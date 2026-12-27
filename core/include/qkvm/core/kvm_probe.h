@@ -89,7 +89,12 @@ std::optional<QUrl> httpsInstead(const QUrl& address, int status, const QByteArr
 // (on_https): "https_only". Its card says it (a KVM that is there and wants HTTPS: "error"), and the boxes that add and
 // change a KVM offer `to` (httpsOffered).
 base::Error httpsOnly(const QUrl& to);
-// The HTTPS address an "https_only" offers, read back from its sentence (made by httpsOnly alone); nothing for any
+// The same of a KVM that was found to do so by the answer to a sign-in with a two-factor code (the web's words): the
+// code went out, and may be spent, which is said before the sentence, whose last word stays the address.
+base::Error httpsOnlyAfterACode(const QUrl& to);
+// Whether an "https_only" says so: the code is not to go there a second time, and the next is typed.
+bool saysACodeWent(const base::Error& refusal);
+// The HTTPS address an "https_only" offers, read back from its sentence (made by the two above alone); nothing for any
 // other refusal.
 std::optional<QUrl> httpsOffered(const base::Error& refusal);
 

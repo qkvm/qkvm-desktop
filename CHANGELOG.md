@@ -1,5 +1,52 @@
 # Changes
 
+## 0.6.0
+
+- KVMs with two-factor login on this PC's own wall: a PiKVM, a GL.iNet Comet, and others whose software is made from
+  PiKVM's. Tick "This KVM asks for a two-factor code" when you add or edit the KVM, and type the code its app shows. The
+  code is sent once and kept nowhere, and the password is never sent without one. After a restart of qKVM or of the KVM
+  its card says "Needs a code", with a button, "Type the code". After five codes that a KVM did not take within ten
+  minutes, qKVM sends it no more for a while.
+- The same for such a KVM of a qKVM server 0.6.0 or later: an operator or admin types its code, and the server signs its
+  whole wall in to it.
+- Firmware with publicly known holes: where the version a machine gives has some, its menu says what to do until it is
+  updated and the version to update to, and "What is known" lists each hole with a link to its notice. It covers GL.iNet
+  Comets, PiKVM, JetKVM, HPE iLO 4 to 7, Dell iDRAC and Intel AMT; for the machines of a qKVM server, its admins see it.
+  The list comes with qKVM and is as new as your qKVM; nothing is asked on the internet. No note does not mean no hole.
+- When you sign in in the browser, a "Copy" button beside the code copies it.
+- A PiKVM on this PC's own wall shows its model and version, and a JetKVM Mini is called one.
+- Security: qKVM no longer connects to a device or a qKVM server whose certificate was revoked by the authority that
+  issued it, and says what to do. Where Windows trusts a certificate, qKVM asks its authority for the list of revoked
+  ones, once a day, over plain HTTP, with no sign-in and no word of which certificate or device it is about. Where the
+  list cannot be had, as without the internet or behind a proxy, nothing changes. Where the authority itself was
+  revoked, qKVM warns and still connects.
+- Security: once you cancel the box that adds or edits a device, no password typed in it goes out any more. In earlier
+  versions, a sign-in that was just beginning could still go to the address in the box.
+- On the start page in a small window, the card that signs in to a qKVM server scrolls, its buttons stay in sight, and
+  it no longer covers the buttons at the foot of the window.
+- On a small card the heading and the button stay whole, and the sentence gives way. The large view has all of it.
+- Closing qKVM on a network without the internet no longer keeps its files in use for some ten seconds.
+- A key or a mouse button that was held down as the connection to a VNC server, a PC with Intel AMT, a Proxmox guest or
+  a server with OpenBMC ended could stay down there. The next connection to it now lets go of it first.
+- The same where no connection came after it: a VNC server or a PC with Intel AMT that you took off the wall, or such a
+  PC you set to health only, with a key or a mouse button still held down. qKVM now gives it up to a second to read that
+  it was let go of, without making you wait. When you close qKVM itself while a key is held down, that key can still
+  stay down there.
+- An update no longer gives up, and leaves qKVM closed, because qKVM was still writing a file to a slow disk as it
+  closed.
+- Settings, Alerts and incidents: the source you choose and "Include history" stay as you set them. In earlier versions
+  both went back once a minute while a window was at a qKVM server's wall.
+- Opening a qKVM server in a window no longer ends its alerts and begins them anew: at a start of qKVM, what you
+  acknowledged there stays acknowledged, a pause goes on, and a machine that went down while qKVM was closed is told.
+- Going back to 0.5.0 loses the tick of a KVM with two-factor login: 0.5.0 then tries its password alone, which the KVM
+  refuses. The copy of the settings kept at that start (settings.json.0.6.0.bak) still has it.
+- Known limits: two-factor login, the notes on firmware and the lists of revoked certificates were tried against
+  stand-ins only, not with a real KVM that asks for a code or an authority's own list. A GL.iNet KVM that wants each
+  sign-in approved on its own screen cannot be added. The first connection after a start does not wait for the list of
+  revoked certificates, and an authority that names no list, but only a service that answers for one certificate at a
+  time (OCSP), is not asked. On a PiKVM or GL.iNet KVM, a restart asked with a mount is refused, with nothing pressed,
+  where the KVM's board cannot be read within half a second of its switch, as over a slow far line.
+
 ## 0.5.0
 
 - Security: at an IPv6 address over HTTPS or TLS, qKVM could trust a certificate made out to somebody else, of a KVM,

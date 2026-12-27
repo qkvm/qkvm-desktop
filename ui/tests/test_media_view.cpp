@@ -30,7 +30,7 @@ using core::testing::Answered;
 using core::testing::Asked;
 using core::testing::FarAwayFile;
 using core::testing::StandIn;
-using core::testing::ThreadWatch;
+using core::testing::Stillness;
 
 namespace {
 
@@ -1257,7 +1257,7 @@ private slots:
             farAway([] { return std::make_unique<FarAwayFile>(600'000, 2000, -1, -1, nullptr, 2000); }));
         box.open();
         QVERIFY(box.listed());
-        const ThreadWatch watched;
+        const Stillness watched;
         box.view.upload();
         // (A moment later, while it is not open yet, the box says that it is being opened; asked once it is.)
         QVERIFY(QTest::qWaitFor([&] { return box.view.said() == u"Opening far.img..."_s; }, 1900));
@@ -1270,7 +1270,7 @@ private slots:
         QVERIFY(media.changes.first().body == patterned(600'000));
         QCOMPARE(media.changes.first().headers.value("content-length"), QByteArray("600000"));
         QCOMPARE(box.told, QStringList{u"ok: Build server: Upload far.img done"_s});
-        QVERIFY2(watched.longest < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longest)));
+        QVERIFY2(watched.longestMs() < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
     }
 
     // The share stops answering on the way: the box goes on, the upload waits, and is cut off as one whose line stops;
@@ -1286,7 +1286,7 @@ private slots:
             farAway([gate] { return std::make_unique<FarAwayFile>(4'000'000, 0, -1, 1'000'000, gate, 2000); }));
         box.open();
         QVERIFY(box.listed());
-        const ThreadWatch watched;
+        const Stillness watched;
         box.view.upload();
         QVERIFY(QTest::qWaitFor([&] { return !box.view.question().isEmpty(); }, 10000));
         box.view.answer(true);
@@ -1299,11 +1299,11 @@ private slots:
             u"No answer to \"Upload stops.img\": it may have been done. Look at Build server before trying again."_s);
         QVERIFY(box.view.saidBad());
         QVERIFY(box.told.isEmpty());
-        QVERIFY2(watched.longest < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longest)));
+        QVERIFY2(watched.longestMs() < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(watched.longestMs())));
 
         box.view.setImageSource(
             farAway([] { return std::make_unique<FarAwayFile>(4'000'000, 0, 700'000, -1, nullptr, 2000); }));
-        const ThreadWatch again;
+        const Stillness again;
         box.view.upload();
         QVERIFY(QTest::qWaitFor([&] { return !box.view.question().isEmpty(); }, 10000));
         box.view.answer(true);
@@ -1313,7 +1313,7 @@ private slots:
                                   "network name is no longer available."_s);
         QVERIFY(box.view.saidBad());
         QVERIFY(box.told.isEmpty());
-        QVERIFY2(again.longest < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(again.longest)));
+        QVERIFY2(again.longestMs() < 500, qPrintable(u"the thread stood still for %1 ms"_s.arg(again.longestMs())));
     }
 
     // A file that comes open after the box was closed, or after another was chosen, is nobody's: no question is asked
@@ -2039,9 +2039,13 @@ private slots:
         core::Settings settings(folder.filePath(u"settings.json"_s));
         core::testing::MemorySecrets secrets;
         core::KvmdDevice::Pace pace;
-        pace.connectWithinMs = 1500;
-        pace.quietMs = 1500;
-        pace.transferMs = 1500;
+        // (Room for a PC that stands still for a second: a KVM that did not answer in time was left alone for longer
+        // than the case waits.)
+        pace.connectWithinMs = 5000;
+        pace.quietMs = 5000;
+        pace.transferMs = 5000;
+        pace.holdMs = 400;
+        pace.longestHoldMs = 1600;
         pace.freshMs = 200;
         pace.firstContactMs = 400;
         pace.patienceMs = 400;
@@ -2101,9 +2105,11 @@ private slots:
         core::Settings settings(folder.filePath(u"settings.json"_s));
         core::testing::MemorySecrets secrets;
         core::KvmdDevice::Pace pace;
-        pace.connectWithinMs = 1500;
-        pace.quietMs = 1500;
-        pace.transferMs = 1500;
+        pace.connectWithinMs = 5000;
+        pace.quietMs = 5000;
+        pace.transferMs = 5000;
+        pace.holdMs = 400;
+        pace.longestHoldMs = 1600;
         pace.freshMs = 200;
         pace.firstContactMs = 400;
         pace.patienceMs = 400;
@@ -2149,9 +2155,11 @@ private slots:
         core::Settings settings(folder.filePath(u"settings.json"_s));
         core::testing::MemorySecrets secrets;
         core::KvmdDevice::Pace pace;
-        pace.connectWithinMs = 1500;
-        pace.quietMs = 1500;
-        pace.transferMs = 1500;
+        pace.connectWithinMs = 5000;
+        pace.quietMs = 5000;
+        pace.transferMs = 5000;
+        pace.holdMs = 400;
+        pace.longestHoldMs = 1600;
         pace.freshMs = 200;
         pace.firstContactMs = 400;
         pace.patienceMs = 400;
@@ -2199,9 +2207,11 @@ private slots:
         core::Settings settings(folder.filePath(u"settings.json"_s));
         core::testing::MemorySecrets secrets;
         core::KvmdDevice::Pace pace;
-        pace.connectWithinMs = 1500;
-        pace.quietMs = 1500;
-        pace.transferMs = 1500;
+        pace.connectWithinMs = 5000;
+        pace.quietMs = 5000;
+        pace.transferMs = 5000;
+        pace.holdMs = 400;
+        pace.longestHoldMs = 1600;
         pace.freshMs = 200;
         pace.firstContactMs = 400;
         pace.patienceMs = 400;

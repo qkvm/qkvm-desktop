@@ -2435,6 +2435,39 @@ private slots:
         QVERIFY(deviceOf({}).openIn.isEmpty());
     }
 
+    // That a KVM asks for a two-factor code (`two_factor`, from the web's 0.6.0): true and false; none said, or null,
+    // is false; anything else leaves the device out, whatever its kind; and of another kind than kvmd it is false.
+    void whetherAKvmAsksForACodeIsReadAsTheWebReadsIt_data()
+    {
+        QTest::addColumn<QJsonValue>("written");
+        QTest::addColumn<QString>("kind");
+        QTest::addColumn<bool>("leftOut");
+        QTest::addColumn<bool>("taken");
+        QTest::newRow("it does") << QJsonValue(true) << u"kvmd"_s << false << true;
+        QTest::newRow("it does not") << QJsonValue(false) << u"kvmd"_s << false << false;
+        QTest::newRow("null") << QJsonValue() << u"kvmd"_s << false << false;
+        QTest::newRow("a text") << QJsonValue(u"true"_s) << u"kvmd"_s << true << false;
+        QTest::newRow("a number") << QJsonValue(1) << u"kvmd"_s << true << false;
+        QTest::newRow("a list") << QJsonValue(QJsonArray{true}) << u"kvmd"_s << true << false;
+        QTest::newRow("of a JetKVM") << QJsonValue(true) << u"jetkvm"_s << false << false;
+        QTest::newRow("a text, of a JetKVM") << QJsonValue(u"yes"_s) << u"jetkvm"_s << true << false;
+    }
+    void whetherAKvmAsksForACodeIsReadAsTheWebReadsIt()
+    {
+        QFETCH(const QJsonValue, written);
+        QFETCH(const QString, kind);
+        QFETCH(const bool, leftOut);
+        QFETCH(const bool, taken);
+        const QJsonObject with{{u"kind"_s, kind}, {u"two_factor"_s, written}};
+        QCOMPARE(leftOutOf(deviceWith(with)),
+                 leftOut ? u"Device 1: whether it asks for a two-factor code is not said in a way this version knows"_s
+                         : QString());
+        if (!leftOut) {
+            QCOMPARE(deviceOf(with).twoFactor, taken);
+        }
+        QCOMPARE(deviceOf({}).twoFactor, false);
+    }
+
     // Its view: one of its three, or none said (null too), which is stills. Another word leaves the device out, of
     // whatever kind, in the web's words (its reader asks it of every entry); of a device of another kind, the view a
     // file says is not kept.

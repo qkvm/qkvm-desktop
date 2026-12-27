@@ -1,20 +1,31 @@
+#include <atomic>
+#include <functional>
+#include <memory>
+#include <optional>
+
+#include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDeadlineTimer>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QtEndian>
 #include <QtTest>
 
 #include <windows.h>
 
+#include "add_kvm_view.h"
 #include "app_lock.h"
+#include "edit_kvm_view.h"
 #include "made_up_kvm.h"
 #include "memory_secrets.h"
 #include "own_actions_view.h"
 #include "own_wall.h"
 #include "server_session.h"
+#include "turns_of_this_thread.h"
 #include "vnc_by_hand.h"
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/pacing_file.h>
@@ -60,6 +71,103 @@ void setUp(AppLock& lock, bool automatic = true)
     lock.submit({}, password, password, automatic);
     QTRY_VERIFY(!lock.busy());
     QVERIFY2(!lock.restricted(), qPrintable(lock.problem()));
+}
+
+qkvm::core::testing::Tls tls()
+{
+    const QString folder = QStringLiteral(QKVM_TESTDATA "/tls/");
+    return {folder + u"first.crt"_s, folder + u"first.key"_s};
+}
+
+// The Add and the Edit box of this PC's own wall behind the app lock, and a kvmd to add, or on the wall already to be
+// changed.
+struct Boxes {
+    Boxes(bool change, bool overTls) : kvm(overTls ? std::optional(tls()) : std::nullopt)
+    {
+        setUp(lock);
+        own.useAppLock(lock);
+        own.serve(adding);
+        own.serve(editing);
+        if (change) {
+            qkvm::core::OwnKvm known;
+            known.address = kvm.stand->address();
+            known.knownByCertificate = overTls;
+            if (overTls) {
+                known.certificate = qkvm::core::testing::StandIn::certificateIn(tls().certificateFile)
+                                        .digest(QCryptographicHash::Sha256);
+            }
+            id = own.wall().add(known, u"secret"_s).value();
+        }
+    }
+    qkvm::core::KvmAdding::Pace pace() const
+    {
+        qkvm::core::KvmAdding::Pace pace;
+        pace.driver.connectWithinMs = 30'000;
+        pace.driver.quietMs = 30'000;
+        pace.driver.pacing = pacing;
+        return pace;
+    }
+    // Filled in and sent off.
+    void save()
+    {
+        if (id.isEmpty()) {
+            adding.add(kvm.stand->address(), QString(), u"secret"_s, QString());
+        } else {
+            editing.openFor(id, false);
+            editing.save(u"Another name"_s, kvm.stand->address(), u"admin"_s, u"secret"_s, QString());
+        }
+    }
+    bool busy() const { return adding.busy() || editing.busy(); }
+    QString problem() const { return adding.problem() + editing.problem(); }
+    void end(const QString& how)
+    {
+        if (how == "cancelled"_L1) {
+            adding.giveUp();
+            editing.giveUp();
+        } else if (how == "closed"_L1) {
+            adding.close();
+            editing.close();
+        } else if (how == "locked"_L1) {
+            lock.lock();
+        } else {
+            lock.becameWallScreen();
+        }
+    }
+
+    QTemporaryDir directory;
+    qkvm::core::Settings settings{directory.filePath(u"settings.json"_s)};
+    MemorySecrets store;
+    AppLock lock{store, fast, [] { return 1000; }};
+    qkvm::core::testing::MadeUpKvm kvm;
+    std::shared_ptr<qkvm::core::SignInPacing> pacing = std::make_shared<qkvm::core::SignInPacing>();
+    qkvm::ui::AddKvmView adding;
+    qkvm::ui::EditKvmView editing;
+    qkvm::ui::OwnWall own{settings, store, pace()};
+    QString id;
+};
+
+// Turns the loop until `done`; false: it never was. (What is to be deleted later is not deleted in these turns: a
+// sign-in that is let go of only by that is there yet, and hears whatever comes.)
+bool turnedUntil(const std::function<bool()>& done)
+{
+    const QDeadlineTimer by(30'000);
+    while (!done() && !by.hasExpired()) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    return done();
+}
+
+void waysABoxEnds()
+{
+    QTest::addColumn<bool>("change");
+    QTest::addColumn<QString>("how");
+    for (const bool change : {false, true}) {
+        for (const char* const how : {"cancelled", "closed", "locked", "a wall screen"}) {
+            const QByteArray name = QByteArray(change ? "change, " : "add, ") + how;
+            QTest::newRow(name.constData()) << change << QString::fromLatin1(how);
+        }
+    }
 }
 } // namespace
 
@@ -664,9 +772,20 @@ private slots:
             const qkvm::base::Result<QString> id = own.wall().add(kvm, u"secret"_s);
             QVERIFY(id.ok());
             std::optional<qkvm::base::Result<qkvm::core::Done>> said;
-            own.wall().act(id.value(), qkvm::core::Action::type(QString(60, u'x'), true),
-                           [&said](qkvm::base::Result<qkvm::core::Done> how) { said = std::move(how); });
-            QTRY_VERIFY_WITH_TIMEOUT(server.keys.size() >= 4, 10000);
+            // (Typed anew where it ended before the lock: its session ended under it, as where the PC stood still for a
+            // quarter of a second, DeviceLine::Limits::lateAfterMs.)
+            for (int beginning = 0; beginning < 3 && (beginning == 0 || said.has_value()); ++beginning) {
+                if (beginning > 0) {
+                    qInfo("begun anew: the typing ended by itself");
+                }
+                said.reset();
+                server.keys.clear();
+                own.wall().act(id.value(), qkvm::core::Action::type(QString(60, u'x'), true),
+                               [&said](qkvm::base::Result<qkvm::core::Done> how) { said = std::move(how); });
+                QTRY_VERIFY_WITH_TIMEOUT(server.keys.size() >= 4 || said.has_value(), 10000);
+            }
+            QVERIFY2(!said.has_value(), "it ended by itself, three times over");
+            QVERIFY(server.keys.size() >= 4);
             if (aWallScreen) {
                 lock.becameWallScreen();
             } else {
@@ -724,6 +843,86 @@ private slots:
             QCOMPARE(kvm.asked("/api/hid/print"), 0);
             QVERIFY(std::ranges::none_of(kvm.did, [](const QByteArray& one) { return one.startsWith("type"); }));
         }
+    }
+    void aPasswordTypedInABoxGoesNowhereOnceItIsCancelledClosedOrLocked_data() { waysABoxEnds(); }
+    void aPasswordTypedInABoxGoesNowhereOnceItIsCancelledClosedOrLocked()
+    {
+        // The KVM's answer to the question right before the password is on its way as the box ends: its password went
+        // after that where the answer came in the very turn of the loop in which the box's sign-in was there yet.
+        QFETCH(const bool, change);
+        QFETCH(const QString, how);
+        Boxes boxes(change, false);
+        QVERIFY(!boxes.lock.restricted());
+        qkvm::core::testing::MadeUpKvm& kvm = boxes.kvm;
+        // (The sign-in's own question, told from the probe's, the same one, by its line: made_up_kvm.h.)
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        kvm.stand->beforeAnswer = [&kvm, held] {
+            const qkvm::core::testing::Asked& one = kvm.stand->asked.constLast();
+            if (one.path == "/api/auth/check" && !one.headers.contains("connection")) {
+                kvm.stand->holds = held;
+            }
+        };
+        boxes.save();
+        QTRY_VERIFY_WITH_TIMEOUT(kvm.stand->holds != nullptr, 30'000);
+        QVERIFY2(boxes.busy(), qPrintable(boxes.problem()));
+        QCOMPARE(kvm.signIns, 0);
+        boxes.end(how);
+        held->store(false);
+
+        // Until every line to the KVM has ended; or until the password came after all.
+        turnedUntil([&] { return kvm.stand->linesThere() == 0 || kvm.signIns > 0; });
+        QCOMPARE(kvm.signIns, 0);
+        QCOMPARE(kvm.stand->linesThere(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!boxes.busy(), 30'000);
+        QCOMPARE(boxes.problem(), QString());
+        QCOMPARE(boxes.own.wall().kvms().size(), change ? 1 : 0);
+        QVERIFY(!change || boxes.own.wall().kvms().constFirst().name != u"Another name"_s);
+    }
+    void aPasswordTypedInABoxGoesOnNoLineThatIsLetInOnceItHasEnded_data() { waysABoxEnds(); }
+    void aPasswordTypedInABoxGoesOnNoLineThatIsLetInOnceItHasEnded()
+    {
+        // Over TLS, from a KVM that is slow to let a line in (a-6 of the recheck of 0.6.0): the line its password was
+        // given to is still being made as the box ends, and nothing of it has gone. It went as that line was let in.
+        QFETCH(const bool, change);
+        QFETCH(const QString, how);
+        // Where nobody ends it: how often it is asked who is signed in before its password comes.
+        int askedBefore = 0;
+        {
+            Boxes boxes(change, true);
+            boxes.save();
+            QTRY_VERIFY_WITH_TIMEOUT(boxes.kvm.signIns == 1 && !boxes.busy(), 30'000);
+            QCOMPARE(boxes.problem(), QString());
+            for (const qkvm::core::testing::Asked& one : boxes.kvm.stand->asked) {
+                if (one.path == "/api/auth/login") {
+                    break;
+                }
+                askedBefore += one.path == "/api/auth/check" ? 1 : 0;
+            }
+        }
+        QVERIFY(askedBefore > 0);
+
+        Boxes boxes(change, true);
+        QVERIFY(!boxes.lock.restricted());
+        qkvm::core::testing::StandIn& stand = *boxes.kvm.stand;
+        stand.beforeAnswer = [&stand, askedBefore] {
+            if (stand.asked.constLast().path == "/api/auth/check" && stand.count("/api/auth/check") == askedBefore) {
+                stand.door()->holdsThem = true;
+            }
+        };
+        boxes.save();
+        QTRY_VERIFY_WITH_TIMEOUT(stand.door()->atTheDoor() > 0, 30'000);
+        QVERIFY2(boxes.busy(), qPrintable(boxes.problem()));
+        QCOMPARE(boxes.kvm.signIns, 0);
+        boxes.end(how);
+        stand.door()->holdsThem = false;
+        stand.door()->letThemIn();
+        turnedUntil([&] { return stand.door()->callersThere() == 0 || boxes.kvm.signIns > 0; });
+        QCOMPARE(boxes.kvm.signIns, 0);
+        QCOMPARE(stand.door()->callersThere(), 0);
+        QTRY_VERIFY_WITH_TIMEOUT(!boxes.busy(), 30'000);
+        QCOMPARE(boxes.problem(), QString());
+        QVERIFY(boxes.pacing->saved().isEmpty());
+        QCOMPARE(boxes.own.wall().kvms().size(), change ? 1 : 0);
     }
     void setupAndAutomaticStart()
     {
@@ -1000,8 +1199,9 @@ private slots:
         lock.submit(u"wrong"_s, {}, {});
         QTRY_VERIFY(!lock.busy());
         QCOMPARE(lock.retryAfter(), 1);
-        now -= 3600;        // the clock is put back an hour
-        QTest::qWait(1100); // the program's own one-second look at the wait goes by
+        now -= 3600; // the clock is put back an hour
+        qkvm::core::testing::TurnsOfThisThread turns;
+        turns.wait(1100); // the program's own one-second look at the wait goes by
         now += 300;
         steady += 300;
         QCOMPARE(lock.retryAfter(), 0);

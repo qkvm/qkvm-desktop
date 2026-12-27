@@ -40,13 +40,16 @@
 #include "held_at.h"
 #include "line_ends.h"
 #include "signer_far_away.h"
+#include "slow_way.h"
 #include "stand_in.h"
+#include "turns_of_this_thread.h"
 
 using namespace Qt::StringLiterals;
 using namespace qkvm;
 using core::testing::Answered;
 using core::testing::Asked;
 using core::testing::HeardOfThreads;
+using core::testing::SlowWay;
 using core::testing::StandIn;
 
 namespace {
@@ -69,74 +72,6 @@ public:
 
 private:
     QSslConfiguration m_before;
-};
-
-// Stands between the program and a server, and passes on what each says to the other. While it
-// holds, whoever calls is let in and gets no further: the line to the server is made, and what the
-// caller said meanwhile is passed on, only when the test lets it through.
-class SlowWay : public QObject {
-public:
-    SlowWay()
-    {
-        m_door.listen(QHostAddress::LocalHost, 0);
-        connect(&m_door, &QTcpServer::pendingConnectionAvailable, this, [this] { take(); });
-    }
-
-    QString address() const { return QStringLiteral("https://127.0.0.1:%1").arg(m_door.serverPort()); }
-
-    // Lets through whoever was held up, and says how many of them were still waiting.
-    int letThrough()
-    {
-        holds = false;
-        int waiting = 0;
-        for (const auto& way : m_ways) {
-            if (!way->open && way->caller->state() == QAbstractSocket::ConnectedState) {
-                goOn(*way);
-                ++waiting;
-            }
-        }
-        return waiting;
-    }
-
-    // The port of the server behind it, for whoever calls from now on.
-    quint16 to = 0;
-    bool holds = false;
-
-private:
-    struct Way {
-        QTcpSocket* caller = nullptr; // the door's own
-        QTcpSocket onward;
-        bool open = false;
-    };
-
-    void goOn(Way& way) const
-    {
-        way.open = true;
-        way.onward.connectToHost(QHostAddress::LocalHost, to);
-        way.onward.write(way.caller->readAll());
-    }
-
-    void take()
-    {
-        while (QTcpSocket* caller = m_door.nextPendingConnection()) {
-            Way& way = *m_ways.emplace_back(std::make_unique<Way>());
-            way.caller = caller;
-            connect(caller, &QTcpSocket::readyRead, &way.onward, [&way] {
-                if (way.open) {
-                    way.onward.write(way.caller->readAll());
-                }
-            });
-            connect(&way.onward, &QTcpSocket::readyRead, caller, [&way] { way.caller->write(way.onward.readAll()); });
-            connect(caller, &QTcpSocket::disconnected, &way.onward, [&way] { way.onward.disconnectFromHost(); });
-            connect(&way.onward, &QTcpSocket::disconnected, caller, [caller] { caller->disconnectFromHost(); });
-            if (!holds) {
-                goOn(way);
-            }
-        }
-    }
-
-    QTcpServer m_door;
-    std::vector<std::unique_ptr<Way>> m_ways;
 };
 
 // A server that answers the question that begins `asking` (the wall's) with no length, and then `bytes` of it as fast
@@ -943,11 +878,13 @@ private slots:
     {
         // As a QKVM answers a sign-out: it takes its cookie back. Here that answer is on its way for
         // a while, and somebody has signed in again before it is there.
-        StandIn server([](const Asked& asked) {
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
+        StandIn server([held](const Asked& asked) {
             if (asked.path == "/api/v1/logout") {
                 Answered late{
                     200, R"({"ok": true})", "application/json", {"Set-Cookie: qkvm_session=\"\"; Max-Age=0; Path=/"}};
-                late.afterMs = 400;
+                late.held = held;
                 return late;
             }
             if (asked.path == "/api/v1/login") {
@@ -966,6 +903,7 @@ private slots:
         QVERIFY(account.ok());
         QVERIFY(!signedOut);
         QCOMPARE(client.session(), QByteArray("the-new-one"));
+        held->store(false);
         QTRY_VERIFY(signedOut);
         QCOMPARE(client.session(), QByteArray("the-new-one"));
         const base::Result<core::Wall> wall = answerTo<core::Wall>([&](const auto& done) { client.askWall(done); });
@@ -2068,6 +2006,72 @@ private slots:
         QCOMPARE(refused.error().message, std::string("A token does not change how a tile is set."));
     }
 
+    // 0.6.0: a two-factor code typed for a KVM of the server's goes to its own route once, with the KVM its tile was
+    // at, and is told in the server's words; after an answer that was none, that the code may have been used; and where
+    // the tile is at another by then the wall is asked for again.
+    void aTwoFactorCodeGoesOnceAndIsToldInTheServersWords()
+    {
+        int status = 200;
+        QByteArray answer = R"({"ok": true})"_ba;
+        bool hangsUp = false;
+        StandIn server([&](const Asked&) {
+            Answered said{status, answer};
+            said.hangUp = hangsUp;
+            return said;
+        });
+        server.saysItIs = core::testing::aQkvm040;
+        core::ServerClient client;
+        QVERIFY(client.setAddress(server.address()).ok());
+        client.setSession("s1");
+        int wallAgain = 0;
+        connect(&client, &core::ServerClient::wallToAskAgain, &client, [&] { ++wallAgain; });
+        const auto type = [&](const QString& code) {
+            return answerTo<void>(
+                [&](const auto& told) { client.typeCode(u"a b/c"_s, code, itsMark(), QString(), told); });
+        };
+        QVERIFY(type(u"123456"_s).ok());
+        QCOMPARE(server.asked.size(), 1);
+        QCOMPARE(server.asked[0].method, QByteArray("POST"));
+        QCOMPARE(server.asked[0].path, QByteArray("/api/v1/devices/a%20b%2Fc/code"));
+        QCOMPARE(server.asked[0].headers.value("cookie"), QByteArray("qkvm_session=s1"));
+        QCOMPARE(QJsonDocument::fromJson(server.asked[0].body).object(),
+                 (QJsonObject{{u"code"_s, u"123456"_s}, {u"target"_s, itsMark()}}));
+        struct Refusal {
+            int status;
+            const char* code;
+            const char* said;
+        };
+        for (const Refusal& one :
+             {Refusal{422, "code_refused", "The KVM did not take it."},
+              Refusal{429, "rate_limited", "No more are sent."}, Refusal{409, "busy", "Another code is being tried."},
+              Refusal{503, "no_sign_in", "No code is sent."},
+              Refusal{504, "timeout", "The code may have been used: type the next one."},
+              Refusal{502, "cert_mismatch", "Another certificate."},
+              Refusal{403, "not_allowed", "Not for a viewer."}}) {
+            status = one.status;
+            answer = QByteArray(R"({"code": ")") + one.code + R"(", "message": ")" + one.said + "\"}";
+            const base::Result<void> refused = type(u"123456"_s);
+            QVERIFY(!refused.ok());
+            QCOMPARE(refused.error().code, std::string(one.code));
+            QCOMPARE(refused.error().message, std::string(one.said));
+        }
+        QCOMPARE(wallAgain, 0);
+        status = 409;
+        answer = R"({"code": "machine_changed", "message": "Another KVM is there now."})"_ba;
+        QCOMPARE(type(u"123456"_s).error().code, std::string("machine_changed"));
+        QTRY_COMPARE(wallAgain, 1);
+        // No answer of the server's, though the question went: the code may have been used, and it is never sent again.
+        hangsUp = true;
+        const qsizetype before = server.asked.size();
+        const base::Result<void> none = type(u"123456"_s);
+        QCOMPARE(none.error().code, std::string(core::ServerClient::unreachable));
+        QVERIFY(none.error().message.ends_with(" The code may have been used: type the next one."));
+        QVERIFY(!QString::fromStdString(none.error().message).contains(u"123456"_s));
+        QCOMPARE(std::ranges::count_if(server.asked.mid(before),
+                                       [](const Asked& one) { return one.path.endsWith("/code"); }),
+                 1);
+    }
+
     // 0.4.0: what is asked of a machine goes with what its question was shown for (the machine its tile was at, and of
     // keys the computer on screen), and where the server sent nothing since that is so no longer (409 machine_changed,
     // input_changed), it is told in the server's words, as a refusal, and whoever keeps the wall is told to ask for the
@@ -3153,16 +3157,17 @@ private slots:
         QVERIFY(client.setAddress(server.address()).ok());
         client.setSession("s1");
         client.setPictureWithinMs(3000);
-        QElapsedTimer clock;
-        clock.start();
+        core::testing::TurnsOfThisThread clock;
         const base::Result<core::Snapshot> picture =
             answerTo<core::Snapshot>([&](const auto& told) { client.askSnapshot(u"nas"_s, 480, 0.5, {}, told); });
-        const qint64 tookMs = clock.elapsed();
+        // (Not before its deadline by the PC's clock, which that runs by; and not late by this thread's own time.)
+        const qint64 tookMs = clock.pcMs();
+        const qint64 ofItsOwnMs = clock.ms();
         QVERIFY(!picture.ok());
         QCOMPARE(picture.error().code, std::string(core::ServerClient::unreachable));
         QCOMPARE(QString::fromStdString(picture.error().message), said);
         QVERIFY2(tookMs >= notBeforeMs, qPrintable(QString::number(tookMs)));
-        QVERIFY2(tookMs < notAfterMs, qPrintable(QString::number(tookMs)));
+        QVERIFY2(ofItsOwnMs < notAfterMs, qPrintable(QString::number(ofItsOwnMs)));
         if (dribbles) {
             // (Its words kept coming past a picture's time, which alone would have ended it as the silent one.)
             QVERIFY2(server.dripped >= 31, qPrintable(QString::number(server.dripped)));
@@ -3588,10 +3593,14 @@ private slots:
         // comes then was to a question from before that, and says nothing of what answers now.
         int saidOfItself = 0;
         bool gateway = true;
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        const auto letGo = qScopeGuard([held] { held->store(false); });
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/healthz") {
                 Answered itself{200, aQkvm};
-                itself.afterMs = ++saidOfItself == 1 ? 600 : 0;
+                if (++saidOfItself == 1) {
+                    itself.held = held;
+                }
                 return itself;
             }
             return gateway ? Answered{502, "<html>Bad Gateway</html>"_ba, "text/html"_ba} : emptyWall(asked);
@@ -3604,6 +3613,7 @@ private slots:
         QTRY_COMPARE(server.count("/healthz"), 1);
         QVERIFY(!answerTo<core::Wall>([&](const auto& told) { client.askWall(told); }).ok());
         QVERIFY(early.isEmpty());
+        held->store(false);
         QTRY_COMPARE(early.size(), 1);
         QVERIFY(early[0].ok());
         gateway = false;

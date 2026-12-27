@@ -226,6 +226,9 @@ QString SingleInstance::whyNot() const
 SingleInstance::~SingleInstance()
 {
     m_server.close();
+    if (m_toTheProcessEnd) {
+        return; // (Windows closes both with the process.)
+    }
     for (void* const mutex : {m_shared, m_mutex}) {
         if (mutex != nullptr) {
             CloseHandle(static_cast<HANDLE>(mutex));

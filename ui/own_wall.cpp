@@ -10,6 +10,7 @@
 #include <QStringList>
 #include <QUrl>
 
+#include <qkvm/core/kvmd_codes.h>
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/vnc_device.h>
 
@@ -34,6 +35,15 @@ void nothingCameOfItFor(const QList<QPointer<EditKvmView>>& boxes)
 QString sentenceOf(const base::Error& why)
 {
     return QString::fromStdString(why.message);
+}
+
+// Whether a KVM was not added or saved for its two-factor code, or the one that was typed is spent while another
+// address is offered: the box goes to the line that is typed in, which is empty. (`typed`: one was.)
+bool isOfItsCode(const base::Error& why, bool typed)
+{
+    const base::Error none = core::KvmdCodes::notSixDigits();
+    return why.code == "code_needed" || why.code == "code_refused" || core::kvm::saysACodeWent(why) ||
+           (typed && why.code == none.code && why.message == none.message);
 }
 
 // What a KVM is known by: its certificate's SHA-256, or nothing where it is known by none.
@@ -93,6 +103,11 @@ OwnWall::OwnWall(core::Settings& settings, core::SecretStore& secrets, const cor
       m_review(std::make_unique<core::KvmCertificateReview>(m_wall, pace.probe))
 {
     connect(&m_wall, &core::LocalWall::changed, this, &OwnWall::followTheWallInTheBoxes);
+    hearWhatWaits();
+}
+
+void OwnWall::hearWhatWaits()
+{
     // The saving under way waits for an earlier sign-in to its KVM: its box says so.
     connect(m_editing.get(), &core::KvmEditing::signInWaits, this, [this] {
         for (const QPointer<EditKvmView>& box : std::as_const(m_editBoxes)) {
@@ -147,6 +162,9 @@ void OwnWall::serve(AddKvmView& view)
                 typed.password = password;
                 typed.group = group;
                 typed.keepBoth = keepBoth;
+                typed.twoFactor = box->asksForACode();
+                typed.code = box->takeCode();
+                const bool codeTyped = typed.twoFactor && !typed.code.isEmpty();
                 // Whose KVM is being asked, where it is this box's: another box's stays that one's,
                 // and this one is told to wait (the adding says so itself).
                 const bool isThisOnes = !m_adding.isUnderWay();
@@ -154,7 +172,8 @@ void OwnWall::serve(AddKvmView& view)
                     m_asking = box.data();
                 }
                 box->began();
-                m_adding.add(typed, [this, box, isThisOnes](const base::Result<core::KvmAdding::Added>& added) {
+                m_adding.add(std::move(typed), [this, box, isThisOnes,
+                                                codeTyped](const base::Result<core::KvmAdding::Added>& added) {
                     if (isThisOnes) {
                         m_asking = nullptr;
                     }
@@ -177,7 +196,8 @@ void OwnWall::serve(AddKvmView& view)
                         const std::optional<QUrl> instead = core::kvm::httpsOffered(added.error());
                         box->refused(QString::fromStdString(added.error().message),
                                      core::LocalWall::saysItIsTheSame(added.error()),
-                                     instead ? instead->toString(QUrl::FullyEncoded) : QString());
+                                     instead ? instead->toString(QUrl::FullyEncoded) : QString(),
+                                     isOfItsCode(added.error(), codeTyped));
                     }
                 });
             });
@@ -385,6 +405,9 @@ void OwnWall::serve(EditKvmView& view)
                     typed.noSignalMinutes = watches->first;
                     typed.unchangedMinutes = watches->second;
                 }
+                typed.twoFactor = box->typedTwoFactor();
+                typed.code = box->takeCode();
+                const bool codeTyped = typed.twoFactor.value_or(false) && !typed.code.isEmpty();
                 // A yes is one only to what this box was told to show, for this KVM and at the
                 // address that is typed now; whatever certificate came with the wish. (Whatever
                 // was offered is offered no longer: to this saving, or to none.)
@@ -408,7 +431,7 @@ void OwnWall::serve(EditKvmView& view)
                 box->began(u"saving"_s);
                 m_editing->change(
                     machine, std::move(typed),
-                    [this, box, isThisOnes, machine, seen,
+                    [this, box, isThisOnes, machine, seen, codeTyped,
                      yes = saidYes ? offered : std::nullopt](const core::KvmEditing::Outcome& outcome) {
                         if (!m_changing.end(isThisOnes, box)) {
                             return;
@@ -454,7 +477,8 @@ void OwnWall::serve(EditKvmView& view)
                             const std::optional<QUrl> instead = core::kvm::httpsOffered(outcome.result.error());
                             box->refused(sentenceOf(outcome.result.error()),
                                          core::LocalWall::saysItIsTheSame(outcome.result.error()),
-                                         instead ? instead->toString(QUrl::FullyEncoded) : QString());
+                                         instead ? instead->toString(QUrl::FullyEncoded) : QString(),
+                                         isOfItsCode(outcome.result.error(), codeTyped));
                         }
                     });
             });
@@ -690,6 +714,7 @@ void OwnWall::endChangingFor(const QObject* box)
     // wall has said so.)
     if (m_changing.letGo(box)) {
         m_editing = std::make_unique<core::KvmEditing>(m_wall, m_pace);
+        hearWhatWaits();
         nothingCameOfItFor(std::exchange(m_changing.toldToWait, {}));
     }
     if (m_looking.letGo(box)) {
@@ -744,6 +769,7 @@ EditKvmView::Shown OwnWall::shownOf(const core::OwnKvm& kvm)
     // which is said as a server is: the web watches a tile with a picture of its own alone.)
     shown.watchable = kvm.kind != "redfish"_L1 && kvm.kind != "proxmox"_L1;
     shown.noSignalMinutes = kvm.noSignalMinutes;
+    shown.twoFactor = kvm.twoFactor;
     shown.unchangedMinutes = kvm.unchangedMinutes;
     // (The boot order a start from an image replaced, which only the card remembers: its box says so before the card
     // goes, 6.4.)

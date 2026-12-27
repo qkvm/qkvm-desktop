@@ -157,9 +157,10 @@ private:
     static KvmProbe::Pace quick()
     {
         KvmProbe::Pace pace;
-        pace.connectWithinMs = 1500;
-        pace.quietMs = 1500;
-        pace.withinMs = 3000;
+        // (What is there answers at once: a PC that stood still for a second was told as "nothing" within 1.5 s.)
+        pace.connectWithinMs = 5000;
+        pace.quietMs = 5000;
+        pace.withinMs = 10'000;
         return pace;
     }
     // The same over HTTPS, with room for the lines to be let in: on the PC's slow cores, beside a build, under the
@@ -292,8 +293,10 @@ private slots:
         const QByteArray sha256 = sha256Of(fetches.name);
         QVERIFY(!sha256.isEmpty());
         KvmProbe::Pace pace = overTls();
-        pace.quietMs = 1500;
-        pace.withinMs = 5000;
+        // (Long enough for the certificate to have come beside programs that want twice the PC's processors, which it
+        // had not within 1.5 s. Each look takes as long, as nothing is answered.)
+        pace.quietMs = 6000;
+        pace.withinMs = 12'000;
         QList<KvmProbe::Found> first;
         QList<KvmProbe::Found> byItsCertificate;
         QList<KvmProbe::Found> byWindowsWord;
@@ -713,10 +716,15 @@ private slots:
 
     void whetherAnythingListensIsReadFromTheQuestionsOwnLines()
     {
-        // Refused outright on every line: nothing listens there. (The program's own times: Windows takes
+        // Refused outright on every line: nothing listens there. (Windows takes
         // a couple of seconds to say that a port on this PC refuses, and a line that is given up on
-        // sooner than that, or that fell silent, is no refusal.)
-        KvmProbe probe;
+        // sooner than that, or that fell silent, is no refusal. More than the program's own, for a PC that stands
+        // still for a while meanwhile.)
+        KvmProbe::Pace itsTime;
+        itsTime.connectWithinMs = 15'000;
+        itsTime.quietMs = 15'000;
+        itsTime.withinMs = 30'000;
+        KvmProbe probe(itsTime);
         const core::testing::NobodyThere nobody;
         KvmProbe::Found found = toldBy(probe, QUrl(u"https://127.0.0.1:%1"_s.arg(nobody.port())));
         QCOMPARE(found.kind, KvmProbe::Kind::Nothing);
@@ -935,6 +943,13 @@ private slots:
         QCOMPARE(
             core::kvm::httpsOffered(core::kvm::httpsOnly(inBrackets)).value_or(QUrl()).toString(QUrl::FullyEncoded),
             u"https://[fd00::1]"_s);
+        // Found by the answer to a two-factor code: that the code went stands before it, and the address is the same.
+        const base::Error spent = core::kvm::httpsOnlyAfterACode(to);
+        QCOMPARE(spent.code, said.code);
+        QCOMPARE(spent.message, "The code may have been used: type the next one. " + said.message);
+        QCOMPARE(core::kvm::httpsOffered(spent).value_or(QUrl()).toString(QUrl::FullyEncoded), to.toString());
+        QVERIFY(core::kvm::saysACodeWent(spent) && !core::kvm::saysACodeWent(said));
+        QVERIFY(!core::kvm::saysACodeWent(base::Error{"dropped", spent.message}));
         // Of anything else nothing.
         QVERIFY(!core::kvm::httpsOffered(base::Error{"no_sign_in", said.message}));
         base::Error other = said;
@@ -1448,18 +1463,30 @@ private slots:
         KvmProbe::Pace pace = quick();
         pace.quietMs = 700;
         pace.withinMs = 2500;
-        KvmProbe impatient(pace);
-        QCOMPARE(toldBy(impatient, slow.address()).kind, KvmProbe::Kind::SomethingElse);
-        pace.rootQuietMs = 2500;
-        KvmProbe patient(pace);
-        QCOMPARE(toldBy(patient, slow.address()).kind, KvmProbe::Kind::Redfish);
+        // (Asked anew where nothing at all answered in time, as where the PC stood still for longer than an answer
+        // has.)
+        const auto toldAnew = [&pace](const QUrl& address, QElapsedTimer* since) {
+            KvmProbe::Found found;
+            for (int asking = 0; asking < 5 && (asking == 0 || found.kind == KvmProbe::Kind::Nothing); ++asking) {
+                if (asking > 0) {
+                    qInfo("begun anew: nothing answered in time");
+                }
+                if (since != nullptr) {
+                    since->start();
+                }
+                KvmProbe probe(pace);
+                found = toldBy(probe, address);
+            }
+            return found.kind;
+        };
+        QCOMPARE(toldAnew(slow.address(), nullptr), KvmProbe::Kind::SomethingElse);
+        pace.rootQuietMs = 4000;
+        QCOMPARE(toldAnew(slow.address(), nullptr), KvmProbe::Kind::Redfish);
         // Where nothing answers the root at all, it is given up on within that wait.
         MadeUp silent;
         silent.says.insert("/redfish/v1/"_ba, neverAnswered());
-        KvmProbe waits(pace);
         QElapsedTimer watch;
-        watch.start();
-        QCOMPARE(toldBy(waits, silent.address()).kind, KvmProbe::Kind::SomethingElse);
+        QCOMPARE(toldAnew(silent.address(), &watch), KvmProbe::Kind::SomethingElse);
         QVERIFY2(watch.elapsed() >= pace.rootQuietMs - 100, qPrintable(QString::number(watch.elapsed())));
         QVERIFY2(watch.elapsed() < pace.withinMs + pace.rootQuietMs, qPrintable(QString::number(watch.elapsed())));
         // But where nothing at the address answers anything, the root is no slow controller's: given up on in an
@@ -1545,7 +1572,7 @@ private slots:
         kvm.says.insert(kvmdsQuestion, late);
         kvm.otherwise = neverAnswered();
         KvmProbe::Pace pace = quick();
-        pace.quietMs = 800;
+        pace.quietMs = 3000;
         KvmProbe probe(pace);
         const KvmProbe::Found found = toldBy(probe, kvm.address());
         QCOMPARE(found.kind, KvmProbe::Kind::Kvmd);

@@ -96,6 +96,113 @@ private slots:
         QVERIFY(restored.entries(u"pc"_s).front().closed.isValid());
     }
 
+    // (0.6.0) A KVM that is signed out and needs a two-factor code is in the state of a refused login, and is told
+    // apart from one by a word beside it: in what is told, reminded of and listed, and in the file, where it stands
+    // only where it is so (a program before 0.6.0 reads its history whole, and a refused login there). The same trouble
+    // with the other reason is listed anew and told to nobody a second time.
+    void aLoginThatNeedsACodeIsToldApartFromARefusedOneAndKept()
+    {
+        const QTemporaryDir dir;
+        const QString path = dir.filePath(u"history"_s);
+        QDateTime now = QDateTime::fromString(u"2026-12-22T12:00:00Z"_s, Qt::ISODate);
+        const auto inTheFile = [&path] {
+            QFile file(path);
+            return file.open(QIODevice::ReadOnly)
+                       ? QJsonDocument::fromJson(file.readAll()).object()[u"entries"_s].toArray()[0].toObject()
+                       : QJsonObject();
+        };
+        {
+            Incidents history(path, [&now] { return now; });
+            history.begin(u"pc"_s);
+            const auto see = [&history](const QString& state, bool needsACode = false) {
+                return history.observe(u"pc"_s, {{u"one"_s, u"Rack KVM"_s, state, needsACode}});
+            };
+            see(u"online"_s);
+            see(u"online"_s);
+            QVERIFY(see(u"auth"_s, true).isEmpty());
+            const QList<Incidents::Change> told = see(u"auth"_s, true);
+            QCOMPARE(told.size(), 1);
+            QCOMPARE(told.front().state, u"auth"_s);
+            QVERIFY(told.front().needsACode);
+            QCOMPARE(history.entries(u"pc"_s).size(), 1);
+            QVERIFY(history.entries(u"pc"_s).front().needsACode);
+            QVERIFY(history.flush());
+            QCOMPARE(inTheFile()[u"state"_s].toString(), u"auth"_s);
+            QCOMPARE(inTheFile()[u"code"_s].toString(), u"code_needed"_s);
+            // Reminded of as what it is.
+            now = now.addSecs(7200);
+            QVERIFY(see(u"auth"_s, true).isEmpty());
+            const QList<Incidents::Reminder> due = history.remindersDue(u"pc"_s, {.quiet = false, .remindAfter = 60});
+            QCOMPARE(due.size(), 1);
+            QVERIFY(due.front().needsACode);
+            // Its password is refused now, with the switch off: the same trouble, listed as what it is, told to nobody.
+            QVERIFY(see(u"auth"_s).isEmpty());
+            QVERIFY(see(u"auth"_s).isEmpty());
+            QCOMPARE(history.entries(u"pc"_s).size(), 1);
+            QVERIFY(!history.entries(u"pc"_s).front().needsACode);
+            QVERIFY(history.flush());
+            QVERIFY(!inTheFile().contains(u"code"_s));
+            // And back.
+            QVERIFY(see(u"auth"_s, true).isEmpty());
+            QVERIFY(history.flush());
+        }
+        Incidents history(path, [&now] { return now; });
+        QVERIFY(!history.damaged());
+        QCOMPARE(history.entries(u"pc"_s).size(), 1);
+        QVERIFY(history.entries(u"pc"_s).front().needsACode);
+        // Over: the entry that closed says what it was, and the end of it is no such thing.
+        history.begin(u"pc"_s);
+        now = now.addSecs(300);
+        history.observe(u"pc"_s, {{u"one"_s, u"Rack KVM"_s, u"online"_s}});
+        const QList<Incidents::Change> over = history.observe(u"pc"_s, {{u"one"_s, u"Rack KVM"_s, u"online"_s}});
+        QCOMPARE(over.size(), 1);
+        QVERIFY(!over.front().needsACode);
+        QVERIFY(history.entries(u"pc"_s).front().closed.isValid());
+    }
+
+    // The word for it is of a refused login alone, and one this program does not know (a later one's) leaves the entry
+    // as its state says: the history is read whole either way.
+    void aReasonThatIsNotKnownLeavesTheHistoryAsItIs_data()
+    {
+        QTest::addColumn<QString>("state");
+        QTest::addColumn<QJsonValue>("code");
+        QTest::newRow("a word of a later program") << u"auth"_s << QJsonValue(u"a_later_word"_s);
+        QTest::newRow("no word at all") << u"auth"_s << QJsonValue(7);
+        QTest::newRow("on another state") << u"offline"_s << QJsonValue(u"code_needed"_s);
+    }
+    void aReasonThatIsNotKnownLeavesTheHistoryAsItIs()
+    {
+        QFETCH(const QString, state);
+        QFETCH(const QJsonValue, code);
+        const QTemporaryDir dir;
+        const QString path = dir.filePath(u"history"_s);
+        {
+            Incidents history(path);
+            history.observe(u"pc"_s, {{u"one"_s, u"Rack KVM"_s, state}});
+            history.observe(u"pc"_s, {{u"one"_s, u"Rack KVM"_s, state}});
+            QVERIFY(history.flush());
+        }
+        QFile file(path);
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QJsonObject root = QJsonDocument::fromJson(file.readAll()).object();
+        file.close();
+        QJsonArray entries = root[u"entries"_s].toArray();
+        QCOMPARE(entries.size(), 1);
+        QJsonObject entry = entries[0].toObject();
+        entry[u"code"_s] = code;
+        entries[0] = entry;
+        root[u"entries"_s] = entries;
+        const QByteArray written = QJsonDocument(root).toJson();
+        QVERIFY(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        QCOMPARE(file.write(written), written.size());
+        file.close();
+        const Incidents restored(path);
+        QVERIFY(!restored.damaged());
+        QCOMPARE(restored.entries(u"pc"_s).size(), 1);
+        QCOMPARE(restored.entries(u"pc"_s).front().state, state);
+        QVERIFY(!restored.entries(u"pc"_s).front().needsACode);
+    }
+
     void restartGraceAndFirstObservationsDoNotFloodNotifications()
     {
         QTemporaryDir dir;

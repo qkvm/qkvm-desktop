@@ -9,6 +9,8 @@
 #include <QTimer>
 #include <QtQml/qqmlregistration.h>
 
+#include <qkvm/core/wiped.h>
+
 namespace qkvm::ui {
 
 // What the box that changes a KVM of this PC's own wall is given, and what it asks for (SPEC.md
@@ -44,6 +46,11 @@ class EditKvmView : public QObject {
     Q_PROPERTY(QString group READ group NOTIFY changed)
     Q_PROPERTY(bool watchable READ watchable NOTIFY changed)
     Q_PROPERTY(int noSignalMinutes READ noSignalMinutes NOTIFY changed)
+    // It asks for a two-factor code to be signed in to (of a KVM kvmd runs on); and the last saving was refused for
+    // that code: one is needed and none was typed, or the KVM did not take it, or it is none (the box goes to its
+    // line).
+    Q_PROPERTY(bool twoFactor READ twoFactor NOTIFY changed)
+    Q_PROPERTY(bool wantsCode READ wantsCode NOTIFY changed)
     Q_PROPERTY(int unchangedMinutes READ unchangedMinutes NOTIFY changed)
     // Its family (core::OwnKvm::kind): "kvmd", "jetkvm" (which has no user name), "redfish", "vnc", "proxmox" or
     // "amt". Empty while the box is open for none.
@@ -158,6 +165,8 @@ public:
         bool watchable = false;
         int noSignalMinutes = 0;
         int unchangedMinutes = 0;
+        // Of a KVM kvmd runs on: it asks for a two-factor code to be signed in to.
+        bool twoFactor = false;
         // A guest's boot order from before, and the one written in its place (`bootOrderWas`).
         QString bootOrderWas;
         QString bootOrderWritten;
@@ -201,6 +210,14 @@ public:
     bool watchable() const { return m_shown.watchable; }
     int noSignalMinutes() const { return m_shown.noSignalMinutes; }
     int unchangedMinutes() const { return m_shown.unchangedMinutes; }
+    bool twoFactor() const { return m_shown.twoFactor; }
+    bool wantsCode() const { return m_wantsCode; }
+    // Whether it asks for a two-factor code, as the box's switch stands, and the code typed for it (empty: none), said
+    // right before it is saved: they go with that saving, and with no other. Whoever saves takes the code; what nobody
+    // took is written over.
+    Q_INVOKABLE void typeTwoFactor(bool asksForACode, const QString& code);
+    std::optional<bool> typedTwoFactor() const { return m_typedTwoFactor; }
+    QString takeCode();
     // Its screen watches as they stand in the box, said before it is saved (c7): minutes, empty for off. What is
     // no whole number is none; one longer than a day is a day. Saved with the rest of the change (typedWatches).
     Q_INVOKABLE void typeWatches(const QString& noSignal, const QString& unchanged);
@@ -309,7 +326,7 @@ public:
     // What it asked waits for an earlier sign-in to the KVM (core::KvmEditing::signInWaits).
     void signInWaits();
     // (`useInstead`: the HTTPS address an "https_only" offers; empty for any other refusal.)
-    void refused(const QString& why, bool mayKeepBoth = false, const QString& useInstead = {});
+    void refused(const QString& why, bool mayKeepBoth = false, const QString& useInstead = {}, bool wantsCode = false);
     // It was not done because the KVM is not what the box showed any more (another window changed
     // it): the box stays, and shows the KVM as it is now, its lines filled anew.
     void refusedOver(const Shown& now, const QString& why);
@@ -420,6 +437,7 @@ private:
     void forgetTheReview();
     // And what was said yes to while the box was open for this KVM: it is another from here on.
     void forgetTheKvm();
+    void forgetTheCode();
     void over(const QString& what, const QString& name);
     void showTheTwo(const QByteArray& remembered, const QByteArray& presented);
     void showAtTheNewAddress(const QString& at, bool onWindowsWord, bool plainHttp);
@@ -434,6 +452,9 @@ private:
 
     Shown m_shown;
     std::optional<std::pair<int, int>> m_typedWatches;
+    std::optional<bool> m_typedTwoFactor;
+    core::SecretText m_code;
+    bool m_wantsCode = false;
     bool m_mayChange = true;
     bool m_forReview = false;
     // The box is open for the question alone; and it was asked to be opened so, and has not been yet.

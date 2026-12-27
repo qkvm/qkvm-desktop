@@ -114,6 +114,10 @@ public:
     void lookNowAt(const QString& machine);
 
     const QList<Machine>& machines() const { return m_machines; }
+    // Whether the place has said which machines there are since the feed was last started: an empty wall that it said
+    // counts. Until then, and once the feed is stopped, machines() are those of before, of another place too where the
+    // feed was at one, or none; nobody may take from them that a machine is gone.
+    bool hasTheWall() const { return m_hasTheWall; }
     const QHash<QString, Status>& status() const { return m_status; }
     // The last picture of this machine that came is a still kept between sessions (a PC with Intel
     // AMT whose tile is only shown: Snapshot::still); and how old it is now, in seconds: its age as
@@ -141,6 +145,9 @@ signals:
     // The server showed another certificate than the one it is known by, and was told nothing:
     // whoever owns the feed asks about the certificate.
     void certificateRefused();
+    // The server's certificate is known to have been revoked (ServerClient::certificateRevoked): it is asked nothing
+    // more, and `sentence` says what was found and what to do.
+    void certificateRevoked(const QString& sentence);
     // Contact was lost, and what answers at the server's address now is a QKVM that speaks
     // another version of its API (ServerClient::otherVersion): it was told nothing, and asking
     // it again changes nothing. The feed has stopped; `sentence` says which versions it
@@ -185,6 +192,7 @@ private:
     // The list was asked for anew while it was being asked for: it is asked for once more when
     // the answer that is on its way has come.
     bool m_wallAskedAnew = false;
+    bool m_hasTheWall = false; // (hasTheWall)
     bool m_statusAsked = false;
     // The place said that a machine has come to something while how they are was being asked:
     // that is asked once more when the answer that is on its way has come.

@@ -1,8 +1,13 @@
-ui/words.json is a copy, byte for byte, of the web app's app/qkvm/static/words.json as it is being built for qKVM 0.5.0
-(web branch w050-handoff, b38999887, 2026-12-22; to be copied again from the released 0.5.0). SHA-256:
-2fc04cfa171d278a2638ffdc607f4642195ea255ffc3f6a6731d19646bd88c1e
+ui/words.json is a copy, byte for byte, of the web app's app/qkvm/static/words.json as qKVM 0.6.0 has it (web branch
+web-060, copied at 5c71866a5). SHA-256:
+58cb1c81e7762e7aa513b65568075eaba35df8a0e0f50ee9341796b78d4fee8c
 
-Against 0.4.0's copy (web-040 95056b25, the public tag v0.4.0, 2026-11-27) it adds the refusals of a sign-in in the
+Against the copy made for 0.5.0 (web branch w050-handoff, b38999887) it adds what a KVM that asks for a two-factor code
+says: the code `code_needed` (shown under `auth`), the part `code_states` (the troubles with a label of their own, read
+before `states`: "Needs a code" is no failure, and is not called one), the refusals `code_needed` and `code_refused`, and
+422 beside the other statuses of `busy`, `rate_limited` and `no_sign_in` (what the page's adding and changing answer).
+
+Against 0.4.0's copy (web-040 95056b25, the public tag v0.4.0, 2026-11-27) 0.5.0's added the refusals of a sign-in in the
 browser: `denied` (somebody said no to it on the page), and two that the page alone is told, `not_yet` (the program has
 not asked yet) and `other_address` (it is connected to another address than the page's, which nobody said they know).
 

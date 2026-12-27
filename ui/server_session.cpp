@@ -254,6 +254,8 @@ std::unique_ptr<ServerSession> ServerSession::makeWindow(SessionView& view, Wall
         child->useAlerts(*m_alerts);
     if (m_shortcuts != nullptr)
         child->useQuickAccess(*m_shortcuts);
+    if (m_revocation != nullptr)
+        child->useRevocation(*m_revocation);
     child->openPagesWith(m_opener);
     connect(child.get(), &ServerSession::incidentDetailsAsked, this, &ServerSession::incidentDetailsAsked);
     connect(child.get(), &ServerSession::incidentUnavailable, this, &ServerSession::incidentUnavailable);
@@ -299,6 +301,12 @@ bool ServerSession::observesServer() const
 void ServerSession::useQuickAccess(QuickAccess& shortcuts)
 {
     m_shortcuts = &shortcuts;
+}
+
+void ServerSession::useRevocation(const core::CertificateRevocation& revocation)
+{
+    m_revocation = &revocation;
+    connect(&revocation, &core::CertificateRevocation::changed, this, &ServerSession::show);
 }
 
 void ServerSession::useAlerts(AlertsView& alerts)
@@ -425,6 +433,7 @@ void ServerSession::refreshMonitoring()
             m_pc->feed().stop();
             m_alerts->suspend(u"pc"_s);
         }
+        watchTheWindowsServers();
         return;
     }
     if (m_pc && !m_pc->feed().isRunning()) {
@@ -448,12 +457,7 @@ void ServerSession::refreshMonitoring()
         m_alerts->forgetSource(background->placeholder);
         return true;
     });
-    for (const auto& child : m_windowSessions) {
-        if (child != nullptr && !child->m_serverScope.isEmpty() && child->observesServer()) {
-            m_alerts->watch(child->m_serverScope, false, child->m_server.address().authority());
-            m_alerts->inventoryFor(child->m_serverScope, child->m_server.feed().machines());
-        }
-    }
+    watchTheWindowsServers();
     for (const auto& address : addresses) {
         if (address == m_foregroundAddress || observerAt(address) != nullptr ||
             std::ranges::any_of(m_background, [&address](const auto& background) {
@@ -509,6 +513,22 @@ void ServerSession::refreshMonitoring()
         });
         m_background.push_back(std::move(background));
         source->connectTo(address);
+    }
+}
+
+void ServerSession::watchTheWindowsServers()
+{
+    for (const auto& child : m_windowSessions) {
+        if (child != nullptr && !child->m_serverScope.isEmpty() && child->observesServer()) {
+            m_alerts->watch(child->m_serverScope, false, child->m_server.address().authority());
+            // (Which machines there are only once the server has said it to this window: until then the feed has none,
+            // or those of the server before, and everything that stands here would be ended as no longer monitored and
+            // begun anew. What was acknowledged would not be any more, a pause would end, and what changed while
+            // nobody looked would be told to nobody. As the server says it, it is handed over: useAlerts.)
+            if (child->m_server.feed().hasTheWall()) {
+                m_alerts->inventoryFor(child->m_serverScope, child->m_server.feed().machines());
+            }
+        }
     }
 }
 
@@ -1006,7 +1026,12 @@ void ServerSession::show()
     // An order made on the wall is made of the machines of the wall that is shown.
     m_merged.setOrderOf(onOwnWall() ? m_pc->id() : m_server.id());
     if (!onOwnWall()) {
-        m_view.show(m_server.shown());
+        SessionView::Shown shown = m_server.shown();
+        const auto revoked = m_revocation != nullptr && m_server.isTakenOnWindowsWord()
+                                 ? m_revocation->at(m_server.address())
+                                 : std::nullopt;
+        shown.certificateRevoked = revoked && !revoked->itsOwn;
+        m_view.show(shown);
         return;
     }
     // This PC's own wall: no server and nobody signed in, and nothing travels to one.
@@ -1016,6 +1041,12 @@ void ServerSession::show()
     shown.manages = true;
     // Nothing travels to a server. What travels to a KVM does so as that KVM was added.
     shown.encrypted = m_pc->isEncrypted();
+    // (One whose own was revoked is refused, and its card says so.)
+    shown.certificateRevoked = m_revocation != nullptr && m_localWall != nullptr &&
+                               std::ranges::any_of(m_localWall->kvms(), [this](const core::OwnKvm& kvm) {
+                                   const auto revoked = m_revocation->of(kvm);
+                                   return revoked && !revoked->itsOwn;
+                               });
     if (const base::Result<QUrl> last = core::ServerClient::addressFrom(m_settings.remembered().server)) {
         shown.suggested = core::ServerClient::asTyped(last.value());
     }

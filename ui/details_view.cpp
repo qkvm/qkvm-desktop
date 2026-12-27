@@ -63,12 +63,16 @@ QString watchText(const core::ActivityEntry& entry)
                                : DetailsView::tr("Screen unchanged for %1").arg(minutes);
 }
 
-// An alert's line, as the page's alertWords: a watch's, or a change of state.
+// An alert's line, as the page's alertWords: a watch's, or a change of state. (A KVM that needs a two-factor code is
+// called that, and not "Login failed": words.json, code_states.)
 QString alertWords(const core::ActivityEntry& entry)
 {
-    return entry.watch.isEmpty()
-               ? DetailsView::tr("%1 to %2").arg(DetailsView::stateWord(entry.was), DetailsView::stateWord(entry.state))
-               : watchText(entry);
+    if (!entry.watch.isEmpty()) {
+        return watchText(entry);
+    }
+    const QString now =
+        entry.code == "code_needed"_L1 ? DetailsView::tr("Needs a code") : DetailsView::stateWord(entry.state);
+    return DetailsView::tr("%1 to %2").arg(DetailsView::stateWord(entry.was), now);
 }
 
 } // namespace
@@ -471,7 +475,12 @@ void DetailsView::show(const core::DeviceActivity& activity)
     if (activity.more) {
         notes.append(tr("More activity is available on the server."));
     }
-    if (activity.missing > 0) {
+    if (activity.missing > 0 && activity.notWrittenYet) {
+        notes.append(activity.missing == 1
+                         ? tr("The server has not written 1 activity entry yet. Look again in a moment.")
+                         : tr("The server has not written %1 activity entries yet. Look again in a moment.")
+                               .arg(activity.missing));
+    } else if (activity.missing > 0) {
         notes.append(tr("The server reports %1 activity entries could not be recorded.").arg(activity.missing));
     }
     if (m_activity.isEmpty()) {

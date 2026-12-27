@@ -15,6 +15,7 @@
 #include <QTest>
 #include <QUrlQuery>
 
+#include <qkvm/core/firmware_holes.h>
 #include <qkvm/core/server_client.h>
 
 #include "stand_in.h"
@@ -27,7 +28,7 @@ using core::testing::StandIn;
 
 namespace {
 
-// The web app's app/qkvm/api_v1.json as qKVM 0.4.0 was released with it (tests/data/api_v1-from.txt): what a client of
+// The web app's app/qkvm/api_v1.json, copied as tests/data/api_v1-from.txt says: what a client of
 // a qKVM wall may rely on under /api/v1/.
 QByteArray theFile()
 {
@@ -75,6 +76,32 @@ bool fits(const QJsonValue& value, const QString& type)
                std::ranges::all_of(value.toArray(), [&each](const QJsonValue& one) { return fits(one, each); });
     }
     return false;
+}
+
+// A value of a type as the file writes it, for the field of this name: a line of text that says which field it is, a
+// list of one, a record of the file's with all its fields. Of either of two types the first, or null (`none`).
+QJsonValue madeOf(const QString& type, const QString& field, const QJsonObject& records, bool none)
+{
+    const QStringList either = type.split(u'|');
+    if (none && either.contains(u"null"_s)) {
+        return QJsonValue::Null;
+    }
+    const QString& one = either.constFirst();
+    if (one.startsWith(u'[') && one.endsWith(u']')) {
+        return QJsonArray{madeOf(one.sliced(1, one.size() - 2), field, records, none)};
+    }
+    if (records.contains(one)) {
+        const QJsonObject fields = records[one].toObject()["fields"_L1].toObject();
+        QJsonObject record;
+        for (auto of = fields.constBegin(); of != fields.constEnd(); ++of) {
+            record[of.key()] = madeOf(of.value().toString(), of.key(), records, none);
+        }
+        return record;
+    }
+    // (A type this does not know is said as undefined: a field that is there, and read by nobody.)
+    return one != "str"_L1        ? QJsonValue(QJsonValue::Undefined)
+           : field == "source"_L1 ? QJsonValue(u"https://example.com/source"_s)
+                                  : QJsonValue(u"its "_s + field);
 }
 
 // The same of what stands in a query, where every value is written as text.
@@ -211,7 +238,7 @@ base::Result<Answer> answerTo(const std::function<void(std::function<void(base::
 
 } // namespace
 
-// The released API as data (core/tests/data/api_v1.json, web 0.4.0's): every request this program's client of a qKVM
+// The released API as data (core/tests/data/api_v1.json): every request this program's client of a qKVM
 // server can send is one the file promises, with its method, path, query and body fields as they are sent, against a
 // server of 0.4.0 (that names its machines) and of an older shape (that names none); and every code of a server's
 // that this program waits for, to do something else than say its words, is one the file lists.
@@ -225,7 +252,7 @@ private slots:
         QVERIFY(!file.isEmpty());
         // (As api_v1-from.txt names it: a copy changed by hand is no longer what the server promises.)
         QCOMPARE(QCryptographicHash::hash(file, QCryptographicHash::Sha256).toHex(),
-                 QByteArray("316b43a0de3d9c5a105e2a2feb056cbd8e50ba7a3e22df40e93b26abefacaf15"));
+                 QByteArray("bbffcb497b1fbe4cb01038182e58239d07c26196a8037fc68d36f9fbb13529b1"));
         QCOMPARE(theApi()["api"_L1].toString(), u"v1"_s);
         QVERIFY(theApi()["requests"_L1].toArray().size() > 30);
     }
@@ -388,6 +415,8 @@ private slots:
         QVERIFY(came());
         client.setView(machine, u"health"_s, mark, noted());
         QVERIFY(came());
+        client.typeCode(machine, u"123456"_s, mark, QString(), noted());
+        QVERIFY(came());
         client.askMedia(machine, mark, noted());
         QVERIFY(came());
         const QString listed = listing ? u"5d41402abc4b2a76b9719d911017c592"_s : QString();
@@ -509,6 +538,7 @@ private slots:
         };
         QCOMPARE(bodiesTo("/api/v1/devices/a%20b/actions"), asWritten(onlyTo040(sent)));
         QCOMPARE(bodiesTo("/api/v1/devices/a%20b/view"), asWritten(onlyTo040({shown({{u"view"_s, u"health"_s}})})));
+        QCOMPARE(bodiesTo("/api/v1/devices/a%20b/code"), asWritten(onlyTo040({shown({{u"code"_s, u"123456"_s}})})));
         QCOMPARE(bodiesTo("/api/v1/devices/a%20b/console"), asWritten(onlyTo040({QJsonObject{}})));
         QCOMPARE(bodiesTo("/api/v1/devices/a%20b/media"), asWritten(onlyTo040({{{u"image"_s, u"debian-13.iso"_s},
                                                                                 {u"machine"_s, u"NAS"_s},
@@ -570,6 +600,48 @@ private slots:
                  qPrintable(u"written in the client and not asked here: "_s + missing.join(u", "_s)));
     }
 
+    // What an administrator is told of a machine's firmware (0.6.0): a row of the status made of the file's own
+    // records, every field there and of the type the file says, is read whole, and so is one with null wherever that
+    // may stand. A word the file is given another name for, or the program, would be told to nobody, with no sign of it
+    // (the merged review of 0.6.0, c-7).
+    void whatTheFileSaysOfAFirmwareIsReadWhole()
+    {
+        const QJsonObject records = theApi()["records"_L1].toObject();
+        const QString type = records["status"_L1].toObject()["admin"_L1].toObject()["firmware"_L1].toString();
+        QCOMPARE(type, u"known_holes|null"_s);
+        const auto fieldsOf = [&records](const QString& record) {
+            return records[record].toObject()["fields"_L1].toObject().keys();
+        };
+        QCOMPARE(fieldsOf(u"known_holes"_s), (QStringList{u"holes"_s, u"how"_s, u"update_to"_s}));
+        QCOMPARE(fieldsOf(u"known_hole"_s), (QStringList{u"first"_s, u"id"_s, u"known_as"_s, u"says"_s, u"source"_s}));
+        const auto told = [&](bool none) {
+            const QJsonObject row{{u"state"_s, u"online"_s}, {u"firmware"_s, madeOf(type, {}, records, none)}};
+            const auto all = core::statusFrom(QJsonDocument(QJsonObject{{u"m1"_s, row}}).toJson());
+            return all.ok() ? all.value().value(u"m1"_s) : core::Status{};
+        };
+        const core::Status whole = told(false);
+        QVERIFY(whole.saysFirmware && whole.firmware.has_value());
+        const auto firmware = whole.firmware.value_or(decltype(whole.firmware)::value_type{});
+        QCOMPARE(firmware.updateTo, u"its update_to"_s);
+        QCOMPARE(firmware.how, u"its how"_s);
+        QCOMPARE(firmware.holes, (QList<core::FirmwareHole>{{u"its id"_s,
+                                                             u"its says"_s,
+                                                             u"its first"_s,
+                                                             {u"its known_as"_s},
+                                                             QUrl(u"https://example.com/source"_s)}}));
+        // (Null where a field may be it: no version is known without a hole, and nothing is to be done before.)
+        const auto row = madeOf(u"known_holes"_s, {}, records, true).toObject();
+        const auto said = core::firmwareSaid(row);
+        QVERIFY(row["update_to"_L1].isNull() && said.has_value());
+        const auto known = said.value_or(decltype(said)::value_type{});
+        QCOMPARE(known.updateTo, QString());
+        QCOMPARE(known.holes.size(), 1);
+        QCOMPARE(known.holes[0].first, QString());
+        QCOMPARE(known.holes[0].says, u"its says"_s);
+        const core::Status none = told(true);
+        QVERIFY(none.saysFirmware && !none.firmware.has_value());
+    }
+
     // Every code of a server's that this program waits for, to do something else than say its words (ask for the wall
     // again, close a box, take it for something that may have been done, ask for something more at a sign-in), is one
     // the released file lists. Those it compares with in the files that read a server's answers are found there, and
@@ -607,6 +679,9 @@ private slots:
             {u"invalid"_s, u"MachineActions::told"_s},
             {u"another_machine"_s, u"cardWayOf (a status row's code)"_s},
             {u"cert_mismatch"_s, u"cardWayOf (a status row's code)"_s},
+            {u"code_needed"_s, u"cardWayOf and cardFor (a status row's code), AlertsView"_s},
+            {u"not_offered"_s, u"MachineActions::toldOfTheCode"_s},
+            {u"stopped"_s, u"MachineActions::toldOfTheCode"_s},
         };
         QStringList unlisted;
         QSet<QString> named;

@@ -7,7 +7,9 @@
 #include <initializer_list>
 #include <memory>
 #include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 
 #include <QByteArray>
 #include <QCryptographicHash>
@@ -286,6 +288,16 @@ public:
     bool isListening() const { return m_listening; }
     bool encrypted() const { return m_encrypted; }
     quint16 port() const { return m_port; }
+
+    // Its KVM sessions ended from here at once, whatever was said to them and not read yet gone with them.
+    void endsItsSessions()
+    {
+        for (const QPointer<QTcpSocket>& line : std::exchange(m_itsSessions, {})) {
+            if (line != nullptr) {
+                line->abort();
+            }
+        }
+    }
     quint16 redirectionPort() const { return m_redirection ? m_redirection->serverPort() : 0; }
     QString address() const
     {
@@ -475,6 +487,7 @@ public:
     int takesBits = 16; // a SetPixelFormat of any other number of bits a pixel resets the line
     bool bellFirst = true;
     bool sizeFirst = true;
+    bool pixelForAPixel = false; // an asking for one pixel answered with that one, not with the whole picture
     qint64 dropsKeysForMs = 300;
     bool answersChanges = true; // an incremental request is answered with the whole screen (false: with nothing)
     // A session's first picture in two writes this long apart, as a real engine sends a large screen over many reads
@@ -544,6 +557,8 @@ public:
     QList<Key> keys;
     int keysDropped = 0;
     QList<Pointer> pointers;
+    std::vector<std::string> wire; // the keys (not those dropped), the pointer and the requests, in the order they came
+                                   // (rfbt::inWords)
     int resets = 0;
     int serialSessions = 0;
     int serialOpen = 0;
@@ -1523,6 +1538,7 @@ private:
         bool pictured = false; // its first picture went (firstPictureApartMs)
         QByteArray nonce{};
         qint64 screenSince = 0;
+        int number = 0; // which KVM session (1 the first)
     };
 
     static std::unique_ptr<QTcpServer> redirectionServer(const std::optional<Tls>& tls)
@@ -1801,6 +1817,8 @@ private:
             ++kvmSessions;
             ++kvmOpen;
             on.counted = true;
+            on.number = kvmSessions;
+            m_itsSessions.append(line->socket);
             if (needsConsent()) {
                 m_optIn = 4;
             }
@@ -1943,6 +1961,9 @@ private:
                 return false;
             }
             const bool incremental = bytes[1] != 0;
+            const bool aPixel =
+                !incremental && qFromBigEndian<quint16>(bytes + 6) == 1 && qFromBigEndian<quint16>(bytes + 8) == 1;
+            wire.push_back(rfb::tests::inWords(on.number, {reinterpret_cast<const std::uint8_t*>(bytes), 10}));
             take(on, 10);
             ++updateRequests;
             QByteArray out;
@@ -1952,6 +1973,9 @@ private:
             if (sizeFirst && !on.sized) {
                 on.sized = true;
                 out += fromBytes(rfb::tests::update({rfb::tests::desktopSizeRect(picture.width, picture.height)}));
+            } else if (pixelForAPixel && aPixel) {
+                out += fromBytes(
+                    rfb::tests::update({rfb::tests::raw565Rect(0, 0, rfb::tests::part(picture, 0, 0, 1, 1))}));
             } else if (firstPictureApartMs > 0 && !on.pictured && (!incremental || answersChanges)) {
                 // (Its client asks for nothing more before that update is whole: nothing goes between the two writes.)
                 on.pictured = true;
@@ -1987,11 +2011,13 @@ private:
                 return false;
             }
             const Key key{qFromBigEndian<quint32>(bytes + 4), bytes[1] != 0};
+            const std::string said = rfb::tests::inWords(on.number, {reinterpret_cast<const std::uint8_t*>(bytes), 8});
             take(on, 8);
             if (m_clock.elapsed() - on.screenSince < dropsKeysForMs) {
                 ++keysDropped; // (keys within moments of the handshake are lost on a real engine)
             } else {
                 keys.append(key);
+                wire.push_back(said);
             }
             return true;
         }
@@ -1999,6 +2025,7 @@ private:
             if (on.got.size() < 6) {
                 return false;
             }
+            wire.push_back(rfb::tests::inWords(on.number, {reinterpret_cast<const std::uint8_t*>(bytes), 6}));
             pointers.append({qFromBigEndian<quint16>(bytes + 2), qFromBigEndian<quint16>(bytes + 4), bytes[1]});
             take(on, 6);
             return true;
@@ -2107,6 +2134,7 @@ private:
     bool m_listening = false;
     quint16 m_port = 0;
     QElapsedTimer m_clock;
+    QList<QPointer<QTcpSocket>> m_itsSessions; // the lines of its KVM sessions (endsItsSessions)
     std::shared_ptr<std::atomic<bool>> m_gate;
     std::function<void()> m_heldPictureEnd; // (holdsPictureEnd)
     std::unique_ptr<QTcpServer> m_redirection;

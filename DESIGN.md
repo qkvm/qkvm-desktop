@@ -95,8 +95,11 @@ in place. The program and Setup keep a contract between them, and neither change
      junction and in long names, as Setup's TEMP was given). The program closes every window and quits. Its quit's goodbyes (`ui::endTheProgram`: the controllers'
      sessions given back, a clearing of a BIOS setup override, a JetKVM letting go) are given their time, and only
      then is the forced end counted: 9 s after them, and 50 s after the hand-over in any case (`ui::HandOverEnd`), so
-     that Setup, which waits up to 60 s for the single-instance mutex (it goes only with the process) and then gives
-     up changing nothing, is never left waiting in vain.
+     that Setup, which waits up to 60 s for the single-instance mutex and then gives up changing nothing, is never left
+     waiting in vain. From the hand-over on that mutex goes only with the process (`ui::handOverToSetup`,
+     `SingleInstance::keepToTheProcessEnd`): once it is gone, Setup gives the program's files 2 s to be free, and a file
+     still being written at the end (`ui::LastEnd`) keeps them in use for longer. At a plain quit it goes with main, for
+     a start in the next moment.
 * **A start while Setup works** (`ui::whileSetupWorks`, first in `main`, before any window and before the
   single-instance mutex). Setup holds `Local\qKVM-Desktop-Setup` while it runs, and its event
   `Local\qKVM-Desktop-Setup-<its process number>` (the uninstall holds both too; `setupRunsName`). A start while the
@@ -259,7 +262,8 @@ in place. The program and Setup keep a contract between them, and neither change
 * Tests run a stand-in of Setup's that the build makes (`core/tests/stand_in_setup.cpp`): it writes its command line,
   the SHA-256 of the file it was started from, that file's name, and its TEMP and TMP, and ends with the code it is
   told. `whyDataCannotBeRead` is tried on a folder and settings whose lists deny the test's own user. No test runs a
-  setup. `ui/tests/stuck_program.cpp` holds a mutex and never quits, so that only `HandOverEnd` ends it.
+  setup. `ui/tests/stuck_program.cpp` holds a mutex and never quits, so that only `HandOverEnd` ends it, or,
+  with one argument more, is stuck after all of its own, so that only `LastEnd` does.
 
 ## Combined Details added 2026-10-24
 
@@ -272,7 +276,8 @@ introduced. Closing, hiding or changing access invalidates replies and clears da
 The model bounds work to one in-flight batch and coalesces retargeting. History and
 administrator activity are requested together; samples follow a successful summary
 with sensors. Typed parsers enforce payload, field and sample limits and retain only
-audit display fields. The audit `missing` contract is null or a count/since/why object.
+audit display fields. The audit `missing` contract is null or a count/since/why object;
+a `why` that begins with "not written yet:" is of entries that are late, not lost (web 0.6.0).
 Authorization and MFA refusals clear the entire model; temporary failures are visible
 and back off. Refresh runs only while the panel is open.
 
@@ -579,6 +584,7 @@ packet in --> decoder --> slot of one --> (upload) --> drawn as a quad
 | The end of a window's device (9-C1) | Only where a window closed while a picture of it was still being decoded: one thread for each such window ("qkvm engine ending", engine/src/endings.h), which waits for the decoding pool's threads and then lets go of the device and all that goes with it (`GpuCore`), so that closing the window waits for neither. The program's own end, after `main` has returned, waits for those that are left, with no window on the screen: for one decoding at the most, about a second for the longest still there may be | Holds the interface thread; touches anything of the window's |
 | Reading a server's screen (M7; review 3's HIGH 1, 2026-11-06) | A server's console frames, read into its picture (bmc/'s ASPEED reader: about 46 ms a busy 1080p frame on a slow core in release), and the card's still made smaller from it, on a thread of Qt's pool (`QThreadPool::globalInstance`, which the application waits for as it ends), one screen's on one thread at a time in their order (core/src/screen_reader.h). Two frames wait for it at the most: the console's line is held back meanwhile (`DeviceLine::holdBack`), and nothing is thrown away unread (each frame brings only what changed). What it read goes back through a picture of its own; a screen whose thread was busy is handed the newest picture with all that changed since it last took one | Touches the screen or anything of Qt's but the one word it posts to the screen; holds a lock while a frame is read |
 | A device line's socket (outside review 2.2, 2026-11-18) | One thread for each line to a device (`DeviceLine`: a kvmd KVM's lines, a JetKVM's signalling, a live link, a server's console, a Proxmox guest's, a VNC server's RFB), and one for each VNC certificate asked for by the boxes (`vnc::askCertificate`), made as the line opens and ended as it goes, above normal priority (core/src/line_threads.h, "qKVM device line", "qKVM certificate asking"): the socket, its TCP and TLS, and every judgement of the certificate the device shows (Windows builds its chain there, and may fetch a signer it names and wait for it: at the handshake, and at each session ticket, key update or renegotiation after it), the driver's rule among it. What it reads it hands to the line, as far as the line has room; what is said it hands to Windows at once. Nothing waits for it: a line ends in its time on its own thread whatever its socket's thread waits for, and the program's end waits 300 ms at the most for all of them together | Touches the line's own state but through what the two share, under its lock and never across a call of Qt's socket; holds the interface thread |
+| Lists of revoked certificates (0.6.0) | One for the program, at the priority of the others, since it holds the lock that every line and the interface thread take as they tell what was shown (`CertificateRevocation`, "qKVM revocation lists"), made at its start and ended with it: it fetches the lists that certificates taken on Windows' word name, one at a time, reads them (up to 16 MB: under a second, also of those made to take long, measured 2026-12-23) and looks at their makers' signatures. A line tells it what it was let in with (`letInOnWindowsWord`, from the line's own thread) and goes on; what it learnt is put where every line looks (`RevokedCertificates`, under a mutex), and then comes to the interface thread as a call posted there. The program's end gives up a fetch under way, and waits for a list that is being read | Holds a line, or ends one: a line looks for itself, on its own thread; touches the walls or the screens |
 | Keyboard hook | Exists while a machine is controlled, and after that only until the keys it kept from Windows were let go, a minute at the most (3.8): says of each key whether Windows gets it, hands it on, and holds Windows' second account of the keyboard against what it heard | In its procedure: takes memory, waits for a lock, logs |
 | Writer | Log and measurements to disk | Makes anybody wait: a full queue drops and counts |
 
@@ -1668,6 +1674,84 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   `core/tests/test_tls.cpp`, where a line to a KVM is the first thing made that could
   speak TLS, and `core/tests/test_tls_other_first.cpp`, a process of its own in which
   another TLS was chosen first. What is not there yet is in section 11.
+  Whether a certificate taken on Windows' word was revoked is asked by the program itself, from
+  0.6.0 (`core/certificate_revocation`): Windows is let fetch nothing here, and once a handshake
+  was refused a list, Windows does not go out for it again in the same process (measured), so its
+  own check cannot simply be asked later. The three that let a line in on Windows' word
+  (`DeviceAsker`, `DeviceLine`, `ServerClient`) tell the chain as Windows built it, each certificate
+  with the maker above it, from `encrypted`, where nothing was objected to. So only a maker this PC
+  trusts can name an address, and a look at an address nobody added (`KvmProbe`,
+  `vnc::askCertificate`) tells nothing. The list is read by Windows' functions (`RevocationList`),
+  and holds only where that maker signed it, it is of that certificate (the great makers keep theirs
+  in parts), and nothing critical in it is unread. One with more extensions than any list has (32),
+  or with the same one twice, is none: that is looked at before any of them is read, since its
+  signature is looked at last. One that has run out says nothing, whatever it names, nor does one
+  older than the last that was read. An address that answers about one
+  certificate (OCSP) is not asked: it would be told which, in the clear. What is known stands by the
+  certificate, and is told by the host and port it was last shown at.
+  On a network whose gateway takes everything and answers nothing, no line waits for any of it: with a
+  list's name that nobody answers for, a first line took as long as where nobody asks for lists
+  (measured, 2026-12-22). The name of a list's place is looked up on a thread that is let go of
+  (`lookUp`), before Qt asks for it: Windows is 12 s about a name there, Qt gives up no lookup that it
+  began, and a program that ended meanwhile was there for those 12 s (measured). The names of KVMs and
+  servers Qt looks up itself. So once the loop is over and all of the program's own is put down, what
+  is left, Qt's own end, has a second, and then the process ends, with the code it was to end with
+  (`ui::LastEnd`, made right after Qt's application). A file of the program's own that is still being
+  written then, on a disk that is slower than the program's own end waits (the screen watches'
+  pictures and history, the wrong-password counts: `base::WriteUnderWay`), is not cut in two, and has
+  half a minute more (after a hand-over to Setup no longer than `ui::HandOverEnd` gives it: 9 s after
+  the goodbyes). Measured on Windows 10, 2026-12-23, in a small
+  program that asks for such a name as this one does: without it 11 s after its own end, in 17 runs
+  of 20 (in the others no name was being looked up any more), and with it 1 s at the most, in 42.
+  The crash report is there longer than Qt's application, so that a crash inside that end is recorded
+  too. Its record of a session that did not end goes along with a forced end, by a handle that was
+  opened once the loop was over: one call, which waits for no lock and takes nothing of the heap,
+  whatever the thread that is stuck holds. Where a crash is being recorded by then, the process is left
+  to it (`CrashReport::endTheProcess`).
+  A device's or a server's own certificate that is known to be revoked is refused
+  (`RevokedCertificates`, the owner's decision of 2026-12-22). The three look at what is shown
+  before a byte goes out, and again as another one is learnt: a `DeviceLine` ends
+  (`End::CertificateRevoked`), a JetKVM's connection with it or after it, and a `DeviceAsker` and a
+  `ServerClient` end the questions that only ask (`cert_invalid`, `desktop:certificate_revoked`), let
+  one that does something have its answer, since that alone says whether it was done, and go on over
+  lines made anew. Those two keep their lines in Qt's manager, which ties no question to the line it
+  makes for it: a question goes on whichever line is free first, and a line that comes up with none
+  waiting is kept, with no word of what it showed as a later question takes it. So the lines are
+  counted as Qt says that it begins one (`socketStartedConnecting`), and taken off as one is looked
+  at (`encrypted`), whichever question either was said of (`LinesOnWindowsWord`). Where a
+  certificate that is known to be revoked may be shown at the address, and one of the lines there
+  was not looked at, or a question on them was given up on, the questions go from there on over a
+  few managers of these lines' own, each of a single connection, six at the most, as Qt has lines to
+  a host (`forTheNext`): the next on one with nothing out, or a new one, or the one with the fewest
+  out. None goes behind a KVM's stream of pictures or an image on its way, which may hold its
+  connection for hours: where each of the six is held so, there is one more (an asker that keeps to
+  one connection has its one, as ever).
+  There a line is begun for a question that has no other to go on, so every one is looked at and the
+  lines stay few; a manager whose question was given up on is left. (Measured, 2026-12-23, a wall of
+  40 tiles over a way that takes 10 ms, 12 s: 9 connections, 5 with none revoked. Lines made anew
+  for each such question fed themselves, since the next was asked while those were only coming up:
+  262. One connection a host makes as few, but answered half as much in two runs of three, and a
+  third with one slow answer in fifty. A server's line that is idle for two seconds is let go, here
+  each by itself, and a peak makes it again: two at the most in those 12 s.) A certificate may be
+  shown where it is made out to the host, by the names Qt holds one to, or could be read so
+  (`mayBeMadeOutTo`; at an IPv6 address, which Qt has no form of to compare, by its IP entries
+  alone, as `kvm::objectedTo` lets one in there): with any other a line falls by itself, looked
+  at or not, since Qt objects to it and nothing passes that over where Windows' word is taken.
+  So one KVM's revoked certificate changes nothing for the rest of a wall, but where it is made
+  out to those as well (a star). (What is left: a line of the usual manager that is begun, comes
+  up and is taken by another question all within one turn of the interface thread, which had not
+  heard of it.) What is out is ended by the certificate its own line showed, and by none that
+  was shown before: by what `encrypted` said of it, or, where a line begun for it was not looked
+  at yet, or it went on one that was up already, by the last that was let in, until its answer
+  begins. One whose own line nobody looked at is not told that it was revoked: whoever is there
+  by now may have another certificate. A device's ends as on a line that broke off, and a
+  server's is asked anew by itself; the line after it is looked at. With that Qt says which
+  certificate that very line had shown: an answer from a revoked one is refused there, and one
+  that nobody looked at is asked about from then on (`mayAnswer`). Another server's address
+  begins with none of it. A maker above it that was revoked
+  is only said. Tried in
+  `core/tests/test_certificate_revocation.cpp`: each kind of line, each list that must not refuse,
+  and that a device which made itself a certificate, known here by it, is let in after the refusal.
 * **`KvmdDevice`** (with `kvmd_answers`). One KVM of this PC's own that runs kvmd, spoken
   to by the program itself (SPEC.md section 6.3): signing in, how it is, a picture, its
   stream of pictures, what is done to it, and the line for keyboard and mouse. It
@@ -2374,7 +2458,8 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   KVM that answers a byte at a time kept the box for minutes. Nothing is on the wall
   then, whoever asked is told so once (`given_up`), and what the probe or the driver
   still answers reaches nothing (each answer is taken only in the turn it was asked
-  in). What the KVM was asked up to then, it was asked. A KVM that is on the wall is
+  in). What the KVM was asked up to then, it was asked; a password or a code that was not
+  given to an open line by then does not go. A KVM that is on the wall is
   not put there a second time the other way of speaking to it (`LocalWall::atOnePlace`:
   one host, and neither with a port of its own, or the one port that is spoken to,
   written or not): least of all in the clear where it was added over HTTPS, which
@@ -3083,7 +3168,10 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   one rule for the bar, the card and the row in the settings) is said: the bar has its
   "Not encrypted" where one KVM of the wall is, and that KVM's card writes `http://` or
   `vnc://` before its address (`Machine::plain`, which this PC's wall sets and a server
-  does not say). A KVM that is added or taken off is
+  does not say). Beside it the bar says "Authority revoked" where one of the wall's KVMs, or
+  the server whose wall is shown, was let in on Windows' word with one whose maker was revoked
+  itself (`CertificateRevocation`, 0.6.0), and what that means under the pointer. (One that was
+  revoked itself is refused: its card says so.) A KVM that is added or taken off is
   on the wall, or off it, at once (`WallFeed::askAnew`; where the list is being asked
   for that moment, it is asked for once more when the answer has come, which may have
   been made before the change), and looked at again soon after, as after something
@@ -3969,8 +4057,10 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   window's box is handed): every KVM of this PC's wall as a row. What it is called (its
   name, or where it is where it has none, as its card calls it), and under it, in the
   colour of a problem, "Same device as" the others of the wall that are known by its
-  certificate (`LocalWall::twinOf`, each as a sentence of the wall calls it) and "No
-  password saved"; where it is, and under it what kind of KVM; how it is spoken to (known by
+  certificate (`LocalWall::twinOf`, each as a sentence of the wall calls it), or "Certificate
+  revoked on" the day, "not connected", or that its authority was (0.6.0: of one known by Windows'
+  word, and so never beside the other), and
+  "No password saved"; where it is, and under it what kind of KVM; how it is spoken to (known by
   its certificate, by Windows' word, or plain HTTP, with its password in the clear); and at
   its end "Edit" and "Remove", the second in red, as the page's is. What a row says of its
   KVM is the wall's as it is, and the rest of its words are in `Words.qml`. Nothing of it is

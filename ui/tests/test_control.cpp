@@ -2974,6 +2974,44 @@ private slots:
         QVERIFY(desk.view.isOn());
     }
 
+    // A machine behind an RFB console, whose session ends by itself every few minutes, with a drag and a key under way:
+    // keyboard and mouse go with it, so nothing of what is held is pressed on the next session, not by its repeat, not
+    // by the mouse that goes on moving, and not as they are taken again with the fingers still there. (The console lets
+    // go of it there: core's RfbScreen, and its tests.)
+    void whatIsHeldAsTheSessionEndsIsPressedOnNoOther()
+    {
+        Desk desk;
+        QVERIFY(desk.takeWithThePointerOver());
+        desk.keys.press(keyA);
+        desk.control->button(1, true);
+        QCOMPARE(desk.live.take(), (QStringList{u"+4"_s, u"b1+"_s}));
+        desk.live.refuse(u"dropped"_s, u"The PC ended its KVM session."_s);
+        QVERIFY(!desk.view.isOn());
+        desk.live.take();
+        desk.control->pointerAt(0.25, 0.25);
+        desk.keys.repeat(keyA);
+        desk.keys.press(keyC);
+        rest();
+        QVERIFY(!desk.live.said.contains(u"ask"_s));
+        QVERIFY2(desk.live.said.isEmpty(), qPrintable(desk.live.said.join(u' ')));
+        // Taken again, all three still held.
+        QVERIFY(desk.takeWithThePointerOver());
+        desk.keys.repeat(keyA);
+        desk.control->pointerAt(0.75, 0.75);
+        rest();
+        QCOMPARE(desk.live.take(), QStringList{u"at 24575,24575"_s});
+        desk.control->button(1, false);
+        desk.keys.release(keyA);
+        desk.keys.release(keyC);
+        QVERIFY2(desk.live.said.isEmpty(), qPrintable(desk.live.said.join(u' ')));
+        // Pressed anew, they are the machine's.
+        desk.keys.press(keyA);
+        desk.keys.release(keyA);
+        desk.control->button(1, true);
+        desk.control->button(1, false);
+        QCOMPARE(desk.live.take(), (QStringList{u"+4"_s, u"-4"_s, u"b1+"_s, u"b1-"_s}));
+    }
+
     void aKeyThatWasKeptFromWindowsIsStillKnownWhenTheyAreTakenAgain()
     {
         Desk desk;

@@ -383,6 +383,15 @@ RfbReader::Taken RfbReader::take(aspeed::Picture& into)
     return taken;
 }
 
+void RfbReader::goesTo(QObject* home, std::function<void()> ready)
+{
+    const std::scoped_lock held(m_out);
+    m_home = home;
+    m_ready = std::move(ready);
+    m_told = false; // (one that is on its way goes to the home before this)
+    tell();
+}
+
 void RfbReader::detach()
 {
     // First: a read under way stops at its next asking, without waiting for a lock (outside review 2.1).

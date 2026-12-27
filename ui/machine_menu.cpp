@@ -638,6 +638,10 @@ Menu menuFor(const MenuOf& of)
     QStringList about{machine.host, status.model, status.version};
     about.removeAll(QString());
     menu.about = about.join(u" · "_s);
+    // What is known of its firmware, for whoever can do something about it, as the page's (firmwareNote).
+    if (machine.own || of.administered) {
+        menu.firmware = core::firmwareWarning(machine.kind, status, core::FirmwareHoles::shipped());
+    }
     // How it is, in the words its card has for it.
     const WallTile card = cardFor(machine, of.status ? &*of.status : nullptr, 0, false);
     if (card.state != "online"_L1) {
@@ -885,6 +889,44 @@ Menu menuForSeveral(const QList<MenuOf>& of)
     return menu;
 }
 
+namespace {
+
+// The words of the way to where a hole is public: whose site it is, as it would be asked for (never in letters that
+// only look like another's), and of a very long one its end, which says whose it is. None where there is no way.
+QString readMoreAt(const core::FirmwareHole& hole)
+{
+    constexpr qsizetype longest = 36;
+    const QString site = hole.source.authority(QUrl::FullyEncoded);
+    if (site.isEmpty()) {
+        return {};
+    }
+    return words("Read more at %1").arg(site.size() > longest ? u"…"_s + site.last(longest) : site);
+}
+
+// What is told of a machine's firmware, in the page's words and order: of each hole what is to be done before an
+// update, where there is such a thing; the update; and what is known, for the box behind it.
+QVariantMap shown(const core::FirmwareWarning& warning)
+{
+    QVariantList first;
+    QVariantList holes;
+    for (qsizetype index = 0; index < warning.holes.size(); ++index) {
+        const core::FirmwareHole& hole = warning.holes.at(index);
+        const QString link = readMoreAt(hole);
+        if (!hole.first.isEmpty()) {
+            first.append(QVariantMap{{u"hole"_s, index}, {u"says"_s, hole.first}, {u"link"_s, link}});
+        }
+        holes.append(QVariantMap{
+            {u"hole"_s, index}, {u"says"_s, hole.says}, {u"knownAs"_s, hole.knownAs.join(u", "_s)}, {u"link"_s, link}});
+    }
+    return {{u"first"_s, first},
+            {u"update"_s, warning.updateTo.isEmpty()
+                              ? words("qKVM knows of no version without them yet: ask its maker.")
+                              : words("Update it to %1 or later. %2").arg(warning.updateTo, warning.how).trimmed()},
+            {u"holes"_s, holes}};
+}
+
+} // namespace
+
 QVariantMap shown(const Menu& menu)
 {
     QVariantList sections;
@@ -905,6 +947,7 @@ QVariantMap shown(const Menu& menu)
     return {
         {u"title"_s, menu.title},
         {u"about"_s, menu.about},
+        {u"firmware"_s, menu.firmware ? shown(*menu.firmware) : QVariantMap()},
         {u"warning"_s, menu.warning},
         {u"kindNote"_s, menu.kindNote},
         {u"battery"_s, menu.battery},
@@ -932,10 +975,8 @@ QVariantMap shown(const Ask& ask, const QList<Target>& targets)
     QVariantMap question = shown(ask);
     QVariantList listed;
     for (const Target& target : targets) {
-        listed.append(QVariantMap{{u"name"_s, target.name},
-                                  {u"host"_s, target.host},
-                                  {u"state"_s, target.state},
-                                  {u"label"_s, target.label}});
+        listed.append(QVariantMap{
+            {u"name"_s, target.name}, {u"host"_s, target.host}, {u"tone"_s, target.tone}, {u"label"_s, target.label}});
     }
     question[u"targets"_s] = listed;
     question[u"yes"_s] = words("Run on %1").arg(severalKvms(targets.size()));

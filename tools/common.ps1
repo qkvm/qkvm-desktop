@@ -136,6 +136,29 @@ function Enter-BuildEnvironment {
     $env:QKVM_BUILD_ARCH = $Arch
 }
 
+function Write-CommandsOnce {
+    <#
+    Writes to $To, for clang-tidy, the compile commands a build wrote down ($From) with one entry for each file, the
+    first, and says how many it kept. clang-tidy looks at a file once for each entry it has, and a build has one for
+    every program a file is compiled into: the 86 lines of the tests' timers, which every program with a stand-in has,
+    were looked at 118 times, for 37 minutes at the end of 0.5.0's gate.
+
+    A file keeps one entry more where a switch of the program's own is on in one and off in another (-DQKVM_..., with no
+    value), for other lines of it are compiled there: ui\installer\main.cpp, in the setup and in the setup's test.
+    #>
+    param([string] $From, [string] $To)
+    $entries = @(Get-Content -LiteralPath $From -Raw | ConvertFrom-Json)
+    $seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $kept = @(foreach ($entry in $entries) {
+            $switches = @([regex]::Matches($entry.command, '(?<!\S)[-/]D(QKVM_\w+)(?!\S)') | ForEach-Object { $_.Groups[1].Value } | Sort-Object -Unique)
+            if ($seen.Add("$($entry.file.Replace('\', '/')) $switches")) { $entry }
+        })
+    if (-not $kept) { throw "$From names no file." }
+    New-Item -ItemType Directory -Force -Path (Split-Path -Parent $To) | Out-Null
+    ConvertTo-Json -InputObject $kept -Depth 4 | Set-Content -LiteralPath $To -Encoding utf8NoBOM
+    "$($kept.Count) of the $($entries.Count) entries of $From kept, each file once for each way it is switched."
+}
+
 # What this PowerShell may run on, kept while Use-FastCores holds it to less; nothing: it is not held.
 if (-not (Test-Path -LiteralPath Variable:global:QkvmAllCores)) { $global:QkvmAllCores = $null }
 

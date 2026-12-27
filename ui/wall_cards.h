@@ -59,9 +59,10 @@ engine::Codec cardCodecOf(const core::Machine& machine);
 // taking its picture back, asked first (MachineActions::cardAction); the same for a JetKVM of this PC's
 // wall whose video does not come through ("not_through"). For a server's card of this PC's wall that asks whether
 // the computer at its place, which gives a number of its own now, is the server it was added for
-// (Status::asksItsServer): to that question, Yes or No (the owner's decision of 2026-11-22). Nowhere for any other
-// machine, and for one that is neither: such a card has no button.
-enum class CardWay { None, UpdateLogin, ReviewCertificate, ShowHere, ConfirmServer };
+// (Status::asksItsServer): to that question, Yes or No (the owner's decision of 2026-11-22). For any KVM that asks for
+// a two-factor code to be signed in to ("code_needed"; 0.6.0), of this PC's own wall and of a server's: to the box it
+// is typed in. Nowhere for any other machine, and for one that is neither: such a card has no button.
+enum class CardWay { None, UpdateLogin, ReviewCertificate, ShowHere, ConfirmServer, TypeCode };
 CardWay cardWayOf(const core::Machine& machine, const core::Status* status);
 
 // How long ago, as the page writes it: "just now", "45 s ago", "12 min ago", "2 h ago", "3 d ago".

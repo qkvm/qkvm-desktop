@@ -26,7 +26,7 @@ namespace qkvm::core::testing {
 // * POST /auth/login-local with {"password": ...}: 200 and the cookie authToken, a new one each time, taken from
 //   its making and its one session once the answer goes (the one before is no longer taken then, unless a test says
 //   `keepsEverySession`); 401 for another password; 400 where it runs without one ("no password" refuses a sign-in).
-// * GET /device/status: {"isSetup": ...} and nothing else, to anybody.
+// * GET /device/status: {"isSetup": ...}, and which JetKVM it is where it says that (`sku`), to anybody.
 // * GET /device: {"deviceId": ...}, to whoever holds its session (anybody where it runs without a password); to
 //   anybody else 401 with {"error":"Unauthorized"} and nothing else, as every one of its pages that needs a session.
 // * /webrtc/signaling/client: let in with its session (anybody where it runs without a password), 401
@@ -88,6 +88,9 @@ public:
     // What it is.
     QString password = QStringLiteral("secret"); // none: it runs without one
     bool isSetup = true;
+    // Which JetKVM it is, as one of late says it to anybody ("jetkvm-mini-..." of a Mini); undefined: an older one,
+    // which says nothing of it.
+    QJsonValue sku = QJsonValue::Undefined;
     // Its own number: each stand-in's another, as two JetKVMs' are, unless a test makes two one device.
     QJsonValue deviceId = QStringLiteral("9a8b7c6d5e4f%1").arg(nextNumber(), 4, 16, QLatin1Char('0'));
     QString version = QStringLiteral("0.4.8");
@@ -390,8 +393,11 @@ private:
             deviceAskedWithUploadsOpen.append(storage->openUploads());
         }
         if (asked.path == "/device/status") {
-            Answered status(
-                200, QJsonDocument(QJsonObject{{QStringLiteral("isSetup"), isSetup}}).toJson(QJsonDocument::Compact));
+            QJsonObject said{{QStringLiteral("isSetup"), isSetup}};
+            if (!sku.isUndefined()) {
+                said.insert(QStringLiteral("sku"), sku);
+            }
+            Answered status(200, QJsonDocument(said).toJson(QJsonDocument::Compact));
             status.afterMs = statusAfterMs;
             return status;
         }

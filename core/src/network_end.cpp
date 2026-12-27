@@ -62,6 +62,22 @@ QThread* theEnder()
     return ender().thread;
 }
 
+// A manager whose owner asks nothing more on it (endWithItsLastQuestion): the owner's child, which goes a turn after
+// the last question's reply, not from inside a word of that one.
+class KeepsUntilTheLast final : public QObject {
+public:
+    KeepsUntilTheLast(OwnNetwork network, QObject* owner) : QObject(owner), m_network(std::move(network)) {}
+    void oneIsGone()
+    {
+        if (m_network->findChildren<QNetworkReply*>(Qt::FindDirectChildrenOnly).isEmpty()) {
+            deleteLater();
+        }
+    }
+
+private:
+    OwnNetwork m_network;
+};
+
 } // namespace
 
 void endOffThisThread(QNetworkAccessManager* network)
@@ -84,6 +100,18 @@ void endOffThisThread(QNetworkAccessManager* network)
 OwnNetwork ownNetwork()
 {
     return OwnNetwork(new QNetworkAccessManager); // NOLINT(cppcoreguidelines-owning-memory): owned from here on
+}
+
+void endWithItsLastQuestion(OwnNetwork network, QObject* owner)
+{
+    const QList<QNetworkReply*> out = network->findChildren<QNetworkReply*>(Qt::FindDirectChildrenOnly);
+    if (out.isEmpty()) {
+        return;
+    }
+    auto* const keeper = new KeepsUntilTheLast(std::move(network), owner); // NOLINT(cppcoreguidelines-owning-memory)
+    for (const QNetworkReply* reply : out) {
+        QObject::connect(reply, &QObject::destroyed, keeper, [keeper] { keeper->oneIsGone(); }, Qt::QueuedConnection);
+    }
 }
 
 } // namespace qkvm::core

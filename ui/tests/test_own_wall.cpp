@@ -19,8 +19,10 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <qkvm/core/device_asker.h>
 #include <qkvm/core/exchange.h>
 #include <qkvm/core/kvm_editing.h>
+#include <qkvm/core/kvmd_codes.h>
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/server_client.h>
 #include <qkvm/core/sign_in_pacing.h>
@@ -606,6 +608,294 @@ private slots:
         QCOMPARE(box.count(), 0);
     }
 
+    // (0.6.0) A KVM that asks for a two-factor code, from the box it is added with to the one it is changed in: refused
+    // for its code, the box is told to go to the code's line; the code typed goes once, for the asking it was typed
+    // for, and is nowhere in the box after it.
+    void aKvmThatAsksForATwoFactorCodeIsAddedAndChangedFromItsBoxes()
+    {
+        Held held;
+        MadeUpKvm kvm;
+        kvm.asksForACode = true;
+        kvm.codes = {u"481516"_s};
+        ui::AddKvmView adding;
+        held.own.serve(adding);
+        const auto add = [&adding, &kvm](bool asks, const QString& code) {
+            adding.typeTwoFactor(asks, code);
+            adding.add(kvm.stand->address(), QString(), u"secret"_s, QString());
+            return QTest::qWaitFor([&adding] { return !adding.busy(); }, 20000);
+        };
+        // Added as any other: refused as a wrong password is, for the KVM says no more; and nothing is said of a code's
+        // line, for none was asked for.
+        QVERIFY(add(false, QString()));
+        QCOMPARE(adding.problem(), u"Login rejected - check the username and password, and whether this KVM asks for a "
+                                   "two-factor code"_s);
+        QVERIFY(!adding.wantsCode());
+        QCOMPARE(kvm.signedInAs, QStringList{u"admin:secret"_s});
+        kvm.signedInAs.clear();
+        // Said to ask for one: the password goes nowhere without it; and what is no code does not go.
+        QVERIFY(add(true, QString()));
+        QVERIFY(adding.wantsCode() && !adding.problem().isEmpty());
+        QVERIFY(add(true, u"4815"_s));
+        QVERIFY(adding.wantsCode());
+        QCOMPARE(adding.problem(), QString::fromStdString(core::KvmdCodes::notSixDigits().message));
+        QVERIFY(kvm.signedInAs.isEmpty());
+        // One that is sent on to HTTPS is spent: its address is offered, and the box goes to the line for the next.
+        kvm.httpsAt = u"https://127.0.0.1:8443"_s;
+        kvm.sendsOn = [](const QByteArray& path) { return path == "/api/auth/login"; };
+        QVERIFY(add(true, u"481516"_s));
+        QCOMPARE(adding.useInstead(), kvm.httpsAt);
+        QVERIFY(adding.wantsCode());
+        QVERIFY2(adding.problem().startsWith(u"The code may have been used: type the next one. "_s),
+                 qPrintable(adding.problem()));
+        kvm.sendsOn = {};
+        QVERIFY(add(true, u"481516"_s));
+        QCOMPARE(adding.useInstead(), kvm.httpsAt);
+        QVERIFY(!adding.wantsCode());
+        kvm.httpsAt.clear();
+        QVERIFY(kvm.signedInAs.isEmpty());
+        // One it does not take, and one it does.
+        QVERIFY(add(true, u"000000"_s));
+        QVERIFY(adding.wantsCode() && !adding.problem().isEmpty());
+        QVERIFY(held.own.wall().kvms().isEmpty());
+        QVERIFY(add(true, u"481 516"_s));
+        QVERIFY2(adding.problem().isEmpty(), qPrintable(adding.problem()));
+        QVERIFY(!adding.wantsCode());
+        QCOMPARE(kvm.signedInAs, (QStringList{u"admin:secret000000"_s, u"admin:secret481516"_s}));
+        QCOMPARE(held.own.wall().kvms().size(), 1);
+        QVERIFY(held.own.wall().kvms().constFirst().twoFactor);
+        const QString id = held.own.wall().kvms().constFirst().id;
+
+        // Its box shows the switch as it is. Renamed, it goes on under its session, and no code is needed.
+        ui::EditKvmView box;
+        held.own.serve(box);
+        box.openFor(id, false);
+        QCOMPARE(box.family(), u"kvmd"_s);
+        QVERIFY(box.twoFactor());
+        const QSignalSpy done(&box, &ui::EditKvmView::done);
+        box.typeTwoFactor(true, QString());
+        saveAs(box, u"Rack KVM"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 1, 20000);
+        QCOMPARE(held.kvm(id).name, u"Rack KVM"_s);
+        QVERIFY(held.kvm(id).twoFactor);
+        QCOMPARE(kvm.signedInAs.size(), 2);
+        // Another user signs in anew: a code is needed, and the box goes to its line.
+        kvm.user = u"qkvm"_s;
+        box.openFor(id, false);
+        box.typeTwoFactor(true, QString());
+        box.save(box.name(), box.address(), u"qkvm"_s, u"secret"_s, box.group());
+        QTRY_VERIFY_WITH_TIMEOUT(!box.busy(), 20000);
+        QVERIFY(box.wantsCode() && !box.problem().isEmpty());
+        QCOMPARE(kvm.signedInAs.size(), 2);
+        QCOMPARE(held.kvm(id).user, u"admin"_s);
+        // One that does not sign in: nothing of the change is kept (there is no saving without a check), and the box
+        // does not say that it was saved.
+        box.typeTwoFactor(true, u"000000"_s);
+        box.save(u"Another name"_s, box.address(), u"qkvm"_s, u"secret"_s, box.group());
+        QTRY_VERIFY_WITH_TIMEOUT(!box.busy(), 20000);
+        QCOMPARE(kvm.signedInAs.constLast(), u"qkvm:secret000000"_s);
+        QVERIFY(box.wantsCode() && box.problem().startsWith(u"The KVM did not take it."_s));
+        QVERIFY(box.savedAs().isEmpty());
+        QCOMPARE(done.count(), 1);
+        QCOMPARE(held.kvm(id).name, u"Rack KVM"_s);
+        QCOMPARE(held.kvm(id).user, u"admin"_s);
+        box.typeTwoFactor(true, u"481516"_s);
+        box.save(box.name(), box.address(), u"qkvm"_s, u"secret"_s, box.group());
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 2, 20000);
+        QCOMPARE(kvm.signedInAs.constLast(), u"qkvm:secret481516"_s);
+        QCOMPARE(held.kvm(id).user, u"qkvm"_s);
+        // The code is nowhere in either box, nor with the secrets.
+        QVERIFY(showsNothingOf(box, u"481516"_s));
+        QCOMPARE(box.takeCode(), QString());
+        QCOMPARE(adding.takeCode(), QString());
+        QVERIFY(std::ranges::none_of(std::as_const(held.secrets.all),
+                                     [](const QByteArray& kept) { return kept.contains("481516"); }));
+        // Where nobody takes what was typed, it is not there to be taken later.
+        ui::AddKvmView nobodysAdding;
+        nobodysAdding.typeTwoFactor(true, u"481516"_s);
+        nobodysAdding.add(kvm.stand->address(), QString(), u"secret"_s, QString());
+        QCOMPARE(nobodysAdding.takeCode(), QString());
+        QVERIFY(!nobodysAdding.asksForACode());
+        ui::EditKvmView nobodysBox;
+        ui::EditKvmView::Shown shown;
+        shown.id = id;
+        shown.family = u"kvmd"_s;
+        shown.address = kvm.stand->address();
+        nobodysBox.show(shown, false);
+        nobodysBox.typeTwoFactor(true, u"481516"_s);
+        nobodysBox.save(u"Rack KVM"_s, shown.address, u"qkvm"_s, u"secret"_s, QString());
+        QCOMPARE(nobodysBox.takeCode(), QString());
+        QVERIFY(!nobodysBox.typedTwoFactor());
+        // Nor where the box is closed with nothing asked.
+        nobodysAdding.typeTwoFactor(true, u"481516"_s);
+        nobodysAdding.closed();
+        QCOMPARE(nobodysAdding.takeCode(), QString());
+        nobodysBox.typeTwoFactor(true, u"481516"_s);
+        nobodysBox.closed();
+        QCOMPARE(nobodysBox.takeCode(), QString());
+        // Its two-factor login is off, on the KVM and here: the password alone signs in.
+        kvm.asksForACode = false;
+        box.openFor(id, false);
+        box.typeTwoFactor(false, QString());
+        saveAs(box, box.name());
+        QTRY_COMPARE_WITH_TIMEOUT(done.count(), 3, 20000);
+        QVERIFY(!held.kvm(id).twoFactor);
+        QCOMPARE(kvm.signedInAs.constLast(), u"qkvm:secret"_s);
+        box.openFor(id, false);
+        QVERIFY(!box.twoFactor());
+        box.close();
+    }
+
+    void aBoxGivenUpOrClosedOverItsCodeIsNotToldOfIt_data()
+    {
+        QTest::addColumn<QString>("which");  // add; change: at its address, under another user; move: to another
+        QTest::addColumn<QString>("how");    // cancelled, closed; both: in one turn
+        QTest::addColumn<QString>("answer"); // what the KVM says to the code; empty: it had not gone
+        struct Row {
+            QString which;
+            QString how;
+        };
+        const QList<Row> rows{{u"add"_s, u"cancelled"_s}, {u"add"_s, u"closed"_s},  {u"change"_s, u"cancelled"_s},
+                              {u"change"_s, u"closed"_s}, {u"change"_s, u"both"_s}, {u"move"_s, u"cancelled"_s},
+                              {u"move"_s, u"closed"_s}};
+        // (The yes last: what went on with a sign-in that is gone ended the program there, and the rows after it.)
+        for (const QString& answer : {QString(), u"no"_s, u"never"_s, u"yes"_s}) {
+            for (const Row& row : rows) {
+                if (answer == u"never"_s && (row.which == u"move"_s || row.how == u"both"_s)) {
+                    continue; // (seven seconds each, and no other way than the ones that are answered)
+                }
+                const QString said = answer.isEmpty() ? u"before the code went"_s : u"the KVM says "_s + answer;
+                const QString name = u"%1, %2, %3"_s.arg(row.which, row.how, said);
+                QTest::newRow(qPrintable(name)) << row.which << row.how << answer;
+            }
+        }
+    }
+    void aBoxGivenUpOrClosedOverItsCodeIsNotToldOfIt()
+    {
+        // Review a of 0.6.0, a-1. What the KVM says to a code is heard whatever becomes of the box that sent it: the
+        // box's sign-in, and the change itself where its window was closed, are gone by then, and nothing of them is
+        // touched. (The address sanitizer is the judge of that: without it, what is read there may still stand as it
+        // was. What is looked at here besides: nothing is added or changed, nothing more is asked, and the box can ask
+        // again.)
+        QFETCH(const QString, which);
+        QFETCH(const QString, how);
+        QFETCH(const QString, answer);
+        const auto linesLeftToTheProgram = [] {
+            const QCoreApplication* const program = QCoreApplication::instance();
+            return program->findChildren<core::DeviceAsker*>(Qt::FindDirectChildrenOnly).size();
+        };
+        QTRY_COMPARE_WITH_TIMEOUT(linesLeftToTheProgram(), 0, 60'000); // (of a case before this one)
+        core::KvmAdding::Pace pace = quick();
+        pace.driver.pacing = std::make_shared<core::SignInPacing>();
+        pace.driver.codes = std::make_shared<core::KvmdCodes>();
+        if (answer == u"never"_s) {
+            pace.driver.quietMs = 3000; // (a sign-in waits two and a half times that)
+        }
+        const MadeUpKvm before;
+        MadeUpKvm kvm;
+        kvm.asksForACode = true;
+        kvm.codes = {u"481516"_s};
+        kvm.user = which == u"add"_s ? u"admin"_s : u"qkvm"_s;
+        kvm.passes.insert("pass1"_ba);
+        Held held(pace);
+        ui::AddKvmView adding;
+        held.own.serve(adding);
+        ui::EditKvmView box;
+        held.own.serve(box);
+        QString id;
+        if (which != u"add"_s) {
+            core::OwnKvm known;
+            known.address = which == u"move"_s ? before.stand->address() : kvm.stand->address();
+            known.name = u"Rack KVM"_s;
+            known.twoFactor = true;
+            const base::Result<QString> put = held.own.wall().add(known, u"secret"_s);
+            QVERIFY(put.ok());
+            id = put.value();
+        }
+        const core::OwnKvm asItWas = held.kvm(id);
+        const auto ask = [&] {
+            if (id.isEmpty()) {
+                adding.typeTwoFactor(true, u"481516"_s);
+                adding.add(kvm.stand->address(), QString(), u"secret"_s, QString());
+                return;
+            }
+            box.openFor(id, false);
+            box.typeTwoFactor(true, u"481516"_s);
+            box.save(u"Another name"_s, kvm.stand->address(), u"qkvm"_s, u"secret"_s, QString());
+        };
+        const auto busy = [&] { return adding.busy() || box.busy(); };
+
+        // As far as it is to come: the question before the code is with the KVM (told from the probe's, the same one,
+        // by its line: made_up_kvm.h), or the code is; and its answer waits.
+        const auto holds = std::make_shared<std::atomic<bool>>(true);
+        const auto isOut = std::make_shared<bool>(false);
+        if (answer.isEmpty()) {
+            kvm.stand->beforeAnswer = [&kvm, holds, isOut] {
+                const core::testing::Asked& one = kvm.stand->asked.constLast();
+                if (one.path == "/api/auth/check" && !one.headers.contains("connection")) {
+                    Answered check = core::testing::refusal(401, u"UnauthorizedError"_s);
+                    check.held = holds;
+                    kvm.first["/api/auth/check"_ba].append(check);
+                    *isOut = true;
+                }
+            };
+        } else {
+            Answered said = answer == u"yes"_s ? core::testing::good({{u"token"_s, u"pass1"_s}})
+                                               : core::testing::refusal(403, u"ForbiddenError"_s);
+            said.never = answer == u"never"_s;
+            said.held = holds;
+            kvm.signInAnswers.append(said);
+        }
+        ask();
+        if (answer.isEmpty()) {
+            QTRY_VERIFY_WITH_TIMEOUT(*isOut, 20000);
+        } else {
+            QTRY_COMPARE_WITH_TIMEOUT(kvm.signedInAs.size(), 1, 20000);
+        }
+        QVERIFY2(busy(), qPrintable(adding.problem() + box.problem()));
+
+        // Cancel; or its window is closed (or hidden, or the app locked: one way); or the one right after the other.
+        if (how != u"closed"_s) {
+            adding.giveUp();
+            box.giveUp();
+        }
+        if (how != u"cancelled"_s) {
+            adding.close();
+            box.close();
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(!busy(), 20000);
+        if (!answer.isEmpty()) {
+            // The code that went is heard out, on a line that is the program's now.
+            QTRY_COMPARE_WITH_TIMEOUT(linesLeftToTheProgram(), 1, 20000);
+        }
+        const qsizetype asked = kvm.stand->asked.size();
+        holds->store(false);
+        // (The line goes as its answer is told, or its time is up: once it has gone, whoever was to be told was.)
+        QTRY_COMPARE_WITH_TIMEOUT(linesLeftToTheProgram(), 0, 30000);
+        QTest::qWait(50); // (one whose code did not go is told of a turn or two later)
+
+        // Nothing came of it, and nothing more went to the KVM for it.
+        QCOMPARE(kvm.stand->asked.size(), asked);
+        QCOMPARE(kvm.signedInAs.size(), answer.isEmpty() ? 0 : 1);
+        QVERIFY(!busy());
+        QCOMPARE(adding.problem() + box.problem(), QString());
+        QCOMPARE(held.own.wall().kvms().size(), id.isEmpty() ? 0 : 1);
+        QCOMPARE(held.kvm(id).name, asItWas.name);
+        QCOMPARE(held.kvm(id).user, asItWas.user);
+        QCOMPARE(held.kvm(id).address, asItWas.address);
+
+        // And the same box asks again, with a code that is answered: no code is on its way any more.
+        kvm.stand->beforeAnswer = nullptr;
+        ask();
+        QVERIFY(busy());
+        QTRY_VERIFY_WITH_TIMEOUT(!busy(), 20000);
+        QCOMPARE(adding.problem() + box.problem(), QString());
+        QCOMPARE(held.own.wall().kvms().size(), 1);
+        if (!id.isEmpty()) {
+            QCOMPARE(held.kvm(id).name, u"Another name"_s);
+            QCOMPARE(held.kvm(id).user, u"qkvm"_s);
+        }
+    }
+
     void theCertificateAKvmIsKnownByIsShownToBeCompared()
     {
         const QTemporaryDir folder;
@@ -658,7 +948,8 @@ private slots:
 
         box.add(kvm.stand->address(), QString(), u"not it"_s, QString());
         QTRY_VERIFY_WITH_TIMEOUT(!box.busy(), 20000);
-        QCOMPARE(box.problem(), u"Login rejected - check the username and password"_s);
+        QCOMPARE(box.problem(), u"Login rejected - check the username and password, and whether this KVM asks for a "
+                                "two-factor code"_s);
         QVERIFY(box.added().isEmpty());
         QCOMPARE(box.count(), 0);
         QVERIFY(secrets.all.isEmpty());
@@ -976,7 +1267,8 @@ private slots:
 
         box.save(u"Another name"_s, box.address(), box.user(), u"not it"_s, u"Rack 9"_s);
         QTRY_VERIFY_WITH_TIMEOUT(!box.busy(), 20000);
-        QCOMPARE(box.problem(), u"Login rejected - check the username and password"_s);
+        QCOMPARE(box.problem(), u"Login rejected - check the username and password, and whether this KVM asks for a "
+                                "two-factor code"_s);
         QCOMPARE(done.count(), 0);
         // Nothing of it: not the name either. The box shows the KVM as it is, and the password
         // that was typed is nowhere in it.
@@ -1610,8 +1902,17 @@ private slots:
         QVERIFY(changed.isEmpty());
     }
 
+    void aBoxWhoseSignInWaitsForAnEarlierOneSaysSoAndIsNeverToldItIsAskedAgain_data()
+    {
+        QTest::addColumn<bool>("afterOneThatWent");
+        QTest::newRow("the first box") << false;
+        // (What saves is made anew as a box is closed in the middle of its saving: nobody heard the new one say it
+        // waits. An aside of the merged review of 0.6.0.)
+        QTest::newRow("after one that was closed as it saved") << true;
+    }
     void aBoxWhoseSignInWaitsForAnEarlierOneSaysSoAndIsNeverToldItIsAskedAgain()
     {
+        QFETCH(const bool, afterOneThatWent);
         // (The pacing's third reading, L6.) Save says it is checking for as long as its sign-in waits for an earlier
         // one to that KVM (another window's, the wall's own): the box is told so, and says it. Where that came to
         // nothing, the box is told the KVM does not sign qKVM in, and not that it is asked again shortly: a box never
@@ -1619,6 +1920,18 @@ private slots:
         Held held;
         MadeUpKvm kvm;
         const QString id = held.put(kvm, u"NAS"_s);
+        if (afterOneThatWent) {
+            makeSlowToSayWhatItIs(kvm, 600);
+            const qsizetype askedBefore = kvm.stand->asked.size();
+            auto goes = std::make_unique<ui::EditKvmView>();
+            held.own.serve(*goes);
+            goes->openFor(id, false);
+            saveAs(*goes, u"A name for a moment"_s, u"secret"_s);
+            QTRY_VERIFY(kvm.stand->asked.size() > askedBefore);
+            QVERIFY(goes->busy());
+            goes.reset();
+            kvm.instead.remove("/api/auth/check"_ba);
+        }
         ui::EditKvmView box;
         held.own.serve(box);
         const QSignalSpy said(&box, &ui::EditKvmView::signInWaitsForAnEarlierOne);
@@ -1863,7 +2176,8 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(box.mayTrust(), 8000);
         box.saveKnownByWhatIsShown(box.name(), there, box.user(), u"not it"_s, box.group());
         QTRY_VERIFY_WITH_TIMEOUT(!box.busy(), 20000);
-        QCOMPARE(box.problem(), u"Login rejected - check the username and password"_s);
+        QCOMPARE(box.problem(), u"Login rejected - check the username and password, and whether this KVM asks for a "
+                                "two-factor code"_s);
         QVERIFY(!box.differs());
         QCOMPARE(box.presented(), QString());
         QCOMPARE(third.signIns, 1);
@@ -2544,7 +2858,8 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(box.mayTrust(), 5000);
         box.saveKnownByWhatIsShown(box.name(), there, box.user(), u"not it"_s, box.group());
         QTRY_VERIFY_WITH_TIMEOUT(!box.busy(), 20000);
-        QCOMPARE(box.problem(), u"Login rejected - check the username and password"_s);
+        QCOMPARE(box.problem(), u"Login rejected - check the username and password, and whether this KVM asks for a "
+                                "two-factor code"_s);
         QVERIFY(!box.differs());
         QCOMPARE(other.signIns, 1);
         QVERIFY(sendByHand(there, sha256Of("second"), u"secret"_s));

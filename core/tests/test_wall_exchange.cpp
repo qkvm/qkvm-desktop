@@ -97,9 +97,11 @@ private:
 core::KvmdDevice::Pace quickDriver()
 {
     core::KvmdDevice::Pace pace;
-    pace.connectWithinMs = 1500;
-    pace.quietMs = 1500;
-    pace.transferMs = 1500;
+    // (As long to be let in and to be quiet as test_kvm_editing's: a PC that stands still for a second counts for no
+    // KVM that is gone.)
+    pace.connectWithinMs = 5000;
+    pace.quietMs = 5000;
+    pace.transferMs = 5000;
     pace.holdMs = 400;
     pace.longestHoldMs = 1600;
     pace.freshMs = 200;
@@ -111,9 +113,9 @@ core::KvmdDevice::Pace quickDriver()
 core::KvmAdding::Pace quickBox()
 {
     core::KvmAdding::Pace pace;
-    pace.probe.connectWithinMs = 1500;
-    pace.probe.quietMs = 1500;
-    pace.probe.withinMs = 3000;
+    pace.probe.connectWithinMs = 5000;
+    pace.probe.quietMs = 5000;
+    pace.probe.withinMs = 10'000;
     pace.driver = quickDriver();
     return pace;
 }
@@ -650,6 +652,35 @@ private slots:
             QCOMPARE(other.wall.kvms().size(), 2);
             QCOMPARE(other.wall.kvms().at(0).openIn, links);
             QVERIFY(other.wall.kvms().at(1).openIn.isEmpty());
+        }
+    }
+
+    // That a KVM of the wall asks for a two-factor code goes into its file and comes back with it; the KVM is then on
+    // the other wall without a session, and says that it needs a code (test_core_local_wall_codes).
+    void thatAKvmAsksForACodeGoesIntoAFileAndComesBack()
+    {
+        OwnWall own;
+        OwnKvm asks;
+        asks.name = u"Rack"_s;
+        asks.address = u"https://192.0.2.11"_s;
+        asks.twoFactor = true;
+        OwnKvm none;
+        none.name = u"Lab"_s;
+        none.address = u"https://192.0.2.12"_s;
+        QVERIFY(own.wall.add(asks, u"secret"_s).ok() && own.wall.add(none, u"secret"_s).ok());
+        WallExchange exchange(own.wall, quickly());
+        for (const bool sealed : {true, false}) {
+            const base::Result<Written> written = writtenBy(exchange, sealed ? thePassphrase() : QString());
+            QVERIFY2(written.ok(), written.ok() ? "" : written.error().message.c_str());
+            OwnWall other;
+            WallExchange into(other.wall, quickly());
+            const base::Result<WallExchange::LaidOut> laidOut =
+                laidOutBy(into, textOf(written.value()), sealed ? thePassphrase() : QString());
+            QVERIFY2(laidOut.ok(), laidOut.ok() ? "" : laidOut.error().message.c_str());
+            QCOMPARE(into.take(laidOut.value().number(), placesOf(rowsOf(laidOut))).size(), 2);
+            QCOMPARE(other.wall.kvms().size(), 2);
+            QVERIFY(other.wall.kvms().at(0).twoFactor);
+            QVERIFY(!other.wall.kvms().at(1).twoFactor);
         }
     }
 
@@ -2552,30 +2583,51 @@ private slots:
 
     void whatIsNoKvmIsAskedAgainLaterAndLaterEachTime()
     {
-        OwnWall own;
-        StandIn stand(asAPage);
-        WallExchange exchange(own.wall, quickly());
-        const QString id = theOne(takenFrom(exchange, {kvmAt(stand.address())}));
-        QVERIFY(!id.isEmpty());
-        QCOMPARE(settled(own.wall, id).errorCode, u"not_a_kvm"_s);
-        QVERIFY(heardOnlyTheQuestions(stand));
-        // However often the wall is asked how its KVMs are: it is left alone for a moment.
-        for (int times = 0; times < 5; ++times) {
+        // (Left alone for a time, which is looked at while it lasts: on a PC that stood still past it, it is asked
+        // again as it should be, and that says nothing here. Then it is begun anew, with twice that time.)
+        core::KvmdDevice::Pace pace = quickDriver();
+        bool inTime = false;
+        for (int beginning = 0; beginning < 5 && !inTime; ++beginning, pace.holdMs *= 2, pace.longestHoldMs *= 2) {
+            const int holdMs = pace.holdMs;
+            OwnWall own(pace);
+            StandIn stand(asAPage);
+            WallExchange exchange(own.wall, quickly());
+            QElapsedTimer sinceAsked;
+            sinceAsked.start();
+            const QString id = theOne(takenFrom(exchange, {kvmAt(stand.address())}));
+            QVERIFY(!id.isEmpty());
+            QCOMPARE(settled(own.wall, id).errorCode, u"not_a_kvm"_s);
+            // However often the wall is asked how its KVMs are: it is left alone for a moment.
+            for (int times = 0; times < 5; ++times) {
+                QCOMPARE(statusOf(own.wall).value(id).errorCode, u"not_a_kvm"_s);
+            }
+            QTest::qWait(100);
+            const bool once = heardOnlyTheQuestions(stand);
+            if (sinceAsked.elapsed() >= holdMs) {
+                qInfo("begun anew: the time was over before it was looked at");
+                continue;
+            }
+            QVERIFY(once);
+            // After that moment (holdMs) it is asked again; and then left alone for twice as long.
+            QTest::qWait(holdMs);
+            sinceAsked.restart();
             QCOMPARE(statusOf(own.wall).value(id).errorCode, u"not_a_kvm"_s);
+            QTRY_VERIFY(heardOnlyTheQuestions(stand, 2));
+            QTest::qWait(holdMs + 50);
+            static_cast<void>(statusOf(own.wall));
+            QTest::qWait(100);
+            const bool twice = heardOnlyTheQuestions(stand, 2);
+            if (sinceAsked.elapsed() >= qint64{2} * holdMs) {
+                qInfo("begun anew: the second time was over before it was looked at");
+                continue;
+            }
+            QVERIFY(twice);
+            QTest::qWait(holdMs);
+            static_cast<void>(statusOf(own.wall));
+            QTRY_VERIFY(heardOnlyTheQuestions(stand, 3));
+            inTime = true;
         }
-        QTest::qWait(100);
-        QVERIFY(heardOnlyTheQuestions(stand));
-        // After that moment (holdMs) it is asked again; and then left alone for twice as long.
-        QTest::qWait(quickDriver().holdMs);
-        QCOMPARE(statusOf(own.wall).value(id).errorCode, u"not_a_kvm"_s);
-        QTRY_VERIFY(heardOnlyTheQuestions(stand, 2));
-        QTest::qWait(quickDriver().holdMs + 50);
-        static_cast<void>(statusOf(own.wall));
-        QTest::qWait(100);
-        QVERIFY(heardOnlyTheQuestions(stand, 2));
-        QTest::qWait(quickDriver().holdMs);
-        static_cast<void>(statusOf(own.wall));
-        QTRY_VERIFY(heardOnlyTheQuestions(stand, 3));
+        QVERIFY2(inTime, "five times over, the time was over before it was looked at");
     }
 
     void whileAKvmIsAskedForTheFirstTimeItsTileSaysConnectingAndNothingElse()

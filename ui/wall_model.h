@@ -23,12 +23,15 @@ struct WallTile {
     bool openable = false; // it has a console of its own that a browser can be sent to
     QString state;         // the server's word: connecting, online, no_signal, offline, auth, error, busy
     QString label;         // the same for a person to read: "Online", "No signal", "Powered off"
-    QString title;         // what the card says large where there is no live picture
-    QString text;          // the sentence under that
-    QString action;        // the button under that; empty: none
-    QString meta;          // the right end of the line under the picture
-    QString largeMeta;     // the same in its large view (a PC with Intel AMT says there that it is live)
-    QString amtView;       // a PC with Intel AMT: the view it is in (core::amtViewOf); empty for any other
+    // The state whose colour it has where that is not its own: a KVM that needs a two-factor code did not fail, and has
+    // the colour of one in use elsewhere ("busy"), though its state is "auth". Empty: its own.
+    QString tone;
+    QString title;     // what the card says large where there is no live picture
+    QString text;      // the sentence under that
+    QString action;    // the button under that; empty: none
+    QString meta;      // the right end of the line under the picture
+    QString largeMeta; // the same in its large view (a PC with Intel AMT says there that it is live)
+    QString amtView;   // a PC with Intel AMT: the view it is in (core::amtViewOf); empty for any other
     // How large its screen is in its own pixels, as its status says; nothing where it does not say (b10:
     // what its large view is drawn by at a scale).
     QSize pictureSize;
@@ -100,6 +103,7 @@ public:
         PowerNoteRole,   // why its power is unknown, for its Details (WallTile::powerNote)
         KeysUnnamedRole, // its keys and text name no computer on its screen (WallTile::keysUnnamed)
         SetupLeftRole,   // its next boot may land in the BIOS setup (WallTile::setupLeft)
+        ToneRole,        // the state whose colour it has (WallTile::tone, or its own)
     };
 
     explicit WallModel(QObject* parent = nullptr);

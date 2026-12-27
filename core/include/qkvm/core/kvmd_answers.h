@@ -63,6 +63,10 @@ struct About {
     bool operator==(const About&) const = default;
 };
 About aboutFrom(const QJsonObject& version);
+// The same of a stock kvmd (a PiKVM), which has no such answer and says it in what every look reads anyway
+// (GET /api/info): the model of its platform ("v4plus"), and the version of kvmd itself, which is what a PiKVM's
+// software is known by ("kvmd 4.108"). As the web's _stock_about.
+About stockAboutFrom(const QJsonObject& info);
 // The name a KVM gives itself (one maker's only); empty where it says none.
 QString hostnameFrom(const QJsonObject& said);
 
@@ -102,6 +106,8 @@ struct Looked {
     std::optional<QJsonObject> hid;
     std::optional<QJsonObject> atx;
     About about;
+    // It has said that it has no answer to what it is (`about` is then empty): a stock kvmd, whose `info` says it.
+    bool isStock = false;
     std::optional<Ports> ports;
 };
 Status statusFrom(const Looked& looked);

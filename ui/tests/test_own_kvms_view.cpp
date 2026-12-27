@@ -6,17 +6,20 @@
 #include <QByteArray>
 #include <QHash>
 #include <QList>
+#include <QLocale>
 #include <QSignalSpy>
 #include <QStringList>
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/secrets.h>
 #include <qkvm/core/settings.h>
 
 #include "memory_secrets.h"
 #include "own_kvms_view.h"
+#include "revocation_by_hand.h"
 #include "stand_in.h"
 
 using namespace Qt::StringLiterals;
@@ -480,9 +483,79 @@ private slots:
         view.end();
         // The roles a screen reads, by their names.
         const QList<QByteArray> names = view.roleNames().values();
-        for (const char* role : {"key", "name", "host", "way", "twins", "noPassword", "gone"}) {
+        for (const char* role : {"key", "name", "host", "way", "twins", "noPassword", "gone", "revoked", "refused"}) {
             QVERIFY2(names.contains(QByteArray(role)), role);
         }
+    }
+
+    void aKvmWhoseCertificateWasRevokedSaysSinceWhen()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        const MakerByHand maker(u"qKVM test maker of a list"_s);
+        const KeyByHand key;
+        const QSslCertificate certificate = maker.certifies(key, 5, {lists.at("/a.crl"), {}});
+        lists.keep("/a.crl", maker.listOf({5}, MakerByHand::inAWeek()));
+        const core::CertificateRevocation revocation(askedAtOnce());
+        Held held;
+        const QString address = u"https://127.0.0.1:20151"_s;
+        const QString known = u"https://127.0.0.1:20152"_s;
+        const QString id = held.put(address, u"Behind a proxy"_s);
+        QVERIFY(!held.put(known, u"Rack 1"_s, 'a').isEmpty());
+        ui::OwnKvmsView view;
+        view.use(&held.wall);
+        view.useRevocation(revocation);
+        view.begin();
+        QCOMPARE(view.count(), 2);
+        QCOMPARE(at(view, 0, "revoked").toString(), QString());
+        QCOMPARE(at(view, 0, "refused").toBool(), false);
+
+        const QSignalSpy changed(&view, &QAbstractItemModel::dataChanged);
+        QVERIFY(core::letInOnWindowsWord(QUrl(address), {certificate, maker.certificate()}));
+        QVERIFY(core::letInOnWindowsWord(QUrl(known), {certificate, maker.certificate()}));
+        const QString day =
+            QLocale::system().toString(MakerByHand::aDayAgo().toLocalTime().date(), QLocale::ShortFormat);
+        QTRY_COMPARE(at(view, 0, "revoked").toString(), day);
+        QCOMPARE(at(view, 0, "refused").toBool(), true);
+        QCOMPARE(at(view, 0, "way").toString(), u"windows"_s);
+        // One known by its certificate is held to that one, and nothing is said of it.
+        QTRY_VERIFY(revocation.at(QUrl(known)).has_value());
+        QCOMPARE(at(view, 1, "revoked").toString(), QString());
+        QCOMPARE(at(view, 1, "refused").toBool(), false);
+        // Its row alone changed, in its place; and taken off the wall, it says that and no more.
+        for (const QList<QVariant>& one : changed) {
+            QCOMPARE(one.constFirst().toModelIndex().row(), 0);
+        }
+        QVERIFY(held.wall.remove(id).ok());
+        QCOMPARE(at(view, 0, "gone").toBool(), true);
+        QCOMPARE(at(view, 0, "revoked").toString(), QString());
+        QCOMPARE(at(view, 0, "refused").toBool(), false);
+        view.end();
+    }
+
+    // The authority that made it was revoked itself, by the one above it: said too, and it is let in.
+    void aKvmWhoseMakerWasRevokedIsNotSaidToBeRefused()
+    {
+        using namespace core::testing;
+        ListPlace lists;
+        const MakerByHand root(u"qKVM test maker of makers"_s);
+        const MakerByHand maker(u"qKVM test maker of a list"_s, &root, 9, {lists.at("/root.crl"), {}});
+        const KeyByHand key;
+        lists.keep("/a.crl", maker.listOf({}, MakerByHand::inAWeek()));
+        lists.keep("/root.crl", root.listOf({9}, MakerByHand::inAWeek()));
+        const core::CertificateRevocation revocation(askedAtOnce());
+        Held held;
+        const QString address = u"https://127.0.0.1:20153"_s;
+        QVERIFY(!held.put(address, u"Behind a proxy"_s).isEmpty());
+        ui::OwnKvmsView view;
+        view.use(&held.wall);
+        view.useRevocation(revocation);
+        view.begin();
+        const QSslCertificate certificate = maker.certifies(key, 5, {lists.at("/a.crl"), {}});
+        QVERIFY(core::letInOnWindowsWord(QUrl(address), {certificate, maker.certificate(), root.certificate()}));
+        QTRY_VERIFY(!at(view, 0, "revoked").toString().isEmpty());
+        QCOMPARE(at(view, 0, "refused").toBool(), false);
+        view.end();
     }
 };
 

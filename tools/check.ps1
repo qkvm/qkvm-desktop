@@ -318,11 +318,20 @@ try {
             }
             # Our own files only: what Qt generates beside them is Qt's to keep clean. Eight files at
             # a time, each looked at by a clang-tidy of its own (one after the other they took half
-            # of the whole check's time); what was said of each is told in the files' own order.
+            # of the whole check's time); what was said of each is told in the files' own order. And
+            # each once, not once for every program it is compiled into (Write-CommandsOnce).
             Step 'clang-tidy' {
                 clang-tidy --version
+                $began = Get-Date
+                try {
+                    Write-CommandsOnce 'build\debug\compile_commands.json' 'build\tidy\compile_commands.json'
+                } catch {
+                    Write-Output "$_"
+                    $global:LASTEXITCODE = 1
+                    return
+                }
                 $looked = $cpp | Where-Object { $_ -like '*.cpp' } | ForEach-Object -ThrottleLimit 8 -Parallel {
-                    $said = clang-tidy -p build\debug --quiet $_ 2>&1
+                    $said = clang-tidy -p build\tidy --quiet $_ 2>&1
                     [pscustomobject]@{ File = $_; Said = $said; Ended = $LASTEXITCODE }
                 }
                 $worst = 0
@@ -331,7 +340,7 @@ try {
                     $one.Said
                     if ($one.Ended -ne 0) { $worst = $one.Ended }
                 }
-                Write-Output "$(@($looked).Count) files looked at."
+                Write-Output "$(@($looked).Count) files looked at in $([int] ((Get-Date) - $began).TotalSeconds) s."
                 $global:LASTEXITCODE = $worst
             }
         }

@@ -6,6 +6,8 @@
 #include <QVariantList>
 #include <QtQml/qqmlregistration.h>
 
+#include <qkvm/core/wiped.h>
+
 namespace qkvm::ui {
 
 // What the box that adds a KVM to this PC's own wall is given, and what it asks for (SPEC.md
@@ -30,6 +32,9 @@ class AddKvmView : public QObject {
     // Refused because the KVM's plain address sends everybody on to HTTPS at the same host ("https_only"): that HTTPS
     // address, which the box offers ("Use ..."), as the page does (web 0.3.2). Never taken by itself. Empty otherwise.
     Q_PROPERTY(QString useInstead READ useInstead NOTIFY changed)
+    // Refused for its two-factor code: one is needed and none was typed, or the KVM did not take it, or it is none. The
+    // box goes to the line it is typed in.
+    Q_PROPERTY(bool wantsCode READ wantsCode NOTIFY changed)
     // What the last adding came to, as a sentence to show: "Build server added"; empty before one.
     Q_PROPERTY(QString added READ added NOTIFY changed)
     // What the KVM that was added last is known by from now on: its certificate's SHA-256 as the
@@ -55,6 +60,7 @@ public:
     bool mayKeepBoth() const { return m_mayKeepBoth; }
     // (Only beside the problem it came with: a box whose problem went says nothing of it.)
     QString useInstead() const { return m_problem.isEmpty() ? QString() : m_useInstead; }
+    bool wantsCode() const { return m_wantsCode; }
     QString added() const { return m_added; }
     QString certificate() const { return m_certificate; }
     int count() const { return m_count; }
@@ -62,6 +68,12 @@ public:
     int containers() const { return m_containers; }
     bool listed() const { return m_listed; }
 
+    // That it asks for a two-factor code, as the box's switch stands, and the code typed for it (empty: none), said
+    // right before it is added (or kept beside another): they go with that adding, and with no other. Whoever adds
+    // takes the code; what nobody took is written over.
+    Q_INVOKABLE void typeTwoFactor(bool asksForACode, const QString& code);
+    bool asksForACode() const { return m_asksForACode; }
+    QString takeCode();
     // What the box asks for. Nothing while one is being added.
     Q_INVOKABLE void add(const QString& address, const QString& user, const QString& password, const QString& group);
     // The same, to be kept beside the KVM of the wall it says it is: only where that is what it was refused for.
@@ -90,7 +102,7 @@ public:
     // What whoever adds says of it.
     void began();
     // (`useInstead`: the HTTPS address an "https_only" offers; empty for any other refusal.)
-    void refused(const QString& why, bool mayKeepBoth = false, const QString& useInstead = {});
+    void refused(const QString& why, bool mayKeepBoth = false, const QString& useInstead = {}, bool wantsCode = false);
     void took(const QString& said, const QString& certificate = {});
     // It was given up, as the box asked: nothing was added, and there is nothing to complain of.
     void gaveUp();
@@ -119,6 +131,12 @@ signals:
                         const QList<qint64>& vmids);
 
 private:
+    void askToAdd(const QString& address, const QString& user, const QString& password, const QString& group,
+                  bool keepBoth);
+
+    bool m_asksForACode = false;
+    core::SecretText m_code;
+    bool m_wantsCode = false;
     bool m_busy = false;
     QString m_problem;
     bool m_mayKeepBoth = false;

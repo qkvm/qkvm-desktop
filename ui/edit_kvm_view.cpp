@@ -53,6 +53,26 @@ void EditKvmView::typeWatches(const QString& noSignal, const QString& unchanged)
     m_typedWatches = std::pair<int, int>(minutes(noSignal), minutes(unchanged));
 }
 
+void EditKvmView::typeTwoFactor(bool asksForACode, const QString& code)
+{
+    m_typedTwoFactor = asksForACode;
+    QString typed(code.constData(), code.size());
+    m_code = core::SecretText::takenFrom(typed);
+}
+
+QString EditKvmView::takeCode()
+{
+    QString typed = m_code.view().toString();
+    m_code = core::SecretText();
+    return typed;
+}
+
+void EditKvmView::forgetTheCode()
+{
+    m_typedTwoFactor.reset();
+    m_code = core::SecretText();
+}
+
 void EditKvmView::setMayChange(bool mayChange)
 {
     if (mayChange == m_mayChange) {
@@ -81,7 +101,12 @@ void EditKvmView::save(const QString& name, const QString& address, const QStrin
 {
     // (With no yes to anything: that is said by its own button, and passed on by its own way.)
     if (canAsk()) {
+        // (Whoever hears the wish may end this box's window there and then.)
+        const QPointer<EditKvmView> here(this);
         emit saveAsked(m_shown.id, name, address, user, password, group, QByteArray(), false);
+        if (here != nullptr) {
+            forgetTheCode();
+        }
     }
 }
 
@@ -89,7 +114,11 @@ void EditKvmView::saveKeepingBoth(const QString& name, const QString& address, c
                                   const QString& password, const QString& group)
 {
     if (canAsk() && m_mayKeepBoth) {
+        const QPointer<EditKvmView> here(this);
         emit saveAsked(m_shown.id, name, address, user, password, group, QByteArray(), true);
+        if (here != nullptr) {
+            forgetTheCode();
+        }
     }
 }
 
@@ -132,6 +161,7 @@ void EditKvmView::saveKnownByWhatIsShown(const QString& name, const QString& add
         const QPointer<EditKvmView> here(this);
         emit saveAsked(m_shown.id, name, address, user, password, group, m_presentedSha256, false);
         if (here != nullptr) {
+            forgetTheCode();
             m_passedOn.reset();
         }
     }
@@ -179,6 +209,8 @@ void EditKvmView::closeReview()
 
 void EditKvmView::closed()
 {
+    // (A code that was typed and asked with nowhere goes with the box.)
+    forgetTheCode();
     // Closed over something that is being asked (the wall was left, the window is out of sight):
     // given up, and nobody is here to be told of it. (Whoever did it says here and now what it
     // had done already, for the window to tell: savedAsItClosed.)
@@ -236,6 +268,8 @@ void EditKvmView::show(const Shown& kvm, bool forReview)
     }
     m_shown = kvm;
     m_typedWatches.reset();
+    forgetTheCode();
+    m_wantsCode = false;
     m_forReview = forReview;
     m_removesOnly = m_toRemove && !forReview;
     m_asked.clear();
@@ -259,6 +293,7 @@ void EditKvmView::began(const QString& what)
     m_problem.clear();
     m_mayKeepBoth = false;
     m_useInstead.clear();
+    m_wantsCode = false;
     m_savedAs.clear();
     m_ontoHttps = false;
     emit changed();
@@ -273,7 +308,7 @@ void EditKvmView::signInWaits()
     emit signInWaitsForAnEarlierOne();
 }
 
-void EditKvmView::refused(const QString& why, bool mayKeepBoth, const QString& useInstead)
+void EditKvmView::refused(const QString& why, bool mayKeepBoth, const QString& useInstead, bool wantsCode)
 {
     if (!m_busy) {
         return;
@@ -284,6 +319,7 @@ void EditKvmView::refused(const QString& why, bool mayKeepBoth, const QString& u
     m_problem = m_gone ? QString() : why;
     m_mayKeepBoth = mayKeepBoth && !m_problem.isEmpty();
     m_useInstead = m_problem.isEmpty() ? QString() : useInstead;
+    m_wantsCode = wantsCode && !m_problem.isEmpty();
     // A yes to what is shown at a new address is for one saving. Refused, the box is back at its
     // lines, where it is said why; the next saving reads what is shown there anew.
     if (m_differs) {

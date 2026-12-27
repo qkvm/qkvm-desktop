@@ -52,6 +52,7 @@ public:
     void take(QTcpSocket* caller)
     {
         m_taken = caller;
+        m_everTaken.append(caller);
         m_server->handleConnection(caller);
         // What the caller asked is on the line already, and was said to be there before the
         // line was handed over: said once more, for the one who listens now.
@@ -136,6 +137,15 @@ public:
             m_line->sendTextMessage(text);
         }
     }
+    // The same on every line there is.
+    void sayRawOnEach(const QString& text)
+    {
+        for (const QPointer<QWebSocket>& line : std::as_const(m_everOpen)) {
+            if (line != nullptr) {
+                line->sendTextMessage(text);
+            }
+        }
+    }
     void sendRaw(const QByteArray& message)
     {
         if (m_line != nullptr) {
@@ -176,10 +186,20 @@ public:
     // that comes on it is read here, nothing is answered, a goodbye least of all, and the line
     // is never ended from here. What is sent to it, Windows takes all the same. (Of a line that
     // was handed over, the last one: nothing that listens to it hears it any more.)
-    void hearNoMore()
+    void hearNoMore() { hearNoMoreOn(m_taken); }
+    // The same of every line that was handed over: where two are asked for at the same moment (a KVM's for its events
+    // and the one keys go on), either may be the last.
+    void hearNoMoreOnAny()
     {
-        if (m_taken != nullptr) {
-            const QTcpSocket* line = m_taken.data();
+        for (const QPointer<QTcpSocket>& line : std::as_const(m_everTaken)) {
+            hearNoMoreOn(line);
+        }
+    }
+
+private:
+    static void hearNoMoreOn(const QTcpSocket* line)
+    {
+        if (line != nullptr) {
             disconnect(line, &QTcpSocket::readyRead, nullptr, nullptr);
             disconnect(line, &QTcpSocket::readChannelFinished, nullptr, nullptr);
             disconnect(line, &QTcpSocket::disconnected, nullptr, nullptr);
@@ -188,7 +208,6 @@ public:
         }
     }
 
-private:
     // kvmd takes keys and the mouse in short messages of bytes as well as in texts (kvmd's own
     // page speaks the bytes): what such a message says is noted as the text that says the same,
     // so that a test reads one list whichever way it was said. What kvmd would not read is noted
@@ -267,6 +286,7 @@ private:
             while (QWebSocket* line = m_server->nextPendingConnection()) {
                 ++lines;
                 m_line = line;
+                m_everOpen.append(line);
                 path = line->requestUrl().toEncoded(QUrl::RemoveScheme | QUrl::RemoveAuthority);
                 paths.append(path);
                 for (const QString& word : std::as_const(greeting)) {
@@ -311,6 +331,8 @@ private:
     std::unique_ptr<QWebSocketServer> m_server;
     QWebSocket* m_line = nullptr;
     QPointer<QTcpSocket> m_taken; // the line that was handed over last, as it came
+    QList<QPointer<QTcpSocket>> m_everTaken;
+    QList<QPointer<QWebSocket>> m_everOpen;
 };
 
 } // namespace qkvm::core::testing

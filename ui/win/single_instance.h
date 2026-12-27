@@ -47,6 +47,12 @@ public:
     // which holds the name alone), and has been told to show itself, or this cannot tell (below); this
     // one has nothing left to do.
     bool isFirst() const { return m_first; }
+    // From now on the names are there for as long as the process is: this object's end leaves them to Windows, which
+    // takes them away with the process. For a program that has handed over to Setup (ui::handOverToSetup): Setup waits
+    // for the name to go, takes that for the program's end, and then gives the program's files two seconds to be free.
+    // A file that is still being written after main's own end (ui::LastEnd) keeps them in use for longer. Not for a
+    // plain quit: a start in the next moment would meet a name whose owner answers no more, and could only say so.
+    void keepToTheProcessEnd() { m_toTheProcessEnd = true; }
     // Windows did not make this account's mutex, nor let this copy at the one there is (one made under
     // its name by somebody who lets nobody else at it). This copy cannot tell whether another runs, so
     // it is never the first, which would let two copies write one profile; it neither listens nor
@@ -97,6 +103,7 @@ private:
     // And for the name every version makes, which Setup looks for; nothing where another account's holds it.
     void* m_shared = nullptr;
     bool m_first = false;
+    bool m_toTheProcessEnd = false;
     bool m_cannotTell = false;
     // Why it cannot, where it cannot: nothing answered at the pipe (Answer::None); or as of somebody else's (a pipe
     // that is not this user's answered, or Windows let this copy at no mutex).

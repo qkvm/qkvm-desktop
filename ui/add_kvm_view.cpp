@@ -2,16 +2,44 @@
 
 #include <utility>
 
+#include <QPointer>
+
 namespace qkvm::ui {
 
 AddKvmView::AddKvmView(QObject* parent) : QObject(parent) {}
+
+void AddKvmView::typeTwoFactor(bool asksForACode, const QString& code)
+{
+    m_asksForACode = asksForACode;
+    QString typed(code.constData(), code.size());
+    m_code = core::SecretText::takenFrom(typed);
+}
+
+QString AddKvmView::takeCode()
+{
+    QString typed = m_code.view().toString();
+    m_code = core::SecretText();
+    return typed;
+}
+
+void AddKvmView::askToAdd(const QString& address, const QString& user, const QString& password, const QString& group,
+                          bool keepBoth)
+{
+    // (Whoever hears the wish may end this box's window there and then.)
+    const QPointer<AddKvmView> here(this);
+    emit addAsked(address, user, password, group, keepBoth);
+    if (here != nullptr) {
+        m_asksForACode = false;
+        m_code = core::SecretText();
+    }
+}
 
 void AddKvmView::add(const QString& address, const QString& user, const QString& password, const QString& group)
 {
     if (m_busy) {
         return;
     }
-    emit addAsked(address, user, password, group, false);
+    askToAdd(address, user, password, group, false);
 }
 
 void AddKvmView::addKeepingBoth(const QString& address, const QString& user, const QString& password,
@@ -20,7 +48,7 @@ void AddKvmView::addKeepingBoth(const QString& address, const QString& user, con
     if (m_busy || !m_mayKeepBoth) {
         return;
     }
-    emit addAsked(address, user, password, group, true);
+    askToAdd(address, user, password, group, true);
 }
 
 void AddKvmView::listGuests(const QString& address, const QString& tokenId, const QString& secret, const QString& group)
@@ -97,6 +125,7 @@ void AddKvmView::reset()
     m_problem.clear();
     m_mayKeepBoth = false;
     m_useInstead.clear();
+    m_wantsCode = false;
     m_added.clear();
     m_certificate.clear();
     m_count = 0;
@@ -108,6 +137,9 @@ void AddKvmView::reset()
 
 void AddKvmView::closed()
 {
+    // (A code that was typed and asked with nowhere goes with the box.)
+    m_asksForACode = false;
+    m_code = core::SecretText();
     // Over a KVM that is being asked: given up, once; and what comes of it is not the box's to
     // say any more.
     if (m_busy && !m_closedOver) {
@@ -132,16 +164,18 @@ void AddKvmView::began()
     m_problem.clear();
     m_mayKeepBoth = false;
     m_useInstead.clear();
+    m_wantsCode = false;
     emit changed();
 }
 
-void AddKvmView::refused(const QString& why, bool mayKeepBoth, const QString& useInstead)
+void AddKvmView::refused(const QString& why, bool mayKeepBoth, const QString& useInstead, bool wantsCode)
 {
     m_busy = false;
     // (Of a box that was closed meanwhile nothing is complained: it asks nothing any more.)
     m_problem = std::exchange(m_closedOver, false) ? QString() : why;
     m_mayKeepBoth = mayKeepBoth && !m_problem.isEmpty();
     m_useInstead = m_problem.isEmpty() ? QString() : useInstead;
+    m_wantsCode = wantsCode && !m_problem.isEmpty();
     emit changed();
 }
 

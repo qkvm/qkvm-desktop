@@ -3,6 +3,8 @@
 #include <string>
 #include <utility>
 
+#include <QPointer>
+
 using namespace Qt::StringLiterals;
 
 namespace qkvm::core {
@@ -13,7 +15,8 @@ namespace {
 // null: what answers at its address.)
 KvmdDevice::Where asAKvmdHasIt(const OneSignIn::Where& where, const QHostAddress& at = QHostAddress())
 {
-    return KvmdDevice::Where{where.address, where.user, where.knownByCertificate, where.certificate, QString(), at};
+    return KvmdDevice::Where{where.address, where.user, where.knownByCertificate, where.certificate,
+                             QString(),     at,         where.twoFactor};
 }
 
 // (A JetKVM has a password and no user name.)
@@ -117,7 +120,20 @@ base::Result<std::unique_ptr<OneSignIn>> OneSignIn::of(const QString& family, co
         made->m_jetKvm = std::make_unique<JetKvmDevice>(asAJetKvmHasIt(where, at), password, paces.jetkvm);
         driver = made->m_jetKvm.get();
         // (Its HTTPS looked at before its password goes in the clear, as the wall's own driver's is.)
-        made->m_jetKvm->lookAtItsHttpsBeforeEverySignIn(twins);
+        if (twins) {
+            made->m_jetKvm->lookAtItsHttpsBeforeEverySignIn(
+                [calls = made->m_calls, twins](const QUrl& from,
+                                               const KvmProbe::Found& found) -> std::optional<base::Error> {
+                    const CallsOut::Open out(calls);
+                    std::optional<base::Error> twin = twins(from, found);
+                    // (The wall says aloud what it holds back, and whoever hears it may have let go of this: nothing
+                    // is sent from then on.)
+                    if (!twin && calls.wasLetGo()) {
+                        return base::Error{"given_up", "The sign-in was given up"};
+                    }
+                    return twin;
+                });
+        }
     } else if (family == "redfish"_L1) {
         // (No twin check: a server's controller is never one device by its certificate. Which server answers is its
         // driver's own question, by the mark in `where`.)
@@ -141,7 +157,10 @@ base::Result<std::unique_ptr<OneSignIn>> OneSignIn::of(const QString& family, co
         return base::Error{"invalid", "This program does not speak to that family of device itself."};
     }
     if (driver != nullptr) {
-        connect(driver, &OwnDevice::waitsForAnotherSignIn, made.get(), &OneSignIn::waitsForAnotherSignIn);
+        connect(driver, &OwnDevice::waitsForAnotherSignIn, made.get(), [one = made.get()] {
+            const CallsOut::Open out(one->m_calls);
+            emit one->waitsForAnotherSignIn();
+        });
     }
     return made;
 }
@@ -178,8 +197,54 @@ base::Error askedOnce(base::Error why)
 
 } // namespace
 
+void OneSignIn::withCode(SecretText code, const QUrl& before)
+{
+    m_codeBefore = before;
+    m_code = m_kvmd != nullptr && m_where.twoFactor ? std::move(code) : SecretText();
+}
+
+void OneSignIn::letGo(std::unique_ptr<OneSignIn> over)
+{
+    if (over != nullptr) {
+        over->m_code = SecretText();
+        const CallsOut calls = over->m_calls;
+        calls.letGo(std::move(over));
+    }
+}
+
 void OneSignIn::identify(std::function<void(base::Result<Said>)> done)
 {
+    const CallsOut::Open working(m_calls);
+    ask([calls = m_calls, done = std::move(done)](base::Result<Said> said) {
+        const CallsOut::Open out(calls);
+        done(std::move(said));
+    });
+}
+
+void OneSignIn::ask(std::function<void(base::Result<Said>)> done)
+{
+    if (m_kvmd != nullptr && !m_code.isEmpty()) {
+        // With the code first, once; and then as any other, under the session it brought. (A text of it for the driver,
+        // which writes it over.)
+        QString typed = m_code.view().toString();
+        m_code = SecretText();
+        m_kvmd->signInWithCode(
+            std::move(typed),
+            [here = QPointer<OneSignIn>(this), done = std::move(done)](const base::Result<void>& came) {
+                // (What a code came to is told whatever became of the driver it was handed to: the wall's card needs
+                // that. Whoever made this sign-in has let go of it by then, and may be gone.)
+                if (here == nullptr) {
+                    return;
+                }
+                if (!came) {
+                    done(came.error());
+                    return;
+                }
+                here->ask(done);
+            },
+            m_codeBefore);
+        return;
+    }
     if (m_kvmd != nullptr) {
         m_kvmd->identify([done = std::move(done)](const base::Result<KvmdDevice::Identity>& who) {
             if (!who) {

@@ -213,6 +213,16 @@ private slots:
         QCOMPARE(about.version, u"V0.98.3 release7"_s);
         QCOMPARE(kvmd::aboutFrom({{u"model"_s, QString(100, u'm')}}).model, QString(40, u'm'));
         QCOMPARE(kvmd::aboutFrom({{u"model"_s, QJsonArray{1}}}), kvmd::About{});
+        // A stock kvmd's, in the information every look asks for: as the wall says it.
+        const auto info = [](const QJsonValue& model, const QJsonValue& version) {
+            return QJsonObject{{u"hw"_s, QJsonObject{{u"platform"_s, QJsonObject{{u"model"_s, model}}}}},
+                               {u"system"_s, QJsonObject{{u"kvmd"_s, QJsonObject{{u"version"_s, version}}}}}};
+        };
+        QCOMPARE(kvmd::stockAboutFrom(info(u"v4plus"_s, u"4.108"_s)), (kvmd::About{u"v4plus"_s, u"kvmd 4.108"_s}));
+        QCOMPARE(kvmd::stockAboutFrom(info(QString(100, u'm'), QString(100, u'9'))),
+                 (kvmd::About{QString(40, u'm'), u"kvmd "_s + QString(32, u'9')}));
+        QCOMPARE(kvmd::stockAboutFrom(info(QJsonArray{1}, QJsonValue())), kvmd::About{});
+        QCOMPARE(kvmd::stockAboutFrom({}), kvmd::About{});
         QCOMPARE(kvmd::hostnameFrom({{u"hostname"_s, u"glkvm\n"_s}, {u"success"_s, true}}), u"glkvm"_s);
         QCOMPARE(kvmd::hostnameFrom({}), QString());
     }
@@ -396,6 +406,13 @@ private slots:
         QCOMPARE(status.temperature, std::optional<double>(42.5));
         QCOMPARE(status.model, u"RM10"_s);
         QCOMPARE(status.version, u"V0.98.3"_s);
+        // (What a KVM that is no stock one has of a stock kvmd in it is not what it is known by; a stock one's is.)
+        looked.info->insert(u"system"_s, QJsonObject{{u"kvmd"_s, QJsonObject{{u"version"_s, u"3.291"_s}}}});
+        QCOMPARE(kvmd::statusFrom(looked).version, u"V0.98.3"_s);
+        looked.about = {};
+        QCOMPARE(kvmd::statusFrom(looked).version, QString());
+        looked.isStock = true;
+        QCOMPARE(kvmd::statusFrom(looked).version, u"kvmd 3.291"_s);
         QCOMPARE(status.ports.size(), 3);
         QCOMPARE(status.shownPort, 1);
         QVERIFY(status.hasPicture);

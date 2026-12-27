@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -20,6 +21,7 @@
 #include <QQuickItem>
 #include <QQuickWindow>
 #include <QRegularExpression>
+#include <QScreen>
 #include <QSignalSpy>
 #include <QStyleHints>
 #include <QTemporaryDir>
@@ -147,6 +149,15 @@ protected:
         engine.loadFromModule("Qkvm", "Main");
         return engine.rootObjects().size() == 1 ? qobject_cast<QQuickWindow*>(engine.rootObjects().constFirst())
                                                 : nullptr;
+    }
+
+    // The screen at one of Windows' scales (runScreensTests makes them).
+    static QScreen* screenAt(int percent)
+    {
+        const QList<QScreen*> screens = QGuiApplication::screens();
+        const auto found = std::ranges::find_if(
+            screens, [&](const QScreen* one) { return qFuzzyCompare(one->devicePixelRatio(), percent / 100.0); });
+        return found != screens.end() ? *found : nullptr;
     }
 
     // Somebody is signed in: the window shows its wall.
@@ -351,7 +362,7 @@ protected:
         for (int frames = 0; frames < 400; ++frames) {
             QSignalSpy drawn(window, &QQuickWindow::frameSwapped);
             window->update();
-            static_cast<void>(drawn.wait(2000));
+            static_cast<void>(drawn.wait(QTest::defaultTryTimeout.load()));
             if (!aCardGlides(window->contentItem())) {
                 return;
             }
@@ -538,6 +549,15 @@ protected:
         return qkvm::ui::shown(qkvm::ui::menuFor(of));
     }
 
+    // That menu with these holes of the KVM's firmware told in it.
+    static QVariantMap withHoles(const QList<qkvm::core::FirmwareHole>& holes, QVariantMap menu = menuOfAKvm())
+    {
+        qkvm::ui::Menu told;
+        told.firmware = qkvm::core::FirmwareWarning{u"1.10.3"_s, u"Install it on the KVM's <b>own</b> page."_s, holes};
+        menu[u"firmware"_s] = qkvm::ui::shown(told).value(u"firmware"_s);
+        return menu;
+    }
+
     // The menu of several made-up machines, two KVMs with a power board each and a server, as the
     // program's own rules make it; and the machines themselves, as a question about them names them.
     static qkvm::ui::Menu menuOfSeveral()
@@ -636,6 +656,7 @@ protected:
         kvm.called = u"NAS"_s;
         // (As a sentence calls it: set off, as whoever knows the KVM hands it over.)
         kvm.inASentence = u"\"NAS\""_s;
+        kvm.family = u"kvmd"_s;
         kvm.name = u"NAS"_s;
         kvm.address = u"192.168.1.22"_s;
         kvm.user = u"admin"_s;
@@ -906,6 +927,10 @@ protected:
 
     static bool revealConsoleItem(QQuickWindow* window, const QString& name)
     {
+        const auto isThere = [&] {
+            const auto* item = theOne(window, name);
+            return item != nullptr && isSeen(item) && isInside(window, item);
+        };
         if (const auto* item = theOne(window, name); item != nullptr && isSeen(item))
             return true;
         for (const QString& menu : {u"consoleMoreButton"_s, u"inputMoreButton"_s}) {
@@ -913,14 +938,20 @@ protected:
             if (button == nullptr || !isSeen(button))
                 continue;
             clickOn(window, button);
-            const bool found = QTest::qWaitFor(
-                [&] {
-                    const auto* item = theOne(window, name);
-                    return item != nullptr && isSeen(item) && isInside(window, item);
-                },
-                500);
-            if (found)
+            // (It opens, or More has gone with the frame before the click, as its row got the room for all its tools:
+            // this one is in the row then, or in the other row's menu. A menu's own name is its button's without the
+            // last word, and what went into it did before it opened.)
+            const auto* its = window->findChild<QObject*>(menu.chopped(6));
+            const auto isOpen = [its] { return its->property("opened").toBool(); };
+            if (its == nullptr || !QTest::qWaitFor([&] { return isThere() || isOpen() || !isSeen(button); }))
+                return false;
+            if (isThere())
                 return true;
+            if (!isOpen())
+                continue;
+            const auto* item = theOne(window, name);
+            if (item != nullptr && its->property("contentItem").value<QQuickItem*>()->isAncestorOf(item))
+                return QTest::qWaitFor(isThere);
             QTest::keyClick(window, Qt::Key_Escape);
         }
         return false;
@@ -978,7 +1009,7 @@ protected:
         }
         clickOn(window, more);
         const QObject* menu = window->findChild<QObject*>(u"moreMenu"_s);
-        if (menu == nullptr || !QTest::qWaitFor([&] { return menu->property("opened").toBool(); }, 2000)) {
+        if (menu == nullptr || !QTest::qWaitFor([&] { return menu->property("opened").toBool(); })) {
             qWarning("More does not open");
             return false;
         }
@@ -1006,7 +1037,7 @@ protected:
             asItShouldBe = false;
         }
         QTest::keyClick(window, Qt::Key_Escape);
-        static_cast<void>(QTest::qWaitFor([&] { return !menu->property("opened").toBool(); }, 2000));
+        static_cast<void>(QTest::qWaitFor([&] { return !menu->property("opened").toBool(); }));
         return asItShouldBe;
     }
 
@@ -1088,6 +1119,10 @@ int runScreensTests(int argc, char* argv[], const QList<int>& scales = {})
     }
     described.reset();
     qkvm::ui::prepareApplication();
+    // How long a wait has that names no time of its own: it is for something to be there, drawn or answered, and how
+    // soon is not what is looked at. With Qt's five seconds a PC with other work was red: 5.15 s for a picture to be
+    // refused. Where the time is what a case is about, the wait names it.
+    QTest::defaultTryTimeout = std::chrono::seconds(30);
     Tests test;
     return QTest::qExec(&test, argc, argv);
 }

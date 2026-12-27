@@ -466,9 +466,13 @@ public:
     // its own host, where a JetKVM answered there (`overHttps`): its kept password goes there, to what
     // shows what that answer showed (ontoHttps(), by the wall's own otherWay, JetKvmDevice::Pace).
     // (And the sign-in is held to twinCheckFor(id), as the wall's own driver's are.)
+    //
+    // `twoFactor`: whether it asks for a two-factor code from this change on (OwnKvm::twoFactor; nothing: as its card
+    // has it). One that does is never sent the kept password alone (OneSignIn::withCode).
     base::Result<std::unique_ptr<OneSignIn>> signerIn(const QString& id, const QUrl& address, const QString& user,
                                                       const DriverPaces& paces,
-                                                      const std::optional<KvmProbe::Found>& overHttps = std::nullopt);
+                                                      const std::optional<KvmProbe::Found>& overHttps = std::nullopt,
+                                                      std::optional<bool> twoFactor = std::nullopt);
     // The mark what answers at a KVM's address is held to by every driver of it, the wall's and every sign-in's
     // (OneSignIn::Where::machine): a JetKVM's, the number it is known by (OwnKvm::number, J5); a server's
     // controller's, the mark its server is kept by (OwnKvm::machine); a PC with Intel AMT's, the number of the PC its
@@ -734,6 +738,11 @@ public:
     // knows otherwise by now (notWhereItWas), as an action asked for it is.
     void setOpenIn(const QString& machine, const OpenIn& typed, const QString& ownMark,
                    std::function<void(base::Result<OpenIn>)> done) override;
+    // A two-factor code typed for a KVM, to its driver (KvmdDevice::signInWithCode, with its codes and its pace): the
+    // KVM the box was opened for (`ownMark`), or none ("machine_changed": nothing was sent). It is not "one thing at a
+    // time" of a KVM (its driver keeps codes apart by itself), and an edit is not held up by it.
+    void typeCode(const QString& machine, QString code, const QString& target, const QString& ownMark,
+                  std::function<void(base::Result<void>)> done) override;
     // Why nothing is sent to a KVM that was not asked yet: "not_asked_yet", a code of the
     // program's own, and one sentence. (It speaks of "a password" and not of "its password":
     // a KVM that was taken from a file without one has none.)
@@ -1056,6 +1065,10 @@ private:
     std::function<void(base::Result<Answer>)> owedBy(Held& one, std::function<void(base::Result<Answer>)> done);
     // Lets a KVM's driver go, and tells whoever it still owes an answer `why` none comes.
     void letGo(Held& one, const base::Error& why);
+    // The session held of the sign-in of `was`, a KVM's driver until now, is given up where it is of one that asks for
+    // a two-factor code and no driver of the wall signs in by the very same any more: its KVM was taken off, or is
+    // signed in to otherwise from now on (KvmdDevice::forgetTheSession).
+    void endItsSession(OwnDevice* was) const;
     // What change() and knowBy() both do; `what` is what could not be saved, in the server's
     // words. `saidYesTo`: the certificate it is to be known by is one somebody was shown and said
     // yes to, and the kept password goes with it on that word, not by signerIn()'s rule.

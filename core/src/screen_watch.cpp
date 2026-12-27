@@ -25,6 +25,7 @@
 #include <QSaveFile>
 #include <QThread>
 
+#include <qkvm/base/write_under_way.h>
 #include <qkvm/core/data_folder.h>
 #include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/strict_json.h>
@@ -57,7 +58,8 @@ private:
 };
 
 // What a watch that went with changes of its files still under way leaves to the program's application object
-// (~ScreenWatch): those of its threads that are not done. Its end waits for the changes, however long a disk takes,
+// (~ScreenWatch): those of its threads that are not done. Its end waits for the changes, however long a disk takes
+// (and the program's very last, ui::LastEnd, for half a minute: each change is counted there too, base::WriteUnderWay),
 // and for nothing else. (F3 of the outside code review of 0.4.0: every thread was handed over, and the application's
 // end waited for a stalled read of a picture behind a write that ended a moment after the watch had waited as long as
 // it does. The reads have a thread of their own since, which is never handed over, and no change waits behind a read:
@@ -334,15 +336,15 @@ void ScreenWatch::filing(std::function<void()> task, QThreadPool* where)
     ++*m_outstanding;
     ++*m_changing;
     (where != nullptr ? where : m_files.get())
-        ->start(
-            [told = m_times.whileFiling, outstanding = m_outstanding, changing = m_changing, task = std::move(task)] {
-                const Counted counted(*outstanding);
-                const Counted changed(*changing);
-                if (told) {
-                    told();
-                }
-                task();
-            });
+        ->start([told = m_times.whileFiling, outstanding = m_outstanding, changing = m_changing,
+                 atTheEnd = std::make_shared<const base::WriteUnderWay>(), task = std::move(task)] {
+            const Counted counted(*outstanding);
+            const Counted changed(*changing);
+            if (told) {
+                told();
+            }
+            task();
+        });
 }
 
 void ScreenWatch::reading(std::function<void()> task, QThreadPool* after)
@@ -1468,7 +1470,8 @@ void ScreenWatch::write()
     ++*m_changing;
     const std::function<void()>& saving = m_times.whileSaving;
     const std::function<void()>& saved = m_times.whenSaved;
-    m_state->start([snapshot = m_snapshot, saving, saved, outstanding = m_outstanding, changing = m_changing] {
+    m_state->start([snapshot = m_snapshot, saving, saved, outstanding = m_outstanding, changing = m_changing,
+                    atTheEnd = std::make_shared<const base::WriteUnderWay>()] {
         const Counted counted(*outstanding);
         const Counted changed(*changing);
         QByteArray content;

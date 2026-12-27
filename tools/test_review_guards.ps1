@@ -35,6 +35,35 @@ if ($gate -notmatch '(?m)^\s*Remove-Item -LiteralPath \$first -ErrorAction Ignor
     $gate -notmatch '(?m)^\s*ctest --preset \$preset --output-junit \$first\s*$') {
     $problems.Add('L-1: tools/check.ps1 no longer writes each run''s first results anew.')
 }
+# clang-tidy looks at each file once, and at one that a switch of the program's own turns into another file twice: by a
+# list made next to the build's own (common.ps1, Write-CommandsOnce), here from a made-up one.
+if ($gate -notmatch '(?m)^\s*Write-CommandsOnce ''build\\debug\\compile_commands\.json'' ''build\\tidy\\compile_commands\.json''\s*$' -or
+    $gate -notmatch '(?m)^\s*\$said = clang-tidy -p build\\tidy --quiet \$_ 2>&1\s*$') {
+    $problems.Add('tools/check.ps1 no longer has clang-tidy look at each file once, by the list Write-CommandsOnce makes.')
+}
+$once = Join-Path ([IO.Path]::GetTempPath()) "qkvm-commands-$PID"
+try {
+    New-Item -ItemType Directory -Path $once | Out-Null
+    $made = @(
+        @{ directory = 'C:/b'; command = 'cl -DQKVM_NAMED="a" -c C:/s/twice.cpp'; file = 'C:/s/twice.cpp'; output = '1' }
+        @{ directory = 'C:/b'; command = 'cl -DQKVM_NAMED="b" -DQT_LIB -c C:\s\twice.cpp'; file = 'C:\s\twice.cpp'; output = '2' }
+        @{ directory = 'C:/b'; command = 'cl -c C:/s/switched.cpp'; file = 'C:/s/switched.cpp'; output = '3' }
+        @{ directory = 'C:/b'; command = 'cl -DQKVM_SWITCH -c C:/s/switched.cpp'; file = 'C:/s/switched.cpp'; output = '4' }
+        @{ directory = 'C:/b'; command = 'cl -DQKVM_SWITCH -DQT_LIB -c C:/s/switched.cpp'; file = 'C:/s/switched.cpp'; output = '5' })
+    ConvertTo-Json -InputObject $made | Set-Content -LiteralPath "$once/made.json" -Encoding utf8
+    $kept = & {
+        . "$root/tools/common.ps1"
+        Write-CommandsOnce "$once/made.json" "$once/tidy/compile_commands.json" | Out-Null
+        @(Get-Content -LiteralPath "$once/tidy/compile_commands.json" -Raw | ConvertFrom-Json)
+    }
+    if ((@($kept | ForEach-Object { $_.output }) -join ',') -cne '1,3,4' -or $kept[2].command -cne $made[3].command) {
+        $problems.Add("tools/common.ps1, Write-CommandsOnce: of five made-up entries, two files and a switch, 1, 3 and 4 are to be kept, and $(@($kept | ForEach-Object { $_.output }) -join ', ') were.")
+    }
+} catch {
+    $problems.Add("tools/common.ps1, Write-CommandsOnce: $_")
+} finally {
+    Remove-Item -LiteralPath $once -Recurse -Force -ErrorAction Ignore
+}
 # -j1 as an option of its own: -j16 is not it (L-3, G2).
 if ($gate -notmatch '(?m)^\s*ctest --preset \$preset --rerun-failed --output-on-failure -j1(?![\w])') {
     $problems.Add('T-1: a retry must explicitly use -j1 even when CTEST_PARALLEL_LEVEL is 4.')
@@ -436,7 +465,8 @@ if ($BuildDir) {
         test_ui_wall_screens = @{ Debug = 840; RelWithDebInfo = 840; Release = 600 }
         test_ui_bar_screens = @{ Debug = 1050; RelWithDebInfo = 1050; Release = 600 }
         test_ui_console_screens = @{ Debug = 1100; RelWithDebInfo = 1100; Release = 600 }
-        test_ui_box_screens = @{ Debug = 950; RelWithDebInfo = 950; Release = 600 }
+        test_ui_box_screens = @{ Debug = 700; RelWithDebInfo = 700; Release = 600 }
+        test_ui_kvm_box_screens = @{ Debug = 700; RelWithDebInfo = 700; Release = 600 }
         # The two boxes' screens (PERF, 2026-11-15; ui/CMakeLists.txt).
         test_ui_own_files_screens_use = @{ Debug = 300; RelWithDebInfo = 300; Release = 600 }
         test_ui_own_files_screens_hold = @{ Debug = 280; RelWithDebInfo = 280; Release = 600 }
@@ -654,6 +684,8 @@ $seams = [ordered]@{
     # Windows' own fetcher where Windows' list of roots goes on.)
     'whileRefusing'      = @('core/include/qkvm/core/certificate_fetches.h', 'core/src/certificate_fetches.cpp')
     'insteadOfWindows'   = @('core/include/qkvm/core/certificate_fetches.h', 'core/src/certificate_fetches.cpp')
+    # (The asker's for lists of revoked certificates: a test's own answer to whether a list's place is there.)
+    'placeIsThere'       = @('core/include/qkvm/core/certificate_revocation.h', 'core/src/certificate_revocation.cpp')
     # (The engine's, 9-C1: a test holds a decoding there, past the end of its window.)
     'packetTaken'        = @('engine/include/qkvm/engine/gpu.h', 'engine/src/gpu_core.h')
 }
@@ -718,6 +750,7 @@ function Remove-LineComments([string] $text) {
 $filledByPlace = @(
     @{ Struct = 'Pace'; Owner = 'KvmdDevice'; Header = 'core/include/qkvm/core/kvmd_device.h'; Files = @('core/include/qkvm/core/kvmd_device.h', 'core/src/kvmd_device.cpp') }
     @{ Struct = 'Limits'; Owner = 'ServerScreen'; Header = 'core/include/qkvm/core/server_screen.h'; Files = @('core/include/qkvm/core/server_screen.h', 'core/src/server_screen.cpp') }
+    @{ Struct = 'Pace'; Owner = 'CertificateRevocation'; Header = 'core/include/qkvm/core/certificate_revocation.h'; Files = @('core/include/qkvm/core/certificate_revocation.h', 'core/src/certificate_revocation.cpp') }
     @{ Struct = 'Own'; Owner = 'LocalWall'; Header = 'core/include/qkvm/core/local_wall.h'; Files = @('core/include/qkvm/core/local_wall.h', 'core/src/local_wall.cpp') }
 )
 # The place among a struct's members (1 for the first) of the first that is one of $names; -1 where there is none, or
@@ -876,6 +909,12 @@ $knownLines = [ordered]@{
         'Hook& one = theHook();'
         'void insteadOfWindows(std::function<bool(const QString& address, unsigned long flags, const void* credentials)> hook)'
         'Hook& one = theHook();'
+    )
+    'core/include/qkvm/core/certificate_revocation.h' = @(
+        'std::function<bool(const QString& name)> placeIsThere{};'
+    )
+    'core/src/certificate_revocation.cpp' = @(
+        'auto by = m_pace.placeIsThere;'
     )
     'bmc/include/qkvm/bmc/aspeed.h' = @(
         'void whileReading(std::function<void()> atBlocks) { m_whileReading = std::move(atBlocks); }'

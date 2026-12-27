@@ -2,11 +2,14 @@
 
 #include <QScreen>
 
+#include <qkvm/core/firmware_holes.h>
+
 #include "screens_test.h"
 
 // A machine shown large at a scale of its own pixels (b10), as a person sees it and points at it: the
 // picture laid out by the pictures that come, and every pixel of the machine's screen within reach of
-// the pointer, wherever it is scrolled to. (A program of its own: the console's is long enough.)
+// the pointer, wherever it is scrolled to. (A program of its own: the console's is long enough. And the wall's cards at
+// every width and scale are in test_scaled_card_screens.cpp, which take as long as all of these.)
 class TestScaledScreens : public ScreensTest {
     Q_OBJECT
 
@@ -38,21 +41,12 @@ class TestScaledScreens : public ScreensTest {
         return u"%1, %2 for %3, %4"_s.arg(said.x()).arg(said.y()).arg(wanted.x()).arg(wanted.y());
     }
 
-    // The screen at one of Windows' scales (main: 100, 125 and 150 %).
-    static QScreen* screenAt(int percent)
-    {
-        const QList<QScreen*> screens = QGuiApplication::screens();
-        const auto found = std::ranges::find_if(
-            screens, [&](const QScreen* one) { return qFuzzyCompare(one->devicePixelRatio(), percent / 100.0); });
-        return found != screens.end() ? *found : nullptr;
-    }
-
     // One frame drawn.
     static void aFrame(QQuickWindow* window)
     {
         QSignalSpy drawn(window, &QQuickWindow::frameSwapped);
         window->update();
-        static_cast<void>(drawn.wait(2000));
+        static_cast<void>(drawn.wait(QTest::defaultTryTimeout.load()));
     }
 
     // What is not so of the header's row as it stands, this wide: where the row has the room for all its tools, More
@@ -94,6 +88,27 @@ class TestScaledScreens : public ScreensTest {
             return u"the tools do not stand at the right"_s + stand;
         }
         return {};
+    }
+
+    // The texts in this that are seen and are not whole: cut short, wider or higher than the place they have, or past
+    // this edge at the right.
+    static QStringList notWhole(const QQuickItem* in, qreal right)
+    {
+        QStringList found;
+        if (!in->isVisible()) {
+            return found;
+        }
+        if (in->inherits("QQuickText") &&
+            (in->property("truncated").toBool() || in->property("contentWidth").toReal() > in->width() + 0.5 ||
+             in->property("contentHeight").toReal() > in->height() + 0.5 ||
+             in->mapToScene(QPointF(in->width(), 0)).x() > right + 0.5)) {
+            found.append(in->property("text").toString());
+        }
+        const QList<QQuickItem*> children = in->childItems();
+        for (const QQuickItem* child : children) {
+            found.append(notWhole(child, right));
+        }
+        return found;
     }
 
 private slots:
@@ -154,7 +169,7 @@ private slots:
         QStringList wrong;
         const auto lookAt = [&](int width) {
             window->resize(width, 500);
-            static_cast<void>(QTest::qWaitFor([&] { return window->width() == width; }, 2000));
+            static_cast<void>(QTest::qWaitFor([&] { return window->width() == width; }));
             aFrame(window);
             if (const QString said = whatIsWrongWithTheHeader(window); !said.isEmpty()) {
                 wrong.append(u"%1 px: %2"_s.arg(width).arg(said));
@@ -177,6 +192,89 @@ private slots:
             }
         }
         QVERIFY2(wrong.isEmpty(), qPrintable(wrong.mid(0, 12).join(u'\n')));
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // What is told of a machine's firmware, in the narrowest window there is, at Windows' scales: an HPE iLO 7's, whose
+    // way to update is the longest of the web's own list, and the longest a server may say. Every line of it is whole,
+    // in the menu and in the box of what is known.
+    void whatIsToldOfAFirmwareIsWholeInTheNarrowestWindow_data()
+    {
+        QTest::addColumn<int>("percent");
+        QTest::addColumn<bool>("listed");
+        for (const int percent : {100, 125, 150}) {
+            QTest::addRow("%d %%, of an iLO 7", percent) << percent << true;
+            QTest::addRow("%d %%, the longest there may be", percent) << percent << false;
+        }
+    }
+
+    void whatIsToldOfAFirmwareIsWholeInTheNarrowestWindow()
+    {
+        QFETCH(int, percent);
+        QFETCH(bool, listed);
+        const QString sentence = u"word "_s.repeated(40) + QString(200, u'W');
+        const std::optional<qkvm::core::FirmwareWarning> found =
+            listed ? qkvm::core::FirmwareHoles::shipped().of(u"redfish"_s, u"ProLiant Compute DL380 Gen12"_s,
+                                                             u"1.25.02 Jan 01 2026"_s)
+                   : qkvm::core::FirmwareWarning{QString(200, u'9'),
+                                                 sentence,
+                                                 {{u"one"_s, sentence, sentence, QStringList(16, QString(200, u'N')),
+                                                   QUrl(u"https://www.example.com/one"_s)}}};
+        QVERIFY(found.has_value());
+        const qkvm::core::FirmwareWarning warning = found.value_or(qkvm::core::FirmwareWarning{});
+        qkvm::ui::Menu told;
+        told.firmware = warning;
+        QVariantMap menu = menuOfAKvm();
+        menu[u"firmware"_s] = qkvm::ui::shown(told).value(u"firmware"_s);
+
+        QScreen* screen = screenAt(percent);
+        QVERIFY2(screen != nullptr, "no screen at that scale");
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        wall.machines()->setTiles(qkvm::ui::pretendWall());
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        qkvm::ui::ActionsView actions;
+        actions.setAllowed(true);
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall, &actions);
+        QVERIFY(window != nullptr);
+        window->setScreen(screen);
+        window->setPosition(screen->geometry().topLeft() + QPoint(40, 40));
+        const int narrowest = window->minimumWidth();
+        window->resize(narrowest, 600);
+        QVERIFY(bringUp(window));
+        QTRY_COMPARE(window->devicePixelRatio(), percent / 100.0);
+        QTRY_COMPARE(window->width(), narrowest);
+        const QString picture = u"firmware-narrowest-%1-%2"_s.arg(percent).arg(listed ? u"ilo7"_s : u"longest"_s);
+
+        actions.showMenu(menu);
+        QTRY_VERIFY(theOneSeen(window, u"firmwareUpdate"_s) != nullptr);
+        letTheWallComeToRest(window);
+        const QQuickItem* note = theOneSeen(window, u"menuFirmware"_s);
+        QVERIFY(note != nullptr);
+        const QQuickItem* update = theOneSeen(window, u"firmwareUpdate"_s);
+        QVERIFY(update->property("text").toString().endsWith(warning.how));
+        const QRectF place = note->mapRectToScene(QRectF(QPointF(), note->size()));
+        QVERIFY(place.right() <= window->width());
+        QCOMPARE(notWhole(note, place.right()), QStringList());
+        const QQuickItem* known = theOneSeen(window, u"firmwareKnown"_s);
+        QVERIFY(known != nullptr);
+        QVERIFY(known->mapToScene(QPointF(0, known->height())).y() <= place.bottom());
+        QVERIFY(tabTo(window->contentItem(), u"firmwareKnown"_s));
+        keepPictureOf(window, picture + u"-menu"_s);
+
+        QTest::keyClick(window, Qt::Key_Space);
+        QObject* box = window->findChild<QObject*>(u"firmwareBox"_s);
+        QVERIFY(box != nullptr);
+        QTRY_VERIFY(box->property("opened").toBool());
+        letTheWallComeToRest(window);
+        const auto* list = box->property("contentItem").value<QQuickItem*>();
+        const QRectF inside = list->mapRectToScene(QRectF(QPointF(), list->size()));
+        QVERIFY(inside.right() <= window->width());
+        QVERIFY(saying(list, warning.holes.constFirst().says) != nullptr);
+        QCOMPARE(notWhole(list, inside.right()), QStringList());
+        keepPictureOf(window, picture + u"-known"_s);
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 

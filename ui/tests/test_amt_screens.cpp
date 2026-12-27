@@ -246,7 +246,7 @@ public:
         }
         static_cast<void>(colours->setProperty("scheme", static_cast<int>(lookTold)));
         const bool dark = theme != u"light"_s;
-        return QTest::qWaitFor([colours, dark] { return colours->property("dark").toBool() == dark; }, 1000);
+        return QTest::qWaitFor([colours, dark] { return colours->property("dark").toBool() == dark; });
     }
 
     QTemporaryDir folder;
@@ -733,7 +733,7 @@ DiscoverKvms { objectName: "amtSearch" }
             QVERIFY(typeInto(program, u"kvmUser"_s, u"admin"_s));
             QVERIFY(typeInto(program, u"kvmPassword"_s, u"secret"_s));
             clickOn(program.window(), seen(program.window(), u"kvmAdd"_s));
-            QTRY_VERIFY_WITH_TIMEOUT(adding.busy(), 5000);
+            QTRY_VERIFY(adding.busy());
             QTRY_VERIFY_WITH_TIMEOUT(!adding.busy(), 60000);
         };
 

@@ -89,6 +89,8 @@ public:
     core::WallFeed& feed() override { return m_feed; }
     // Where the server is, as the client speaks to it.
     QUrl address() const { return m_client.address(); }
+    // Whether it is spoken to over HTTPS and known by no certificate: it is let in where Windows trusts what it shows.
+    bool isTakenOnWindowsWord() const;
     // Opaque, memory-only partition for sharing live video; never a session token.
     QString liveIdentity() const;
     // Whether somebody is at its wall: signed in, with or without contact.
@@ -191,6 +193,10 @@ private:
     // Whether a call failed because of the server's certificate; if so, everything with this server
     // stops until somebody has looked at it.
     bool stoppedForItsCertificate(const base::Error& error);
+    // Its certificate is known to have been revoked (ServerClient::certificateRevoked): the wall is left, and
+    // `sentence` said where a server is named. There is nothing to say yes to, and no session goes until it shows
+    // another one. A server nobody sits before asks again by itself (notComeTo).
+    void leaveForRevoked(const QString& sentence);
     // The first question to a server, before any other: whether a QKVM answers there, and one
     // that speaks this program's version of its API. Only such a one is asked who is signed in.
     void askWhatAnswersThere();
@@ -234,6 +240,9 @@ private:
     // Whoever is at its wall is this account: where it is a display link's, this PC is a wall
     // screen of this server from now on (markScreensIn).
     void noteWhoIsThere(const core::Account& account);
+    // The server said, while the wall is up, who is at it: `whoChanged` where that is another person than it said last,
+    // or one who may do other things now. (It is asked again and again: askWhoItIsNow.)
+    void nowThereIs(const core::Account& account);
     // Asks what answers at the server's address now, and runs `then` only where that is a QKVM
     // which speaks this program's version of its API. Before anything that says who asks goes
     // there: a kept session, a display link, a password. Where it is none, or nothing answers,
@@ -308,6 +317,8 @@ private:
     QString m_account;
     bool m_manages = false; // whoever is signed in is an admin
     QString m_role;         // and what the server lets them do (SessionView::role)
+    // Who is at its wall, as it was said last (entered, whoChanged); nothing: nobody is.
+    std::optional<core::Account> m_who;
     bool m_asksName = false;
     bool m_asksCode = false;
     // The server said of itself that it was restarted locked and that nobody has signed in since:

@@ -741,7 +741,10 @@ KvmAdding::KvmAdding(LocalWall& wall, Pace pace, QObject* parent)
     m_probe.askAtEachAddress();
 }
 
-KvmAdding::~KvmAdding() = default;
+KvmAdding::~KvmAdding()
+{
+    letTheDriverGo();
+}
 
 void KvmAdding::later(std::function<void()> what)
 {
@@ -830,6 +833,8 @@ void KvmAdding::add(Typed typed, std::function<void(base::Result<Added>)> done)
     m_kvm.user = user.value();
     m_kvm.group = group.value();
     m_password = SecretText::takenFrom(typed.password);
+    m_twoFactor = typed.twoFactor;
+    m_code = SecretText::takenFrom(typed.code);
     m_keepBoth = typed.keepBoth;
     // One that is on the wall is not asked what it is: that is known. Nor is what stands where the settings keep a KVM
     // this version does not show: none is put there (T33).
@@ -1015,6 +1020,7 @@ void KvmAdding::probed(const KvmProbe::Found& found)
     }
     // (Of the family it said it is of: the one it is kept as, and signed in to as.)
     m_kvm.kind = family;
+    m_kvm.twoFactor = m_twoFactor && family == "kvmd"_L1;
     // (And at the address of its name where it said so: KvmProbe::Found::at, null at an address typed as a number.)
     m_answeredAt = found.at;
     // What it is known by from now on: the certificate it has just shown, or Windows' word.
@@ -1063,8 +1069,8 @@ void KvmAdding::signIn()
     // is known by, whatever it answers, that one may be what answers the plain way too, and nothing goes to it (from
     // the third reading of the twins, L4).
     // (Nothing is known of which JetKVM it is, nor of which server a controller serves: what answers is taken, J5.)
-    const OneSignIn::Where where{m_address, m_kvm.user,   m_kvm.knownByCertificate, m_kvm.certificate, QString(), {},
-                                 0,         ServerPlace{}};
+    const OneSignIn::Where where{m_address, m_kvm.user,    m_kvm.knownByCertificate, m_kvm.certificate, QString(), {},
+                                 0,         ServerPlace{}, m_kvm.twoFactor};
     // What is added at a name is signed in to at the address of that name where it answered the probe, and at no other
     // that the name may be found at by then (T30): a kvmd, a JetKVM, a server's controller, a PC's engine. (A VNC
     // server is asked nothing first, and has none.)
@@ -1081,9 +1087,12 @@ void KvmAdding::signIn()
         return;
     }
     m_device = std::move(made).value();
-    m_device->identify([this, turn = m_turn](const base::Result<OneSignIn::Said>& who) {
-        if (turn == m_turn) {
-            identified(who);
+    m_device->withCode(std::exchange(m_code, SecretText()));
+    // (Whether this is there first, and then whose answer it is, as KvmEditing::askWhoItIs asks it: a driver that was
+    // let go of in the middle of its work ends that first.)
+    m_device->identify([here = QPointer<KvmAdding>(this), turn = m_turn](const base::Result<OneSignIn::Said>& who) {
+        if (here != nullptr && turn == here->m_turn) {
+            here->identified(who);
         }
     });
 }
@@ -1168,11 +1177,9 @@ void KvmAdding::giveUp()
 
 void KvmAdding::letTheDriverGo()
 {
-    // The driver that signed in was made for this, and goes with it: a turn of the loop later,
-    // since it may be in the middle of handing over what it found.
-    if (OneSignIn* over = m_device.release()) {
-        over->deleteLater();
-    }
+    // The driver that signed in was made for this, and goes with it: no password and no code goes out once this is
+    // given up (CallsOut).
+    OneSignIn::letGo(std::move(m_device));
 }
 
 void KvmAdding::finish(base::Result<Added> result)
@@ -1183,6 +1190,8 @@ void KvmAdding::finish(base::Result<Added> result)
     // Nothing of what was typed is kept here any longer, the password least of all.
     letTheDriverGo();
     m_password = SecretText();
+    m_twoFactor = false;
+    m_code = SecretText();
     m_keepBoth = false;
     m_kvm = OwnKvm{};
     m_address.clear();

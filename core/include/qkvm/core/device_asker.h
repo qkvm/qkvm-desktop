@@ -20,6 +20,7 @@
 #include <QUrlQuery>
 
 #include <qkvm/base/result.h>
+#include <qkvm/core/certificate_revocation.h>
 #include <qkvm/core/network_end.h>
 #include <qkvm/core/tls.h>
 
@@ -167,6 +168,18 @@ public:
         // "done" unsaid (the outside review of 0.2.1). Not with `endless`: such a question is not fit to be sent.
         // Forever: no such time.
         QDeadlineTimer outBy{QDeadlineTimer::Forever};
+        // Whom it is for, where whoever that is may go while it is out and its line stays (a sign-in, and a two-factor
+        // code: what the device says to them is heard by their line where their driver was let go of meanwhile, as by
+        // whoever pressed Cancel). It is looked at wherever its time is (`outBy`): once whom it is for is gone, nothing
+        // of it goes that has not gone, and it ends there and then (notWanted). On a line that is being made for it:
+        // let go of at once, or, let in all the same, stopped before a byte of it goes. On a line kept: up to where Qt
+        // starts it, a turn after it was asked where it has a body, or over plain HTTP, where it goes on a line of this
+        // program's own as one that goes out by a time does, up to where it is said to that line. Given to a line that
+        // was let in, it is on its way: nothing calls it back, and its answer is waited for. Not with `endless`: such a
+        // question is not fit to be sent. None: it goes whoever is gone. Only for a question that Qt never sends twice
+        // (a POST): over HTTPS Qt may send a GET again, on another line, and one stopped there would be told as one of
+        // which nothing went, where the first may have gone.
+        std::optional<QPointer<const QObject>> wantedBy;
         // Headers of the question beside the asker's own: only "If-Match" and "Accept", with a
         // value that prints and is one line. Any other, "Authorization", "Cookie" and "Host" among
         // them, and the question is refused before anything goes ("invalid"): nothing of the
@@ -300,6 +313,8 @@ public:
     static base::Error certificateOfAnUnknownSigner(const QString& host); // (kvm::bySignerSentence)
     // Known by Windows' word, and its chain as sent stops short (kvm::Objected::ChainNotSent).
     static base::Error certificateChainNotSent();
+    // Known by Windows' word, and its maker revoked what it showed (certificate_revocation.h).
+    static base::Error certificateRevoked();
     static base::Error certificateNotRead();
     // A question this program does not ask: another way of asking than its four, or a header that
     // is not one of the few it sends. Nothing went.
@@ -315,6 +330,9 @@ public:
     // A question that goes out by a time (Ask::outBy) would have gone later: nothing of it went.
     static base::Error tooLate();
     static constexpr const char* tooLateCode = "too_late";
+    // Whom a question was for (Ask::wantedBy) was gone before it went: nothing of it did.
+    static base::Error notWanted();
+    static constexpr const char* notWantedCode = "not_wanted";
     // ...or the device said something on the line made for it before it was asked: nothing of it went there either.
     static base::Error spokeFirst();
     static constexpr const char* spokeFirstCode = "spoke_first";
@@ -331,6 +349,10 @@ signals:
 
 private:
     void later(std::function<void()> what);
+    // A certificate came to be known as revoked: what is out on a line that showed it is ended, told as that, and where
+    // a line of these did, none of these is used again. (But a question that does something to the computer, and is
+    // out: its answer is all that says whether it was done.)
+    void lookAtWhatWasLetIn();
     // An answer without end over plain HTTP, asked on a line of this program's own (own_line_reply.h): `url` as the
     // question goes, `request` with every header it carries.
     base::Result<QNetworkReply*> onALineOfItsOwn(const QUrl& url, const QNetworkRequest& request, int quietMs);
@@ -361,6 +383,7 @@ private:
     const bool m_windowsOwnTls = useWindowsOwnTls();
     // Ended off the interface thread, its questions with it here (network_end.h): its end may wait five seconds.
     OwnNetwork m_network = ownNetwork();
+    LinesOnWindowsWord m_onWindowsWord; // (m_network's, and the managers that take its place where they have to)
     QByteArray m_shownCertificate;
     bool m_toldItsCertificate = false; // showedItsCertificate was said
     bool m_oneConnection = false;      // keepToOneConnection
