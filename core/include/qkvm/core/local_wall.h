@@ -20,6 +20,7 @@
 #include <qkvm/core/jetkvm_kept.h>
 #include <qkvm/core/kvm_probe.h>
 #include <qkvm/core/kvmd_device.h>
+#include <qkvm/core/left_down.h>
 #include <qkvm/core/media_place.h>
 #include <qkvm/core/own_actions.h>
 #include <qkvm/core/own_device.h>
@@ -912,7 +913,13 @@ private:
         // A kvmd's: what outlives each of its drivers (KvmdKept: that it showed several inputs, for a driver of the
         // same KVM made anew), handed to every driver it has.
         std::shared_ptr<KvmdKept> kvmd;
+        // Of one whose screen is RFB: what sessions with it may have left down on the machine (LeftDown), handed to
+        // every driver it has, and the KVM as it was while that was left there: for that very machine only.
+        std::shared_ptr<LeftDown> leftDown;
+        std::optional<OwnKvm> leftDownOn;
     };
+    // That record for the KVM as it is now: the one there is, or a new one where it is another machine's.
+    static std::shared_ptr<LeftDown> leftDownOf(Held& one, const OwnKvm& kvm);
 
     Held* held(const QString& id);
     // What a question of a KVM's virtual media is asked of (local_wall_media.cpp): the KVM, what it is called (on the

@@ -20,6 +20,7 @@
 #include <qkvm/base/result.h>
 #include <qkvm/core/device_asker.h>
 #include <qkvm/core/kvm_times.h>
+#include <qkvm/core/left_down.h>
 #include <qkvm/core/own_device.h>
 #include <qkvm/core/own_media.h>
 #include <qkvm/core/proxmox_answers.h>
@@ -250,6 +251,10 @@ public:
     ProxmoxDevice& operator=(const ProxmoxDevice&) = delete;
     ProxmoxDevice(ProxmoxDevice&&) = delete;
     ProxmoxDevice& operator=(ProxmoxDevice&&) = delete;
+
+    // What its console's sessions may leave down on the guest, for the next driver of the same one, and what the one
+    // before left (LeftDown): handed by the wall as the driver is made. Without it, it goes with this driver.
+    void keepWith(std::shared_ptr<LeftDown> left);
 
     // The mark a list of the guest's images carries (MediaList::listed), of the guest and the node they were listed on:
     // a mount picked from that list names it (MediaMount::listed), and one that names another, or none, is refused,
@@ -617,6 +622,7 @@ private:
     // Its console, the lives of it, why its screen is not shown and until when; the frames it showed, and the card's
     // still last made: of which frame, at which width.
     std::unique_ptr<ServerConsole> m_screen;
+    std::shared_ptr<LeftDown> m_leftDown = std::make_shared<LeftDown>(); // (keepWith)
     QList<QPointer<ServerLive>> m_lives;
     ActedOn m_actedOn;
     std::optional<base::Error> m_noScreen;

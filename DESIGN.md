@@ -1700,7 +1700,9 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   written then, on a disk that is slower than the program's own end waits (the screen watches'
   pictures and history, the wrong-password counts: `base::WriteUnderWay`), is not cut in two, and has
   half a minute more (after a hand-over to Setup no longer than `ui::HandOverEnd` gives it: 9 s after
-  the goodbyes). Measured on Windows 10, 2026-12-23, in a small
+  the goodbyes). The lock of the profile stays with the process for as long, its second byte says that
+  this copy is ending, and a copy started meanwhile waits for it, up to 35 s, and so reads what was
+  written last (`ui::ProfileLock`, from 0.6.1). Measured on Windows 10, 2026-12-23, in a small
   program that asks for such a name as this one does: without it 11 s after its own end, in 17 runs
   of 20 (in the others no name was being looked up any more), and with it 1 s at the most, in 42.
   The crash report is there longer than Qt's application, so that a crash inside that end is recorded
@@ -1872,10 +1874,19 @@ or automatic send; tests inject a clipboard reader and use temporary profiles.
   `KvmdDevice::watch()` hands out the stream (`KvmdStream`), which is the driver's own
   question, by its rules. One at a time to a KVM: over HTTPS a stream holds one of the
   six lines Qt keeps to a place, and six streams left none for a look or a button; a
-  second is told `busy` and asks the KVM nothing. What a KVM answers in the place of a stream is
-  told apart. 401 or 403 under a session it has only just given is `not_allowed`: the
-  stream is what it refuses, the session stays for every other question, and no stream
-  is asked for under it for a while. 404 is `no_stream_here`: this KVM serves none.
+  second is told `busy` and asks the KVM nothing. What goes by a time (`Ask::outBy`) is
+  never left to wait in Qt behind those six, where nobody looks at its time: with six out,
+  and for one without a body with any out, as Qt says neither which line that goes on nor
+  whether it went, it has a line made for it alone (`DeviceAsker::sendOut`, `m_onQtsLines`),
+  let go of where that is not agreed on in time; one with a body has it looked at once more
+  as Qt comes for the body, right before it writes (`TimedBody`), whatever line it is on: on
+  the one line of an asker that keeps to one it may still wait behind another. Better than
+  either: the line first. A kvmd's connect and presses, whose time runs from a read right
+  before them, go with that read on an asker of one connection made for that one errand
+  (`KvmdDevice::lineOfItsOwn`), as the web does it (0.6.0). What a KVM answers in the place
+  of a stream is told apart. 401 or 403 under a session it has only just given is
+  `not_allowed`: the stream is what it refuses, the session stays for every other question,
+  and no stream is asked for under it for a while. 404 is `no_stream_here`: this KVM serves none.
   So is a yes (200) with something of another kind than a stream of pictures: what
   it names is not `multipart/x-mixed-replace`, or it names no kind at all
   (`callsItselfAStream`). The KVM answers at this place with another thing, and has

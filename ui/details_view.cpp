@@ -457,6 +457,10 @@ void DetailsView::show(const core::DeviceActivity& activity)
                            ? tr("Keyboard and mouse given back")
                            : tr("Keyboard and mouse taken away");
             }
+        } else if (entry.event == u"media_restarted"_s) {
+            // (The button was pressed for it: whether the machine restarted is what its note says, not its name. The
+            // page's label, from 0.6.1.)
+            what = tr("Restart for the image");
         } else {
             what.replace(u'_', u' ');
         }

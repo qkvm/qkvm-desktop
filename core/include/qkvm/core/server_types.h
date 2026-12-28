@@ -178,7 +178,8 @@ struct ServerReadings {
     // Why its screen is not shown where it could be (`no_screen`), in the server's words; empty:
     // nothing to say (it is shown, or the machine is simply off). A QKVM server's status says it for a PC with
     // Intel AMT in health only; this PC's own servers say it themselves (somebody else at the console, its
-    // monitor going dark while a console is open).
+    // monitor going dark while a console is open). Also beside Status::hasScreen: what the last try came to, while
+    // the next may be asked for.
     QString noScreen;
     // This PC's own servers: a start into BIOS setup that did not end may have left its boot override set, so its next
     // boot may land in the BIOS setup (setup_overrides.h, review 4's MEDIUM 1): what its card says of that, until a

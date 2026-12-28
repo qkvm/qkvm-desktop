@@ -1241,7 +1241,7 @@ private slots:
             // The server says no view of the PC (0.2.2): nothing of the views is offered, said or sent (the fixture
             // finds no PUT .../view among what the server was asked). The still and its age are as they are.
             const ui::WallTile card = ui::cardFor(*machine, &*status, 0, false);
-            shown[u"card_meta"_s] = card.meta;
+            shown[u"card_meta"_s] = card.meta();
             m_desktop[u"amt_views"_s] = shown;
             QVERIFY(machine->amtView.isEmpty());
             QVERIFY(core::amtViewOf(*machine, &*status).isEmpty());
@@ -1250,7 +1250,7 @@ private slots:
             }
             QVERIFY(card.amtView.isEmpty());
             for (const QString& word : {u"Health only"_s, u"Stills"_s, u"Live KVM"_s}) {
-                QVERIFY2(!card.meta.contains(word), qPrintable(card.meta));
+                QVERIFY2(!card.meta().contains(word), qPrintable(card.meta()));
             }
             return;
         }
@@ -1308,7 +1308,8 @@ private slots:
         QVERIFY(healthMenu.row(u"view:health"_s) && !healthMenu.row(u"view:health"_s)->enabled);
         const ui::WallTile card = ui::cardFor(*machine, &*health, 0, false);
         shown[u"no_screen"_s] = health->server->noScreen;
-        shown[u"health_card"_s] = QJsonObject{{u"title"_s, card.title}, {u"text"_s, card.text}, {u"meta"_s, card.meta}};
+        shown[u"health_card"_s] =
+            QJsonObject{{u"title"_s, card.title}, {u"text"_s, card.text}, {u"meta"_s, card.meta()}};
         QCOMPARE(ui::viewNoteOf(*machine, &*health, std::nullopt, false), u"Health only"_s);
         changed.reset();
         m_client.setView(key, u"stills"_s, machine->target, changed.to());
@@ -1414,7 +1415,7 @@ private slots:
         const auto mounted = statusWhen(key, [](const core::Status& s) { return s.media.has_value(); });
         QVERIFY(mounted);
         const ui::WallTile card = ui::cardFor(*machine, &*mounted, 0, true);
-        QVERIFY2(card.meta.contains(u"CD: debian-13.iso"_s), qPrintable(card.meta));
+        QVERIFY2(card.meta().contains(u"CD: debian-13.iso"_s), qPrintable(card.meta()));
         // Taken out again.
         QTRY_VERIFY_WITH_TIMEOUT(view.canUnmount(), 20'000);
         view.unmount();
@@ -1479,7 +1480,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(!look(u"media"_s)[u"images"_s].toArray().contains(u"joint-upload.img"_s), 20'000);
         view.close();
         m_desktop[u"media"_s] = QJsonObject{{u"changed_meanwhile"_s, changedSaid},
-                                            {u"card_meta"_s, card.meta},
+                                            {u"card_meta"_s, card.meta()},
                                             {u"told"_s, QJsonArray::fromStringList(told)},
                                             {u"said"_s, QJsonArray::fromStringList(saidAll)}};
     }
@@ -1632,7 +1633,7 @@ private slots:
         QVERIFY(menu.row(u"power:fingerbot_power"_s) && menu.row(u"power:fingerbot_power_long"_s));
         QVERIFY2(menu.battery.contains(u"(12 %)"_s), qPrintable(menu.battery));
         const ui::WallTile card = ui::cardFor(*machine, &*status, 0, true);
-        QVERIFY2(card.meta.contains(u"Fingerbot battery low (12%)"_s), qPrintable(card.meta));
+        QVERIFY2(card.meta().contains(u"Fingerbot battery low (12%)"_s), qPrintable(card.meta()));
         // A KVM without one has neither row.
         const auto plain = statusWhen(id("absolute"), [](const core::Status& s) { return s.capabilities.has_value(); });
         QVERIFY(plain);
@@ -1662,7 +1663,7 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(bothPressed(), 15'000);
         QCOMPARE(presses, (QJsonArray{u"fingerbot 500 2"_s, u"fingerbot 8000 2"_s}));
         m_desktop[u"fingerbot"_s] =
-            QJsonObject{{u"battery"_s, menu.battery}, {u"card_meta"_s, card.meta}, {u"presses"_s, presses}};
+            QJsonObject{{u"battery"_s, menu.battery}, {u"card_meta"_s, card.meta()}, {u"presses"_s, presses}};
     }
 
     // b8: Words.qml against the words the server itself serves (`/static/words.json`): every state, code, refusal,

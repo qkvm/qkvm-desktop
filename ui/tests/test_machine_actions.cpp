@@ -6218,6 +6218,28 @@ private slots:
         QCOMPARE(kvm.asked("/api/atx/click"), 2);
     }
 
+    // A reset whose screen could not be looked at says so, as a note: it is no failure and no warning, and no plain
+    // "reset button pressed" either.
+    void aResetNobodyLookedAtIsToldAsANote()
+    {
+        MadeUpKvm kvm;
+        kvm.atx = true;
+        kvm.picture = "no picture at all";
+        OwnDesk desk;
+        const QString nas = desk.add(kvm, u"NAS"_s);
+        desk.sitDown();
+        QTRY_VERIFY(desk.isReady());
+        desk.view.open(nas);
+        desk.view.choose(u"power:atx_reset"_s);
+        QVERIFY(!desk.view.question().isEmpty());
+        desk.view.answer(true);
+        const QString said =
+            u"NAS: pressed; qKVM did not see what became of it: look at the machine before pressing again"_s;
+        QTRY_VERIFY_WITH_TIMEOUT(!desk.told.isEmpty() && desk.told.constLast().endsWith(said), 10000);
+        QCOMPARE(desk.told.constLast(), u"ok: "_s + said);
+        QCOMPARE(kvm.asked("/api/atx/click"), 1);
+    }
+
     void inARunOverThisPcsOwnKvmsOneThatDidNotAnswerIsNotOfferedAgain()
     {
         // Three KVMs of this PC's own. The first does what it is asked; the second says no; the

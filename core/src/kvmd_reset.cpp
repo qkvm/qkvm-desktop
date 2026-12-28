@@ -25,7 +25,8 @@ using namespace Qt::StringLiterals;
 // moved further than ScreenWatch::levels, which a pointer that moves or a clock that ticks does not do. Not seen: said
 // pressed and not seen to change, never "not carried out". Where the screen cannot be read just before the press in a
 // way a change can be told by, within Pace::resetBeforeWithinMs, or no picture can be read here at all (no
-// Pace::shrinkBy), nothing is looked for, and the reset is done when the button is let go, as before. Power presses
+// Pace::shrinkBy), nothing is looked for, and the reset is done when the button is let go, and says that qKVM did not
+// see what became of it (kvmd::notLookedAt; until 0.6.1 it said no more than where it was seen). Power presses
 // keep their own watch (kvmd_board.cpp). (After the outside code review of 0.4.0: a signal or a size its streamer
 // says changed is the change, no picture waited for, F7; where nothing could be read after the press, that is said,
 // F7; it is looked at every Pace::resetLookEveryMs from when each look began, F8; what its streamer says of the signal

@@ -30,6 +30,7 @@ const QStringList published{u"0.1.0"_s,
                             u"0.4.0"_s,
                             u"0.5.0"_s,
                             u"0.6.0"_s,
+                            u"0.6.1"_s,
                             u"0.1.0-wall-screen"_s,
                             u"0.1.1-wall-screen"_s,
                             u"0.1.2-wall-screen"_s,
@@ -38,7 +39,8 @@ const QStringList published{u"0.1.0"_s,
                             u"0.3.0-wall-screen"_s,
                             u"0.4.0-wall-screen"_s,
                             u"0.5.0-wall-screen"_s,
-                            u"0.6.0-wall-screen"_s};
+                            u"0.6.0-wall-screen"_s,
+                            u"0.6.1-wall-screen"_s};
 
 QJsonObject jsonIn(const QString& file)
 {

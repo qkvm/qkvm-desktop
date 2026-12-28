@@ -38,6 +38,7 @@
 #include "about_model.h"
 #include "actions_view.h"
 #include "add_kvm_view.h"
+#include "alone_on_ports.h"
 #include "amt_by_hand.h"
 #include "discovery_view.h"
 #include "edit_kvm_view.h"
@@ -343,6 +344,7 @@ class TestAmtScreens : public ScreensTest {
     // What was not as it should be, gathered while the pictures are drawn, and said at the end of each case: every
     // picture is drawn whatever went wrong before it.
     QStringList m_wrong;
+    std::optional<core::testing::AloneOnPorts> m_alone;
 
     void expect(bool holds, const QString& what)
     {
@@ -551,11 +553,17 @@ private slots:
         // (Closing the last window of a case is not the end of the cases.)
         QGuiApplication::setQuitOnLastWindowClosed(false);
     }
-    // (What a case found wrong is its own: one that stopped early leaves nothing to the next.)
-    void init() { m_wrong.clear(); }
+    // (What a case found wrong is its own: one that stopped early leaves nothing to the next. And its stand-ins are at
+    // the engine's own ports, each case's at addresses of its own: a second copy of this program waits for them.)
+    void init()
+    {
+        m_wrong.clear();
+        m_alone.emplace(u"amt-screens-"_s + QString::fromLatin1(QTest::currentTestFunction()));
+    }
     // (And a note of a boot that may be set is the program's own, kept beyond a case: it goes with it.)
     void cleanup()
     {
+        m_alone.reset();
         core::SetupOverrides& kept = core::SetupOverrides::program();
         for (const core::SetupOverrides::Left& one : kept.all()) {
             kept.forget(QUrl(one.address), one.machine);
@@ -707,8 +715,8 @@ DiscoverKvms { objectName: "amtSearch" }
             expectShown(program, u"PC with Intel AMT"_s, u"the search"_s);
             expectShown(program, overTls ? u"https://192.168.40.10:16993"_s : u"http://192.168.40.10:16992"_s,
                         u"the search"_s);
-            // (One device is one: "1 devices found" is no English.)
-            expectShown(program, u"Search complete · 1 device found"_s, u"the search"_s);
+            // (One device is one: "1 devices were found" is no English.)
+            expectShown(program, u"Asked 1 address. 1 device was found."_s, u"the search"_s);
             if (!overTls) {
                 expectShown(program,
                             u"Plain HTTP, unencrypted: anything on the way could make this PC's engine do whatever its "

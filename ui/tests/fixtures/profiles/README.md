@@ -77,6 +77,7 @@ of that version's code, as no other way makes them without starting a Setup: the
 | `0.4.0`, `0.4.0-wall-screen` | 0.4.0 | `e683e6c1` |
 | `0.5.0`, `0.5.0-wall-screen` | 0.5.0 | `e6d82a01` |
 | `0.6.0`, `0.6.0-wall-screen` | 0.6.0 | `4a3c852a` |
+| `0.6.1`, `0.6.1-wall-screen` | 0.6.1 | `736572ce` |
 
 (0.2.0, 0.2.1 and 0.3.0's were made on 2026-12-22 and 0.4.0's on 2026-12-21, after their releases, each by the maker and
 the credential shape of its own tree, on a test machine. `e683e6c1` is 0.4.0's release commit `95e6f9c5` and the
@@ -84,7 +85,7 @@ release's own records after it: nothing the program or these tools are built fro
 other three, every file of `core/`, `engine/` and `ui/` at the commit named is the published one's, byte for byte.
 0.5.0's were made on 2026-12-22, before its release; what differs between the commit named and the release
 (`core/src/server_lines.cpp` and `.h`, `ui/qml/screens/AddKvm.qml`) changes nothing of how a profile is written.
-0.6.0's were made on 2026-12-24, before its release, at the commit that has its version.)
+0.6.0's were made on 2026-12-24 and 0.6.1's on 2026-12-28, each before its release, at the commit that has its version.)
 
 For 0.1.0 and 0.1.1, on 2026-11-14, and for 0.1.2 on 2026-11-17 (the same way, with the maker as it stands here: it gives the program's version to Qt as the program does, records the first start where the
 version has the record, and marks the setup override queued where the version has the mark, each left out at compile

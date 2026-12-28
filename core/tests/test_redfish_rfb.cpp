@@ -1,13 +1,21 @@
+#include "live_on_the_wall.h"
+#include "memory_secrets.h"
 #include "redfish_device_tests.h"
 #include "rfb_console_by_hand.h"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
 #include <vector>
 
+#include <QTemporaryDir>
+
 #include <qkvm/base/screen_still.h>
+#include <qkvm/core/local_wall.h>
+#include <qkvm/core/settings.h>
 
 // A server whose controller runs OpenBMC, on this PC's own wall: its console, RFB at /kvm/0 under the driver's own
 // Redfish session, as the web's redfish.py and openbmc.py have it (tests/test_openbmc_console.py), against stand-ins on
@@ -153,6 +161,56 @@ private slots:
                                            .arg(lookMs)
                                            .arg(needed)
                                            .arg(mostInASecond)));
+    }
+
+    void whatIsDownOnAServerIsLetGoOfAfterAnEditOfItsCard()
+    {
+        // What a console that fell left down on the server is let go of by the driver an edit of its card makes, before
+        // anything else goes, what went down last first (until 0.6.1 it went with the driver before, and stayed down).
+        OpenBmc rig;
+        const QString id = u"0d0a0005"_s;
+        OwnKvm kvm;
+        kvm.id = id;
+        kvm.kind = u"redfish"_s;
+        kvm.name = u"Rack one"_s;
+        kvm.address = rig.bmc.address().toString();
+        kvm.user = at(rig.bmc).user;
+        Remembered what;
+        what.kvms = {kvm};
+        what.kvmPasswordsKept = {id};
+        const QTemporaryDir folder;
+        Settings settings(folder.filePath(u"settings.json"_s));
+        QVERIFY(settings.remember(what).ok());
+        MemorySecrets secrets;
+        QVERIFY(secrets.keep(u"kvm:"_s + id, "QKVM-KVM-2\n" + kvm.address.toUtf8() + "\nnone\nsecret").ok());
+        DriverPaces paces = DriverPaces::alike(KvmdDevice::Pace());
+        paces.redfish = rfbQuick();
+        LocalWall wall(settings, secrets, paces);
+        const auto canBeControlled = [&wall, &id] {
+            std::optional<base::Result<QHash<QString, Status>>> said;
+            wall.askStatus([&said](base::Result<QHash<QString, Status>> one) { said = std::move(one); });
+            return QTest::qWaitFor([&said] { return said.has_value(); }, 10'000) && said->ok() &&
+                   said->value().value(id).capabilities.value_or(QStringList()).contains(u"control"_s);
+        };
+        QTRY_VERIFY_WITH_TIMEOUT(canBeControlled(), 20'000);
+        std::unique_ptr<Live> live = controlledOn(wall, id);
+        QVERIFY(live != nullptr);
+        live->key(0xE0, true); // left Ctrl
+        live->key(0x04, true); // a
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.keys.size(), std::size_t{2}, 5000);
+        rig.console.cutEveryLine();
+        QTRY_VERIFY_WITH_TIMEOUT(!live->hasControl(), 10'000);
+        live.reset();
+        // (Its password typed again, as somebody does who thinks that is why it went. The wall holds the server it
+        // learnt meanwhile, which the box hands in with it.)
+        const base::Result<void> saved = wall.change(id, wall.kvms().at(0), u"secret"_s);
+        QVERIFY2(saved.ok(), saved.ok() ? "" : saved.error().message.c_str());
+        live = controlledOn(wall, id);
+        QVERIFY(live != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.console.keys.size() >= 4, 10'000);
+        QCOMPARE(rig.console.keys.size(), std::size_t{4});
+        QVERIFY(rig.console.keys.at(2) == (std::pair<std::uint32_t, bool>{0x61, false}));
+        QVERIFY(rig.console.keys.at(3) == (std::pair<std::uint32_t, bool>{0xFFE3, false}));
     }
 
     void anOpenBmcWithoutAConsoleHasNoScreenAndItsPasswordGoesNowhereElse()

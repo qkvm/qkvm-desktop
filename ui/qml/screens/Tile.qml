@@ -23,6 +23,10 @@ Item {
     required property string text
     required property string action
     required property string meta
+    // The same in its three parts, which give way one after the other (WallTile::line).
+    required property var lineParts
+    // Why its power is unknown, where the wall can say (WallTile::powerNote).
+    required property string powerNote
     // A start into BIOS setup that did not end may have left its next boot landing in the BIOS setup: what its panel
     // says of it (WallTile::setupLeft); empty: nothing.
     required property string setupLeft
@@ -219,14 +223,65 @@ Item {
         }
     }
 
-    // The line under the picture.
+    // One of the parts at the right end of that line, as wide as the line has room for it. The point between two of them
+    // belongs to the one before it, and is cut with it. (The space is one that counts at a part's edge too.)
+    component LinePart: Text {
+        id: part
+
+        required property string said
+        property bool first: true
+        property bool last: true
+        readonly property string space: String.fromCharCode(0xA0)
+
+        anchors.verticalCenter: parent.verticalCenter
+        visible: width > 0
+        textFormat: Text.PlainText
+        text: said === "" ? "" : (first ? "" : part.space) + said + (last ? "" : part.space + "·")
+        color: Theme.muted
+        font.pixelSize: Theme.smallSize
+        elide: Text.ElideRight
+    }
+
+    // The line under the picture. The machine's name comes first: whole, as long as it takes no more than two thirds of
+    // the line. What else is known gives way where there is too little room for it, in this order: the address, the
+    // model, the numbers; of one of those that would have less than 36 px nothing is shown. What stays goes last (what
+    // is wrong, "over plain HTTP", how old a still is). Room that is over is the name's. And what is cut is whole in the
+    // note that comes as the pointer rests on the line. (The page's rule, with the page's numbers: app.css, `.name`,
+    // `.host`, `.meta`; one test each looks at the same machines, at the same widths.)
     Rectangle {
         id: footer
 
-        // As on the page: what else is known keeps its place at the right, and the name and the
-        // address share what is left of the line, each giving way by its own share.
-        readonly property real room: (setupMark.visible ? setupMark.x : metaText.x) - nameText.x - 8 - 14
-        readonly property real squeeze: Math.max(0, Math.min(1, room / Math.max(1, nameText.implicitWidth + hostText.implicitWidth)))
+        objectName: "cardLine"
+        // How wide each part of it is drawn: the line is what there is beside the dot.
+        readonly property var given: share(width - 20 - 16)
+        // The pointer came to rest on the line: its note is there.
+        property bool rested: false
+
+        function share(line: real): var {
+            const named = Math.min(nameText.implicitWidth, line * 2 / 3);
+            // (8 px between two parts, and 6 more before what stands at the right.)
+            let room = Math.max(0, line - 8 - 6 - named);
+            const give = (whole, least) => {
+                const some = Math.min(whole, room);
+                const drawn = some < whole && some < least ? 0 : some;
+                room -= drawn;
+                return drawn;
+            };
+            const setup = card.setupLeft !== "";
+            const stays = give(setup ? setupSign.width : staysText.implicitWidth, 0);
+            const setupSaid = give(setup && !screen.small ? 5 + setupWords.implicitWidth : 0, 5 + 36);
+            const numbers = give(setup ? 0 : numbersText.implicitWidth, 36);
+            const model = give(setup ? 0 : modelText.implicitWidth, 36);
+            const host = give(hostText.text !== "" ? 8 + hostText.implicitWidth : 0, 8 + 36);
+            return {
+                "setup": Math.max(0, setupSaid - 5),
+                "stays": stays,
+                "numbers": numbers,
+                "model": model,
+                "host": Math.max(0, host - 8),
+                "name": Math.min(nameText.implicitWidth, named + room)
+            };
+        }
 
         x: 1
         y: screen.y + screen.height
@@ -250,56 +305,14 @@ Item {
             color: Theme.stateColor(card.tone)
         }
         Text {
-            id: metaText
-
-            textFormat: Text.PlainText
-            anchors.right: parent.right
-            anchors.rightMargin: 10
-            anchors.verticalCenter: parent.verticalCenter
-            visible: !setupMark.visible
-            text: card.meta
-            color: Theme.muted
-            font.pixelSize: Theme.smallSize
-        }
-        // Where its next boot may land in the BIOS setup, its line says so in the place of what else is known,
-        // whatever the card shows (its panel says it whole; a picture says nothing of it), until a look reads it off.
-        // A small card has the sign alone, and the words for whoever cannot see it.
-        Row {
-            id: setupMark
-
-            objectName: "cardSetupLeft"
-            anchors.right: parent.right
-            anchors.rightMargin: 10
-            anchors.verticalCenter: parent.verticalCenter
-            visible: card.setupLeft !== ""
-            spacing: 5
-            Accessible.role: Accessible.StaticText
-            Accessible.name: Words.nextBootMayLandInSetup
-
-            Icon {
-                anchors.verticalCenter: parent.verticalCenter
-                name: "alert"
-                size: 13
-                color: Theme.warn
-            }
-            Text {
-                anchors.verticalCenter: parent.verticalCenter
-                visible: !screen.small
-                textFormat: Text.PlainText
-                text: Words.nextBootMayLandInSetup
-                color: Theme.warn
-                font.pixelSize: Theme.smallSize
-                font.weight: Font.DemiBold
-            }
-        }
-        Text {
             id: nameText
 
+            objectName: "cardName"
             textFormat: Text.PlainText
             anchors.left: dot.right
             anchors.leftMargin: 8
             anchors.verticalCenter: parent.verticalCenter
-            width: implicitWidth * footer.squeeze
+            width: footer.given.name
             text: card.name
             color: Theme.text
             font.pixelSize: Theme.textSize
@@ -314,12 +327,116 @@ Item {
             anchors.left: nameText.right
             anchors.leftMargin: 8
             anchors.verticalCenter: parent.verticalCenter
-            width: implicitWidth * footer.squeeze
+            width: footer.given.host
+            visible: width > 0
             // (Not a second time where the machine is called by where it is.)
             text: card.host === card.name ? "" : card.host
             color: Theme.muted
             font.pixelSize: Theme.smallSize
             elide: Text.ElideRight
+        }
+        Row {
+            anchors.right: parent.right
+            anchors.rightMargin: 10
+            height: parent.height
+            visible: card.setupLeft === ""
+
+            LinePart {
+                id: modelText
+
+                objectName: "cardModel"
+                width: footer.given.model
+                said: card.lineParts[0]
+                last: numbersText.said === "" && staysText.said === ""
+            }
+            LinePart {
+                id: numbersText
+
+                objectName: "cardNumbers"
+                width: footer.given.numbers
+                said: card.lineParts[1]
+                first: modelText.said === ""
+                last: staysText.said === ""
+            }
+            LinePart {
+                id: staysText
+
+                objectName: "cardStays"
+                width: footer.given.stays
+                said: card.lineParts[2]
+                first: modelText.said === "" && numbersText.said === ""
+            }
+        }
+        // Where its next boot may land in the BIOS setup, its line says so in the place of what else is known,
+        // whatever the card shows (its panel says it whole; a picture says nothing of it), until a look reads it off.
+        // A small card has the sign alone, and the words for whoever cannot see it.
+        Item {
+            id: setupMark
+
+            objectName: "cardSetupLeft"
+            anchors.right: parent.right
+            anchors.rightMargin: 10
+            anchors.verticalCenter: parent.verticalCenter
+            width: setupWords.visible ? setupWords.x + setupWords.width : setupSign.width
+            height: setupWords.implicitHeight
+            visible: card.setupLeft !== ""
+            Accessible.role: Accessible.StaticText
+            Accessible.name: Words.nextBootMayLandInSetup
+
+            Icon {
+                id: setupSign
+
+                anchors.verticalCenter: parent.verticalCenter
+                name: "alert"
+                size: 13
+                color: Theme.warn
+            }
+            Text {
+                id: setupWords
+
+                x: setupSign.width + 5
+                anchors.verticalCenter: parent.verticalCenter
+                width: footer.given.setup
+                visible: width > 0
+                textFormat: Text.PlainText
+                text: Words.nextBootMayLandInSetup
+                color: Theme.warn
+                font.pixelSize: Theme.smallSize
+                font.weight: Font.DemiBold
+                elide: Text.ElideRight
+            }
+        }
+
+        // (Not while the order is being made: the card is taken hold of then. And made for the one line it is asked of:
+        // a wall may have a hundred of them.)
+        HoverHandler {
+            id: onTheLine
+
+            enabled: !card.arranging
+            onHoveredChanged: {
+                footer.rested = false;
+                if (hovered)
+                    waiting.restart();
+                else
+                    waiting.stop();
+            }
+        }
+        Timer {
+            id: waiting
+
+            interval: 600
+            onTriggered: footer.rested = onTheLine.hovered
+        }
+        Loader {
+            active: footer.rested && footer.visible
+            sourceComponent: Tip {
+                id: whole
+
+                objectName: "cardLineWhole"
+                parent: footer
+                text: [card.name, card.host === card.name ? "" : card.host, card.setupLeft, card.meta, card.powerNote].filter(said => said !== "").join("\n")
+                Component.onCompleted: whole.open()
+            }
         }
     }
 

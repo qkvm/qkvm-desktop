@@ -10,18 +10,21 @@
 #include <QObject>
 #include <QSet>
 #include <QStringList>
+#include <QTimer>
 #include <QUrl>
 
 #include <qkvm/base/result.h>
 #include <qkvm/core/kvm_probe.h>
+#include <qkvm/core/networks.h>
 #include <qkvm/core/tailnet.h>
 
 namespace qkvm::core {
 
-// Discovery is explicitly started by a person. Listing interfaces and planning a search send
-// nothing. Each target is asked anonymously by KvmProbe; adding and trusting it remain separate.
-// This first slice accepts numeric private IPv4 addresses, CIDRs and inclusive address ranges.
-// Names, IPv6 and announcements come later.
+// Discovery is explicitly started by a person. Listing the networks (networks.h) and planning a search send nothing.
+// Each target is asked anonymously by KvmProbe; adding and trusting it remain separate. What is looked through is what
+// the person chose and nothing else: networks, and what this PC's own search takes beside them, inclusive ranges and
+// single numeric addresses, with their way or their port where these were typed. All of it private IPv4. This PC's own
+// addresses are not asked, nor are clouds' metadata addresses. Names, IPv6 and announcements come later.
 //
 // Beside those scopes, the machines of this PC's tailnets (tailnet.h), where the person chose them: each chosen one's
 // command is asked first, for a few seconds at the most, and then its machines after the scopes' addresses, as they
@@ -44,23 +47,23 @@ class Discovery : public QObject {
     Q_OBJECT
 
 public:
+    // More than this is refused; more than the threshold is asked about first. (The web's search refuses there: it is
+    // somebody else's computer that asks, and a page that waits.)
     static constexpr int maxTargets = 4096;
-    static constexpr int confirmationThreshold = 256;
-    // A KvmProbe asks three family endpoints together, and an engine's two ports are asked beside them, so this is at
-    // most 80 requests at once.
-    static constexpr int maxConcurrent = 16;
+    static constexpr int confirmationThreshold = 1024;
+    // So many addresses at once, as in the web's search. A KvmProbe asks three family endpoints together, and an
+    // engine's two ports are asked beside them, so this is at most 320 requests at once.
+    static constexpr int maxConcurrent = 64;
+    // So long after one address the next is begun, as in the web's search: begun in one moment, those asked at once run
+    // out of time in one moment too, round after round, and the window's thread is busy with them all for as long.
+    static constexpr int apartMs = 10;
+    // So many networks and addresses are chosen for one search at the most: those that are listed, and as many typed.
+    static constexpr qsizetype maxScopes = 2 * networks::mostListed;
 
-    struct Network {
-        QString interfaceName;
-        QString label;
-        QString address;
-        QString cidr;
-        int prefixLength = 0;
-        quint64 hostCount = 0;
-    };
     struct Plan {
-        int total = 0;
+        int total = 0; // addresses that are asked
         bool needsConfirmation = false;
+        QStringList of; // what they are of, in the order it is asked: "10.0.5.0/24", "10.0.5.10-10.0.5.40"
     };
     struct Device {
         QUrl address;
@@ -70,19 +73,27 @@ public:
         QString name; // what a machine of a tailnet calls itself there; empty for any other
     };
 
-    // The adapter name, actual address and actual prefix; no /24 assumption. Unusable, down,
-    // loopback and nonprivate IPv4 interfaces are omitted. Networks larger than the scan limit
-    // are still listed so the person can enter a smaller range. Nothing is selected here.
-    static QList<Network> networks();
-    // Every nonblank item is one scope: 192.168.1.20, http(s)://192.168.1.20:8443,
-    // 192.168.1.0/24 or 192.168.1.20-192.168.1.40. CIDRs exclude network/broadcast
-    // addresses except /31 and /32. Only RFC1918 and 169.254/16 are accepted. The shared space
-    // (100.64/10) is refused: of it only a tailnet's own machines are asked, never a range. A
-    // network broader than /20 is refused, including one whose overlap would otherwise fit the
-    // target limit. `tailnets`: how many are asked beside them; with one, there may be no scope.
-    // Their machines are not counted in the plan (which are there is known once they are asked):
-    // each adds tailnet::mostPeers at the most.
-    static base::Result<Plan> planFor(const QStringList& scopes, qsizetype tailnets = 0);
+    // Every nonblank item is one scope: 192.168.1.20, http(s)://192.168.1.20:8443, 192.168.1.0/24 (networks::read) or
+    // 192.168.1.20-192.168.1.40. A network's first and last address are not asked, except of a /31 and a /32. Only
+    // private addresses are accepted (networks::Space). A scope inside another one counts once, as the other; counted
+    // by their ends, never listed for it. `own`: this PC's own addresses, which are not asked (networks::Here).
+    // `tailnets`: how many are asked beside them; with one, there may be no scope. Their machines are not counted in
+    // the plan (which are there is known once they are asked): each adds tailnet::mostPeers at the most.
+    static base::Result<Plan> planFor(const QStringList& scopes, qsizetype tailnets = 0, const QSet<quint32>& own = {});
+    // About how long so many addresses take where most of them answer nothing, as most of a network does.
+    static int secondsFor(int addresses);
+    // A search ends by itself after so long, all it waits for counted, with what it found: 150 s, as the web's, and as
+    // much again for every further 1,024 addresses begun, which only this program asks. Long enough for a search of so
+    // many, and of two tailnets with as many machines as are asked of them, to come to its end where nobody answers.
+    static int longestSeconds(int addresses);
+
+    // How a search goes about it. A test, and what measures it, may have it go another way.
+    struct Going {
+        int atOnce = maxConcurrent;
+        int apartMs = Discovery::apartMs;
+        int endsAfterMs = 0; // 0: longestSeconds
+    };
+    void goBy(const Going& going) { m_going = going; }
 
     // Tests replace only the anonymous probe. The callback may be synchronous or asynchronous;
     // its result is processed on a later event-loop turn. Deleting lifetime must stop all
@@ -108,22 +119,25 @@ public:
     void askTailnetsBy(AskTailnet ask) { m_askTailnet = std::move(ask); }
 
     // Validates before changing any existing run. Only one search may run across all windows. Searches
-    // over 256 targets require a separate explicit confirmation. Traffic begins after return.
-    // `tailnets`: the ones whose machines are asked too.
+    // over confirmationThreshold require a separate explicit confirmation. Traffic begins after return.
+    // `tailnets`: the ones whose machines are asked too. `own`: as for planFor.
     base::Result<void> start(const QStringList& scopes, bool confirmedLarge = false,
-                             const QList<tailnet::Program>& tailnets = {});
+                             const QList<tailnet::Program>& tailnets = {}, const QSet<quint32>& own = {});
     // Stops pending and active work immediately; emits finished(true) only for an active run.
     void cancel();
     bool running() const { return m_running; }
 
 signals:
-    // (First once the tailnets have answered: how many addresses there are is known then.)
-    void progress(int completed, int total);
+    // (First once the tailnets have answered: how many addresses there are is known then.) `at`: what the address is of
+    // that was asked last, a scope as Plan::of has it or a tailnet by its name.
+    void progress(int completed, int total, const QString& at);
     // What whoever searches is to know of a tailnet of this search (tailnet::Said::note).
     void note(const QString& said);
     void found(const qkvm::core::Discovery::Device& device);
     // A damaged TLS installation stops the search instead of falling back to plain HTTP.
     void problem(const QString& message);
+    // It has taken as long as one may (longestSeconds: so many seconds), and ends: finished(true) follows.
+    void tookTooLong(int seconds);
     void finished(bool cancelled);
 
 private:
@@ -133,6 +147,7 @@ private:
         // Where an engine is asked for it (kvm::enginePlacesOf).
         QList<QUrl> engines;
         QString name; // (Device::name)
+        QString of;   // what it is of (progress)
     };
     // What came of a target that is under way: of the families' questions, where they ended; of each engine place.
     struct Pending {
@@ -140,12 +155,18 @@ private:
         QList<std::optional<KvmProbe::Found>> engines;
         bool tlsAskedAgain = false; // its engine's TLS port has been asked once more (L1)
     };
-    static base::Result<QList<Target>> targetsFor(const QStringList& scopes, qsizetype tailnets);
+    // The scopes as they were read (discovery.cpp).
+    struct Wanted;
+    static base::Result<Wanted> wantedOf(const QStringList& scopes, qsizetype tailnets, const QSet<quint32>& own);
+    static QList<Target> targetsFor(const Wanted& wanted, const QSet<quint32>& own);
+    void tellProgress();
     void askTheTailnets(quint64 generation);
     void tailnetAnswered(quint64 generation, qsizetype index, const tailnet::Said& said);
     // Every address is known: they are asked.
     void begin(quint64 generation);
     void pump(quint64 generation);
+    void beginOne(int index);
+    void endOfItsTime();
     void ask(int index, const QUrl& address);
     void askTheEngines(int index);
     // Asks the engine's place `place` of target `index` by `probe`, under `attempt`; its answer goes to engineAnswered.
@@ -163,6 +184,7 @@ private:
     AskTailnet m_askTailnet; // none: no tailnet is asked
     QList<tailnet::Program> m_tailnets;
     QList<std::optional<tailnet::Said>> m_tailnetsSaid;
+    QSet<quint32> m_own;
     QList<Target> m_targets;
     QHash<int, QObject*> m_active;
     QHash<int, QObject*> m_enginesActive;
@@ -171,6 +193,9 @@ private:
     // (3-F11), and a find of another kind at the same address listed too (030e-N1).
     QSet<QString> m_listed;
     std::unique_ptr<QObject> m_run;
+    Going m_going;
+    QTimer m_apart; // runs from the beginning of an address until the next may be begun
+    QTimer m_end;
     quint64 m_generation = 0;
     int m_next = 0;
     int m_completed = 0;

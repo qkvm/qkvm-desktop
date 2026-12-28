@@ -19,6 +19,7 @@
 #include <qkvm/core/amt_answers.h>
 #include <qkvm/core/amt_asker.h>
 #include <qkvm/core/amt_screen.h>
+#include <qkvm/core/left_down.h>
 #include <qkvm/core/own_device.h>
 #include <qkvm/core/wiped.h>
 
@@ -124,6 +125,10 @@ public:
     AmtDevice& operator=(const AmtDevice&) = delete;
     AmtDevice(AmtDevice&&) = delete;
     AmtDevice& operator=(AmtDevice&&) = delete;
+
+    // What its sessions may leave down on the PC, for the next driver of the same one, and what the one before left
+    // (LeftDown): handed by the wall as the driver is made. Without it, it goes with this driver.
+    void keepWith(std::shared_ptr<LeftDown> left);
 
     // What this build refuses of what may come later: a saved action as such (the wall sends its keys, or its
     // text, instead). Nothing is sent for it.
@@ -339,7 +344,10 @@ private:
     // What the card says of its screen (whether it has one, why not, what a session brings), into a look's status.
     void screenSaid(Status& status) const;
     QString redirectionUnknown() const;
+    // Why its screen may not be asked for now; and what the last try came to, until one is let in, where it may be.
     QString refusedNow() const;
+    QString cameToLast(bool running) const;
+    QString refusalSaid(const base::Error& why, bool starting) const;
     // Why no session may be opened now; none where one may.
     std::optional<base::Error> screenAllowed() const;
     // The addresses its card's name is found at now, the one at which its PC last said it is this card's first (an

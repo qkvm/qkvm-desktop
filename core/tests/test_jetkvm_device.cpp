@@ -22,6 +22,7 @@
 #include <qkvm/core/tls.h>
 
 #include "jetkvm_by_hand.h"
+#include "lost_with_its_line.h"
 #include "stand_in.h"
 
 using namespace Qt::StringLiterals;
@@ -30,6 +31,7 @@ using qkvm::core::JetKvmDevice;
 using qkvm::core::SignInPacing;
 using qkvm::core::testing::Answered;
 using qkvm::core::testing::JetKvmByHand;
+using qkvm::core::testing::LostWithItsLine;
 using qkvm::core::testing::StandIn;
 using qkvm::core::testing::Tls;
 
@@ -137,7 +139,10 @@ std::string codeOf(const base::Result<JetKvmDevice::Identity>& what)
 class TestJetKvmDevice : public QObject {
     Q_OBJECT
 
+    LostWithItsLine m_lost; // (a device that closes its lines without a word)
+
 private slots:
+    void init() { m_lost.rowBegins(); }
     // (Windows' own TLS chosen before any stand-in makes a line: as the program chooses it at its start.)
     void initTestCase() { QVERIFY(qkvm::core::useWindowsOwnTls()); }
 
@@ -1659,6 +1664,10 @@ private slots:
             return;
         }
         if (line == 2) {
+            if (!what && m_lost.beginsAnew("no_sign_in", what.error(), jet.signIns, {.tls = false})) {
+                aPasswordGoesOnlyOnALineShownToBeUp();
+                return;
+            }
             QCOMPARE(codeOf(what), std::string("line_made_anew"));
             QCOMPARE(jet.signIns, 0);
             QVERIFY(!pace.pacing->standing(SignInPacing::what(u"login", where.address, QString(), u"secret"_s)));

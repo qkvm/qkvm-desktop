@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -20,6 +21,7 @@
 #include <qkvm/core/settings.h>
 #include <qkvm/rfb/rfb.h>
 
+#include "live_on_the_wall.h"
 #include "memory_secrets.h"
 #include "proxmox_by_hand.h"
 #include "proxmox_console_by_hand.h"
@@ -647,6 +649,41 @@ private slots:
         QTRY_VERIFY_WITH_TIMEOUT(downs(consoles.of(100)) == std::vector<std::uint32_t>{u'a'}, 5000);
         QCOMPARE(pve.consolesOpened(), 1);
         live->close();
+    }
+
+    // What a console that fell left down on the guest is let go of by the driver an edit of its card makes, before
+    // anything else goes, what went down last first (until 0.6.1 it went with the driver before, and stayed down).
+    void whatIsDownOnAGuestIsLetGoOfAfterAnEditOfItsCard()
+    {
+        ProxmoxByHand pve(proxmoxTls());
+        ProxmoxConsoles consoles(pve);
+        const QTemporaryDir folder;
+        qkvm::core::Settings settings(folder.filePath(u"settings.json"_s));
+        MemorySecrets secrets;
+        qkvm::core::DriverPaces paces;
+        paces.proxmox = consoleQuick();
+        LocalWall wall(settings, secrets, paces);
+        const QString web = addedTo(wall, pve, paces, 100);
+        QVERIFY(!web.isEmpty());
+        QTRY_VERIFY_WITH_TIMEOUT(capabilitiesOf(wall, web).contains(u"control"_s), 10'000);
+        std::unique_ptr<Live> live = controlledOn(wall, web);
+        QVERIFY(live != nullptr);
+        live->key(0xE0, true); // left Ctrl
+        live->key(0x04, true); // a
+        const RfbConsoleByHand& console = consoles.of(100);
+        QTRY_COMPARE_WITH_TIMEOUT(console.keys.size(), std::size_t{2}, 5000);
+        consoles.cutEveryLine();
+        QTRY_VERIFY_WITH_TIMEOUT(!live->hasControl(), 10'000);
+        live.reset();
+        // (Its token's secret typed again, as somebody does who thinks that is why it went.)
+        const base::Result<void> saved = wall.change(web, wall.kvms().at(0), pve.secret);
+        QVERIFY2(saved.ok(), saved.ok() ? "" : saved.error().message.c_str());
+        live = controlledOn(wall, web);
+        QVERIFY(live != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(console.keys.size() >= 4, 10'000);
+        QCOMPARE(console.keys.size(), std::size_t{4});
+        QVERIFY(console.keys.at(2) == (std::pair<std::uint32_t, bool>{0x61, false}));
+        QVERIFY(console.keys.at(3) == (std::pair<std::uint32_t, bool>{0xFFE3, false}));
     }
 
     // As the web's server (media_held; its test_a_restart_from_the_media_waits_for_whoever_has_the_keyboard_and_a_

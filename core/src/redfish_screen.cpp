@@ -166,6 +166,13 @@ void RedfishDevice::rfbWay(std::function<void(base::Result<RfbScreen::WayIn>)> d
     });
 }
 
+void RedfishDevice::keepWith(std::shared_ptr<LeftDown> left)
+{
+    if (left != nullptr) {
+        m_leftDown = std::move(left); // (before its console is made: screen)
+    }
+}
+
 ServerConsole& RedfishDevice::screen()
 {
     if (m_screen == nullptr && !m_rfbConsole.isEmpty()) {
@@ -178,12 +185,14 @@ ServerConsole& RedfishDevice::screen()
             }
             driver->rfbWay(answer);
         };
-        m_screen = std::make_unique<RfbScreen>(
+        auto made = std::make_unique<RfbScreen>(
             std::move(asker),
             [this](const bmc::aspeed::Picture& picture, std::span<const bmc::aspeed::Rect> changed) {
                 shownOnTheScreen(picture, changed);
             },
             m_pace.rfb);
+        made->shareLeftDown(m_leftDown, m_where.knownByCertificate ? m_where.certificate : QByteArray());
+        m_screen = std::move(made);
         m_screenIsRfb = true;
         connect(m_screen.get(), &ServerConsole::ended, this, [this](const QString& code, const QString& message) {
             notedOnTheScreen(base::Error{code.toStdString(), message.toStdString()});
@@ -306,6 +315,7 @@ void RedfishDevice::letGoOfTheScreen(const base::Error& why)
         stopTyping();
         endLives(why);
         m_screen.reset();
+        m_leftDown->forget(); // (nor is anything let go of on the one the card is of from now on: it had nothing down)
         m_still.reset();
     });
 }

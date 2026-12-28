@@ -566,9 +566,10 @@ struct AmtDevice::Screen {
     int inUseRun = 0;
     int downs = 0; // its redirection port failing, in a row
     bool downByItsCertificate = false;
-    qint64 cameOnAt = never; // the PC was last seen starting
-    qint64 ranOutAt = never; // a session last ended at the engine's own time for it
-    bool wasRunning = false;
+    qint64 cameToAt = never;        // a session last came to nothing (RfbScreen::refusedLast)
+    qint64 cameOnAt = never;        // the PC was last seen starting
+    qint64 ranOutAt = never;        // a session last ended at the engine's own time for it
+    std::optional<bool> wasRunning; // as the last look found it; none before the first
     // The still handed out between stills (a card that is only shown), and its pace.
     std::optional<QByteArray> still;
     qint64 stillAt = never;
@@ -692,6 +693,11 @@ void AmtDevice::makeItsScreen()
     connect(&screen.stillWait, &QTimer::timeout, this, [this] { stillOver(false); });
 }
 
+void AmtDevice::keepWith(std::shared_ptr<LeftDown> left)
+{
+    m_screen->rfb->shareLeftDown(std::move(left), m_where.knownByCertificate ? m_where.certificate : QByteArray());
+}
+
 AmtDevice::~AmtDevice()
 {
     // Nothing is waited for: its starts into BIOS setup are let go of (amt_setup.cpp), and its screen goes with it,
@@ -716,12 +722,13 @@ void AmtDevice::setView(const QString& view)
         return;
     }
     // A view that holds no session for a card that is only shown: the one held for it is let go of now, not a minute
-    // later; set to health only, every session goes, a live's too (the web's let_go_now).
+    // later; set to health only, every session goes, a live's too (the web's let_go_now), and none comes after it that
+    // could let go of what one before it left down: this one does (the engine drops what it is told so soon).
     const bool everybody = view == u"health"_s;
     if (screen.taking) {
         stillOver(false);
     }
-    static_cast<void>(screen.rfb->letGo(everybody));
+    static_cast<void>(everybody ? screen.rfb->letGoTheLast() : screen.rfb->letGo());
     if (everybody) {
         const base::Error why = errorOf("no_picture", healthOnly());
         for (const QPointer<ServerLive>& live : std::as_const(screen.lives)) {
@@ -919,11 +926,31 @@ QString AmtDevice::refusedNow() const
         return AmtHandshake::inUseWords(); // (said until a session is let in, or a look finds it idle)
     }
     const std::optional<base::Error> standing = screen.rfb->standing();
-    if (!standing) {
+    return standing ? refusalSaid(*standing, now() - screen.cameOnAt < m_times.screen.startingMs) : QString();
+}
+
+QString AmtDevice::cameToLast(bool running) const
+{
+    // Said only within the pause after a refusal, the reason went from the card for the look at which its screen may be
+    // asked for again, and for as long as it was not. An engine whose PC is off or starting may refuse a session or not
+    // answer in time, which says nothing of the next; its certificate does. (The web's came_to.)
+    const Screen& screen = *m_screen;
+    const std::optional<base::Error> last = screen.rfb->refusedLast();
+    if (!last || last->code == "in_use") {
+        return {}; // (another viewer's: said for as long as one is there, refusedNow)
+    }
+    if (!last->code.starts_with("cert_") &&
+        (!running || screen.cameToAt < screen.cameOnAt + m_times.screen.startingMs)) {
         return {};
     }
-    const std::string& code = standing->code;
-    QString said = QString::fromStdString(standing->message);
+    return refusalSaid(*last, false);
+}
+
+QString AmtDevice::refusalSaid(const base::Error& why, bool starting) const
+{
+    const Screen& screen = *m_screen;
+    const std::string& code = why.code;
+    QString said = QString::fromStdString(why.message);
     if (code == "auth_failed") {
         return u"Its redirection port does not take the saved password: "_s + said;
     }
@@ -937,7 +964,7 @@ QString AmtDevice::refusedNow() const
     // Its redirection port alone failing while the engine answers on its own: said where it is no moment of its
     // (another certificate there, or no answer time after time), until it is asked again.
     if (screen.downByItsCertificate || screen.downs >= 3) {
-        if (!screen.downByItsCertificate && now() - screen.cameOnAt < m_times.screen.startingMs) {
+        if (!screen.downByItsCertificate && starting) {
             return startingWords();
         }
         return u"Its redirection port: "_s + reasonOf(said);
@@ -958,6 +985,9 @@ void AmtDevice::screenSaid(Status& status) const
         why = redirectionUnknown();
     }
     QString noScreen;
+    // (Asked for again once nothing stands against it, or it would never be found well; what the last try came to is
+    // said until one is let in all the same, as the web's no_screen beside its screen.)
+    bool mayBeAsked = false;
     if (!why.isEmpty()) {
         QStringList how{kvmWords(screen.kvm)};
         if (const QString control = controlWords(screen.kvm.control); !control.isEmpty()) {
@@ -969,12 +999,17 @@ void AmtDevice::screenSaid(Status& status) const
         noScreen = u"%1 (%2)"_s.arg(why, how.join(u", "_s));
     } else {
         noScreen = refusedNow();
+        mayBeAsked = noScreen.isEmpty();
+        if (mayBeAsked) {
+            noScreen = cameToLast(status.power != std::optional<bool>(false));
+        }
     }
     if (screen.view == u"health"_s) {
         noScreen = healthOnly();
+        mayBeAsked = false;
     }
     readings.noScreen = noScreen;
-    status.hasScreen = status.power != std::optional<bool>(false) && noScreen.isEmpty();
+    status.hasScreen = status.power != std::optional<bool>(false) && mayBeAsked;
     // Added to what its look said it can do (power, reset, power_state, and whatever else a look says), on a copy of
     // the look's status each time (status()): its screen's, and its KVM switch.
     QStringList can = status.capabilities.value_or(QStringList{});
@@ -1302,6 +1337,8 @@ void AmtDevice::sessionEnded(const QString& code, const QString& /*message*/)
         if (const std::shared_ptr<AmtHandshake::Marks> marks = std::exchange(screen.marks, nullptr)) {
             marks->settle();
         }
+    } else {
+        screen.cameToAt = now();
     }
     if (screen.rfb->lastEnded() == RfbScreen::Ended::Fell || screen.rfb->lastEnded() == RfbScreen::Ended::Otherwise) {
         screen.endedAt = now(); // (a session of this program's was open until now)
@@ -1384,6 +1421,10 @@ void AmtDevice::askSnapshot(int width, std::function<void(base::Result<Snapshot>
                             : 0;
     if (due && !screen.taking && !screen.rfb->standing() && !screen.inUse && now() - screen.triedAt >= hold) {
         takeStill(width);
+    } else if (screen.taking && !screen.making) {
+        // (Begun while the session before it was still leaving, it had none opened for it: asked for again. Where its
+        // session is under way, this changes nothing.)
+        static_cast<void>(screen.rfb->look());
     }
     if (!screen.still) {
         const QString refused = refusedNow();
@@ -1523,10 +1564,14 @@ void AmtDevice::screenSawPower(int state)
 {
     Screen& screen = *m_screen;
     const bool isRunning = state == 2 || state == 3 || state == 4;
-    if (isRunning && !screen.wasRunning) {
-        screen.cameOnAt = now(); // (switched on, here or by another: seen off, and now on)
+    if (isRunning && screen.wasRunning != std::optional<bool>(true)) {
+        if (screen.wasRunning) {
+            // (Switched on, here or by another: seen off, and now on. One that runs at the first look may have run for
+            // months, and what its engine refuses is no start's. The web's _saw_power.)
+            screen.cameOnAt = now();
+        }
         screen.refreshStill = true;
-    } else if (!isRunning && screen.wasRunning) {
+    } else if (!isRunning && screen.wasRunning == std::optional<bool>(true)) {
         screen.refreshStill = true; // (a power change: a still at the next look, to catch it going dark)
     }
     screen.wasRunning = isRunning;

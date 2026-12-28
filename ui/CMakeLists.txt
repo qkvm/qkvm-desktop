@@ -384,7 +384,8 @@ target_include_directories(test_ui_wall_windows PRIVATE "${CMAKE_SOURCE_DIR}/eng
 qkvm_add_test(test_ui_window_keeper SOURCES tests/test_window_keeper.cpp LIBRARIES qkvm_ui)
 qkvm_add_test(test_ui_settings_view SOURCES tests/test_settings_view.cpp LIBRARIES qkvm_ui qkvm_ui_pretend)
 qkvm_add_test(test_ui_updates_view SOURCES tests/test_updates_view.cpp LIBRARIES qkvm_ui qkvm_core_stand_in bcrypt)
-target_include_directories(test_ui_updates_view PRIVATE ../core/tests)
+# (And a VNC server by hand, for a session that is ended with the program.)
+target_include_directories(test_ui_updates_view PRIVATE ../core/tests ../rfb/tests)
 # A program that has handed over to Setup and whose quit is stuck: only ui::HandOverEnd ends it.
 # (And one whose very last, after all of its own, is: only ui::LastEnd does.)
 add_executable(qkvm-test-stuck-program WIN32 tests/stuck_program.cpp win/hand_over_end.cpp win/last_end.cpp)

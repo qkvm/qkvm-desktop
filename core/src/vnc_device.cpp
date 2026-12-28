@@ -468,6 +468,11 @@ VncDevice::VncDevice(Where where, const QString& password, Pace pace, QObject* p
     connect(&m_greetingWait, &QTimer::timeout, this, [this] { greetingCame(false); });
 }
 
+void VncDevice::keepWith(std::shared_ptr<LeftDown> left)
+{
+    m_screen->shareLeftDown(std::move(left), m_where.knownByCertificate ? m_where.certificate : QByteArray());
+}
+
 VncDevice::~VncDevice()
 {
     m_lookWait.stop();
@@ -726,6 +731,15 @@ Status VncDevice::status() const
         said.state = code == u"no_stream"_s ? u"connecting"_s : stateOf(code);
         said.errorCode = code;
         said.errorMessage = QString::fromStdString(standing->message);
+        return said;
+    }
+    // Asked again now, after it showed another certificate than it is known by, or one that is not trusted: that stays
+    // what is wrong until it lets a session in, and its card goes on offering to look at it. (Every other refusal may
+    // be over by now.)
+    if (const std::optional<base::Error> last = m_screen->refusedLast(); last && last->code.starts_with("cert_")) {
+        said.errorCode = QString::fromStdString(last->code);
+        said.state = stateOf(said.errorCode);
+        said.errorMessage = QString::fromStdString(last->message);
         return said;
     }
     said.state = u"connecting"_s;

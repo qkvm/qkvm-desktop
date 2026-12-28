@@ -1,3 +1,5 @@
+#include "busy_far_end.h"
+#include "live_on_the_wall.h"
 #include "signer_far_away.h"
 #include "vnc_by_hand.h"
 
@@ -9,14 +11,20 @@
 #include <QTcpSocket>
 #include <QTemporaryDir>
 #include <QTest>
+#include <QTimer>
 
+#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
+#include <utility>
+#include <vector>
 
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_certificate.h>
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/kvmd_device.h>
+#include <qkvm/core/live.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/own_sign_in.h>
 #include <qkvm/core/settings.h>
@@ -176,6 +184,24 @@ QString stateOn(LocalWall& wall, const QString& id, const QString& state)
         QTest::qWait(100);
     }
     return now;
+}
+
+// What goes down on the server there: Ctrl, the pointer's button in the middle of the screen, and an "a".
+using Keys = std::vector<std::pair<std::uint32_t, bool>>;
+constexpr std::uint32_t leftCtrl = 0xFFE3U;
+constexpr std::uint32_t anA = 0x61U;
+bool pressesOn(Live& live, const VncByHand& server)
+{
+    live.pointerAt(16384, 16384);
+    live.button(1, true);
+    live.key(0xE0, true);
+    live.key(0x04, true);
+    return QTest::qWaitFor(
+        [&server] {
+            return server.stillDown() == std::vector<std::uint32_t>{leftCtrl, anA} && !server.pointers.empty() &&
+                   server.pointers.back().buttons == 1;
+        },
+        10000);
 }
 
 base::Result<vnc::Certificate> certificateAt(const QString& address)
@@ -925,6 +951,176 @@ private slots:
         const base::Result<KvmCertificateReview::Shown> none = shownBy(review, own.wall.kvms().constLast().id);
         QVERIFY(!none.ok());
         QCOMPARE(none.error().code, std::string("no_certificate"));
+    }
+
+    // --- What is down on a server as its card is edited (0.6.1) -------------------------------------------------
+    //
+    // An edit makes the card's driver anew, and its screen with it. What a session had left down on the server went
+    // with the old screen until 0.6.1: a Ctrl stayed down there until somebody pressed it again.
+
+    void whatIsDownOnAServerIsLetGoOfOnceItsNewPasswordIsTyped()
+    {
+        // The server starts again with another password: its line falls with Ctrl, an "a" and the button down, and the
+        // card's own password is refused. Its new one is typed into the box, and what was left down is let go of
+        // before anything else goes, what went down last first.
+        Own own;
+        VncByHand server;
+        KvmAdding adding(own.wall, own.addingPace());
+        QVERIFY(addedBy(adding, typedAt(server.url(), u"secret"_s)).ok());
+        const QString id = own.wall.kvms().constFirst().id;
+        std::unique_ptr<Live> live = controlledOn(own.wall, id);
+        QVERIFY(live != nullptr);
+        QVERIFY(pressesOn(*live, server));
+        const std::size_t keysBefore = server.keys.size();
+        const std::size_t pointersBefore = server.pointers.size();
+        const VncByHand::Pointer there = server.pointers.back();
+        server.password = "another";
+        server.hangUp();
+        QTRY_VERIFY_WITH_TIMEOUT(!live->hasControl(), 10000);
+        live.reset();
+        KvmEditing editing(own.wall, own.addingPace());
+        KvmEditing::Typed typed;
+        typed.address = server.url();
+        typed.password = u"another"_s;
+        const KvmEditing::Outcome came = changedBy(editing, id, typed);
+        QVERIFY2(came.result.ok(), came.result.ok() ? "" : came.result.error().message.c_str());
+        QCOMPARE(stateOn(own.wall, id, u"online"_s), u"online"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(server.stillDown().empty() && server.pointers.size() > pointersBefore, 10000);
+        const Keys since(server.keys.begin() + static_cast<std::ptrdiff_t>(keysBefore), server.keys.end());
+        QVERIFY(since == (Keys{{anA, false}, {leftCtrl, false}}));
+        QCOMPARE(server.pointers.size(), pointersBefore + 1);
+        QCOMPARE(server.pointers.back().buttons, 0);
+        QCOMPARE(server.pointers.back().x, there.x);
+        QCOMPARE(server.pointers.back().y, there.y);
+    }
+
+    void aCardThatIsSavedAnewWaitsForItsOwnLastSessionAtAServerOfOneViewer()
+    {
+        // The server takes one viewer at a time. The card's session still waits to hear that its last key up was read
+        // as the card is saved with its password typed again: the session after it begins once that one has gone, and
+        // is not turned away for it.
+        Own own;
+        VncByHand server;
+        BusyFarEnd farEnd(server.port());
+        KvmAdding adding(own.wall, own.addingPace());
+        QVERIFY(addedBy(adding, typedAt(u"vnc://127.0.0.1:%1"_s.arg(farEnd.port()), u"secret"_s)).ok());
+        const QString id = own.wall.kvms().constFirst().id;
+        std::unique_ptr<Live> live = controlledOn(own.wall, id);
+        QVERIFY(live != nullptr);
+        live->key(0xE0, true); // left Ctrl
+        QTRY_COMPARE_WITH_TIMEOUT(server.stillDown().size(), std::size_t{1}, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(server.open, 1, 10000);
+        server.oneViewer = true;
+        const int before = server.handshakes;
+        // (It hears nothing, so it stays the whole of its time: quickVnc's goodbyeWithinMs.)
+        farEnd.keepsTheAnswers = true;
+        const base::Result<void> saved = own.wall.change(id, own.wall.kvms().constFirst(), u"secret"_s);
+        QVERIFY2(saved.ok(), saved.ok() ? "" : saved.error().message.c_str());
+        live.reset();
+        const bool wasLeaving = farEnd.open == 1;
+        QTimer frees;
+        QObject::connect(&frees, &QTimer::timeout, &frees, [&farEnd] {
+            if (farEnd.open == 0) {
+                farEnd.keepsTheAnswers = false;
+            }
+        });
+        frees.start(5);
+        live = controlledOn(own.wall, id);
+        QVERIFY(live != nullptr);
+        QVERIFY(wasLeaving);
+        QCOMPARE(server.turnedAway, 0);
+        QCOMPARE(server.handshakes, before + 1);
+        QVERIFY(server.stillDown().empty());
+    }
+
+    void afterAYesToAnotherCertificateNoCharacterThatWasDownIsSaid()
+    {
+        // The same with another certificate at its address, which somebody says yes to: Ctrl and the button are let go
+        // of, and nothing is said of the "a". What was down as a line fell may be a piece of a password that was being
+        // typed, and it was typed for whoever had the certificate before.
+        Own own;
+        auto first = std::make_unique<VncByHand>(tlsOf(u"first"_s));
+        const quint16 port = first->port();
+        KvmAdding adding(own.wall, own.addingPace());
+        QVERIFY(addedBy(adding, typedAt(first->url(), u"secret"_s)).ok());
+        const QString id = own.wall.kvms().constFirst().id;
+        std::unique_ptr<Live> live = controlledOn(own.wall, id);
+        QVERIFY(live != nullptr);
+        QVERIFY(pressesOn(*live, *first));
+        first.reset();
+        QTRY_VERIFY_WITH_TIMEOUT(!live->hasControl(), 10000);
+        live.reset();
+        VncByHand second(tlsOf(u"second"_s), port);
+        KvmCertificateReview review(own.wall);
+        const base::Result<void> trusted = trustedBy(review, id, sha256Of(u"second"_s));
+        QVERIFY2(trusted.ok(), trusted.ok() ? "" : trusted.error().message.c_str());
+        QCOMPARE(stateOn(own.wall, id, u"online"_s), u"online"_s);
+        QTRY_VERIFY_WITH_TIMEOUT(!second.keys.empty() && !second.pointers.empty(), 10000);
+        // (And none comes later either, on this session or on the next.)
+        const int sessions = second.handshakes;
+        second.hangUp();
+        for (int round = 0; round < 50 && second.handshakes == sessions; ++round) {
+            static_cast<void>(stateOn(own.wall, id, u"online"_s));
+        }
+        QVERIFY(second.handshakes > sessions);
+        QTest::qWait(300);
+        for (const auto& [keysym, down] : second.keys) {
+            QCOMPARE(keysym, leftCtrl);
+            QVERIFY(!down);
+        }
+        QVERIFY(std::ranges::all_of(second.pointers,
+                                    [](const VncByHand::Pointer& pointer) { return pointer.buttons == 0; }));
+    }
+
+    void whatIsDownOnAServerIsForgottenAsItsCardMovesOrGoes_data()
+    {
+        QTest::addColumn<bool>("moves");
+        QTest::newRow("moved to another address, and back") << true;
+        QTest::newRow("removed, and added again") << false;
+    }
+    void whatIsDownOnAServerIsForgottenAsItsCardMovesOrGoes()
+    {
+        // Another machine is told nothing of what was pressed on this one, and it is kept no longer than the card
+        // stands for this one.
+        QFETCH(const bool, moves);
+        Own own;
+        VncByHand server;
+        VncByHand elsewhere;
+        KvmAdding adding(own.wall, own.addingPace());
+        QVERIFY(addedBy(adding, typedAt(server.url(), u"secret"_s)).ok());
+        QString id = own.wall.kvms().constFirst().id;
+        std::unique_ptr<Live> live = controlledOn(own.wall, id);
+        QVERIFY(live != nullptr);
+        QVERIFY(pressesOn(*live, server));
+        const std::size_t keysBefore = server.keys.size();
+        const std::size_t pointersBefore = server.pointers.size();
+        server.password = "another"; // (the card as it is has no session there any more)
+        server.hangUp();
+        QTRY_VERIFY_WITH_TIMEOUT(!live->hasControl(), 10000);
+        live.reset();
+        if (moves) {
+            KvmEditing editing(own.wall, own.addingPace());
+            KvmEditing::Typed typed;
+            typed.address = elsewhere.url();
+            typed.password = u"secret"_s;
+            const KvmEditing::Outcome there = changedBy(editing, id, typed);
+            QVERIFY2(there.result.ok(), there.result.ok() ? "" : there.result.error().message.c_str());
+            QCOMPARE(stateOn(own.wall, id, u"online"_s), u"online"_s);
+            typed.address = server.url();
+            typed.password = u"another"_s;
+            const KvmEditing::Outcome back = changedBy(editing, id, typed);
+            QVERIFY2(back.result.ok(), back.result.ok() ? "" : back.result.error().message.c_str());
+        } else {
+            QVERIFY(own.wall.remove(id).ok());
+            QVERIFY(addedBy(adding, typedAt(server.url(), u"another"_s)).ok());
+            id = own.wall.kvms().constFirst().id;
+        }
+        QCOMPARE(stateOn(own.wall, id, u"online"_s), u"online"_s);
+        QTest::qWait(500);
+        QCOMPARE(server.keys.size(), keysBefore);
+        QCOMPARE(server.pointers.size(), pointersBefore);
+        QVERIFY(elsewhere.keys.empty());
+        QVERIFY(elsewhere.pointers.empty());
     }
 
     void aYesNeverTakesTheCertificateAnotherCardIsKnownByWhateverIsKeptBeside()

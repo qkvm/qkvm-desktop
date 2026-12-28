@@ -25,6 +25,7 @@
 #include <qkvm/core/kvm_times.h>
 #include <qkvm/core/own_device.h>
 #include <qkvm/core/own_media.h>
+#include <qkvm/core/power_light.h>
 #include <qkvm/core/sign_in_pacing.h>
 #include <qkvm/core/wiped.h>
 
@@ -134,6 +135,8 @@ public:
         std::shared_ptr<SignInPacing> pacing;
         // How long what a look found counts as how it is.
         int freshMs = 2500;
+        // Its power light out beside a picture at every look for so long is one that is not wired to it (PowerLight).
+        int lightOutMs = 10'000;
         // Its signalling line: let in within this, and once in, its version said within this.
         int lineWithinMs = 6000;
         int versionWithinMs = 3000;
@@ -276,8 +279,8 @@ public:
     // them: an image it lists now, whole, as a CD-ROM drive (300 sectors at least: else "mount it as a disk") or a
     // disk, read-only (mountWithStorage, `CDROM` or `Disk`, given Pace::mountWithinMs); never started from; restarted
     // after the mount where its ATX extension is on and that is asked (a press of it, by every rule of one: switched on
-    // where it is off, else reset). Not over another image that is in its drive; asked again after it, and said where
-    // it does not say it has it as asked. One that is in already as asked: done, with that said.
+    // where it is known to be off, else reset). Not over another image that is in its drive; asked again after it, and
+    // said where it does not say it has it as asked. One that is in already as asked: done, with that said.
     void mountMedia(const MediaMount& mount, std::function<void(base::Result<MediaDone>)> done) override;
     // `image`: what was in its drive when it was asked (its own storage's, or one from an address by its id,
     // jetkvm::fromAnAddressId). Nothing in it: done, with that said. Another (one from another address too): refused.
@@ -479,8 +482,14 @@ private:
     // and the machine restarted where that is asked.
     void mountFound(const Connected& on, const MediaMount& mount, bool restart,
                     const std::function<void(base::Result<MediaDone>)>& done);
+    // The machine restarted for the image in its drive, and what came of it said after `before`: why the mount itself
+    // did nothing, where the image was in the drive already.
+    void restartMounted(const QString& named, const QString& before,
+                        const std::function<void(base::Result<MediaDone>)>& done);
     // The machine restarted after a mount (`named`: what it is called in a sentence): switched on where its ATX
-    // extension, asked then (getATXState), plainly says it is off, else reset. A note, or why not.
+    // extension, asked then (getATXState), plainly says it is off, the JetKVM, asked then too (getVideoState), says
+    // that there is no picture ("no_signal", and no other word), and its power light was not found to be not wired
+    // (m_light), else reset. A note, or why not.
     void restartForMedia(const QString& named, std::function<void(base::Result<QString>)> then);
     // An upload (jetkvm_upload.cpp), from its asking to its answer: opened as its start answered (`started`), its bytes
     // carried after it was asked which JetKVM it is, sent, and what came of it; cut off (`why`) with what it left taken
@@ -515,6 +524,8 @@ private:
     void discard(const QString& name, std::function<void(std::optional<QString>)> then);
     void uploadOver(const std::shared_ptr<Upload>& upload, const base::Result<MediaUploaded>& result);
     std::shared_ptr<Upload> m_upload;
+
+    PowerLight m_light; // whether its power light is wired to its ATX extension, as the looks found it
 
     bool m_vmKnown = false; // it said what is in its drive: it has the methods
     json::Value m_vm;       // what it said last of its drive (null, or what is in it)

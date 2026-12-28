@@ -131,6 +131,8 @@ public:
     // What the last connection showed of its input (false: no signal), until another shows otherwise.
     std::optional<bool> lastSignal() const { return m_told; }
     void forgetWhatWasShown() { m_told.reset(); }
+    // What outlives its driver, for what the driver itself writes there (JetKvmKept::lightNotWiredAt).
+    JetKvmKept& kept() const { return *m_kept; }
 
 signals:
     void pictureCame(const QByteArray& annexB, bool key, qint64 arrivedUs);

@@ -99,8 +99,12 @@ public:
     // at any time; what getWakeOnLanDevices says (a JSON list), set before.
     MethodSwitch silentOn;
     MethodSwitch handOverOn;
+    MethodSwitch refusesOn; // one it answers with a refusal ("It is busy"), nothing done
     std::string wakeTargets = "[]";
     std::atomic<int> videoStateAfterMs{0}; // getVideoState answered so long after it was asked (as it was then)
+    // Why there is no picture where there is none, as getVideoState says it: "no_signal", or "no_lock" or
+    // "out_of_range" of one the JetKVM cannot show; none: it says nothing of why, as before it has looked.
+    std::atomic<const char*> noPictureFor{"no_signal"};
     // Its own image storage and virtual drive (jetkvm_storage_by_hand.h), whose calls it answers; none: an older one,
     // which answers each "Method not found". And a call of those answered so long after it was done (set at any time:
     // under a lock, as the library's thread reads it).
@@ -730,6 +734,13 @@ private:
         }
         QJsonObject reply{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
                           {QStringLiteral("id"), call.value(QStringLiteral("id"))}};
+        if (refusesOn.is(method)) {
+            reply.insert(QStringLiteral("error"),
+                         QJsonObject{{QStringLiteral("code"), -32603},
+                                     {QStringLiteral("message"), QStringLiteral("It is busy")}});
+            on.sendText("rpc", QJsonDocument(reply).toJson(QJsonDocument::Compact));
+            return;
+        }
         JetKvmStorageByHand* const images = storage.load();
         if (const std::optional<QJsonObject> said =
                 images != nullptr ? images->call(method, call.value(QStringLiteral("params")).toObject())
@@ -763,8 +774,8 @@ private:
                               {QStringLiteral("width"), 1920},
                               {QStringLiteral("height"), 1080},
                               {QStringLiteral("fps"), 60}};
-            if (!signal) {
-                state.insert(QStringLiteral("error"), QStringLiteral("no_signal"));
+            if (const char* const why = noPictureFor; !signal && why != nullptr) {
+                state.insert(QStringLiteral("error"), QString::fromLatin1(why));
             }
             reply.insert(QStringLiteral("result"), state);
         } else if (method == QStringLiteral("getUSBState")) {

@@ -302,7 +302,13 @@ void JetKvmDevice::mountFound(const Connected& on, const MediaMount& mount, bool
                 return;
             }
             if (asAsked(now.value())) {
-                done(MediaDone{u"It was mounted so already."_s, now.value()});
+                // (Restarted where that is asked, as the web does: its question said so. The one reading of 0.6.1, L6.)
+                const QString already = u"It was mounted so already."_s;
+                if (restart) {
+                    self->restartMounted(mount.machine, already + u' ', done);
+                } else {
+                    done(MediaDone{already, now.value()});
+                }
                 return;
             }
             done(changedMeanwhile(
@@ -340,16 +346,22 @@ void JetKvmDevice::mountFound(const Connected& on, const MediaMount& mount, bool
                         done(MediaDone{{}, after.value()});
                         return;
                     }
-                    self->restartForMedia(mount.machine, [self, done](const base::Result<QString>& said) {
-                        if (!said) {
-                            done(said.error());
-                            return;
-                        }
-                        done(MediaDone{said.value(), self != nullptr ? self->mediaNow() : std::nullopt});
-                    });
+                    self->restartMounted(mount.machine, {}, done);
                 });
             },
             self->m_pace.mountWithinMs);
+    });
+}
+
+void JetKvmDevice::restartMounted(const QString& named, const QString& before,
+                                  const std::function<void(base::Result<MediaDone>)>& done)
+{
+    restartForMedia(named, [self = QPointer<JetKvmDevice>(this), before, done](const base::Result<QString>& said) {
+        if (!said) {
+            done(said.error());
+            return;
+        }
+        done(MediaDone{before + said.value(), self != nullptr ? self->mediaNow() : std::nullopt});
     });
 }
 
@@ -373,8 +385,12 @@ void JetKvmDevice::restartForMedia(const QString& named, std::function<void(base
     // POST (outside review 4.3). Where it does not say so plainly, in time, it is reset, as a kvmd's is where its board
     // does not say (a reset does nothing to a machine that is off), and said so. "Off" is its power light's word: one
     // whose disk light is on at that moment is on, its power light's lead not connected, and is reset too (review
-    // cx4-1 L4).
-    withMediaConnection([self = QPointer<JetKvmDevice>(this), notRestarted,
+    // cx4-1 L4). And that word counts only where the JetKVM, asked anew as well, says that there is no picture, and
+    // where the looks did not find that light out beside one (PowerLight): else whether it is on is not known, and it
+    // is reset, said so. (The owner's decision of 2026-12-26, for both apps; until 0.6.1 a picture held no press back
+    // here, by theirs of 2026-11-19, and a running machine whose light is not wired was shut down. Its card's own power
+    // button is as it was.)
+    withMediaConnection([self = QPointer<JetKvmDevice>(this), named, notRestarted,
                          then = std::move(then)](const base::Result<Connected>& on) {
         if (self == nullptr) {
             return;
@@ -383,30 +399,60 @@ void JetKvmDevice::restartForMedia(const QString& named, std::function<void(base
             then(notRestarted(on.error()));
             return;
         }
-        callOver(on.value(), u"getATXState"_s, {}, [self, notRestarted, then](const base::Result<json::Value>& said) {
-            if (self == nullptr) {
-                return;
-            }
+        const auto press = [self, named, notRestarted, then](bool saysNoPicture,
+                                                             const base::Result<json::Value>& said) {
             const json::Value* power = said && said.value().isObject() ? said.value().find(u"power") : nullptr;
             const json::Value* disk = said && said.value().isObject() ? said.value().find(u"hdd") : nullptr;
             const bool diskOn = disk != nullptr && disk->isFlag() && disk->flag;
-            const bool known = (power != nullptr && power->isFlag()) || diskOn;
-            const bool wasOff = power != nullptr && power->isFlag() && !power->flag && !diskOn;
-            self->act(Action::plain(wasOff ? u"atx_power"_s : u"atx_reset"_s), [wasOff, known, notRestarted, then](
-                                                                                   const base::Result<Done>& pressed) {
-                if (!pressed) {
-                    then(notRestarted(pressed.error()));
+            const bool lightOn = power != nullptr && power->isFlag() && power->flag;
+            const bool lightOut = power != nullptr && power->isFlag() && !power->flag;
+            // (A word of its picture that came while its lights were asked is newer than the answer: lastSignal.)
+            const bool wasOff = lightOut && !diskOn && saysNoPicture && !self->m_light.notWired() &&
+                                self->m_viewer->lastSignal() != std::optional<bool>(true);
+            const bool known = lightOn || diskOn || wasOff;
+            self->act(Action::plain(wasOff ? u"atx_power"_s : u"atx_reset"_s),
+                      [wasOff, known, named, notRestarted, then](const base::Result<Done>& pressed) {
+                          if (!pressed && mayHaveBeenDone(pressed.error())) {
+                              // A press that went out and got no answer may have restarted it: not said not to have
+                              // been, as of a kvmd's (KvmdDevice::pressForMedia).
+                              base::Error unknown = pressed.error();
+                              unknown.message =
+                                  u"The image is mounted, and whether %1 was restarted is not known: "_s.arg(named)
+                                      .toStdString() +
+                                  unknown.message;
+                              then(unknown);
+                              return;
+                          }
+                          if (!pressed) {
+                              then(notRestarted(pressed.error()));
+                              return;
+                          }
+                          // (The JetKVM says that it pressed, and nobody looks at what the machine did: said so, and
+                          // never "restarted", nor "switched on".)
+                          then(kvmd::pressForAnImage(known ? std::optional<bool>(!wasOff) : std::nullopt,
+                                                     kvmd::notLookedAt(), u"JetKVM"_s));
+                      });
+        };
+        // (Its picture first, its lights last, right before the press.)
+        callOver(
+            on.value(), u"getVideoState"_s, {}, [self, on = on.value(), press](const base::Result<json::Value>& video) {
+                if (self == nullptr) {
                     return;
                 }
-                const QString words =
-                    wasOff  ? u"It was off, and was switched on with its power button"_s
-                    : known ? u"It was restarted with its reset button"_s
-                            : u"It was reset with its reset button (whether it was on was not known: if it was off, "
-                              u"it is off still)"_s;
-                then(words +
-                     u": pick the JetKVM's drive in its boot menu where it does not start from it by itself."_s);
+                // ("No picture" is its "no_signal" alone. Beside "ready": false it also says "no_lock" and
+                // "out_of_range", of a machine that sends a picture it cannot show, and nothing at all before it has
+                // looked: whether there is one is not known then. The one reading of 0.6.1, L3.)
+                const json::Value* ready = video && video.value().isObject() ? video.value().find(u"ready") : nullptr;
+                const json::Value* why = video && video.value().isObject() ? video.value().find(u"error") : nullptr;
+                const bool saysNoPicture = ready != nullptr && ready->isFlag() && !ready->flag && why != nullptr &&
+                                           why->isText() && why->text == u"no_signal"_s;
+                callOver(on, u"getATXState"_s, {},
+                         [self, saysNoPicture, press](const base::Result<json::Value>& lights) {
+                             if (self != nullptr) {
+                                 press(saysNoPicture, lights);
+                             }
+                         });
             });
-        });
     });
 }
 

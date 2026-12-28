@@ -50,6 +50,16 @@ public:
         return waiting;
     }
 
+    // Closes on whoever is held up.
+    void cutOff()
+    {
+        for (const auto& way : m_ways) {
+            if (!way->open) {
+                way->caller->abort();
+            }
+        }
+    }
+
     // How many wait at the door now; and how many are still there of all who came, let through or not.
     int waiting() const
     {
@@ -75,6 +85,8 @@ public:
     quint16 to = 0;
     bool holds = false;
     int delayMs = 0;
+    // Told each piece a caller says, as it came off its line, before it is passed on.
+    std::function<void(const QByteArray&)> hears;
 
 private:
     struct Way {
@@ -111,7 +123,11 @@ private:
             way.caller = caller;
             connect(caller, &QTcpSocket::readyRead, &way.onward, [this, &way] {
                 if (way.open) {
-                    inItsTime(way, [&way, said = way.caller->readAll()] { way.onward.write(said); });
+                    const QByteArray piece = way.caller->readAll();
+                    if (hears) {
+                        hears(piece);
+                    }
+                    inItsTime(way, [&way, said = piece] { way.onward.write(said); });
                 }
             });
             connect(&way.onward, &QTcpSocket::readyRead, caller,

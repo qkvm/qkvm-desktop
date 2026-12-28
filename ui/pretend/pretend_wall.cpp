@@ -8,7 +8,7 @@ namespace {
 
 constexpr int picturedMachines = 9;
 
-WallTile live(quint32 stream, const QString& name, const QString& host, const QString& meta)
+WallTile live(quint32 stream, const QString& name, const QString& host, const QString& numbers)
 {
     WallTile tile;
     tile.stream = stream;
@@ -16,12 +16,12 @@ WallTile live(quint32 stream, const QString& name, const QString& host, const QS
     tile.host = host;
     tile.state = u"online"_s;
     tile.label = u"Online"_s;
-    tile.meta = meta;
+    tile.line.numbers = numbers;
     return tile;
 }
 
 WallTile without(const QString& name, const QString& host, const QString& state, const QString& title,
-                 const QString& text, const QString& meta = {}, const QString& action = {})
+                 const QString& text, const LineWords& line = {}, const QString& action = {})
 {
     WallTile tile;
     tile.name = name;
@@ -30,7 +30,7 @@ WallTile without(const QString& name, const QString& host, const QString& state,
     tile.label = title;
     tile.title = title;
     tile.text = text;
-    tile.meta = meta;
+    tile.line = line;
     tile.action = action;
     return tile;
 }
@@ -49,7 +49,7 @@ WallTile server(const QString& name, const QString& host, const QString& model, 
     // A server that is switched off counts with the machines that give no picture.
     tile.state = on ? u"online"_s : u"no_signal"_s;
     tile.label = on ? u"Online"_s : u"Powered off"_s;
-    tile.meta = model;
+    tile.line.model = model;
     tile.server = {
         {u"power"_s, on ? u"on"_s : u"off"_s},
         {u"tone"_s, tone},
@@ -95,7 +95,8 @@ QList<WallTile> pretendWall()
     wall.append(live(9, u"Meeting room"_s, u"192.168.1.43"_s, u"1920×1080 · 42°C"_s));
 
     wall.append(without(u"Test bench"_s, u"192.168.1.51"_s, u"no_signal"_s, u"No signal"_s,
-                        u"The computer is off, asleep or not plugged into the KVM."_s, u"Power off · 47°C"_s));
+                        u"The computer is off, asleep or not plugged into the KVM."_s,
+                        LineWords{{}, u"47°C"_s, u"Power off"_s}));
     wall.append(without(u"Old server"_s, u"192.168.1.52"_s, u"offline"_s, u"Offline"_s,
                         u"Device is unreachable · last seen 2 h ago"_s));
     wall.append(without(u"Backup box"_s, u"192.168.1.53"_s, u"auth"_s, u"Login failed"_s,

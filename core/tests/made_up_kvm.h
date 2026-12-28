@@ -276,6 +276,9 @@ public:
     // By path: what it answers there instead of the usual, the first time or every time.
     QHash<QByteArray, QList<Answered>> first;
     QHash<QByteArray, Answered> instead;
+    // Told each question as it comes (its path without what stands behind its question mark), with what is about to be
+    // answered, which it may hold (Answered::held).
+    std::function<void(const QByteArray& path, Answered& said)> whenAsked;
     // By path: what it answers there until a picture was asked of it, since a test last said
     // that none was (`pictured`): as what stands before a KVM answers for its stream until
     // somebody has woken its video by taking a picture.
@@ -363,6 +366,10 @@ private:
         if (keepsItsChecksLine && !said.keepsItsLine && asked.path == "/api/auth/check" &&
             !asked.headers.contains("connection")) {
             said.keepsItsLine = true;
+        }
+        if (whenAsked) {
+            const qsizetype mark = asked.path.indexOf('?');
+            whenAsked(mark < 0 ? asked.path : asked.path.left(mark), said);
         }
         return said;
     }

@@ -1,6 +1,7 @@
 #include <qkvm/core/rfb_screen.h>
 
 #include <algorithm>
+#include <deque>
 #include <utility>
 
 #include <QCoreApplication>
@@ -161,7 +162,9 @@ base::Error stoppedTyping()
     return {"stopped", "It was not done: whoever asked for it may no longer do that"};
 }
 
+// Key events, a typed text's among them, which may be a password: written over as they go (WipedList).
 using Event = std::pair<std::uint32_t, bool>;
+using Events = WipedList<Event>;
 
 // What a key's USB number goes as (rfb::keysymFor, without Shift): none for a key that has no keysym.
 std::optional<std::uint32_t> keysymOfKey(int usage)
@@ -171,9 +174,9 @@ std::optional<std::uint32_t> keysymOfKey(int usage)
 
 // The key events that make the keyboard `after` of `before`: what is let go of first, keys before modifiers, then what
 // goes down, modifiers before keys (a key with no keysym goes nowhere).
-std::vector<Event> changesOf(const typed::Report& before, const typed::Report& after)
+Events changesOf(const typed::Report& before, const typed::Report& after)
 {
-    std::vector<Event> events;
+    Events events;
     const auto add = [&events](int usage, bool down) {
         if (const std::optional<std::uint32_t> keysym = keysymOfKey(usage)) {
             events.emplace_back(*keysym, down);
@@ -246,7 +249,7 @@ struct RfbScreen::Session : QObject {
         saysLast = true;
         // (What was asked for before this may be answered first. A still screen never answers that, and any server a
         // pixel: so one more is asked for behind each answer, until as many came as were open.)
-        answersDue = open + 1;
+        answersDue = static_cast<int>(open.size()) + 1;
         connect(&line, &DeviceLine::bytesCame, this, [this, heldBackFrom](const QByteArray& bytes) {
             reader->feed(bytes);
             if (reader->waiting() > heldBackFrom) {
@@ -292,11 +295,6 @@ struct RfbScreen::Session : QObject {
     }
     bool saysLast = false; // its last words are said, and not known to have been read
     int answersDue = 0;    // ...until so many answers came
-
-    // The askings for the screen that no update has answered yet. (A server may answer several with one: the older of
-    // them are never answered, and no more than the newest few count, as in the web app.)
-    static constexpr int mostOpen = 4;
-    int open = 0;
 
     // The line held back (nothing more is taken off it), and let go: the time between is time away.
     void holdBack(qint64 at)
@@ -391,17 +389,24 @@ struct RfbScreen::Session : QObject {
 
     // What may be down there: each key that was said to go down (a typing's too), in that order, and a button of the
     // pointer (a notch of the wheel is one), until its letting go is known to have been read. That is so once an asking
-    // for the screen that was made after it is answered: `goneBy`, that asking's number (0: not let go of). (An update
-    // a server sent unasked, just before it read that asking, is taken for the answer: a guess, for that moment.)
+    // for the screen that was made after it is answered: `goneBy`, that asking's number (0: not let go of).
     struct MayBeDown {
         std::uint32_t keysym = 0;
         std::uint64_t goneBy = 0;
         bool leftBefore = false; // by a session before this one, and not pressed again since
     };
-    std::vector<MayBeDown> keysMayBeDown;
+    WipedList<MayBeDown> keysMayBeDown;
     std::optional<std::uint64_t> buttonMayBeDown; // (its goneBy)
     bool buttonLeftBefore = false;
-    std::uint64_t askings = 0; // for the screen, so far (a heartbeat's pixel belongs to the one it is asked behind)
+    std::uint64_t askings = 0; // for the screen, so far, a pixel of it among them
+    // Those that are open, by their numbers: an update answers the oldest, and the server had read all that was said
+    // before that one. (As the web's Client._asked. A server may answer several with one update: the older of them are
+    // never answered, and no more than the newest few are kept, or a still screen would leave one more with each
+    // heartbeat, and a letting go would count as read ever later. An update a server sent unasked, just before it read
+    // the asking, is taken for the answer: a guess, for that moment.)
+    static constexpr std::size_t mostOpen = 4;
+    std::deque<std::uint64_t> open;
+    std::uint64_t readUpTo = 0; // the newest asking that was answered
     // What a session before this one may have left down was let go of on this one, and whether the server has read that
     // is asked for at once (askWhetherItWasRead), not at the pace the screen is.
     bool proves = false;
@@ -433,26 +438,48 @@ struct RfbScreen::Session : QObject {
             buttonMayBeDown = askings + 1; // (not said later by each move of the pointer after it)
         }
     }
+    // The asking whose answer says that the server has read all that was let go of on this session; 0: it has, as far
+    // as is known.
+    std::uint64_t allReadBy() const
+    {
+        std::uint64_t by = buttonMayBeDown.value_or(0);
+        for (const MayBeDown& key : keysMayBeDown) {
+            by = std::max(by, key.goneBy);
+        }
+        return by;
+    }
     // Whether anything went down on this session that may be down yet.
     bool leavesAnew() const
     {
         return !std::ranges::all_of(keysMayBeDown, &MayBeDown::leftBefore) || (buttonMayBeDown && !buttonLeftBefore);
     }
+    void asks()
+    {
+        open.push_back(++askings);
+        if (open.size() > mostOpen) {
+            open.pop_front();
+        }
+    }
     void askingAnswered()
     {
-        const auto read = [this](std::uint64_t goneBy) { return goneBy != 0 && goneBy <= askings; };
+        if (open.empty()) {
+            return;
+        }
+        readUpTo = open.front();
+        open.pop_front();
+        const auto read = [this](std::uint64_t goneBy) { return goneBy != 0 && goneBy <= readUpTo; };
         std::erase_if(keysMayBeDown, [&read](const MayBeDown& key) { return read(key.goneBy); });
         if (buttonMayBeDown && read(*buttonMayBeDown)) {
             buttonMayBeDown.reset();
         }
-        proves = proves && askings < provenBy;
+        proves = proves && readUpTo < provenBy;
     }
 };
 
 // A typing: its key events, how far it has got, and who asked.
 struct RfbScreen::Typing {
     std::uint64_t number = 0; // which, of all this screen was asked to type: what its asking's answer is told by
-    std::vector<Event> events;
+    Events events;
     Still still;
     Typed done;
     bool asked = false;   // its keyboard was asked for
@@ -486,6 +513,14 @@ RfbScreen::~RfbScreen()
 {
     m_closed = true;
     leave();
+}
+
+void RfbScreen::shareLeftDown(std::shared_ptr<LeftDown> left, const QByteArray& server)
+{
+    if (left != nullptr) {
+        m_left = std::move(left);
+    }
+    m_server = server;
 }
 
 QString RfbScreen::serverName() const
@@ -533,6 +568,11 @@ void RfbScreen::retryNow()
 int RfbScreen::rfbMinor() const
 {
     return m_session != nullptr && m_session->readyAt >= 0 ? m_session->minor : 0;
+}
+
+std::optional<base::Error> RfbScreen::refusedLast() const
+{
+    return letIn() ? std::nullopt : m_refusal;
 }
 
 std::optional<base::Error> RfbScreen::standing() const
@@ -607,7 +647,7 @@ base::Result<void> RfbScreen::want(bool watching)
     if (m_refusal && now() < m_retryAt) {
         return *m_refusal;
     }
-    if (m_leaving != nullptr) {
+    if (m_left->isTaken()) {
         // (The last session's line has not gone: its seat is not free yet.)
         return error(u"no_stream"_s, u"Giving the server's console back"_s);
     }
@@ -644,6 +684,13 @@ void RfbScreen::open()
 
 void RfbScreen::entered(WayIn way)
 {
+    if (m_left->isTaken()) {
+        // (Another screen of the machine has begun one while this way in was made: want. The next look asks again.)
+        if (way.done) {
+            way.done();
+        }
+        return;
+    }
     DeviceLine::Where where;
     where.address = way.address;
     where.asking = way.path;
@@ -663,6 +710,7 @@ void RfbScreen::entered(WayIn way)
     limits.mostUnsentBytes = m_limits.mostWaitingBytes;
     m_session = std::make_unique<Session>(std::move(where), limits);
     Session& session = *m_session;
+    m_left->sits(&session);
     session.done = std::move(way.done);
     session.passwordSent = std::move(way.passwordSent);
     session.before = std::move(way.before);
@@ -846,15 +894,15 @@ void RfbScreen::takeReads()
     }
     if (taken.updates != session->updates) {
         // Answered (or sent unasked): the next is asked for at the pace that is wanted now.
-        session->open -= static_cast<int>(
-            std::min<std::uint64_t>(taken.updates - session->updates, static_cast<std::uint64_t>(session->open)));
-        session->updates = taken.updates;
-        if (session->asked) {
-            const bool proved = session->proves;
+        const bool proved = session->proves;
+        for (std::uint64_t more = taken.updates - session->updates; more > 0 && !session->open.empty(); --more) {
             session->askingAnswered();
-            if (proved && !session->proves) {
-                m_timesSaid = 0;
-            }
+        }
+        session->updates = taken.updates;
+        if (proved && !session->proves) {
+            m_timesSaid = 0;
+        }
+        if (session->asked) {
             session->asked = false;
             session->heartbeat = false;
             if (session->proves) {
@@ -907,7 +955,7 @@ void RfbScreen::takeReads()
         // (Session::away), its clocks go on from where they stood (finding 5, round-4 review LOW 3).
         session->letGo(now());
     }
-    if (m_goesAfterThat && !session->proves && !m_left.any()) {
+    if (m_goesAfterThat && !session->proves && !m_left->any()) {
         m_goesAfterThat = false;
         static_cast<void>(letGo()); // (it was held for this alone)
     }
@@ -949,15 +997,14 @@ void RfbScreen::request(bool incremental, bool onePixel)
     const bool whole = session.full || !incremental;
     const rfb::Bytes asked = onePixel ? rfb::updateRequest(false, 0, 0, 1, 1)
                                       : rfb::updateRequest(!whole, 0, 0, session.width, session.height);
+    session.asks();
     if (!onePixel) {
         session.full = false;
         session.askedWhole = whole;
-        ++session.askings;
         session.asked = true;
         session.askedAt = now();
         session.askedAway = session.awayBy(session.askedAt);
     }
-    session.open = std::min(session.open + 1, Session::mostOpen);
     static_cast<void>(say(bytesOf(asked)));
 }
 
@@ -986,7 +1033,6 @@ void RfbScreen::askWhetherItWasRead()
     const qint64 at = now();
     if (!session.asked) {
         m_paces.stop();
-        ++session.askings;
         session.askedWhole = false;
         session.asked = true;
         session.askedAt = at;
@@ -1030,8 +1076,10 @@ void RfbScreen::tick()
         return;
     }
     // (Kept, as a VNC server's family keeps its session for as long as its machine is on the wall, is wanted too.)
-    if (!live() && at - std::max(m_wantedAt, m_keptAt) > m_limits.idleMs) {
-        finish({}, u"Nobody looks at the server's screen: its console was given back"_s);
+    if (!live() && at - std::max(m_wantedAt, m_keptAt) > m_limits.idleMs && !staysForWhatIsLetGoOf()) {
+        if (m_session.get() == &session) {
+            finish({}, u"Nobody looks at the server's screen: its console was given back"_s);
+        }
         return;
     }
     if (session.shareUntil >= 0 && at >= session.shareUntil) {
@@ -1083,7 +1131,7 @@ void RfbScreen::tick()
             return;
         }
     }
-    if (m_left.any() && takesInput() && !session.over) {
+    if ((m_left->any() || m_goesOnceSaid) && takesInput() && !session.over) {
         answerInput(); // (the single-shot at its handshake's end usually does this first)
         return;
     }
@@ -1151,13 +1199,14 @@ void RfbScreen::leave()
     m_paces.stop();
     m_shareWait.stop();
     m_goesAfterThat = false;
+    m_goesOnceSaid = false;
     const bool closes = !session->over && session->line.isIn();
     bool letGoOfSome = false; // ...and is not known to have been read
     if (closes) {
         // What this program has down on the server is let go of first: also what an earlier session left there, where
         // this one had not come to that yet (it stays the next one's all the same: the server may not take it so soon).
         if (session->readyAt >= 0) {
-            for (const QByteArray& piece : lettingGoOf(m_left, *session)) {
+            for (const QByteArray& piece : lettingGoOf(m_left->of(m_server), *session)) {
                 letGoOfSome = session->line.sayBytes(piece) || letGoOfSome;
             }
         }
@@ -1174,13 +1223,11 @@ void RfbScreen::leave()
         session->keysMayBeDown.clear();
         session->buttonMayBeDown.reset();
     }
+    WipedList<std::uint32_t> keys;
     for (const Session::MayBeDown& key : session->keysMayBeDown) {
-        std::erase(m_left.keys, key.keysym);
-        m_left.keys.push_back(key.keysym);
+        keys.push_back(key.keysym);
     }
-    if (session->buttonMayBeDown) {
-        m_left.pointer = session->buttonPlace;
-    }
+    m_left->add(m_server, keys, session->buttonMayBeDown ? std::optional(session->buttonPlace) : std::nullopt);
     if (closes) {
         // RFB has no goodbye: the WebSocket's own is said, and the line kept until it has gone (its seat is not free
         // before), beyond this object if need be, on the thread it lives on.
@@ -1198,12 +1245,12 @@ void RfbScreen::leave()
         } else {
             connect(QThread::currentThread(), &QThread::finished, left, &QObject::deleteLater);
         }
-        m_leaving = left;
         return;
     }
     if (!session->over) {
         session->line.cut();
     }
+    m_left->getsUp(session.get());
     session->reader->detach();
     session.release()->deleteLater();
 }
@@ -1286,11 +1333,7 @@ bool RfbScreen::letGo(bool whoeverHasIt)
     if (!whoeverHasIt && (live() || !m_askings.empty() || !m_typings.empty())) {
         return false;
     }
-    if (!whoeverHasIt && m_session != nullptr && !m_session->over && (m_left.any() || m_session->proves)) {
-        if (!m_goesAfterThat) {
-            m_goesAfterThat = true;
-            m_heldForItSince = now();
-        }
+    if (!whoeverHasIt && staysForWhatIsLetGoOf()) {
         return false;
     }
     if (whoeverHasIt) {
@@ -1300,6 +1343,47 @@ bool RfbScreen::letGo(bool whoeverHasIt)
     m_asking = false; // (a way that comes after this finds nobody waiting for it, and is given back at once)
     if (m_session != nullptr) {
         finish({}, u"Nobody looks at the server's screen: its console was given back"_s);
+    }
+    return true;
+}
+
+bool RfbScreen::letGoTheLast()
+{
+    if (m_session == nullptr || m_session->over || m_session->readyAt < 0 || takesInput() || !m_left->any()) {
+        return letGo(true);
+    }
+    m_liveAt = -1;
+    m_goesOnceSaid = true; // (answerInput, once it takes input)
+    stopTyping();
+    return false;
+}
+
+bool RfbScreen::staysForWhatIsLetGoOf()
+{
+    if (m_session == nullptr || m_session->over) {
+        return false;
+    }
+    Session& session = *m_session;
+    // What came up on this session, and is not known to have been read: on a still screen that takes a heartbeat or
+    // two, and where the session went before that, the next one would say it again, and move the pointer there. So it
+    // is asked for now, as for what a session before this one left.
+    if (const std::uint64_t by = session.allReadBy(); by > (session.proves ? session.provenBy : 0)) {
+        if (!session.proves) {
+            session.proves = true;
+            session.provesSince = now();
+        }
+        session.provenBy = by;
+        askWhetherItWasRead();
+        if (m_session.get() != &session) {
+            return false; // (its line ended in the saying)
+        }
+    }
+    if (!m_left->any() && !session.proves) {
+        return false;
+    }
+    if (!m_goesAfterThat) {
+        m_goesAfterThat = true;
+        m_heldForItSince = now();
     }
     return true;
 }
@@ -1353,11 +1437,11 @@ bool RfbScreen::takesInput() const
     return m_session != nullptr && m_session->readyAt >= 0 && now() >= m_session->readyAt + m_limits.inputAfterMs;
 }
 
-std::vector<QByteArray> RfbScreen::lettingGoOf(const LeftDown& left, const Session& session) const
+std::vector<QByteArray> RfbScreen::lettingGoOf(const LeftDown::What& left, const Session& session) const
 {
     // The last that went down first, as fingers and typings do it: a character before its Shift. In pieces, as a typing
     // goes (a text cut short may have left many), and the pointer behind them, on the screen as large as it is now.
-    std::vector<Event> events;
+    Events events;
     for (auto keysym = left.keys.rbegin(); keysym != left.keys.rend(); ++keysym) {
         events.emplace_back(*keysym, false);
     }
@@ -1377,14 +1461,29 @@ std::vector<QByteArray> RfbScreen::lettingGoOf(const LeftDown& left, const Sessi
 
 void RfbScreen::letGoOfWhatWasLeft()
 {
-    if (!m_left.any() || !takesInput() || m_session->over) {
+    if (!m_left->any() || !takesInput() || m_session->over) {
         return;
     }
     Session& session = *m_session;
-    const LeftDown left = std::exchange(m_left, {});
+    LeftDown::What left = m_left->take(m_server);
+    // (What went down through this session and is down still is somebody's who holds it: it comes up as they let go of
+    // it. That there is any is for a screen that shares what was left with the one before it, which may note its own
+    // late: shareLeftDown.)
+    std::erase_if(left.keys, [&session](std::uint32_t keysym) {
+        return std::ranges::any_of(session.keysMayBeDown, [keysym](const Session::MayBeDown& key) {
+            return key.keysym == keysym && key.goneBy == 0;
+        });
+    });
+    if (session.buttonMayBeDown == std::uint64_t{0}) {
+        left.pointer.reset();
+    }
+    if (!left.any()) {
+        return; // (or only characters that are not for the server as it is known now: LeftDown)
+    }
     // (Noted as this session's: where it ends before the server can have read it, the next says it again.)
     const std::uint64_t goneBy = session.askings + 1;
     for (const std::uint32_t keysym : left.keys) {
+        std::erase_if(session.keysMayBeDown, [keysym](const Session::MayBeDown& key) { return key.keysym == keysym; });
         session.keysMayBeDown.push_back({keysym, goneBy, true});
     }
     if (left.pointer) {
@@ -1411,10 +1510,16 @@ void RfbScreen::answerInput()
     if (self == nullptr) {
         return;
     }
+    if (m_goesOnceSaid && takesInput()) {
+        static_cast<void>(letGo(true)); // (it was held for this alone, and nobody has a turn on it)
+        if (self == nullptr) {
+            return;
+        }
+    }
     const qint64 at = now();
     const bool taking = takesInput();
     // A session that came to nothing, and none asked for before its time: what it came to is the answer.
-    const bool refused = m_session == nullptr && !m_asking && m_leaving == nullptr && m_refusal && at < m_retryAt;
+    const bool refused = m_session == nullptr && !m_asking && !m_left->isTaken() && m_refusal && at < m_retryAt;
     std::vector<std::pair<InputAnswer, base::Result<Turn>>> answers;
     for (auto asking = m_askings.begin(); asking != m_askings.end();) {
         if (taking) {
@@ -1452,7 +1557,7 @@ base::Result<void> RfbScreen::keyboard(const typed::Report& keys, Turn turn)
     }
     m_wantedAt = now();
     Session& session = *m_session;
-    const std::vector<Event> events = changesOf(session.keysThere, keys);
+    const Events events = changesOf(session.keysThere, keys);
     const QByteArray said = eventsOf(events);
     session.keysThere = keys;
     session.noteKeys(events);
@@ -1495,7 +1600,7 @@ base::Result<void> RfbScreen::mouse(std::uint8_t buttons, int x, int y, int whee
 
 void RfbScreen::letGoOfWhatIsDown(Session& session)
 {
-    const std::vector<Event> events = changesOf(session.keysThere, {});
+    const Events events = changesOf(session.keysThere, {});
     QByteArray said = eventsOf(events);
     session.noteKeys(events);
     if (session.buttonsDown != 0) {
@@ -1518,7 +1623,7 @@ void RfbScreen::press(const QString& keys, Still still, Typed done)
     const base::Result<typed::Report> combination =
         typed::combination(keys, u"The server's console"_s,
                            m_limits.thing.isEmpty() ? QString() : u"There is no %1 key to send to a VNC server"_s);
-    std::vector<Event> down;
+    Events down;
     if (combination) {
         const typed::Report& report = combination.value();
         std::vector<int> usages;
@@ -1694,7 +1799,7 @@ void RfbScreen::typingStep()
         endTyping(stoppedTyping());
         return;
     }
-    std::vector<std::uint32_t> held;
+    WipedList<std::uint32_t> held;
     std::size_t end = typing.next;
     while (end < typing.events.size()) {
         if (held.empty() && end - typing.next >= static_cast<std::size_t>(m_limits.keysAtOnce)) {

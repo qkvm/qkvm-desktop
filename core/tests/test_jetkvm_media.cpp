@@ -116,9 +116,12 @@ Status statusOf(core::LocalWall& wall, const QString& id)
     return all ? all.value().value(id) : Status{};
 }
 
-// A JetKVM by hand with its storage (two images on it), its viewer, and a driver of it.
+// A JetKVM by hand with its storage (two images on it), its viewer, and a driver of it. (`lightFoundAt`: where the
+// driver before this one found a power light that is not wired: "here", or another address.)
 struct Rig {
-    explicit Rig(const JetKvmDevice::Pace& pace = quick(), bool storage = true) : device(where(jet), u"secret"_s, pace)
+    explicit Rig(const JetKvmDevice::Pace& pace = quick(), bool storage = true, const QString& lightFoundAt = {})
+        : device(where(jet), u"secret"_s, pace,
+                 keptBefore(kept, lightFoundAt == u"here"_s ? jet.address() : QUrl(lightFoundAt)))
     {
         if (storage) {
             viewer.storage = &images;
@@ -132,6 +135,13 @@ struct Rig {
         at.address = jet.address();
         return at;
     }
+    static std::shared_ptr<core::JetKvmKept> keptBefore(const std::shared_ptr<core::JetKvmKept>& kept,
+                                                        const QUrl& lightFoundAt)
+    {
+        kept->lightNotWiredAt = lightFoundAt;
+        return kept;
+    }
+    bool lightFoundHere() const { return kept->lightNotWiredAt == jet.address(); }
     // Its card asks until its connection is up, and a look over it says what is in its drive.
     bool connected()
     {
@@ -146,6 +156,24 @@ struct Rig {
         }
         const Status status = lookedAt(device);
         return status.state == u"online"_s;
+    }
+    // Its screen goes dark, and it says so.
+    bool goesDark()
+    {
+        viewer.saySignal(false);
+        return QTest::qWaitFor([this] { return device.viewer().lastSignal() == std::optional<bool>(false); }, 20'000) &&
+               lookedAt(device).signal == std::optional<bool>(false);
+    }
+    // The buttons of its ATX extension that were pressed, in their order.
+    QStringList pressed()
+    {
+        QStringList all;
+        for (const auto& [method, params] : viewer.rpcCalls()) {
+            if (method == u"setATXPowerAction"_s) {
+                all.append(params.value(u"action"_s).toString());
+            }
+        }
+        return all;
     }
     base::Result<MediaList> list()
     {
@@ -177,6 +205,7 @@ struct Rig {
     JetKvmStorageByHand images;
     JetKvmByHand jet;
     JetKvmViewerByHand viewer{jet};
+    std::shared_ptr<core::JetKvmKept> kept = std::make_shared<core::JetKvmKept>();
     JetKvmDevice device;
 };
 
@@ -549,19 +578,172 @@ private slots:
         QVERIFY(rig.connected());
         QVERIFY(rig.device.mediaOffer().value_or(core::MediaOffer{}).restart);
         QVERIFY(rig.device.status().capabilities.value_or(QStringList()).endsWith(u"media"_s));
+        QVERIFY(rig.goesDark());
         const base::Result<MediaDone> done = rig.mount(debian, u"cd"_s, false, u"none"_s, true);
         QVERIFY2(done, qPrintable(saidOf(done)));
-        // (Its computer is off, as its ATX extension says: switched on with its power button.)
-        QCOMPARE(done.value().note, u"It was off, and was switched on with its power button: pick the JetKVM's "
-                                    u"drive in its boot menu where it does not start from it by itself."_s);
-        QStringList pressed;
-        for (const auto& [method, params] : rig.viewer.rpcCalls()) {
-            if (method == u"setATXPowerAction"_s) {
-                pressed.append(params.value(u"action"_s).toString());
-            }
-        }
-        QCOMPARE(pressed, QStringList{u"power-short"_s});
+        // (Its computer is off, as its ATX extension says, and there is no picture: its power button is pressed. Nobody
+        // looks at what came of that: never "was switched on", which it said until 0.6.1.)
+        QCOMPARE(done.value().note,
+                 u"Its power light was out, and its power button was pressed; qKVM did not see what became of "
+                 u"it: look at the machine before pressing again; then pick the JetKVM's drive in "
+                 u"its boot menu where it does not start from it by itself."_s);
+        QCOMPARE(rig.pressed(), QStringList{u"power-short"_s});
         QVERIFY(rig.images.mountedNow());
+    }
+
+    // An image that is in its drive already, mounted again with "Restart it now" ticked: the box asks whether the
+    // machine is to be restarted, and so it is, with both said. (The web does so; the one reading of 0.6.1, L6. Red
+    // before: "It was mounted so already.", and nothing pressed.)
+    void anImageThatIsMountedAlreadyHasItsMachineRestartedWhereThatIsAsked()
+    {
+        Rig rig;
+        rig.viewer.extension = "atx-power";
+        rig.viewer.machineOn = true;
+        QVERIFY(rig.connected());
+        QVERIFY(rig.mount(debian));
+        QVERIFY(rig.pressed().isEmpty());
+        const base::Result<MediaDone> done = rig.mount(debian, u"cd"_s, false, u"none"_s, true);
+        QVERIFY2(done, qPrintable(saidOf(done)));
+        QCOMPARE(rig.pressed(), QStringList{u"reset"_s});
+        QCOMPARE(done.value().note,
+                 u"It was mounted so already. Its reset button was pressed; qKVM did not see what became of it: look "
+                 u"at the machine before pressing again; then pick the JetKVM's drive in its boot menu where it does "
+                 u"not start from it by itself."_s);
+        QCOMPARE(got(done.value().mounted).image, debian);
+        QCOMPARE(rig.calledLike(u"mountWithStorage"_s), 1);
+    }
+
+    // A press of that restart that went out and got no answer may have restarted the machine: it is not said not to
+    // have been restarted, as of a kvmd's KVM (F3 of the outside code review of 0.4.0, for this driver in 0.6.1). A
+    // press that the JetKVM refused was none, and is said so. (Red before in the first three: "... jet was not
+    // restarted: ...".)
+    void aRestartWithNoAnswerToItsPressIsNotSaidNotToHaveBeen_data()
+    {
+        const QString unknown = u"The image is mounted, and whether jet was restarted is not known: "_s;
+        QTest::addColumn<QString>("how");
+        QTest::addColumn<QString>("said");
+        QTest::addColumn<QString>("code");
+        QTest::newRow("gone at the press")
+            << u"gone"_s << unknown + u"The connection to the JetKVM ended before it answered: it may have been done"_s
+            << u"timeout"_s;
+        QTest::newRow("no answer in time")
+            << u"silent"_s << unknown + u"The JetKVM did not answer in time"_s << u"timeout"_s;
+        QTest::newRow("taken by its own page at the press")
+            << u"taken"_s << unknown + u"The JetKVM's own page took it before it answered: it may have been done"_s
+            << u"timeout"_s;
+        QTest::newRow("refused") << u"refused"_s << u"The image is mounted, and jet was not restarted: It is busy"_s
+                                 << u"action_failed"_s;
+    }
+    void aRestartWithNoAnswerToItsPressIsNotSaidNotToHaveBeen()
+    {
+        QFETCH(QString, how);
+        QFETCH(QString, said);
+        QFETCH(QString, code);
+        JetKvmDevice::Pace pace = quick();
+        pace.viewer.connection.callWithinMs = how == u"silent"_s ? 2000 : 20'000;
+        Rig rig(pace);
+        rig.viewer.extension = "atx-power";
+        rig.viewer.machineOn = true;
+        QVERIFY(rig.connected());
+        const std::string press = "setATXPowerAction";
+        QTimer goes;
+        if (how == u"taken"_s) {
+            rig.viewer.handOverOn = press;
+        } else if (how == u"refused"_s) {
+            rig.viewer.refusesOn = press;
+        } else {
+            rig.viewer.silentOn = press;
+        }
+        if (how == u"gone"_s) {
+            connect(&goes, &QTimer::timeout, this, [&] {
+                if (!rig.pressed().isEmpty()) {
+                    goes.stop();
+                    rig.viewer.dropCurrent();
+                }
+            });
+            goes.start(10);
+        }
+        const base::Result<MediaDone> done = rig.mount(debian, u"cd"_s, false, u"none"_s, true);
+        QCOMPARE(saidOf(done), said);
+        QCOMPARE(QString::fromStdString(codeOf(done)), code);
+        QCOMPARE(rig.pressed(), QStringList{u"reset"_s});
+        QVERIFY(rig.images.mountedNow());
+    }
+
+    // (The owner's decision of 2026-12-26, for both apps.) A JetKVM whose ATX extension says "off" while its screen
+    // shows a picture has a power light that is not wired, and a machine that runs: it is reset, never pressed off by
+    // its power button, and that whether it was on was not known is said. And so once its screen is dark, where its
+    // light was found out beside a picture at two looks some time apart, by this driver or the one before it at that
+    // address (PowerLight), until a look finds it lit; and where a picture came since the last look, or the JetKVM does
+    // not say whether there is one, asked anew after the mount: nor does it where it says that there is one it cannot
+    // show, or not why there is none. (Red before: power-short.)
+    void aRestartGoesByNoPowerLightThatIsNotWired_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::addColumn<QString>("button");
+        QTest::newRow("off beside a picture") << u"beside"_s << u"reset"_s;
+        QTest::newRow("dark now, found out beside a picture") << u"twice"_s << u"reset"_s;
+        QTest::newRow("dark now, found so by the driver before this one") << u"anew"_s << u"reset"_s;
+        QTest::newRow("a picture since the last look") << u"picture since"_s << u"reset"_s;
+        QTest::newRow("whether there is a picture is not said") << u"silent"_s << u"reset"_s;
+        QTest::newRow("a picture in a mode it cannot take") << u"out of range"_s << u"reset"_s;
+        QTest::newRow("a picture it cannot lock on to") << u"no lock"_s << u"reset"_s;
+        QTest::newRow("no picture, and not said why") << u"no why"_s << u"reset"_s;
+        QTest::newRow("dark now, found so at another address") << u"another"_s << u"power-short"_s;
+        QTest::newRow("dark now, found so too soon after one another") << u"too soon"_s << u"power-short"_s;
+        QTest::newRow("dark now, lit at a look since") << u"lit since"_s << u"power-short"_s;
+    }
+    void aRestartGoesByNoPowerLightThatIsNotWired()
+    {
+        QFETCH(QString, how);
+        QFETCH(QString, button);
+        JetKvmDevice::Pace pace = quick();
+        pace.viewer.connection.callWithinMs = 2000;
+        // (Two looks are always further apart than the one, and never as far as the other, on a busy PC as well.)
+        pace.lightOutMs = how == u"twice"_s || how == u"lit since"_s ? 100 : 600'000;
+        Rig rig(pace, true,
+                how == u"anew"_s      ? u"here"_s
+                : how == u"another"_s ? u"https://another.example"_s
+                                      : QString());
+        rig.viewer.extension = "atx-power";
+        QVERIFY(rig.connected());
+        QTest::qWait(150);
+        const Status status = lookedAt(rig.device);
+        QCOMPARE(status.power, std::optional<bool>(false));
+        QCOMPARE(status.signal, std::optional<bool>(true));
+        // (Handed to the next driver of the same KVM.)
+        QCOMPARE(rig.lightFoundHere(), how == u"twice"_s || how == u"lit since"_s || how == u"anew"_s);
+        QCOMPARE(rig.kept->lightNotWiredAt.isEmpty(), !rig.lightFoundHere());
+        if (how == u"lit since"_s) {
+            rig.viewer.machineOn = true;
+            QCOMPARE(lookedAt(rig.device).power, std::optional<bool>(true));
+            QVERIFY(!rig.lightFoundHere());
+            rig.viewer.machineOn = false;
+        }
+        if (how != u"beside"_s) {
+            QVERIFY(rig.goesDark());
+        }
+        if (how == u"picture since"_s) {
+            rig.viewer.signal = true; // (and no word of it on its own: only an asking hears of it)
+        } else if (how == u"silent"_s) {
+            rig.viewer.silentOn = "getVideoState";
+        } else if (how == u"out of range"_s) {
+            rig.viewer.noPictureFor = "out_of_range";
+        } else if (how == u"no lock"_s) {
+            rig.viewer.noPictureFor = "no_lock";
+        } else if (how == u"no why"_s) {
+            rig.viewer.noPictureFor = nullptr;
+        }
+        const base::Result<MediaDone> done = rig.mount(debian, u"cd"_s, false, u"none"_s, true);
+        QVERIFY2(done, qPrintable(saidOf(done)));
+        QCOMPARE(rig.pressed(), QStringList{button});
+        if (button == u"reset"_s) {
+            QCOMPARE(done.value().note,
+                     u"Its reset button was pressed; qKVM did not see what became of it: look at the "
+                     u"machine before pressing again (whether it was on was not known: if it was "
+                     u"off, it is off still); then pick the JetKVM's drive in its boot menu where "
+                     u"it does not start from it by itself."_s);
+        }
     }
 
     // Its machine was off at the last look, and is switched on at its front panel while the mount goes: the restart
@@ -579,16 +761,10 @@ private slots:
         Rig rig(pace);
         rig.viewer.extension = "atx-power";
         QVERIFY(rig.connected());
+        // (No picture: beside one, "off" is not taken at its word, aRestartGoesByNoPowerLightThatIsNotWired.)
+        QVERIFY(rig.goesDark());
         QCOMPARE(rig.device.status().power, std::optional<bool>(false));
-        const auto pressed = [&rig] {
-            QStringList all;
-            for (const auto& [method, params] : rig.viewer.rpcCalls()) {
-                if (method == u"setATXPowerAction"_s) {
-                    all.append(params.value(u"action"_s).toString());
-                }
-            }
-            return all;
-        };
+        const auto pressed = [&rig] { return rig.pressed(); };
         // (Asked after the last mount's call and before the press began, which asks which extension is on first: not
         // by a look before the mount, nor by one between the press's first question and the press.)
         const auto askedBetween = [&rig] {
@@ -628,7 +804,9 @@ private slots:
         rig.viewer.slowOn({}, 0);
         QVERIFY(rig.viewer.machineOn);
         QVERIFY2(done, qPrintable(saidOf(done)));
-        QCOMPARE(done.value().note, u"It was restarted with its reset button: pick the JetKVM's drive in its boot menu "
+        // (Nobody looks at its screen for what the reset did: never "It was restarted", which it said until 0.6.1.)
+        QCOMPARE(done.value().note, u"Its reset button was pressed; qKVM did not see what became of it: look at the "
+                                    u"machine before pressing again; then pick the JetKVM's drive in its boot menu "
                                     u"where it does not start from it by itself."_s);
         QCOMPARE(pressed(), QStringList{u"reset"_s});
         QVERIFY(askedBetween());
@@ -637,8 +815,10 @@ private slots:
         rig.viewer.machineOn = false;
         done = rig.mount(debian, u"cd"_s, false, u"none"_s, true);
         QVERIFY2(done, qPrintable(saidOf(done)));
-        QVERIFY2(done.value().note.startsWith(u"It was off, and was switched on with its power button"_s),
-                 qPrintable(done.value().note));
+        QCOMPARE(done.value().note,
+                 u"Its power light was out, and its power button was pressed; qKVM did not see what became of "
+                 u"it: look at the machine before pressing again; then pick the JetKVM's drive in "
+                 u"its boot menu where it does not start from it by itself."_s);
         QCOMPARE(pressed(), (QStringList{u"reset"_s, u"power-short"_s}));
         QVERIFY(askedBetween());
         QVERIFY(rig.unmount(debian));
@@ -646,7 +826,7 @@ private slots:
         rig.viewer.diskLightOn = true;
         done = rig.mount(debian, u"cd"_s, false, u"none"_s, true);
         QVERIFY2(done, qPrintable(saidOf(done)));
-        QVERIFY2(done.value().note.startsWith(u"It was restarted with its reset button:"_s),
+        QVERIFY2(done.value().note.startsWith(u"Its reset button was pressed; qKVM did not see"_s),
                  qPrintable(done.value().note));
         QCOMPARE(pressed(), (QStringList{u"reset"_s, u"power-short"_s, u"reset"_s}));
         QVERIFY(rig.unmount(debian));
@@ -655,8 +835,9 @@ private slots:
         rig.viewer.silentOn = "getATXState";
         done = rig.mount(debian, u"cd"_s, false, u"none"_s, true);
         QVERIFY2(done, qPrintable(saidOf(done)));
-        QCOMPARE(done.value().note, u"It was reset with its reset button (whether it was on was not known: if it was "
-                                    u"off, it is off still): pick the JetKVM's drive in its boot menu where it does "
+        QCOMPARE(done.value().note, u"Its reset button was pressed; qKVM did not see what became of it: look at the "
+                                    u"machine before pressing again (whether it was on was not known: if it was off, "
+                                    u"it is off still); then pick the JetKVM's drive in its boot menu where it does "
                                     u"not start from it by itself."_s);
         QCOMPARE(pressed(), (QStringList{u"reset"_s, u"power-short"_s, u"reset"_s, u"reset"_s}));
     }

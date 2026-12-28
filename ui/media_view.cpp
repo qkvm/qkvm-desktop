@@ -722,8 +722,8 @@ void MediaView::mount()
         then = words("and is restarted now with its reset button (nothing is pressed where its board says it is off): "
                      "unsaved work on it is lost. Pick the KVM's drive in its boot menu.");
     } else {
-        then = words("and is restarted now with its reset button (its power button where it is off): unsaved work on "
-                     "it is lost. Pick the KVM's drive in its boot menu.");
+        then = words("and is restarted now with its reset button (its power button where it is known to be off): "
+                     "unsaved work on it is lost. Pick the KVM's drive in its boot menu.");
     }
     const QString drops = offers.dropsInput ? words(" Its keyboard and mouse drop for a moment if this switches its "
                                                     "drive between CD-ROM and disk.")

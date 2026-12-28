@@ -26,6 +26,7 @@
 #include <qkvm/core/wiped.h>
 
 #include "own_line_reply.h"
+#include "timed_body.h"
 
 using namespace Qt::StringLiterals;
 
@@ -476,9 +477,30 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
             request.setRawHeader("Cookie"_ba, m_session.name + "="_ba + token);
         }
     }
-    const bool onWindowsWord = encrypted && !m_where.knownByCertificate;
+    const bool byATime = !question.outBy.isForever();
+    // (Over HTTPS, what goes by a time goes behind nobody: where as many of this asker's are out as Qt has lines to one
+    // device, it would wait in Qt for one of them to be answered, and go whenever that was; what sends a body is looked
+    // at then (TimedBody), and told only then. So it has a line made for it alone. One that sends nothing has it as
+    // soon as anything of this asker's is out: on which line it goes, one made meanwhile or one that comes free first,
+    // Qt does not say, and nobody could look at its time there, nor know whether it went by it. With nothing out it
+    // goes at once on a line that is open, or on one made for it, looked at as that is agreed on, below. An asker of
+    // one connection keeps to that one: so none of these is held to the line of the question before it
+    // (Ask::onItsLine), which is refused above on every other asker. Nor is one told to m_onWindowsWord.asked(), below:
+    // what is ended, or not listened to, once a certificate is found to be revoked is only what does nothing, and all
+    // that goes by a time does something. Its line is looked at as every line is, and ends with it.)
+    m_onQtsLines.removeIf([](const QPointer<QNetworkReply>& one) { return one.isNull() || one->isFinished(); });
+    const qsizetype behind = question.body.isEmpty() ? 1 : LinesOnWindowsWord::asManyAsQt;
+    const bool alone = encrypted && !m_oneConnection && byATime && m_onQtsLines.size() >= behind;
+    Q_ASSERT(!alone || !question.onItsLine);
+    OwnNetwork itsOwn;
+    if (alone) {
+        itsOwn = ownNetwork();
+        prepare(*itsOwn);
+    }
+    const bool onWindowsWord = encrypted && !m_where.knownByCertificate && !alone;
     QNetworkAccessManager& network =
-        onWindowsWord
+        alone ? *itsOwn
+        : onWindowsWord
             ? m_onWindowsWord.forTheNext(m_where.address, request, m_oneConnection ? 1 : LinesOnWindowsWord::asManyAsQt)
             : *m_network;
     QNetworkReply* reply = nullptr;
@@ -489,13 +511,13 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     const bool sendsABody =
         question.method == "POST"_ba || question.method == "PATCH"_ba || question.method == "PUT"_ba;
     // (Nor for one whose body is read as it goes: Qt says it went only once all of it has, and what fails before that
-    // is told by the line's own word, never as "not there".)
-    const bool saysWhenOut = question.streamed == nullptr && (!sendsABody || !question.body.isEmpty());
+    // is told by the line's own word, never as "not there". On a line made for one question alone that is known
+    // whatever it sends: nothing goes before the two have agreed there, below.)
+    const bool saysWhenOut = question.streamed == nullptr && (alone || !sendsABody || !question.body.isEmpty());
     // (A question that goes out by a time, over plain HTTP, goes so as well, whatever the asker: on Qt's line its time
     // could only be kept by a timer on this thread, which Qt's own thread may write it past: the outside review of
     // 0.2.1. An answer without end, the one question that goes on a line of its own, is asked as before. And one that
     // is let go of with whom it is for, for the same reason: Ask::wantedBy.)
-    const bool byATime = !question.outBy.isForever();
     const NotAnyMore notAnyMore{question.outBy, question.wantedBy};
     const bool onAnOwnLine = !encrypted && !question.endless && (m_oneConnection || byATime || question.wantedBy);
     if (onAnOwnLine) {
@@ -528,6 +550,38 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
         request.setAttribute(QNetworkRequest::DoNotBufferUploadDataAttribute, true);
         reply = question.method == "POST"_ba ? network.post(request, question.streamed)
                                              : network.sendCustomRequest(request, question.method, question.streamed);
+    } else if (sendsABody && byATime && encrypted && !question.body.isEmpty()) {
+        // (Its time looked at as Qt comes for its body: TimedBody. On the wire it is as below, head and body in one
+        // piece.)
+        auto* const body = new TimedBody( // NOLINT(cppcoreguidelines-owning-memory): the reply's, below
+            question.body, [notAnyMore] { return notAnyMore.why().isEmpty(); }, nullptr);
+        request.setRawHeader("Content-Type"_ba, question.bodyIs);
+        request.setHeader(QNetworkRequest::ContentLengthHeader, question.body.size());
+        request.setAttribute(QNetworkRequest::DoNotBufferUploadDataAttribute, true);
+        reply = question.method == "POST"_ba ? network.post(request, body)
+                                             : network.sendCustomRequest(request, question.method, body);
+        body->setParent(reply);
+        const auto letGo = [reply, notAnyMore] {
+            if (!reply->isFinished()) {
+                const QByteArray why = notAnyMore.why();
+                reply->setProperty("gaveUp", why.isEmpty() ? "tooLate"_ba : why); // (a timer a hair early)
+                reply->abort();
+            }
+        };
+        reply->setProperty("saysItWent", true);
+        body->goes = [reply] { reply->setProperty("wentOut", true); };
+        // (A turn later: Qt is in the middle of its reading.)
+        body->doesNotGo = [reply, letGo] { QMetaObject::invokeMethod(reply, letGo, Qt::QueuedConnection); };
+        // (And at its time where it only waits still, for its line or behind a question on it: whoever asked is told
+        // then.)
+        QTimer::singleShot(question.outBy.remainingTimeAsDuration(), Qt::PreciseTimer, reply, [body, letGo] {
+            if (!body->hasBegun()) {
+                letGo();
+            }
+        });
+        // (What it sent, written over once nothing else holds it, as below.)
+        auto* sent = new SentBody(question.body, this); // NOLINT(cppcoreguidelines-owning-memory): this asker's
+        connect(reply, &QObject::destroyed, sent, &QObject::deleteLater);
     } else if (sendsABody) {
         request.setRawHeader("Content-Type"_ba,
                              question.body.isEmpty() ? "application/octet-stream"_ba : question.bodyIs);
@@ -557,6 +611,16 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     // What Qt still takes before the word reaches it ends the answer once it is more than may be (readyRead below,
     // and the stream's own look: kvmd_stream.cpp).
     const qint64 bound = whole ? question.largest + 1 : question.largest;
+    if (alone) {
+        // (Nothing goes before the two agree on how to speak; and then one that sends nothing goes unsaid.)
+        reply->setProperty("saysItWent", true);
+        if (question.body.isEmpty()) {
+            connect(reply, &QNetworkReply::encrypted, reply, [reply] { reply->setProperty("saysItWent", false); });
+        }
+        endWithItsLastQuestion(std::move(itsOwn), this);
+    } else if (encrypted && !m_oneConnection) {
+        m_onQtsLines.append(reply);
+    }
     reply->setReadBufferSize(bound);
     if (sendsABody) {
         // A question that sends a body Qt starts only a turn later, by a call it queues to the reply as it makes it
@@ -663,12 +727,13 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
     } else if (byATime || question.wantedBy) {
         // It goes out by then, or not at all (Ask::outBy), over HTTPS. On a line kept it went the moment Qt started it:
         // Qt's thread writes it at once there, and it is never let go of for its time; one with a body (keys) Qt starts
-        // a turn after it was made, and past its time by then it is not started (AtQtsStart). What stays: Qt's own
-        // thread, held between that start and its write, writes it all the same (the outside review of 0.2.1, 1.1:
-        // no look at its time is had there). On a line made for it (Qt's word
-        // that one is being made comes a moment after it began), at its time: nothing goes before the two agree on how
-        // to speak (the encrypted signal below, which stops it where that is later), so one not agreed on by then is
-        // let go of, and nothing of it went. The same at the moment whom it is for is gone (Ask::wantedBy).
+        // a turn after it was made, and past its time by then it is not started (AtQtsStart), nor given its body
+        // (TimedBody). What stays, of one that sends nothing: Qt's own thread, held between that start and its write,
+        // writes it all the same (the outside review of 0.2.1, 1.1: no look at its time is had there; but it waits
+        // there behind no other question: `alone` above). On a line made for it (Qt's word that one is being made comes
+        // a moment after it began), at its time: nothing goes before the two agree on how to speak (the encrypted
+        // signal below, which stops it where that is later), so one not agreed on by then is let go of, and nothing of
+        // it went. The same at the moment whom it is for is gone (Ask::wantedBy).
         const auto letGoOfItsLine = [reply](const QByteArray& why) {
             if (reply->isFinished() || !reply->property("lineMadeForIt").toBool() ||
                 reply->property("agreedOn").toBool() || reply->property("wentOut").toBool()) {
@@ -677,6 +742,7 @@ base::Result<QNetworkReply*> DeviceAsker::sendOut(const Ask& question, const QBy
             reply->setProperty("gaveUp", why);
             reply->abort();
         };
+        reply->setProperty("lineMadeForIt", alone);
         connect(reply, &QNetworkReply::socketStartedConnecting, reply, [reply, letGoOfItsLine, notAnyMore] {
             reply->setProperty("lineMadeForIt", true);
             if (const QByteArray why = notAnyMore.why(); !why.isEmpty()) {
@@ -1002,6 +1068,9 @@ std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
     // Its absence is not proof that nothing reached the peer: a remote-close error
     // can arrive without it, and the request may have been acted on all the same.
     const bool neverWent = reply->property("saysWhenOut").toBool() && !reply->property("wentOut").toBool();
+    // But where this program sees for itself whether it went (its body handed over, TimedBody; or a line made for it
+    // alone, that is not up yet), what did not go did not go, however its line ended.
+    const bool seenNotToGo = reply->property("saysItWent").toBool() && !reply->property("wentOut").toBool();
     const int status = reply->attribute(QNetworkRequest::HttpStatusCodeAttribute).toInt();
     const QByteArray certificate = reply->property("certificate").toByteArray();
     const QByteArray gaveUp = reply->property("gaveUp").toByteArray();
@@ -1067,7 +1136,7 @@ std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
         return unreachable();
     case QNetworkReply::RemoteHostClosedError:
         // A peer closed an established line, even if its send notification is missing.
-        return lineFell();
+        return seenNotToGo ? unreachable() : lineFell();
     case QNetworkReply::TimeoutError:
         // Nothing came for too long.
         return neverWent ? unreachable() : tookTooLong();
@@ -1077,7 +1146,7 @@ std::optional<base::Error> DeviceAsker::whyNoAnswer(const QNetworkReply* reply)
         // PATCH or a DELETE (all tried, on a new line and on a kept one): a power button is
         // not pressed twice. And Qt's words for much else, a line that broke after the
         // question went among them: so none of them is "not there" by itself.
-        return neverWent ? unreachable() : lineFell();
+        return neverWent || seenNotToGo ? unreachable() : lineFell();
     }
 }
 

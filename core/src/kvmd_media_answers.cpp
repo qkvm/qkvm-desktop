@@ -317,6 +317,18 @@ QString opensASentence(const MountedMedia& now)
     return ours ? QString(now.name.front().toUpper()) + now.name.mid(1) : now.name;
 }
 
+QString notLookedAt()
+{
+    return u"pressed; qKVM did not see what became of it: look at the machine before pressing again"_s;
+}
+
+QString pressForAnImage(std::optional<bool> on, const QString& note, const QString& whose)
+{
+    return u"%1 was %2%3; then pick the %4's drive in its boot menu where it does not start from it by itself."_s.arg(
+        on == std::optional<bool>(false) ? u"Its power light was out, and its power button"_s : u"Its reset button"_s,
+        note, on ? QString() : u" (whether it was on was not known: if it was off, it is off still)"_s, whose);
+}
+
 base::Error driveNotRead()
 {
     return {"bad_response", "The KVM does not say what is in its drive in a shape qKVM reads: look at it on its own "

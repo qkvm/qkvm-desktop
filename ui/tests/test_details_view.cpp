@@ -205,6 +205,23 @@ private slots:
         QCOMPARE(view.activityProblem(), u"The activity log could not be read in time. Try again."_s);
     }
 
+    // A restart for a mounted image is a button that was pressed, and nobody may have seen what became of it: it is not
+    // called "media restarted".
+    void aRestartForAnImageIsNotSaidToHaveRestartedIt()
+    {
+        Fixture fixture;
+        fixture.audit = R"({"entries":[
+            {"time":300,"user":"anna","event":"media_restarted","image":"debian.iso"},
+            {"time":290,"user":"anna","event":"media_mounted","image":"debian.iso"}],"more":false,"missing":null})";
+        ui::DetailsView view;
+        view.bind(&fixture.client, u"m 1"_s, u"account-a"_s, true, true);
+        view.setOpened(true);
+        QTRY_VERIFY(!view.busy());
+        QCOMPARE(view.activity().size(), 2);
+        QCOMPARE(view.activity().at(0).toMap()[u"what"_s].toString(), u"Restart for the image"_s);
+        QCOMPARE(view.activity().at(1).toMap()[u"what"_s].toString(), u"media mounted"_s);
+    }
+
     // b7: a screen watch's alert says in the page's words what went off, or that it is over; an admin
     // may look at the picture that set it off, which is asked for only then, and which is said to be
     // gone where the server keeps it no more. What is no picture is not shown as one.

@@ -30,6 +30,7 @@
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/sign_in_pacing.h>
 
+#include "lost_with_its_line.h"
 #include "redfish_by_hand.h"
 #include "redfish_device_tests.h"
 #include "stand_in.h"
@@ -117,7 +118,10 @@ private:
 class TestRedfishSignIn : public QObject {
     Q_OBJECT
 
+    LostWithItsLine m_lost; // (a device that closes its lines without a word)
+
 private slots:
+    void init() { m_lost.rowBegins(); }
     void initTestCase()
     {
         // The driver chooses Windows' own TLS, which is refused once TLS is in use: so one is made before
@@ -964,7 +968,14 @@ private slots:
         where.knownByCertificate = encrypted;
         where.certificate = encrypted ? sha256Of("first") : QByteArray();
         RedfishDevice device(where, u"secret"_s, pace);
+        QElapsedTimer watch;
+        watch.start();
         const auto what = identified(device);
+        const LostWithItsLine::Line line{.tls = true, .tookMs = watch.elapsed(), .itsTimeMs = pace.signInQuietMs};
+        if (silently && !what && m_lost.beginsAnew("no_sign_in", what.error(), bmc.loginBodies.size(), line)) {
+            thePasswordGoesOnlyOnTheConnectionItsRootWasReadOn();
+            return;
+        }
         QCOMPARE(codeOf(what), std::string("no_sign_in"));
         QVERIFY2(QString::fromStdString(what.error().message).contains(u"closes the connection after every answer"_s),
                  what.error().message.c_str());
@@ -1006,7 +1017,15 @@ private slots:
         where.knownByCertificate = true;
         where.certificate = sha256Of("first");
         RedfishDevice device(where, u"secret"_s, pace);
+        QElapsedTimer watch;
+        watch.start();
         const auto what = identified(device);
+        const LostWithItsLine::Line line{.tls = true, .tookMs = watch.elapsed(), .itsTimeMs = pace.signInQuietMs};
+        if (!what && m_lost.beginsAnew("no_sign_in", what.error(), bmc.loginBodies.size(), line)) {
+            bmc.whenAsked = nullptr;
+            aNewLeaseBetweenTheRootAndThePasswordGetsNothing();
+            return;
+        }
         QCOMPARE(codeOf(what), std::string("another_machine"));
         QCOMPARE(what.error().message, RedfishDevice::anotherController().message);
         QCOMPARE(bmc.logins, 0);

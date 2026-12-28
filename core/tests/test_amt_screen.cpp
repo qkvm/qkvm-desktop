@@ -1121,6 +1121,82 @@ private slots:
         QCOMPARE(engine.redirectionSignIns, 0);
     }
 
+    // The pause after a session that came to nothing is over, and the port may be asked again: the card still says why
+    // there is no screen, until a session is let in, and that its picture may be asked for, or none ever would be.
+    void whatKeepsItsScreenAwayIsSaidUntilASessionIsLetIn_data()
+    {
+        QTest::addColumn<bool>("another");
+        QTest::newRow("another certificate on its redirection port") << true;
+        QTest::newRow("its engine starts no session") << false;
+    }
+    void whatKeepsItsScreenAwayIsSaidUntilASessionIsLetIn()
+    {
+        QFETCH(bool, another);
+        AmtByHand engine(another ? std::optional<Tls>(tlsOf("first")) : std::nullopt,
+                         another ? std::optional<Tls>(tlsOf("second")) : std::nullopt);
+        QVERIFY(engine.isListening());
+        if (!another) {
+            engine.startStatus = 1;
+        }
+        Run run;
+        AmtDevice device(AmtDevice::Where{QUrl(engine.address()), u"admin"_s, another,
+                                          another ? fingerprintOf("first") : QByteArray(), numberOf(engine.guid),
+                                          u"stills"_s},
+                         u"secret"_s, run.pace(), quick(engine));
+        QVERIFY(lookedAt(device).hasScreen);
+        static_cast<void>(snapshotOf(device));
+        QTRY_VERIFY_WITH_TIMEOUT(!noScreenOf(device.status()).isEmpty(), 15'000);
+        const QString reason = noScreenOf(device.status());
+        if (another) {
+            QCOMPARE(reason, u"Its redirection port: certificate does not match the one saved for this device"_s);
+        }
+        for (int tries = 0; tries < 3; ++tries) {
+            QTRY_VERIFY_WITH_TIMEOUT(device.status().hasScreen, 15'000);
+            QCOMPARE(noScreenOf(device.status()), reason);
+            QCOMPARE(noScreenOf(lookedAt(device)), reason);
+            // (Asked for, tried, and refused again: said all that while.)
+            QStringList otherwise;
+            const auto refusedAgain = [&] {
+                static_cast<void>(snapshotOf(device));
+                const core::Status now = device.status();
+                if (noScreenOf(now) != reason) {
+                    otherwise.append(u'"' + noScreenOf(now) + u'"');
+                }
+                return !now.hasScreen;
+            };
+            QVERIFY(QTest::qWaitFor(refusedAgain, 15'000));
+            QVERIFY2(otherwise.isEmpty(), qPrintable(otherwise.join(u" | "_s)));
+        }
+        if (another) {
+            QCOMPARE(engine.redirectionSignIns, 0);
+            return;
+        }
+        engine.startStatus.reset();
+        const base::Result<core::Snapshot> still = stillOf(device);
+        QVERIFY2(still && still.value().still, qPrintable(wordsOf(still)));
+        const core::Status well = lookedAt(device);
+        QCOMPARE(noScreenOf(well), QString());
+        QVERIFY(well.hasScreen);
+    }
+
+    // But what an engine refuses as its PC starts says nothing of the next session: gone with the pause. (Of a PC seen
+    // off, and switched on by somebody else. One that runs at the first look was not switched on just now: above.)
+    void whatAStartingPcsEngineRefusesIsNotHeldAgainstIt()
+    {
+        AmtByHand engine;
+        engine.power = 8;
+        engine.startStatus = 1;
+        Run run;
+        const auto device = driverOf(engine, run);
+        QCOMPARE(lookedAt(*device).state, u"no_signal"_s);
+        engine.power = 2;
+        QTRY_VERIFY_WITH_TIMEOUT(lookedAt(*device).hasScreen, 15'000);
+        static_cast<void>(snapshotOf(*device));
+        QTRY_VERIFY_WITH_TIMEOUT(!noScreenOf(device->status()).isEmpty(), 15'000);
+        QTRY_VERIFY_WITH_TIMEOUT(device->status().hasScreen, 15'000);
+        QCOMPARE(noScreenOf(device->status()), QString());
+    }
+
     // T24: a card held to its engine's own certificate keeps first-use binding where it remembers no number: it takes
     // the first its engine gives, says it, and holds to it from then on (another PC that takes the address, its engine
     // with the same certificate as after a new lease, is sent nothing, and its number is not taken); where its engine
@@ -1889,6 +1965,68 @@ private slots:
         QVERIFY2(cameOn(first + 2, engine.wire).empty(), listed(engine.wire));
     }
 
+    // Set to health only with a key held, and back to stills while that session still waits to hear that the "up" was
+    // read: no still's session can be opened yet, and it is once that one has gone. (The still was waited for in vain
+    // for its whole time, and counted as one that came to nothing.)
+    void aStillAskedForWhileTheLastSessionIsLeavingComesOnceItHasGone()
+    {
+        AmtByHand engine;
+        BusyFarEnd farEnd(engine.redirectionPort());
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.redirectionPorts = {{engine.port(), farEnd.port()}};
+        times.screen.limits.goodbyeWithinMs = 3000;
+        times.screen.stillWaitMs = 60'000;
+        const auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        QVERIFY(takesControl(*live.live));
+        live.live->key(leftCtrl, true);
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(1, engine.wire) == std::vector<std::string>{"key ffe3 down"},
+                                  listed(engine.wire), 10000);
+        farEnd.keepsTheAnswers = true;
+        device->setView(u"health"_s);
+        device->setView(u"stills"_s);
+        const base::Result<core::Snapshot> first = snapshotOf(*device);
+        QCOMPARE(codeOf(first), std::string("no_stream"));
+        QCOMPARE(farEnd.open, 1); // (asked for as that session was there)
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 0, 10000);
+        farEnd.keepsTheAnswers = false;
+        const base::Result<core::Snapshot> still = stillOf(*device, 20'000);
+        QVERIFY2(still && still.value().still, qPrintable(wordsOf(still)));
+        QCOMPARE(engine.kvmSessions, 2);
+    }
+
+    // Health only, set as a session has just begun: the engine still drops what it is told, and no session comes after
+    // this one. It stays for that half second, lets go of what the one before it left down, and goes.
+    void healthOnlySetAsASessionBeginsLeavesNothingDown()
+    {
+        AmtByHand engine;
+        engine.sessionTimeoutMinutes = 1;
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.timeoutSlackMs = 60'000;
+        const auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        const int first = engine.kvmSessions;
+        QVERIFY(takesControl(*live.live));
+        live.live->key(leftCtrl, true);
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(first, engine.wire).size(), std::size_t{1}, 10000);
+        engine.endsItsSessions();
+        const int next = first + 1;
+        QTRY_VERIFY2_WITH_TIMEOUT(!cameOn(next, engine.wire, {"asks"}).empty(), listed(engine.wire), 10000);
+        device->setView(u"health"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(live.closed->size(), 1, 5000); // (whoever had it live hears it at once)
+        QTRY_COMPARE_WITH_TIMEOUT(engine.kvmOpen, 0, 5000);
+        QVERIFY2(cameOn(next, engine.wire) == std::vector<std::string>{"key ffe3 up"}, listed(engine.wire));
+        QCOMPARE(engine.keysDropped, 0);
+        QTest::qWait(500);
+        QCOMPARE(engine.kvmSessions, next);
+    }
+
     // A key held as this program ends the session itself, where none comes after it: its "up" is read by an engine that
     // reads nothing while it sends a picture, and is in the middle of one. (The line ended in the same breath as the
     // "up" was reset by Windows over the rest of that picture, and the "up", not read yet, was gone with it.)
@@ -1964,6 +2102,39 @@ private slots:
         QCOMPARE(engine.kvmSessions, 2);
     }
 
+    // An engine that ends the session itself while that waits to hear that the "up" was read: nothing more is waited
+    // for, and the next session has its seat.
+    void anEngineThatEndsTheSessionAtItsLastIsNotWaitedForEither()
+    {
+        AmtByHand engine;
+        BusyFarEnd farEnd(engine.redirectionPort());
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.redirectionPorts = {{engine.port(), farEnd.port()}};
+        times.screen.limits.goodbyeWithinMs = 60'000;
+        const auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        QVERIFY(takesControl(*live.live));
+        live.live->key(leftCtrl, true);
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(1, engine.wire) == std::vector<std::string>{"key ffe3 down"},
+                                  listed(engine.wire), 10000);
+        farEnd.keepsTheAnswers = true;
+        device->setView(u"health"_s);
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.read.count(BusyFarEnd::keyEvent(0xFFE3, false)), 1, 10000);
+        QTest::qWait(300);
+        QCOMPARE(engine.kvmOpen, 1); // (it waits)
+        engine.endsItsSessions();
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 0, 10000);
+        farEnd.keepsTheAnswers = false;
+        device->setView(u"live"_s);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const base::Result<core::Snapshot> shown = shownOf(*device);
+        QVERIFY2(shown, qPrintable(wordsOf(shown)));
+        QCOMPARE(engine.kvmSessions, 2);
+    }
+
     // --- Power while its session is open ------------------------------------------------------------------------
 
     // A real engine neither offers nor does a power cut while a KVM session is open: this program's own is let go of
@@ -1989,6 +2160,34 @@ private slots:
         const base::Result<core::Done> refused = pressed(*second, u"atx_power_long"_s);
         QCOMPARE(codeOf(refused), std::string("action_failed"));
         QVERIFY(other.powerChanges.isEmpty());
+    }
+
+    // The same with a key held and the engine in the middle of a picture: the "up" is read before the session has gone,
+    // and the cut goes once it has.
+    void aPowerCutWithAKeyHeldLetsGoOfTheKeyFirst()
+    {
+        AmtByHand engine;
+        BusyFarEnd farEnd(engine.redirectionPort());
+        Run run;
+        AmtDevice::Times times = quick(engine);
+        times.screen.redirectionPorts = {{engine.port(), farEnd.port()}};
+        times.screen.limits.goodbyeWithinMs = 10'000;
+        times.screen.offerWaitMs = 20'000;
+        const auto device = driverOf(engine, run, u"live"_s, times);
+        QVERIFY(lookedAt(*device).hasScreen);
+        const Opened live = liveOf(*device);
+        QTRY_VERIFY_WITH_TIMEOUT(!live.pictures->isEmpty(), 10000);
+        QVERIFY(takesControl(*live.live));
+        live.live->key(leftCtrl, true);
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(1, engine.wire) == std::vector<std::string>{"key ffe3 down"},
+                                  listed(engine.wire), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(!farEnd.isSending(), 10000);
+        QTRY_VERIFY_WITH_TIMEOUT(farEnd.isSending(), 10000);
+        const base::Result<core::Done> came = pressed(*device, u"atx_power_long"_s);
+        QVERIFY2(came, qPrintable(wordsOf(came)));
+        QCOMPARE(farEnd.read.count(BusyFarEnd::keyEvent(0xFFE3, false)), 1);
+        QCOMPARE(engine.powerChanges.size(), 1);
+        QCOMPARE(engine.powerChanges.first().asked, 8);
     }
 
     // 030c-1-F2: a shutdown the operating system did not take (the engine reads "on" all along) is late after its

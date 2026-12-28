@@ -292,6 +292,8 @@ void KvmdDevice::clickTheFingerbot(const QString& kind, const std::function<void
     click.urgent = true;
     click.vital = false;
     click.doesSomething = true;
+    // (Behind none of the KVM's other questions, as a press of its board: pressBoard. The web's `alone`.)
+    click.on = lineOfItsOwn();
     click.goingOut = [this, board, mayTake] {
         // (Out now: the hold reserved for it is the click's from here.)
         m_fingerbotOut = boards().out(board, mayTake, BoardHolds::By::fingerbot);

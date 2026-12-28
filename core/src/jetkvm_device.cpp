@@ -25,6 +25,7 @@
 #include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/kvm_probe.h>
 #include <qkvm/core/kvmd_answers.h>
+#include <qkvm/core/kvmd_media.h>
 #include <qkvm/core/tls.h>
 #include <qkvm/core/typed_keys.h>
 
@@ -289,6 +290,12 @@ JetKvmDevice::JetKvmDevice(Where where, QString password, Pace pace, std::shared
     // The JetKVM showed the certificate it is known by: said as every driver says it (own_device.h), once.
     connect(&m_asker, &DeviceAsker::showedItsCertificate, this, &JetKvmDevice::showed);
     m_viewer = std::make_unique<JetKvmViewer>(*this, std::move(kept), m_pace.viewer);
+    // (As the driver before this one of the same KVM found it.)
+    if (QUrl& at = m_viewer->kept().lightNotWiredAt; !at.isEmpty() && at == m_where.address) {
+        m_light.foundNotWired();
+    } else {
+        at.clear();
+    }
 }
 
 JetKvmDevice::~JetKvmDevice()
@@ -1405,6 +1412,10 @@ void JetKvmDevice::lookTheOtherWay(bool down)
 
 void JetKvmDevice::lookOver(Status status, bool overItsConnection)
 {
+    if (overItsConnection && status.errorCode.isEmpty()) {
+        m_light.seen(status.powerIsKnown ? status.power : std::nullopt, status.signal, now(), m_pace.lightOutMs);
+        m_viewer->kept().lightNotWiredAt = m_light.notWired() ? m_where.address : QUrl();
+    }
     m_status = std::move(status);
     m_drivesLook = overItsConnection;
     m_statusAt = now();
@@ -1733,7 +1744,13 @@ void JetKvmDevice::pressAtx(const QPointer<JetKvmConnection>& on, const QString&
         const QString press = kind == "atx_power"_L1        ? u"power-short"_s
                               : kind == "atx_power_long"_L1 ? u"power-long"_s
                                                             : u"reset"_s;
-        pressOnce(on, u"setATXPowerAction"_s, QJsonObject{{u"action"_s, press}}, done);
+        const bool reset = kind == "atx_reset"_L1;
+        pressOnce(on, u"setATXPowerAction"_s, QJsonObject{{u"action"_s, press}},
+                  [reset, done](const base::Result<Done>& said) {
+                      // (The JetKVM says that it pressed, and nobody looks at its screen for what a reset did, which
+                      // leaves the power as it was: said so, as of a kvmd KVM whose screen could not be looked at.)
+                      done(said && reset ? base::Result<Done>(Done{kvmd::notLookedAt()}) : said);
+                  });
     });
 }
 

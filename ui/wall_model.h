@@ -12,6 +12,20 @@
 
 namespace qkvm::ui {
 
+// What else is known of a machine, at the right end of the line under its picture, in the three parts that give way one
+// after the other where the line is too short for all of them (Tile.qml; the page's metaParts).
+struct LineWords {
+    QString model;   // which machine it is, where it sends no picture
+    QString numbers; // its input, how large its picture is, "Power on", how warm it is, what is in its drive
+    QString stays;   // what does not give way: what is wrong, "over plain HTTP", how old a still is
+
+    QString whole() const { return joined({model, numbers, stays}); }
+    // These one after the other, as the line says them; an empty one is none.
+    static QString joined(QStringList parts);
+
+    bool operator==(const LineWords&) const = default;
+};
+
 // One machine on the wall, as its card shows it. Whoever fills the wall writes these; the card only
 // shows what it is given.
 struct WallTile {
@@ -29,8 +43,8 @@ struct WallTile {
     QString title;     // what the card says large where there is no live picture
     QString text;      // the sentence under that
     QString action;    // the button under that; empty: none
-    QString meta;      // the right end of the line under the picture
-    QString largeMeta; // the same in its large view (a PC with Intel AMT says there that it is live)
+    LineWords line;    // the right end of the line under the picture
+    QString largeMeta; // the same, whole, in its large view (a PC with Intel AMT says there that it is live)
     QString amtView;   // a PC with Intel AMT: the view it is in (core::amtViewOf); empty for any other
     // How large its screen is in its own pixels, as its status says; nothing where it does not say (b10:
     // what its large view is drawn by at a scale).
@@ -59,6 +73,8 @@ struct WallTile {
     QString source;
     bool away = false;
     bool actable = false;
+
+    QString meta() const { return line.whole(); }
 
     bool operator==(const WallTile&) const = default;
 };
@@ -104,6 +120,7 @@ public:
         KeysUnnamedRole, // its keys and text name no computer on its screen (WallTile::keysUnnamed)
         SetupLeftRole,   // its next boot may land in the BIOS setup (WallTile::setupLeft)
         ToneRole,        // the state whose colour it has (WallTile::tone, or its own)
+        LinePartsRole,   // the three parts of what its line says at its right end (WallTile::line; MetaRole: whole)
     };
 
     explicit WallModel(QObject* parent = nullptr);

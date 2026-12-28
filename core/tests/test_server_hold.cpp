@@ -23,6 +23,7 @@
 #include <qkvm/core/server_client.h>
 
 #include "line_threads.h"
+#include "lost_with_its_line.h"
 #include "server_lines.h"
 #include "stand_in.h"
 
@@ -30,6 +31,7 @@ using namespace Qt::StringLiterals;
 using namespace qkvm;
 using core::testing::Answered;
 using core::testing::Asked;
+using core::testing::LostWithItsLine;
 using core::testing::NobodyThere;
 using core::testing::StandIn;
 
@@ -323,7 +325,10 @@ bool saidWhatItIs(core::ServerClient& client)
 class TestServerHold : public QObject {
     Q_OBJECT
 
+    LostWithItsLine m_lost; // (a device that closes its lines without a word)
+
 private slots:
+    void init() { m_lost.rowBegins(); }
     void everyLineIsFirstAskedWhatAnswersThere_data() { everyCall(); }
     void everyLineIsFirstAskedWhatAnswersThere()
     {
@@ -351,11 +356,17 @@ private slots:
         const Another another(port);
         QVERIFY(another.listens);
         const auto came = std::make_shared<Came>();
-        callOf(at.client, kind, came);
+        const auto words = std::make_shared<std::string>();
+        callOf(at.client, kind, came, words);
         QVERIFY(cameWithin(came));
+        QCOMPARE(another.secretHeard(), QByteArray());
+        if (m_lost.beginsAnew(core::ServerClient::unreachable, {came->value_or(""), *words}, at.asked().size(),
+                              {.tls = false})) {
+            whateverTakesTheAddressIsHandedNothing();
+            return;
+        }
         QCOMPARE(came->value_or("nothing came"), std::string(core::ServerClient::notSent));
         QVERIFY(another.lines > 0);
-        QCOMPARE(another.secretHeard(), QByteArray());
         QVERIFY2(!another.heard.contains("POST ") && !another.heard.contains("PUT ") &&
                      !another.heard.contains("/api/"),
                  another.heard.constData());
@@ -392,11 +403,17 @@ private slots:
         QVERIFY(client.setAddress(u"http://127.0.0.1:%1"_s.arg(port)).ok());
         client.setSession(theSession());
         const auto came = std::make_shared<Came>();
-        callOf(client, u"export"_s, came);
+        const auto words = std::make_shared<std::string>();
+        callOf(client, u"export"_s, came, words);
         QVERIFY(cameWithin(came));
         QVERIFY(another != nullptr && another->listens);
-        QCOMPARE(came->value_or("nothing came"), std::string(core::ServerClient::notSent));
         QCOMPARE(another->secretHeard(), QByteArray());
+        if (m_lost.beginsAnew(core::ServerClient::unreachable, {came->value_or(""), *words},
+                              another->heard.count("/api/"), {.tls = false})) {
+            aLineThatEndedBeforeItsQuestionWentIsFollowedByOneThatIsAskedAnew();
+            return;
+        }
+        QCOMPARE(came->value_or("nothing came"), std::string(core::ServerClient::notSent));
     }
 
     // What answers there as a qKVM that this program does not speak to gets nothing either, and is told as that.
@@ -670,8 +687,14 @@ private slots:
         at.server.keepsLines = false;
         at.server.closesSilently = silently;
         const auto came = std::make_shared<Came>();
-        callOf(at.client, kind, came);
+        const auto words = std::make_shared<std::string>();
+        callOf(at.client, kind, came, words);
         QVERIFY(cameWithin(came));
+        if (silently && m_lost.beginsAnew(core::ServerClient::unreachable, {came->value_or(""), *words},
+                                          at.asked().size(), {.tls = false})) {
+            aServerThatEndsEveryLineIsStillAsked();
+            return;
+        }
         QCOMPARE(came->value_or("nothing came"), std::string());
         QCOMPARE(at.asked().size(), 1);
         // (What only asks may meet the end of a proven line twice: once with its question out already, after which it

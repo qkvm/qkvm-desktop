@@ -25,6 +25,7 @@
 
 #include "held_in_the_clear.h"
 #include "line_threads.h"
+#include "lost_with_its_line.h"
 #include "made_up_kvm.h"
 #include "stand_in.h"
 #include "turns_of_this_thread.h"
@@ -36,6 +37,7 @@ using core::testing::Answered;
 using core::testing::Asked;
 using core::testing::good;
 using core::testing::heldInTheClear;
+using core::testing::LostWithItsLine;
 using core::testing::MadeUpKvm;
 using core::testing::refusal;
 using core::testing::StandIn;
@@ -118,6 +120,26 @@ private:
         }
         return device.status();
     }
+    // How the KVM stands after a look, and where that is not "online", why.
+    static QString said(const core::Status& status)
+    {
+        return status.errorCode.isEmpty() ? status.state
+                                          : u"%1 (%2: %3)"_s.arg(status.state, status.errorCode, status.errorMessage);
+    }
+    // How long a sign-in took and keys took, beside the time each has to be answered in (KvmdDevice: a sign-in's is two
+    // and a half times a question's).
+    static LostWithItsLine::Line ofASignIn(const QElapsedTimer& watch, const KvmdDevice::Pace& pace)
+    {
+        return {.tls = true, .tookMs = watch.elapsed(), .itsTimeMs = qint64{pace.quietMs} * 5 / 2};
+    }
+    static LostWithItsLine::Line ofKeys(bool https, const QElapsedTimer& watch, const KvmdDevice::Pace& pace)
+    {
+        return {.tls = https, .tookMs = watch.elapsed(), .itsTimeMs = pace.quietMs};
+    }
+    static base::Error whyOf(const core::Status& status)
+    {
+        return {status.errorCode.toStdString(), status.errorMessage.toStdString()};
+    }
     static QString said(const base::Result<core::Done>& done)
     {
         return done.ok() ? u"(done)"_s : QString::fromStdString(done.error().code + ": " + done.error().message);
@@ -184,7 +206,10 @@ private:
         QVERIFY2(!kvm.did.contains("atx power"), kvm.did.join(", ").constData());
     }
 
+    LostWithItsLine m_lost; // (a KVM that closes its connections without a word)
+
 private slots:
+    void init() { m_lost.rowBegins(); }
     void initTestCase()
     {
         // (Windows' own TLS is chosen before anything else touches TLS.)
@@ -226,10 +251,11 @@ private slots:
         const auto made = https ? std::make_unique<MadeUpKvm>(tls("first")) : std::make_unique<MadeUpKvm>();
         MadeUpKvm& kvm = *made;
         const bool kept = lines == u"kept"_s;
+        const bool silently = lines == u"closed without a word"_s;
         if (kept) {
             kvm.stand->keepsLines = true;
         } else if (https) {
-            kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
+            kvm.closesAfterEachAnswer(silently);
         }
         if (several) {
             kvm.ports = {true, true};
@@ -237,10 +263,18 @@ private slots:
         KvmdDevice::Pace pace = patient();
         pace.keysAfterReadMs = 10'000;
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, pace);
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QElapsedTimer watch;
+        watch.start();
+        const core::Status first = lookedAt(device);
+        if (https && silently &&
+            m_lost.beginsAnew("no_sign_in", whyOf(first), kvm.asked("/api/auth/login"), ofASignIn(watch, pace))) {
+            keysGoTwiceInARowWhetherTheKvmKeepsItsConnectionsOrNot();
+            return;
+        }
+        QCOMPARE(said(first), u"online"_s);
         if (!kept && !https) {
             // (Over plain HTTP signed in first: no password goes to a KVM closing its check's line, 2-C2.)
-            kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
+            kvm.closesAfterEachAnswer(silently);
         }
         core::Action keys = core::Action::press(u"ShiftLeft"_s);
         core::Action text = core::Action::type(u"ls"_s, true);
@@ -261,9 +295,17 @@ private slots:
                 keysCameAt.append(turns.ms());
             }
         };
-        QCOMPARE(said(doneBy(device, keys)), u"(done)"_s);
-        QCOMPARE(said(doneBy(device, keys)), u"(done)"_s);
-        QCOMPARE(said(doneBy(device, text)), u"(done)"_s);
+        for (const core::Action& one : {keys, keys, text}) {
+            const qsizetype before = kvm.did.size();
+            watch.start();
+            const base::Result<core::Done> done = doneBy(device, one);
+            if (silently && !done &&
+                m_lost.beginsAnew("dropped", done.error(), kvm.did.size() - before, ofKeys(https, watch, pace))) {
+                keysGoTwiceInARowWhetherTheKvmKeepsItsConnectionsOrNot();
+                return;
+            }
+            QCOMPARE(said(done), u"(done)"_s);
+        }
         QCOMPARE(readAnsweredAt.size(), 3);
         QCOMPARE(keysCameAt.size(), 3);
         for (qsizetype at = 0; at < 3; ++at) {
@@ -331,7 +373,15 @@ private slots:
         KvmdDevice::Pace pace = quick();
         pace.keysAfterReadMs = 600;
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, pace);
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QElapsedTimer watch;
+        watch.start();
+        const core::Status first = lookedAt(device);
+        if (https && silently &&
+            m_lost.beginsAnew("no_sign_in", whyOf(first), kvm.asked("/api/auth/login"), ofASignIn(watch, pace))) {
+            keysAreNotSentOnAConnectionLetInLaterThanTheirTime();
+            return;
+        }
+        QCOMPARE(said(first), u"online"_s);
         if (!https) {
             kvm.closesAfterEachAnswer(silently); // (over plain HTTP signed in first, 2-C2)
         }
@@ -364,6 +414,7 @@ private slots:
             if (asking > 0) {
                 qInfo("begun anew: the read of its switch never came to the KVM");
             }
+            watch.start();
             answered.emplace(answerTo<core::Done>([&](auto done) {
                 device.act(keys, [&answeredMs, &read, done = std::move(done)](base::Result<core::Done> answer) {
                     answeredMs = read.isValid() ? read.elapsed() : -1;
@@ -372,6 +423,11 @@ private slots:
             }));
         }
         const base::Result<core::Done>& refused = *answered;
+        if (silently && !refused &&
+            m_lost.beginsAnew("dropped", refused.error(), kvm.did.size(), ofKeys(https, watch, pace))) {
+            keysAreNotSentOnAConnectionLetInLaterThanTheirTime();
+            return;
+        }
         QVERIFY2(answeredMs >= 0, qPrintable(said(refused)));
         QVERIFY(!refused.ok());
         QCOMPARE(said(refused),
@@ -440,7 +496,7 @@ private slots:
         pace.transferMs = 8000;
         QCOMPARE(pace.keysAfterReadMs * 3, busyMs);
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, pace);
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QCOMPARE(said(lookedAt(device)), u"online"_s);
         if (!kept && !https) {
             kvm.closesAfterEachAnswer(false); // (over plain HTTP signed in first, 2-C2)
         }
@@ -503,10 +559,11 @@ private slots:
         constexpr int answersAfterMs = 1500;
         const auto made = https ? std::make_unique<MadeUpKvm>(tls("first")) : std::make_unique<MadeUpKvm>();
         MadeUpKvm& kvm = *made;
+        const bool silently = lines == u"closed without a word"_s;
         if (lines == u"kept"_s) {
             kvm.stand->keepsLines = true;
         } else if (https) {
-            kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
+            kvm.closesAfterEachAnswer(silently);
         }
         kvm.ports = {true, true};
         KvmdDevice::Pace pace = quick();
@@ -515,10 +572,18 @@ private slots:
         pace.transferMs = 8000;
         QVERIFY(answersAfterMs > pace.keysAfterReadMs);
         KvmdDevice device(whereOf(kvm, https), u"secret"_s, pace);
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QElapsedTimer watch;
+        watch.start();
+        const core::Status first = lookedAt(device);
+        if (https && silently &&
+            m_lost.beginsAnew("no_sign_in", whyOf(first), kvm.asked("/api/auth/login"), ofASignIn(watch, pace))) {
+            keysFollowASlowAnswerOfTheirSwitch();
+            return;
+        }
+        QCOMPARE(said(first), u"online"_s);
         if (lines != u"kept"_s && !https) {
             // (Over plain HTTP signed in first: no password goes to a KVM closing its check's line, 2-C2.)
-            kvm.closesAfterEachAnswer(lines == u"closed without a word"_s);
+            kvm.closesAfterEachAnswer(silently);
         }
         kvm.switchAfterMs = answersAfterMs;
         QElapsedTimer clock;
@@ -539,7 +604,14 @@ private slots:
         };
         core::Action keys = core::Action::press(u"ShiftLeft"_s);
         keys.input = 0;
-        QCOMPARE(said(doneBy(device, keys)), u"(done)"_s);
+        watch.start();
+        const base::Result<core::Done> done = doneBy(device, keys);
+        if (silently && !done &&
+            m_lost.beginsAnew("dropped", done.error(), kvm.did.size(), ofKeys(https, watch, pace))) {
+            keysFollowASlowAnswerOfTheirSwitch();
+            return;
+        }
+        QCOMPARE(said(done), u"(done)"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"keys ShiftLeft"_ba});
         // (After its answer, which came answersAfterMs after it was asked at the soonest; and within the half second of
         // the pace after that, on a PC whose timers come late by a few tens of milliseconds.)
@@ -563,7 +635,7 @@ private slots:
         KvmdDevice::Pace pace = quick();
         pace.keysAfterReadMs = 10'000; // (room on a busy PC)
         KvmdDevice device(whereOf(kvm, false), u"secret"_s, pace);
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QCOMPARE(said(lookedAt(device)), u"online"_s);
         kvm.closesAfterEachAnswer(false); // (over plain HTTP signed in first, 2-C2)
         std::atomic<bool> notThere{false};
         kvm.stand->beforeAnswer = [&kvm, server, &notThere] {
@@ -1809,7 +1881,7 @@ private slots:
         MadeUpKvm kvm;
         QVERIFY(kvm.stand->isListening());
         KvmdDevice device(whereOf(kvm, false), u"secret"_s, quick());
-        QCOMPARE(lookedAt(device).state, u"online"_s);
+        QCOMPARE(said(lookedAt(device)), u"online"_s);
         const core::Action keys = core::Action::press(u"ShiftLeft"_s);
         // (As keysLine names the place of their line's thread.)
         const QUrl address = kvm.where().address;

@@ -142,6 +142,15 @@ std::optional<QString> chosenIdOf(const QJsonObject& state);
 QString opensASentence(const MountedMedia& now);
 // Whether it is an image of the storage whose name the KVM does not say at all ("an image", by namelessId).
 bool saysNoName(const MountedMedia& now);
+// What a press says that nobody looked at: a reset whose screen could not be read just before it, or where no picture
+// can be compared here, and every reset of a JetKVM's, whose screen is not looked at for one (the web's NOT_LOOKED_AT;
+// until 0.6.1 it was a plain "done", as where the restart was seen).
+QString notLookedAt();
+// What a restart for an image says of a press whose change was not seen: `note`, as the press says it ("pressed; ...").
+// `on`: whether the machine was on before it, where that was known (off: its power button was pressed, else its reset
+// button); `whose`: "KVM" or "JetKVM". (Off is said as what was seen, "Its power light was out", and not "It was off",
+// which it said until 0.6.1: a light that is not wired is out as well.)
+QString pressForAnImage(std::optional<bool> on, const QString& note, const QString& whose);
 // A change of its drive refused while what is in it cannot be read.
 base::Error driveNotRead();
 // The image chosen for its drive (set_params), whether it is in its drive yet or not, as kvmd says it now: its name

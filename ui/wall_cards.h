@@ -30,7 +30,7 @@ namespace qkvm::ui {
 //
 // `still`: the last picture that came of it is a still kept between sessions (a PC with Intel AMT whose
 // tile is only shown), with its age. The end of the card's line says it, as the page's viewNote does,
-// after what it says otherwise (`meta`; and `largeMeta`, for its large view).
+// after what it says otherwise (`line`; and `largeMeta`, for its large view).
 struct StillCame {
     std::optional<int> ageSeconds; // how old it is now; nothing: not said
 };

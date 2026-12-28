@@ -13,6 +13,7 @@
 #include <QHostAddress>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QMap>
 #include <QNetworkAccessManager>
 #include <QNetworkReply>
 #include <QNetworkRequest>
@@ -23,6 +24,8 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QTest>
+#include <QThread>
+#include <QTimer>
 #include <QWebSocket>
 
 #include <qkvm/core/kvm_probe.h>
@@ -150,6 +153,10 @@ private:
         pace.boardAnswerMs = 1500;
         pace.seenWithinMs = 600;
         pace.seenEveryMs = 100;
+        // (Keys and a text go within half a second of the read of their KVM's switch, or are refused, with nothing
+        // sent: a PC that stood still between the two had them refused here, where no case looks at how soon they go.
+        // test_kvmd_keys holds that half second, and what is said past it.)
+        pace.keysAfterReadMs = 10'000;
         pace.boards = std::make_shared<core::BoardHolds>();
         return pace;
     }
@@ -198,6 +205,13 @@ private:
             return base::Error{"never", "The call was never answered."};
         }
         return answers.takeFirst();
+    }
+    // What an answer came to, for a case that asks no more than whether it was done: "ok", or its code and its words,
+    // so that the log of a red run says by itself which refusal it was.
+    template <typename Answer>
+    static QString cameTo(const base::Result<Answer>& answer)
+    {
+        return answer.ok() ? u"ok"_s : QString::fromStdString(answer.error().code + ": " + answer.error().message);
     }
     static base::Result<core::Snapshot> pictureOf(KvmdDevice& device, int width = 400)
     {
@@ -317,10 +331,10 @@ private slots:
         kvm.first["/api/streamer"_ba].append(late);
         SentWords words;
         QCoreApplication::instance()->installEventFilter(&words);
-        const bool done = doneBy(device, core::Action::type(u"a long text"_s, false)).ok();
+        const QString done = cameTo(doneBy(device, core::Action::type(u"a long text"_s, false)));
         const QString afterIt = lookedAt(device).state;
         QCoreApplication::instance()->removeEventFilter(&words);
-        QVERIFY(done);
+        QCOMPARE(done, u"ok"_s);
         QCOMPARE(afterIt, u"online"_s);
         QCOMPARE(kvm.asked("/api/hid/print"), 1);
         // (The text goes on the line its read of the switch was answered on right before it, a line of their own: one
@@ -397,8 +411,8 @@ private slots:
         Answered pastTheLimit = good();
         pastTheLimit.afterMs = pace.connectWithinMs + 1000;
         kvm.first["/api/streamer"_ba].append(pastTheLimit);
-        QVERIFY(doneBy(device, core::Action::plain(u"atx_power_long"_s)).ok());
-        QVERIFY(doneBy(device, core::Action::type(u"a long text"_s, false)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"atx_power_long"_s))), u"ok"_s);
+        QCOMPARE(cameTo(doneBy(device, core::Action::type(u"a long text"_s, false))), u"ok"_s);
         // (Nothing before the look asked for the streamer: the answer past the limit is its.)
         QCOMPARE(kvm.first.value("/api/streamer"_ba).size(), 1);
         QCOMPARE(lookedAt(device, 60'000).state, u"online"_s);
@@ -413,7 +427,7 @@ private slots:
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
         QCOMPARE(device.status().state, u"connecting"_s);
         QCOMPARE(lookedAt(device).state, u"online"_s);
-        QVERIFY(pictureOf(device).ok());
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s);
         QCOMPARE(lookedAt(device).state, u"online"_s);
         QCOMPARE(kvm.signIns, 1);
 
@@ -950,7 +964,7 @@ private slots:
         pace.pacing = std::make_shared<core::SignInPacing>();
         KvmdDevice device(where, u"secret"_s, pace);
         QSignalSpy showed(&device, &KvmdDevice::showedItsCertificate);
-        QVERIFY(answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); }).ok());
+        QCOMPARE(cameTo(answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); })), u"ok"_s);
         QCOMPARE(showed.count(), 1);
         QVERIFY(lookedAt(device).state == u"online"_s);
         QCOMPARE(showed.count(), 1);
@@ -1509,7 +1523,7 @@ private slots:
         QVERIFY(!status.powerIsKnown);
         QVERIFY(!status.temperature.has_value());
         // And a picture of it is to be had: it does not count as away for that.
-        QVERIFY(pictureOf(device).ok());
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s);
     }
 
     void aKvmThatHangsUpOnItsSignInIsLeftAloneForAWhile_data()
@@ -1547,12 +1561,12 @@ private slots:
                  u"The device does not sign qKVM in (The device closed the connection). It is asked again shortly."_s);
         QCOMPARE(kvm.asked("/api/auth/check"), 2); // (asked first, before the sign-in; then whether it is there)
         const qsizetype asked = kvm.stand->asked.size();
-        // A card is told at once what is known, and the KVM is not asked meanwhile.
-        QElapsedTimer watch;
-        watch.start();
+        // A card is told at once what is known, and the KVM is not asked meanwhile. (By this thread's turns: a PC that
+        // stood still for holdMs is no driver that waited.)
+        core::testing::TurnsOfThisThread watch;
         QCOMPARE(pictureOf(device).error().code, std::string("no_sign_in"));
         QCOMPARE(lookedAt(device).state, u"error"_s);
-        QVERIFY(watch.elapsed() < pace.holdMs);
+        QVERIFY(watch.ms() < pace.holdMs);
         QCOMPARE(kvm.stand->asked.size(), asked);
         // The sign-in went out and was answered by nothing: the password is not sent again at every look
         // (SignInPacing), and what stands is said meanwhile.
@@ -1562,7 +1576,7 @@ private slots:
         QTest::qWait(pace.signInRetryMs - pace.holdMs);
         kvm.instead.clear();
         QCOMPARE(lookedAt(device).state, u"online"_s);
-        QVERIFY(pictureOf(device).ok());
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s);
     }
 
     void nobodyAtTheAddressIsUnreachable()
@@ -1656,22 +1670,22 @@ private slots:
         // A card's small picture is one the KVM made anew, at another size than the computer
         // sends: it says whether the computer sends one, and nothing of how large that is.
         kvm.picture = jpeg(480, 270);
-        QVERIFY(pictureOf(device, 400).ok());
+        QCOMPARE(cameTo(pictureOf(device, 400)), u"ok"_s);
         QCOMPARE(device.status().signal, std::optional<bool>(true));
         QCOMPARE(device.status().state, u"online"_s);
         QCOMPARE(device.status().width, 0);
         QCOMPARE(changed.count(), 1);
         // The picture as captured says its size too.
         kvm.picture = jpeg(1280, 720);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QCOMPARE(device.status().width, 1280);
         QCOMPARE(device.status().height, 720);
         QCOMPARE(changed.count(), 2);
         // The same once more says nothing new; and a small one after it takes the size back from nobody.
         QTest::qWait(250);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         kvm.picture = jpeg(480, 270);
-        QVERIFY(pictureOf(device, 400).ok());
+        QCOMPARE(cameTo(pictureOf(device, 400)), u"ok"_s);
         QCOMPARE(device.status().width, 1280);
         QCOMPARE(changed.count(), 2);
         // (All of that without another look.)
@@ -1682,7 +1696,7 @@ private slots:
         kvm.signal = false;
         kvm.picture = jpeg(640, 480);
         QTest::qWait(250);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QCOMPARE(device.status().signal, std::optional<bool>(false));
         QCOMPARE(device.status().state, u"no_signal"_s);
         QCOMPARE(device.status().width, 1280);
@@ -1703,7 +1717,7 @@ private slots:
         kvm.picture = jpeg(1280, 720);
         kvm.signal = false;
         QTest::qWait(250);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QCOMPARE(device.status().width, 1920);
         QCOMPARE(device.status().signal, std::optional<bool>(true));
         QCOMPARE(changed.count(), said);
@@ -1722,7 +1736,7 @@ private slots:
         pace.restAfterMs = 700;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QVERIFY(!lookedAt(device).signal.has_value());
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QCOMPARE(device.status().width, 1280);
         core::Status status = lookedAt(device);
         QCOMPARE(status.signal, std::optional<bool>(true));
@@ -1737,7 +1751,7 @@ private slots:
         // A picture that comes without kvmd's word on whether the computer sends one says
         // nothing of that: it is not taken for "it does".
         kvm.instead.insert("/api/streamer/snapshot"_ba, Answered(200, jpeg(1024, 768), "image/jpeg"_ba));
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QVERIFY(!device.status().signal.has_value());
         QCOMPARE(device.status().width, 1024);
         kvm.instead.remove("/api/streamer/snapshot"_ba);
@@ -1748,9 +1762,9 @@ private slots:
         patientPace.restAfterMs = 60'000;
         KvmdDevice withSeveral(kvm.where(), u"secret"_s, patientPace);
         QCOMPARE(lookedAt(withSeveral).ports.size(), 2);
-        QVERIFY(pictureOf(withSeveral, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(withSeveral, 1600)), u"ok"_s);
         QCOMPARE(lookedAt(withSeveral).width, 1280);
-        QVERIFY(doneBy(withSeveral, core::Action::show(1)).ok());
+        QCOMPARE(cameTo(doneBy(withSeveral, core::Action::show(1))), u"ok"_s);
         status = lookedAt(withSeveral);
         QCOMPARE(status.shownPort, 1);
         QCOMPARE(status.width, 0);
@@ -1770,7 +1784,7 @@ private slots:
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QVERIFY(!lookedAt(device).signal.has_value());
         kvm.picture = jpeg(1280, 720);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QElapsedTimer sinceCaptured;
         sinceCaptured.start();
         QCOMPARE(device.status().width, 1280);
@@ -1780,7 +1794,7 @@ private slots:
         qsizetype small = 0;
         while (sinceCaptured.elapsed() < pace.restAfterMs + 300) {
             QTest::qWait(250);
-            QVERIFY(pictureOf(device, 400).ok());
+            QCOMPARE(cameTo(pictureOf(device, 400)), u"ok"_s);
             ++small;
         }
         QCOMPARE(kvm.pictureAsks.size(), 1 + small);
@@ -1795,7 +1809,7 @@ private slots:
         // A picture as captured says it anew.
         kvm.picture = jpeg(1024, 768);
         QTest::qWait(250);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QCOMPARE(device.status().width, 1024);
         QCOMPARE(device.status().height, 768);
     }
@@ -1813,7 +1827,7 @@ private slots:
         pace.restAfterMs = 60'000;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).shownPort, 0);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         core::Status status = lookedAt(device);
         QCOMPARE(status.width, 1280);
         QCOMPARE(status.signal, std::optional<bool>(true));
@@ -1829,7 +1843,7 @@ private slots:
         // Nor is the picture of before handed out, however soon after it one is asked for.
         kvm.picture = jpeg(1024, 768);
         const auto picture = pictureOf(device, 1600);
-        QVERIFY(picture.ok());
+        QCOMPARE(cameTo(picture), u"ok"_s);
         QCOMPARE(picture.value().picture, kvm.picture);
         QCOMPARE(kvm.pictureAsks.size(), pictures + 1);
         QCOMPARE(device.status().width, 1024);
@@ -1837,9 +1851,9 @@ private slots:
         // A switch this driver makes itself drops what was seen there and then, and the look
         // that follows finds the computer it knows of: what a picture has said of that one
         // meanwhile stays.
-        QVERIFY(doneBy(device, core::Action::show(0)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::show(0))), u"ok"_s);
         kvm.picture = jpeg(800, 600);
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QCOMPARE(device.status().width, 800);
         status = lookedAt(device);
         QCOMPARE(status.shownPort, 0);
@@ -1880,7 +1894,7 @@ private slots:
         QCOMPARE(lookedAt(device).state, u"online"_s);
         // A picture's word of the screen as it is, as a look's.
         kvm.signal = false;
-        QVERIFY(pictureOf(device, 1600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1600)), u"ok"_s);
         QCOMPARE(device.status().state, u"no_signal"_s);
         QTest::qWait(pace.restAfterMs + 100);
         QCOMPARE(lookedAt(device).state, u"no_signal"_s);
@@ -1904,7 +1918,7 @@ private slots:
         several.instead.remove("/api/streamer"_ba);
         QCOMPARE(lookedAt(withSeveral).state, u"no_signal"_s);
         several.instead.insert("/api/streamer"_ba, good(rests));
-        QVERIFY(doneBy(withSeveral, core::Action::show(0)).ok());
+        QCOMPARE(cameTo(doneBy(withSeveral, core::Action::show(0))), u"ok"_s);
         status = lookedAt(withSeveral);
         QCOMPARE(status.shownPort, 0);
         QCOMPARE(status.state, u"online"_s);
@@ -1914,17 +1928,17 @@ private slots:
     {
         MadeUpKvm kvm;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
-        QVERIFY(pictureOf(device, 1200).ok());
+        QCOMPARE(cameTo(pictureOf(device, 1200)), u"ok"_s);
         QVERIFY(!kvm.pictureAsks.constLast().hasQueryItem(u"preview"_s));
         // And where the computer's own picture is no wider than the small size would be.
         kvm.width = 640;
         kvm.height = 480;
         QCOMPARE(lookedAt(device).width, 640);
         QTest::qWait(250); // (so that it is asked anew, and not the picture of a moment ago)
-        QVERIFY(pictureOf(device, 600).ok());
+        QCOMPARE(cameTo(pictureOf(device, 600)), u"ok"_s);
         QCOMPARE(kvm.pictureAsks.size(), 2);
         QVERIFY(!kvm.pictureAsks.constLast().hasQueryItem(u"preview"_s));
-        QVERIFY(pictureOf(device, 300).ok());
+        QCOMPARE(cameTo(pictureOf(device, 300)), u"ok"_s);
         QCOMPARE(kvm.pictureAsks.size(), 3);
         QCOMPARE(kvm.pictureAsks.constLast().queryItemValue(u"preview_max_width"_s), u"480"_s);
     }
@@ -2047,7 +2061,7 @@ private slots:
         where.certificate = sha256Of("first");
         Open device(where, u"secret"_s, quick());
         QCOMPARE(lookedAt(device).state, u"online"_s);
-        QVERIFY(pictureOf(device).ok()); // signed in: it has a pass, and somebody is looking
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s); // signed in: it has a pass, and somebody is looking
         // To the KVM itself the line is made (and made again where its first try was not let in: askedAgainUntil; what
         // the stand-in saw of the asking is the same on every try).
         const Waited woken = askedAgainUntil([&kvm] { return kvm->stand->live.isConnected(); },
@@ -2113,7 +2127,7 @@ private slots:
         QTRY_COMPARE(kvm.stand->live.lines, before + 1);
         kvm.restsThoughWatched = false;
         QTest::qWait(pace.holdMs / 2 + 50);
-        QVERIFY(pictureOf(device).ok());
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s);
     }
 
     void aKvmThatAsksForAWindowsSignOnGetsNone()
@@ -2266,7 +2280,7 @@ private slots:
         KvmdDevice device(kvm.where(), u"secret"_s, patient());
         if (afterARefusedSession) {
             // Signed in, then the KVM forgets every session it gave: the next question is refused, and signed in anew.
-            QVERIFY(doneBy(device, typed(u"before the lock"_s)).ok());
+            QCOMPARE(cameTo(doneBy(device, typed(u"before the lock"_s))), u"ok"_s);
             kvm.passes.clear();
         }
         const int before = kvm.asked(path);
@@ -2294,7 +2308,7 @@ private slots:
         QVERIFY(std::ranges::none_of(kvm.did, [](const QByteArray& one) { return one.contains("never after"); }));
         // Nothing of the driver is stopped for good: what is asked after the stop goes.
         kvm.signInAfterMs = 0;
-        QVERIFY(doneBy(device, typed(u"after the lock"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, typed(u"after the lock"_s))), u"ok"_s);
         QCOMPARE(kvm.asked(path), before + 1);
         if (kind == "text"_L1) {
             QCOMPARE(kvm.did.constLast(), "type after the lock\n"_ba);
@@ -2312,7 +2326,7 @@ private slots:
         where.certificate = sha256Of("first");
         KvmdDevice device(where, u"secret"_s, quick());
         QCOMPARE(lookedAt(device).state, u"online"_s);
-        QVERIFY(doneBy(device, core::Action::plain(u"atx_power"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"atx_power"_s))), u"ok"_s);
         const int lines = kvm.stand->lines;
         Answered gone;
         gone.hangUp = true;
@@ -2409,6 +2423,7 @@ private slots:
         QCOMPARE(slow.error().code, std::string("no_stream"));
         QCOMPARE(slow.error().message, std::string("The KVM is slow to answer"));
         QVERIFY(watch.ms() < pace.patienceMs + 250);
+        QCOMPARE(KvmdDevice::Pace{}.patienceMs, 1500); // (the program's own)
         // The question to the KVM carried on by itself, and what it brought goes to whoever asks
         // next: the KVM is not asked a second time for it. Asked until it is taken: whoever asks before it has come in
         // finds the question under way with its patience spent, and is told the KVM is slow, as the first was, with
@@ -2598,7 +2613,7 @@ private slots:
         QCOMPARE(renamed.ports.constFirst().name, u"Other"_s);
         QVERIFY(card.isEmpty()); // (the first is still under way)
         QTRY_VERIFY_WITH_TIMEOUT(card.size() == 1, 10000);
-        QVERIFY(card.constFirst().ok());
+        QCOMPARE(cameTo(card.constFirst()), u"ok"_s);
         QCOMPARE(card.constFirst().value().picture, after);
         QCOMPARE(kvm.pictureAsks.size(), asks + 2);
         // An input that is called as it was is none of this: a picture on its way is handed on, and asked for once.
@@ -2612,7 +2627,7 @@ private slots:
         kvm.pictureAfterMs = 0;
         QCOMPARE(lookedAt(device).ports.constFirst().name, u"Other"_s);
         QTRY_VERIFY_WITH_TIMEOUT(again.size() == 1, 10000);
-        QVERIFY(again.constFirst().ok());
+        QCOMPARE(cameTo(again.constFirst()), u"ok"_s);
         QCOMPARE(again.constFirst().value().picture, before);
         QCOMPARE(kvm.pictureAsks.size(), settled + 1);
     }
@@ -2621,39 +2636,226 @@ private slots:
     // came from: a screen that goes on changing, or a KVM that answers just after each change, does not hold whoever
     // asked beyond the patience it has been given. (Red before: each such asking began its patience over, and was
     // handed a picture after more than twice the patience: the outside re-check of 0.2.1, n2.9.)
+    // (With room for a PC that stands still: the first picture comes three seconds and a half before the patience is
+    // over. It had one second, and a PC that stood still for that long had the patience over before the picture came:
+    // told the KVM is slow, as is right, and the KVM not asked again, which is what this looks at. How long it waited
+    // is counted by this thread's turns, not by the PC's clock.)
     void aPictureAskedAnewBecauseTheScreenChangedKeepsThePatienceOfTheAskingBefore()
     {
         MadeUpKvm kvm;
         kvm.ports = {true, true};
         KvmdDevice::Pace pace = quick();
-        pace.patienceMs = 3000;
-        pace.quietMs = 8000;
-        pace.transferMs = 8000;
+        pace.patienceMs = 6000;
+        pace.quietMs = 20'000;
+        pace.transferMs = 20'000;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QCOMPARE(lookedAt(device).shownPort, 0);
         kvm.picture = jpeg(1920, 1080, 400);
-        kvm.pictureAfterMs = 2000; // (every picture it makes takes this long)
+        kvm.pictureAfterMs = 2500;
         const qsizetype asks = kvm.pictureAsks.size();
-        QElapsedTimer watch;
-        watch.start();
+        core::testing::TurnsOfThisThread watch;
         std::optional<base::Result<core::Snapshot>> card;
         device.askSnapshot(1600, [&](const base::Result<core::Snapshot>& came) { card = came; });
         QTRY_COMPARE(kvm.pictureAsks.size(), asks + 1);
+        kvm.pictureAfterMs = 5000; // (the next one)
         // Another computer comes on screen while it is made (as a read for keys finds).
         kvm.shown = 1;
         core::Action keys = core::Action::press(u"ShiftLeft"_s);
         keys.input = 0;
         QVERIFY(!doneBy(device, keys).ok());
-        // It lands at two seconds, of the computer shown before: asked anew, and that one lands at four, after the
-        // three seconds of patience that the asking had.
-        QTRY_VERIFY_WITH_TIMEOUT(card.has_value(), 10000);
-        const qint64 waited = watch.elapsed();
+        // It lands at two seconds and a half, of the computer shown before: asked anew, and that one lands at seven and
+        // a half, after the six seconds of patience that the asking had. (Begun over, its patience would last until
+        // eight and a half, and be handed that picture.)
+        QTRY_VERIFY_WITH_TIMEOUT(card.has_value(), 20'000);
+        const qint64 waited = watch.ms();
         const base::Result<core::Snapshot> handed = card.value_or(base::Error{"never", "It was never answered."});
         QVERIFY(!handed.ok());
         QCOMPARE(handed.error().message, std::string("The KVM is slow to answer"));
         QVERIFY2(waited < pace.patienceMs + 700, qPrintable(u"it waited %1 ms"_s.arg(waited)));
         QCOMPARE(kvm.pictureAsks.size(), asks + 2);
         QTest::qWait(2200); // (the second still lands: nothing stands open when this ends)
+    }
+
+    // Whichever moment this thread, which is the program's interface, stands still at while another computer comes on
+    // screen: once the KVM is known to show another, a picture of the computer before is handed to nobody, and whoever
+    // asked is answered, once: with a picture of the computer on screen, or with why there is none. Two ask as the
+    // change is known, one has asked before it. (Written to measure it for 0.6.0. Nothing here is held to a clock: on a
+    // PC that stands still by itself, the moment is another one.)
+    void aPictureOfTheComputerBeforeIsHandedToNobodyWhereverThisStandsStill_data()
+    {
+        QTest::addColumn<QString>("moment");
+        QTest::addColumn<int>("apartMs");
+        QTest::addColumn<int>("holdMs");
+        QTest::addColumn<bool>("byALook"); // (it finds the change by a look, or else by a read for keys)
+        bool byALook = false;
+        const auto row = [&byALook](const QString& name, const QString& moment, int apartMs, int holdMs) {
+            QTest::newRow(qPrintable(name + (byALook ? u", found by a look"_s : u", found by keys"_s)))
+                << moment << apartMs << holdMs << byALook;
+            byALook = !byALook;
+        };
+        // For less than whoever asks waits, and for longer.
+        row(u"as the KVM is asked for the picture"_s, u"asked"_s, 0, 400);
+        row(u"as its switch has answered"_s, u"switch written"_s, 0, 400);
+        row(u"as the change is known"_s, u"known"_s, 0, 400);
+        row(u"as the picture is due"_s, u"picture due"_s, 0, 400);
+        row(u"as the picture has been sent"_s, u"picture written"_s, 0, 400);
+        row(u"as the next picture is asked for"_s, u"second asked"_s, 0, 400);
+        row(u"as the next picture has been sent"_s, u"second written"_s, 0, 400);
+        row(u"in the turn the picture is handed in"_s, u"turn"_s, 0, 400);
+        for (const int apartMs : {-60, -20, 0, 20, 60}) {
+            row(u"as both have been sent, the switch's answer %1 ms after the picture's time"_s.arg(apartMs),
+                u"both written"_s, apartMs, 400);
+        }
+        row(u"for long, as the KVM is asked for the picture"_s, u"asked"_s, 0, 1600);
+        row(u"for long, as the change is known"_s, u"known"_s, 0, 1600);
+        row(u"for long, as the picture has been sent"_s, u"picture written"_s, 0, 1600);
+        row(u"for long, as both have been sent"_s, u"both written"_s, 0, 1600);
+        row(u"for long, in the turn the picture is handed in"_s, u"turn"_s, 0, 1600);
+    }
+    void aPictureOfTheComputerBeforeIsHandedToNobodyWhereverThisStandsStill()
+    {
+        QFETCH(const QString, moment);
+        QFETCH(const int, apartMs);
+        QFETCH(const int, holdMs);
+        QFETCH(const bool, byALook);
+        const bool bothWritten = moment == u"both written"_s;
+        const bool inTheTurn = moment == u"turn"_s;
+        constexpr int makesMs = 300; // (how long the KVM takes over each picture)
+        MadeUpKvm kvm;
+        kvm.ports = {true, true};
+        KvmdDevice::Pace pace = quick();
+        pace.patienceMs = 1200;
+        pace.quietMs = 20'000;
+        pace.transferMs = 20'000;
+        std::function<void()> handsIt;
+        bool holdsTheTurn = inTheTurn;
+        if (inTheTurn) {
+            pace.handBy = [&](std::function<void()> hand) {
+                if (holdsTheTurn) {
+                    handsIt = std::move(hand);
+                } else {
+                    QTimer::singleShot(0, QCoreApplication::instance(), std::move(hand));
+                }
+            };
+        }
+        KvmdDevice device(kvm.where(), u"secret"_s, pace);
+        QCOMPARE(lookedAt(device).shownPort, 0);
+
+        QElapsedTimer watch;
+        watch.start();
+        const auto standsStill = [&, stood = std::make_shared<bool>(false)] {
+            if (!std::exchange(*stood, true)) {
+                QThread::msleep(static_cast<unsigned long>(holdMs));
+            }
+        };
+        // What each was handed, and which input the driver said was on screen as it was. (Its card says that one.)
+        const QByteArray before = jpeg(1920, 1080, 400);
+        const QByteArray onScreen = jpeg(1920, 1080, 800);
+        QMap<QString, QStringList> handed{{u"card"_s, {}}, {u"card asked after"_s, {}}, {u"new asked after"_s, {}}};
+        int ofTheComputerBefore = 0;
+        const auto to = [&](const QString& who) {
+            return [&, who](const base::Result<core::Snapshot>& came) {
+                const int shown = device.status().shownPort;
+                const QString what = !came                              ? cameTo(came)
+                                     : came.value().picture == onScreen ? u"the computer on screen"_s
+                                                                        : u"the computer before"_s;
+                ofTheComputerBefore += came && came.value().picture == before && shown != 0 ? 1 : 0;
+                handed[who].append(u"%1, input %2 on screen, at %3 ms"_s.arg(what).arg(shown + 1).arg(watch.elapsed()));
+            };
+        };
+        // Its pictures, and what its switch says from the change on. How many of each have been written is told by the
+        // stand-in before its hook is called; where both are to be, the switch's answer is held until its time.
+        const auto pictures = std::make_shared<int>(0);
+        const auto switches = std::make_shared<int>(0);
+        const auto pictureOfIt = [pictures](const QByteArray& bytes) {
+            Answered picture(200, bytes, "image/jpeg"_ba);
+            picture.more = {"X-UStreamer-Online: true"_ba};
+            picture.afterMs = makesMs;
+            picture.whenOver = [pictures] { ++*pictures; };
+            return picture;
+        };
+        Answered other = good({{u"model"_s, QJsonObject{{u"ports"_s, QJsonArray{QJsonObject{}, QJsonObject{}}}}},
+                               {u"summary"_s, QJsonObject{{u"active_port"_s, 1}}},
+                               {u"video"_s, QJsonObject{{u"links"_s, QJsonArray{true, true}}}}});
+        other.whenOver = [switches] { ++*switches; };
+        const auto held = other.hold();
+        held->store(bothWritten);
+        kvm.stand->afterAnswer = [&, standsStill, pictures, switches] {
+            if ((moment == u"switch written"_s && *switches > 0) ||
+                (moment == u"picture written"_s && *pictures == 1) ||
+                (moment == u"second written"_s && *pictures == 2) || (bothWritten && *switches > 0 && *pictures == 1)) {
+                standsStill();
+            }
+        };
+        QTimer looks; // (what it knows, and is asked, looked at as often as this thread has turns)
+        bool known = false;
+        const auto look = [&, standsStill] {
+            if (!known && device.status().shownPort == 1) {
+                known = true;
+                if (moment == u"known"_s) {
+                    standsStill();
+                }
+                QTimer::singleShot(0, &looks, [&] {
+                    device.askNewSnapshot(1600, to(u"new asked after"_s));
+                    device.askSnapshot(1600, to(u"card asked after"_s));
+                });
+            }
+            if (moment == u"second asked"_s && kvm.asked("/api/streamer/snapshot") >= 2) {
+                standsStill();
+            }
+        };
+        connect(&device, &KvmdDevice::statusChanged, &looks, look);
+        connect(&looks, &QTimer::timeout, &looks, look);
+        looks.start(1);
+
+        kvm.instead.insert("/api/streamer/snapshot"_ba, pictureOfIt(before));
+        device.askSnapshot(1600, to(u"card"_s));
+        QTRY_COMPARE(kvm.asked("/api/streamer/snapshot"), 1);
+        const auto anotherComesOnScreen = [&] {
+            kvm.shown = 1;
+            kvm.instead.insert("/api/streamer/snapshot"_ba, pictureOfIt(onScreen));
+            kvm.instead.insert("/api/switch"_ba, other);
+            if (byALook) {
+                device.look();
+                return;
+            }
+            core::Action keys = core::Action::press(u"ShiftLeft"_s);
+            keys.input = 0;
+            device.act(keys, [](const base::Result<core::Done>&) {});
+        };
+        if (moment == u"picture due"_s) {
+            QTimer::singleShot(makesMs - 50, Qt::PreciseTimer, &looks, standsStill);
+        }
+        if (bothWritten) {
+            QTimer::singleShot(makesMs + apartMs, Qt::PreciseTimer, &looks, [held] { held->store(false); });
+        }
+        if (inTheTurn) {
+            QTRY_VERIFY_WITH_TIMEOUT(handsIt != nullptr, 20'000);
+            anotherComesOnScreen();
+            QTRY_VERIFY_WITH_TIMEOUT(known, 20'000);
+            standsStill();
+            holdsTheTurn = false;
+            std::exchange(handsIt, nullptr)();
+        } else {
+            if (moment == u"asked"_s) {
+                standsStill();
+            }
+            anotherComesOnScreen();
+        }
+        const auto everybody = [&] { return std::ranges::none_of(handed, &QStringList::isEmpty); };
+        const bool answered = QTest::qWaitFor(everybody, 25'000);
+        QTest::qWait(makesMs + 100); // (and nobody a second time, as the last picture lands)
+        looks.stop();
+        kvm.stand->afterAnswer = {};
+        QStringList all;
+        for (auto who = handed.constBegin(); who != handed.constEnd(); ++who) {
+            all.append(who.key() + u": "_s + who->join(u" and "_s));
+        }
+        const QByteArray said = all.join(u"; "_s).toUtf8();
+        QVERIFY2(answered, said.constData());
+        QVERIFY2(std::ranges::all_of(handed, [](const QStringList& to) { return to.size() == 1; }), said.constData());
+        QVERIFY2(ofTheComputerBefore == 0, said.constData());
+        QCOMPARE(kvm.asked("/api/hid/events/send_shortcut"), 0);
     }
 
     void aPictureWhoseAskerLeftIsWithTheKvmUntilItsAnswerWouldHaveBeenWritten()
@@ -2754,12 +2956,12 @@ private slots:
         MadeUpKvm kvm;
         kvm.atx = true;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
-        QVERIFY(doneBy(device, core::Action::plain(u"atx_power"_s)).ok());
-        QVERIFY(doneBy(device, core::Action::plain(u"atx_reset"_s)).ok());
-        QVERIFY(doneBy(device, core::Action::press(u"ControlLeft,AltLeft,Delete"_s)).ok());
-        QVERIFY(doneBy(device, core::Action::wake(u"AA:BB:CC:DD:EE:FF"_s)).ok());
-        QVERIFY(doneBy(device, core::Action::plain(u"jiggler_on"_s)).ok());
-        QVERIFY(doneBy(device, core::Action::plain(u"reboot"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"atx_power"_s))), u"ok"_s);
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"atx_reset"_s))), u"ok"_s);
+        QCOMPARE(cameTo(doneBy(device, core::Action::press(u"ControlLeft,AltLeft,Delete"_s))), u"ok"_s);
+        QCOMPARE(cameTo(doneBy(device, core::Action::wake(u"AA:BB:CC:DD:EE:FF"_s))), u"ok"_s);
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"jiggler_on"_s))), u"ok"_s);
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"reboot"_s))), u"ok"_s);
         const QList<QByteArray> all{
             "atx power"_ba, "atx reset"_ba, "keys ControlLeft,AltLeft,Delete"_ba, "wake AA:BB:CC:DD:EE:FF"_ba,
             "jiggler 1"_ba, "reboot"_ba};
@@ -2773,7 +2975,7 @@ private slots:
         MadeUpKvm kvm;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
         const QString text = u"ls -l | grep 'a&b=c+d' "_s + sign(0xE4) + sign(0x1F600);
-        QVERIFY(doneBy(device, core::Action::type(text, true)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::type(text, true))), u"ok"_s);
         QCOMPARE(kvm.did.size(), 1);
         QCOMPARE(kvm.did.constFirst(), "type " + text.toUtf8() + "\n");
         QCOMPARE(kvm.last("/api/hid/print")->path, "/api/hid/print?limit=0"_ba);
@@ -2849,7 +3051,7 @@ private slots:
         QCOMPARE(lookedAt(device).state, u"online"_s);
         kvm.passes.clear();
         // Refused is not done: it is safe to send again, and is sent once.
-        QVERIFY(doneBy(device, core::Action::plain(u"atx_power"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"atx_power"_s))), u"ok"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"atx power"_ba});
         QCOMPARE(kvm.signIns, 2);
     }
@@ -2889,7 +3091,7 @@ private slots:
         Answered gone;
         gone.hangUp = true;
         kvm.instead.insert("/api/upgrade/reboot"_ba, gone);
-        QVERIFY(doneBy(device, core::Action::plain(u"reboot"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"reboot"_s))), u"ok"_s);
     }
 
     void anotherComputerIsPutOnItsScreen()
@@ -2901,16 +3103,16 @@ private slots:
         QCOMPARE(status.ports.size(), 3);
         QCOMPARE(status.shownPort, 0);
         QVERIFY(status.ports.at(2).empty);
-        QVERIFY(pictureOf(device).ok());
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s);
         const qsizetype pictures = kvm.pictureAsks.size();
 
-        QVERIFY(doneBy(device, core::Action::show(1)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::show(1))), u"ok"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"port 1"_ba});
         // Said at once, and looked at anew.
         QCOMPARE(device.status().shownPort, 1);
         QVERIFY(device.isStale());
         // What was on its screen belongs to the other computer: no picture of before is handed out.
-        QVERIFY(pictureOf(device).ok());
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s);
         QCOMPARE(kvm.pictureAsks.size(), pictures + 1);
         // One it has not is not asked of it.
         QCOMPARE(doneBy(device, core::Action::show(3)).error().code, std::string("invalid"));
@@ -2924,7 +3126,7 @@ private slots:
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
         QCOMPARE(lookedAt(device).keyboard, std::optional<bool>(true));
         // As a real one: after the switch it says "no keyboard" until a key has been sent.
-        QVERIFY(doneBy(device, core::Action::show(1)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::show(1))), u"ok"_s);
         kvm.keyboard = false;
         QVERIFY(!lookedAt(device).keyboard.has_value());
         kvm.keyboard = true;
@@ -2947,7 +3149,7 @@ private slots:
         // (Never looked at, nor signed in: signed in first, then its switch, then the keys, one right after the other.)
         core::Action keys = core::Action::press(u"ControlLeft,AltLeft,Delete"_s);
         keys.input = 0;
-        QVERIFY(doneBy(device, keys).ok());
+        QCOMPARE(cameTo(doneBy(device, keys)), u"ok"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"keys ControlLeft,AltLeft,Delete"_ba});
         QStringList order;
         for (const Asked& one : std::as_const(kvm.stand->asked)) {
@@ -2960,8 +3162,8 @@ private slots:
         text.input = 0;
         core::Action cad = core::Action::plain(u"ctrl_alt_del"_s);
         cad.input = 0;
-        QVERIFY(doneBy(device, text).ok());
-        QVERIFY(doneBy(device, cad).ok());
+        QCOMPARE(cameTo(doneBy(device, text)), u"ok"_s);
+        QCOMPARE(cameTo(doneBy(device, cad)), u"ok"_s);
         QCOMPARE(kvm.did.size(), 3);
         QCOMPARE(kvm.asked("/api/switch"), 3);
         QCOMPARE(lookedAt(device).shownPort, 0);
@@ -3007,7 +3209,7 @@ private slots:
                                           "answer: "_s));
         QCOMPARE(kvm.did.size(), 3);
         // And on screen again: it goes.
-        QVERIFY(doneBy(device, keys).ok());
+        QCOMPARE(cameTo(doneBy(device, keys)), u"ok"_s);
         QCOMPARE(kvm.did.size(), 4);
         QCOMPARE(device.status().shownPort, 2);
     }
@@ -3048,7 +3250,7 @@ private slots:
         QVERIFY(core::aimed(core::Action::press(u"ShiftLeft"_s), machine, &now).has_value());
         const core::Action again =
             core::aimed(core::Action::press(u"ShiftLeft"_s), machine, &now).value_or(core::Action{});
-        QVERIFY(doneBy(device, again).ok());
+        QCOMPARE(cameTo(doneBy(device, again)), u"ok"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"keys ShiftLeft"_ba});
         // (A port it calls nothing, and one it calls something now, the same.)
         kvm.portNames = {};
@@ -3368,7 +3570,7 @@ private slots:
         QCOMPARE(kvm.asked(path), 1);
         QCOMPARE(kvm.asked("/api/auth/login"), signIns);
         QVERIFY(kvm.did.isEmpty());
-        QVERIFY(doneBy(device, core::Action::press(u"ControlLeft,KeyC"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::press(u"ControlLeft,KeyC"_s))), u"ok"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"keys ControlLeft,KeyC"_ba});
     }
 
@@ -3432,7 +3634,9 @@ private slots:
         since.start();
         QVERIFY(lookedAt(device).severalInputs);
         while (since.elapsed() < pace.noSwitchLetsGoMs - 300) {
-            QVERIFY(lookedAt(device).severalInputs);
+            // (One that a busy PC held up until the while was over says what is so from then on.)
+            const bool several = lookedAt(device).severalInputs;
+            QVERIFY(several || since.elapsed() >= pace.noSwitchLetsGoMs);
             QTest::qWait(100);
         }
         QTRY_VERIFY_WITH_TIMEOUT(!lookedAt(device).severalInputs, 5000);
@@ -3497,7 +3701,7 @@ private slots:
         kvm.stand->keepsLines = true;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
         // (Never looked at, nor signed in: signed in first, then its switch, then the keys, on the switch's line.)
-        QVERIFY(doneBy(device, core::Action::press(u"ControlLeft,AltLeft,Delete"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::press(u"ControlLeft,AltLeft,Delete"_s))), u"ok"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"keys ControlLeft,AltLeft,Delete"_ba});
         QStringList order;
         for (const Asked& one : std::as_const(kvm.stand->asked)) {
@@ -3516,8 +3720,8 @@ private slots:
         qsizetype sent = 1;
         for (const Answered& said : none) {
             kvm.instead.insert("/api/switch"_ba, said);
-            QVERIFY(doneBy(device, core::Action::type(u"uptime"_s, false)).ok());
-            QVERIFY(doneBy(device, core::Action::plain(u"ctrl_alt_del"_s)).ok());
+            QCOMPARE(cameTo(doneBy(device, core::Action::type(u"uptime"_s, false))), u"ok"_s);
+            QCOMPARE(cameTo(doneBy(device, core::Action::plain(u"ctrl_alt_del"_s))), u"ok"_s);
             sent += 2;
             QCOMPARE(kvm.did.size(), sent);
             QCOMPARE(kvm.asked("/api/switch"), sent);
@@ -3605,7 +3809,7 @@ private slots:
             kvm.instead.insert("/api/switch"_ba, before);
             KvmdDevice device(kvm.where(), u"secret"_s, quick());
             QVERIFY(lookedAt(device).ports.isEmpty());
-            QVERIFY(doneBy(device, core::Action::press(u"ShiftLeft"_s)).ok());
+            QCOMPARE(cameTo(doneBy(device, core::Action::press(u"ShiftLeft"_s))), u"ok"_s);
             QCOMPARE(kvm.did.size(), 1);
             // A switch of two now: a look does not ask it for a while...
             kvm.instead.remove("/api/switch"_ba);
@@ -3670,7 +3874,7 @@ private slots:
                  there);
         QVERIFY(kvm.did.isEmpty());
         QVERIFY(!device.status().severalInputs);
-        QVERIFY(doneBy(device, core::Action::press(u"ShiftLeft"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::press(u"ShiftLeft"_s))), u"ok"_s);
         QCOMPARE(kvm.did, QList<QByteArray>{"keys ShiftLeft"_ba});
     }
 
@@ -3693,7 +3897,7 @@ private slots:
         // Its switch taken off: kvmd's word that it has none, at every look, until it is let go of.
         kvm.instead.insert("/api/switch"_ba, refusal(503, u"UnavailableError"_s));
         QTRY_VERIFY_WITH_TIMEOUT(!lookedAt(device).severalInputs, 10'000);
-        QVERIFY(doneBy(device, core::Action::press(u"ShiftLeft"_s)).ok());
+        QCOMPARE(cameTo(doneBy(device, core::Action::press(u"ShiftLeft"_s))), u"ok"_s);
         QCOMPARE(kvm.did.size(), 1);
         // Plugged in again: what names no input is not sent.
         kvm.instead.remove("/api/switch"_ba);
@@ -3731,13 +3935,13 @@ private slots:
         kvm.toWake = {QJsonObject{{u"mac"_s, u"AA:BB:CC:DD:EE:01"_s}, {u"name"_s, u"build server"_s}}};
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
         auto targets = answerTo<QList<core::WakeTarget>>([&](auto done) { device.askWakeTargets(std::move(done)); });
-        QVERIFY(targets.ok());
+        QCOMPARE(cameTo(targets), u"ok"_s);
         QCOMPARE(targets.value().size(), 1);
         QCOMPARE(targets.value().constFirst().name, u"build server"_s);
         // A KVM of the maker that keeps no such list has none.
         kvm.instead.insert("/api/wol/list"_ba, refusal(404, u"NotFoundError"_s));
         targets = answerTo<QList<core::WakeTarget>>([&](auto done) { device.askWakeTargets(std::move(done)); });
-        QVERIFY(targets.ok());
+        QCOMPARE(cameTo(targets), u"ok"_s);
         QVERIFY(targets.value().isEmpty());
     }
 
@@ -3746,7 +3950,7 @@ private slots:
         MadeUpKvm kvm;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
         const auto who = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); });
-        QVERIFY(who.ok());
+        QCOMPARE(cameTo(who), u"ok"_s);
         QCOMPARE(who.value().model, u"RM10"_s);
         QCOMPARE(who.value().version, u"V0.98.3 release7"_s);
         QCOMPARE(who.value().hostname, u"glkvm"_s);
@@ -3755,7 +3959,7 @@ private slots:
         kvm.instead.insert("/api/upgrade/version"_ba, refusal(404, u"NotFoundError"_s));
         kvm.instead.insert("/api/system/get_hostname"_ba, refusal(404, u"NotFoundError"_s));
         const auto other = answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); });
-        QVERIFY(other.ok());
+        QCOMPARE(cameTo(other), u"ok"_s);
         QVERIFY(other.value().model.isEmpty());
         QVERIFY(other.value().hostname.isEmpty());
 
@@ -3800,7 +4004,7 @@ private slots:
         where.certificate = sha256Of("first");
         KvmdDevice device(where, u"secret"_s, quick());
         QCOMPARE(lookedAt(device).state, u"online"_s);
-        QVERIFY(pictureOf(device).ok());
+        QCOMPARE(cameTo(pictureOf(device)), u"ok"_s);
         QVERIFY(device.shownCertificate().isEmpty());
     }
 
@@ -3985,7 +4189,7 @@ private slots:
         QCOMPARE(kvm->stand->asked.size(), 2);
         // The next one is made with the pass the driver has: it does not sign in for each.
         base::Result<Console> second = consoleOf(device);
-        QVERIFY(second.ok());
+        QCOMPARE(cameTo(second), u"ok"_s);
         const QSignalSpy secondOpened(second.value().get(), &core::KvmdConsoleLine::opened);
         QTRY_COMPARE(secondOpened.count(), 1);
         QCOMPARE(kvm->signIns, 1);
@@ -4001,7 +4205,7 @@ private slots:
         StandIn other([](const Asked&) { return Answered{200, "{}"_ba}; }, tls("signed"), port);
         QVERIFY(other.isListening());
         base::Result<Console> third = consoleOf(device);
-        QVERIFY(third.ok());
+        QCOMPARE(cameTo(third), u"ok"_s);
         const QSignalSpy thirdOpened(third.value().get(), &core::KvmdConsoleLine::opened);
         const QSignalSpy thirdClosed(third.value().get(), &core::KvmdConsoleLine::closed);
         QTRY_COMPARE(thirdClosed.count(), 1);
@@ -4148,7 +4352,7 @@ private slots:
         device.passWasRefused(second.value()->pass());
         kvm.stand->handsLinesOver = true;
         const base::Result<Console> third = consoleOf(device);
-        QVERIFY(third.ok());
+        QCOMPARE(cameTo(third), u"ok"_s);
         QCOMPARE(kvm.signIns, 2);
         QCOMPARE(third.value()->pass(), "pass2"_ba);
         const QSignalSpy opened(third.value().get(), &core::KvmdConsoleLine::opened);
@@ -4158,7 +4362,7 @@ private slots:
         // An older line's word that comes late takes no newer pass away.
         device.passWasRefused("pass1"_ba);
         const base::Result<Console> fourth = consoleOf(device);
-        QVERIFY(fourth.ok());
+        QCOMPARE(cameTo(fourth), u"ok"_s);
         QCOMPARE(fourth.value()->pass(), "pass2"_ba);
         QCOMPARE(kvm.signIns, 2);
     }
@@ -4316,7 +4520,7 @@ private slots:
         MadeUpKvm kvm;
         kvm.stand->keepsLines = true;
         KvmdDevice device(kvm.where(), u"secret"_s, quick());
-        QVERIFY(answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); }).ok());
+        QCOMPARE(cameTo(answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); })), u"ok"_s);
         const QList<core::testing::Asked>& asked = kvm.stand->asked;
         QVERIFY(asked.size() >= 2);
         QCOMPARE(asked.at(0).path, "/api/auth/check"_ba);
@@ -4343,7 +4547,7 @@ private slots:
         where.address.setHost(u"localhost"_s);
         where.at = held;
         KvmdDevice device(where, u"secret"_s, quick());
-        QVERIFY(answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); }).ok());
+        QCOMPARE(cameTo(answerTo<KvmdDevice::Identity>([&](auto done) { device.identify(std::move(done)); })), u"ok"_s);
         QCOMPARE(kvm.signIns, 1);
         QCOMPARE(kvm.asked("/api/system/get_hostname"), 1);
         QStringList elsewhere;

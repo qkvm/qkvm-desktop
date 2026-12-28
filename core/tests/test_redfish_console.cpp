@@ -6,6 +6,7 @@
 #include <thread>
 #include <utility>
 
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QJsonValue>
@@ -20,6 +21,7 @@
 #include <qkvm/core/setup_overrides.h>
 #include <qkvm/core/sign_in_pacing.h>
 
+#include "lost_with_its_line.h"
 #include "redfish_by_hand.h"
 #include "redfish_device_tests.h"
 #include "stand_in.h"
@@ -87,7 +89,10 @@ base::Result<qkvm::core::Done> actedOn(RedfishDevice& device, const qkvm::core::
 class TestRedfishConsole : public QObject {
     Q_OBJECT
 
+    LostWithItsLine m_lost; // (a device that closes its lines without a word)
+
 private slots:
+    void init() { m_lost.rowBegins(); }
     void initTestCase()
     {
         // The driver chooses Windows' own TLS, which is refused once TLS is in use: so one is made before
@@ -758,7 +763,15 @@ private slots:
         } else {
             bmc.stand->keepsLines = false;
         }
+        QElapsedTimer watch;
+        watch.start();
         const auto way = wayOf(device);
+        const LostWithItsLine::Line line{.tls = true, .tookMs = watch.elapsed(), .itsTimeMs = pace.signInQuietMs};
+        if (encrypted && silently && !way &&
+            m_lost.beginsAnew("dropped", way.error(), bmc.webLoginBodies.size(), line)) {
+            c25ItsWebPageIsOfferedThePasswordOnlyOnTheConnectionItsRootWasReadOn();
+            return;
+        }
         if (encrypted || !silently || codeOf(way) != "dropped") {
             QCOMPARE(codeOf(way), std::string("no_picture"));
             QVERIFY2(
@@ -798,7 +811,15 @@ private slots:
                 bmc.stand->closesSilently = true;
             }
         };
+        QElapsedTimer watch;
+        watch.start();
         const auto way = wayOf(device);
+        const LostWithItsLine::Line line{.tls = true, .tookMs = watch.elapsed(), .itsTimeMs = pace.quietMs};
+        if (encrypted && !way && m_lost.beginsAnew("dropped", way.error(), bmc.consolePasses.size(), line)) {
+            bmc.whenAsked = nullptr;
+            c26ItsConsolesPassIsAskedForOnlyOnTheConnectionItsRootWasReadOn();
+            return;
+        }
         if (encrypted || codeOf(way) != "dropped") {
             QCOMPARE(codeOf(way), std::string("no_picture"));
             QVERIFY2(

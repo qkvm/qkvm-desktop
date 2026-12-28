@@ -1,5 +1,58 @@
 # Changes
 
+## 0.6.1
+
+- Find devices says which networks it looks through before it asks. The network of this PC's own adapter is ticked, and
+  so are Tailscale and NetBird, but never any other VPN's: tick it yourself, or type another. It says how far it has
+  come, and Stop keeps what it has found. Where a VPN leads into a network of the same numbers as yours, the line names
+  both.
+- Find devices no longer asks this PC's own addresses, and is about four times as fast.
+- A key or a mouse button that stayed down on a machine as its connection ended is let go of also where you edited the
+  machine's card meanwhile, to type its new password, say. After you trusted another certificate, only keys such as Ctrl
+  and Shift and the mouse buttons are: no character goes there that was typed for the server before.
+- On the wall, a machine's name comes first in the line under its picture. Beside a long model it was cut to a few
+  letters. What has no room now is left out in this order: the address, the model, the numbers. Warnings, "over plain
+  HTTP" and how old a still is stay. Rest the pointer on the line to read all of it.
+- A PC with Intel AMT, or a VNC server, whose screen does not come says why until it comes. The reason went away for some
+  seconds at every new try, and where the card had an older still, it showed that and said nothing.
+- A reset is no plain "done" any more where qKVM did not see what became of it: always on a JetKVM, and on other KVMs
+  where the computer's screen could not be read. It says so, and to look at the machine before pressing again. So does a
+  restart after an image was mounted, which said "It was restarted".
+- Restart it now, after an image was mounted, could shut down a running machine whose power light is not wired to its
+  KVM: while its screen was dark or, on a PiKVM, the wall paused, and on a JetKVM beside a picture too. Where qKVM
+  cannot be sure that the machine is off, it now presses the reset button and says so. A machine that was off is still
+  off then: switch it on yourself. Leave Restart it now unticked for a machine whose power light is not wired where qKVM
+  has not seen its picture since qKVM was started, or since you changed the KVM's address or trusted another certificate
+  of it.
+- Restart it now restarts a machine on a Comet or a PiKVM also where the KVM's board says "off" while the screen shows a
+  picture, and where the machine came on just before the press: it presses the reset button, as the qKVM server does.
+  Until now nothing was pressed there. On a KVM with several inputs a board that says "off" still gets no press, as the
+  picture may be another computer's, and the box says that the machine was not restarted.
+- After a press of a Comet's or a PiKVM's power button that brought no power light on, qKVM says that the light stays
+  out. It said that the computer was still off, which is not so where the light is not wired.
+- Mount, for an image that is in the KVM's drive already, restarts the machine where Restart it now is ticked. It only
+  said that the image was mounted already.
+- Over HTTPS, an image that you mounted on a Comet or a PiKVM with several inputs could be connected to another computer:
+  where the KVM was slow to answer and somebody switched it in that moment. In the same way a reset, or the press of
+  Restart it now, could come seconds late, after the computer had changed. Each of them now goes in its time or not at
+  all, and qKVM says which.
+- A press of the power button on a Comet or a PiKVM that was slow to answer could come seconds late, over HTTP too: one
+  that was to switch a machine on could shut it down, where it had come on meanwhile. It now goes in its time or not at
+  all, and qKVM says which. A press of a Fingerbot no longer waits behind other questions to its Comet either.
+- Where a Comet or a PiKVM gives no answer to the connecting of an image, qKVM says that whether it was connected is not
+  known, and to look at its drive again.
+- A machine of a qKVM server showed no activity at all once its "Open in" links had been changed twice: qKVM Desktop did
+  not understand that one entry, and left the others out with it. It now shows them all.
+- Where a JetKVM gives no answer to the press of that restart, qKVM says that whether the machine was restarted is not
+  known. It said that it was not restarted.
+- Started again right after it was quit, while it still wrote to a slow disk, qKVM could miss the last wrong password it
+  had counted. It now waits for that to be written.
+- A PC with Intel AMT that you set to health only with a key held down, and back to stills at once, could go without a
+  new still for most of a minute. The still now comes once the last connection has ended, a second or two later.
+- A VNC server that takes one viewer at a time could refuse qKVM for some seconds after you saved its card with a key
+  held down in its console. The new connection now waits until the last one has ended.
+- The hole in GL.iNet's KVMs of November 2026 is named by its number, CVE-2026-156900.
+
 ## 0.6.0
 
 - KVMs with two-factor login on this PC's own wall: a PiKVM, a GL.iNet Comet, and others whose software is made from

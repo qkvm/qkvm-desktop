@@ -16,6 +16,7 @@
 
 #include <qkvm/base/result.h>
 #include <qkvm/core/device_line.h>
+#include <qkvm/core/left_down.h>
 #include <qkvm/core/own_device.h>
 #include <qkvm/core/rfb_screen.h>
 #include <qkvm/core/server_live.h>
@@ -146,6 +147,10 @@ public:
     VncDevice& operator=(const VncDevice&) = delete;
     VncDevice(VncDevice&&) = delete;
     VncDevice& operator=(VncDevice&&) = delete;
+
+    // What its sessions may leave down on the server, for the next driver of the same one, and what the one before left
+    // (LeftDown): handed by the wall as the driver is made. Without it, it goes with this driver.
+    void keepWith(std::shared_ptr<LeftDown> left);
 
     Status status() const override;
     bool isStale() const override;

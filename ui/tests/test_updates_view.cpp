@@ -19,15 +19,21 @@
 #include <QTemporaryDir>
 #include <QTest>
 
+#include <qkvm/core/kvm_adding.h>
 #include <qkvm/core/redfish_device.h>
 #include <qkvm/core/settings.h>
+#include <qkvm/core/sign_in_pacing.h>
+#include <qkvm/core/vnc_device.h>
 
+#include "busy_far_end.h"
+#include "live_on_the_wall.h"
 #include "memory_secrets.h"
 #include "own_wall.h"
 #include "program_end.h"
 #include "stand_in.h"
 #include "update_by_hand.h"
 #include "updates_view.h"
+#include "vnc_by_hand.h"
 #include "win/hand_over_end.h"
 #include "win/own_temp.h"
 #include "win/setup_wait.h"
@@ -600,6 +606,38 @@ private slots:
             QVERIFY2(endedAt.load() >= 500 && endedAt.load() <= goodbyesOver,
                      qPrintable(u"%1 before %2"_s.arg(endedAt.load()).arg(goodbyesOver)));
         }
+    }
+
+    // A key held on a VNC server as the program ends: its "up" is said, and the session is ended with the rest and not
+    // left waiting for the answer (RfbScreen::endEveryLastWord).
+    void theProgramsEndEndsASessionThatStillWaitsForItsServersAnswer()
+    {
+        QTemporaryDir folder;
+        core::Settings settings(folder.filePath(u"settings.json"_s));
+        core::testing::MemorySecrets secrets;
+        core::KvmAdding::Pace pace;
+        pace.driver.pacing = std::make_shared<core::SignInPacing>();
+        core::VncDevice::Pace patient;
+        patient.screen.goodbyeWithinMs = 60'000;
+        pace.vnc = patient;
+        ui::OwnWall own(settings, secrets, pace);
+        core::testing::VncByHand server;
+        core::testing::BusyFarEnd farEnd(server.port());
+        core::OwnKvm kvm;
+        kvm.kind = u"vnc"_s;
+        kvm.address = u"vnc://127.0.0.1:%1"_s.arg(farEnd.port());
+        const base::Result<QString> id = own.wall().add(kvm, u"secret"_s);
+        QVERIFY(id.ok());
+        const std::unique_ptr<core::Live> live = core::testing::controlledOn(own.wall(), id.value());
+        QVERIFY(live != nullptr);
+        live->key(0xE0, true); // left Ctrl
+        QTRY_COMPARE_WITH_TIMEOUT(server.stillDown().size(), std::size_t{1}, 10000);
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 1, 10000);
+        farEnd.keepsTheAnswers = true;
+        ui::HandOverEnd handOver(ui::HandOverPace{}, [] {});
+        ui::endTheProgram(own, handOver);
+        // (Whether the "up" is read is the server's: one that is sending a picture just then may not have it.)
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 0, 10000);
     }
 
     // The program that has handed over to Setup ends within its time, whatever holds up its quit: its mutex (as the

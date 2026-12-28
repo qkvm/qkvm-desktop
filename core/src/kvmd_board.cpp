@@ -40,7 +40,8 @@ base::Error stillHeld(qint64 leftMs, bool unclear, BoardHolds::By by)
 }
 
 // A press whose button was chosen by what its board said of the computer, of which its board says otherwise right
-// before the click (F1 of the outside code review of 0.4.0).
+// before the click (F1 of the outside code review of 0.4.0). (Said of a KVM that has shown several inputs alone: on
+// one of one input the restart after a mount presses its reset button then, KvmdDevice::pressForMedia.)
 base::Error powerChanged()
 {
     return {"action_failed", "Nothing was pressed: what its board says of the computer's power changed between the "
@@ -127,9 +128,14 @@ void KvmdDevice::pressBoard(const QString& kind, Ask click, std::function<void(b
         done(result);
     };
     // The board is asked first, whatever its line said: refused where it is pressing a button (from its own page, or
-    // another program's); and whether the computer is on is what it says now.
-    askTheBoard([this, kind = QString(kind), click = std::move(click), over,
-                 chosen = std::move(chosen)](std::optional<bool> on, bool busy) mutable {
+    // another program's); and whether the computer is on is what it says now. On a line made for this press, which the
+    // click goes on behind it (Ask::readFirst): with the KVM's other questions the click waited in Qt until one of
+    // those was answered, seconds on a KVM slow to answer, and a machine that had been switched on meanwhile had its
+    // power button pressed (the last reading of 0.6.1, M1).
+    const Ask::Line line = lineOfItsOwn();
+    click.on = line;
+    auto boardSaid = [this, kind = QString(kind), click = std::move(click), over,
+                      chosen = std::move(chosen)](std::optional<bool> on, bool busy) mutable {
         if (busy) {
             over(boardBusy());
             return;
@@ -158,15 +164,20 @@ void KvmdDevice::pressBoard(const QString& kind, Ask click, std::function<void(b
             // a KVM of several inputs, beside a picture or none, its board perhaps another computer's
             // (noWitnessOfThePower; the second security review of 0.3.0); and its short press is refused, with nothing
             // pressed (the owner's rule of 2026-11-19; act refuses it at once where the last look found it so; a
-            // restart after a mount, its button chosen just above, is offered only where a look found its board:
-            // mediaOffer).
+            // restart after a mount, its button chosen just above, is offered only where a look found its board,
+            // mediaOffer, and comes here with its power button beside a picture on a KVM of several inputs alone:
+            // offIsNotKnown).
             if (kind == "atx_power"_L1 && noWitnessOfThePower(on)) {
                 over(powerUnknown());
                 return;
             }
-            // A light that says "off" beside a picture is not wired up: it is no witness of what a press does.
+            // A light that says "off" beside a picture is not wired up: it is no witness of what a press does. (Not
+            // for a restart after a mount: what chose its button has judged that "off" already, by the picture asked
+            // anew after the last look. Without its light waited for, it was said to have come on, seen by nobody. The
+            // recheck of the one reading of 0.6.1, D1.)
             std::optional<bool> before = on;
-            if (before == std::optional<bool>(false) && (!m_status || m_status->signal != std::optional<bool>(false))) {
+            if (!chosen && before == std::optional<bool>(false) &&
+                (!m_status || m_status->signal != std::optional<bool>(false))) {
                 before.reset();
             }
             sendTheClick(kind, click, before, over, screen, chosen, screenRead);
@@ -178,7 +189,8 @@ void KvmdDevice::pressBoard(const QString& kind, Ask click, std::function<void(b
             return;
         }
         press(std::nullopt);
-    });
+    };
+    askTheBoard(std::move(boardSaid), line);
 }
 
 void KvmdDevice::sendTheClick(const QString& kind, Ask click, std::optional<bool> before,
@@ -189,24 +201,26 @@ void KvmdDevice::sendTheClick(const QString& kind, Ask click, std::optional<bool
     // after the read of its switch (a restart after a mount, Ask::readFirst), after a reset's screen was read, and
     // before the click goes again signed in anew. Busy, another button than the one chosen by what it says now, or a
     // short press of a power button it is no witness of: nothing goes, said so. Within the time the read of its switch
-    // gives, where it has one, else that of this read (Pace::keysAfterReadMs). (F1 and F2 of the outside code review of
-    // 0.4.0, F3 of its security review: a machine that came on during the read of its switch, or during a sign-in
-    // anew, was pressed off by the power button chosen while it was off. F1 of the outside code review of 0.4.0: a
-    // reset went into a press begun at the KVM's own page while its screen was read.)
+    // gives, where it has one (Pace::keysAfterReadMs), else within that of a press after the last read of its board
+    // (Pace::pressAfterReadMs), or not at all. (F1 and F2 of the outside code review of 0.4.0, F3 of its security
+    // review: a machine that came on during the read of its switch, or during a sign-in anew, was pressed off by the
+    // power button chosen while it was off. F1 of the outside code review of 0.4.0: a reset went into a press begun at
+    // the KVM's own page while its screen was read.)
     const auto sentOnce = std::make_shared<bool>(false);
     click.readFirst = [this, kind, chosen, sentOnce, screenRead,
-                       inputRead = std::move(click.readFirst)](const Ask::ReadThen& then) {
+                       inputRead = std::move(click.readFirst)](const Ask::Line& line, const Ask::ReadThen& then) {
         if (!inputRead && !screenRead && !std::exchange(*sentOnce, true)) {
-            // (Its first sending, with nothing read between the board's own read and it.)
-            then(std::nullopt, QDeadlineTimer(QDeadlineTimer::Forever));
+            // (Its first sending, with nothing read between the board's own read and it: in the turn of that answer.)
+            then(std::nullopt, QDeadlineTimer(m_pace.pressAfterReadMs, Qt::PreciseTimer));
             return;
         }
-        const Ask::ReadThen boardNow = [this, kind, chosen, then](std::optional<base::Error> no, QDeadlineTimer by) {
+        const Ask::ReadThen boardNow = [this, kind, chosen, line, then](std::optional<base::Error> no,
+                                                                        QDeadlineTimer by) {
             if (no) {
                 then(std::move(no), by);
                 return;
             }
-            askTheBoard([this, kind, chosen, then, by](std::optional<bool> on, bool busy) {
+            const auto said = [this, kind, chosen, then, by](std::optional<bool> on, bool busy) {
                 std::optional<base::Error> why;
                 if (busy) {
                     why = boardBusy();
@@ -219,11 +233,12 @@ void KvmdDevice::sendTheClick(const QString& kind, Ask click, std::optional<bool
                     then(std::move(why), QDeadlineTimer());
                     return;
                 }
-                then(std::nullopt, by.isForever() ? QDeadlineTimer(m_pace.keysAfterReadMs, Qt::PreciseTimer) : by);
-            });
+                then(std::nullopt, by.isForever() ? QDeadlineTimer(m_pace.pressAfterReadMs, Qt::PreciseTimer) : by);
+            };
+            askTheBoard(said, line);
         };
         if (inputRead) {
-            inputRead(boardNow);
+            inputRead(line, boardNow);
         } else {
             boardNow(std::nullopt, QDeadlineTimer(QDeadlineTimer::Forever));
         }
@@ -257,6 +272,12 @@ void KvmdDevice::sendTheClick(const QString& kind, Ask click, std::optional<bool
                                                       reply.error().message + ")"});
                 return;
             }
+            if (reply.error().code == DeviceAsker::tooLateCode) {
+                // (In the words of a restart after a mount, which says them itself: neverWentAfterTheRead.)
+                over(base::Error{DeviceAsker::tooLateCode,
+                                 "Nothing was pressed: the press could not go to the KVM in time. Try again."});
+                return;
+            }
             over(reply.error());
             return;
         }
@@ -287,19 +308,21 @@ void KvmdDevice::sendTheClick(const QString& kind, Ask click, std::optional<bool
     });
 }
 
-void KvmdDevice::askTheBoard(const std::function<void(std::optional<bool> on, bool busy)>& then)
+void KvmdDevice::askTheBoard(const std::function<void(std::optional<bool> on, bool busy)>& then, const Ask::Line& line)
 {
-    askTheBoardAgain(2, then);
+    askTheBoardAgain(2, then, line);
 }
 
-void KvmdDevice::askTheBoardAgain(int left, const std::function<void(std::optional<bool> on, bool busy)>& then)
+void KvmdDevice::askTheBoardAgain(int left, const std::function<void(std::optional<bool> on, bool busy)>& then,
+                                  const Ask::Line& line)
 {
     Ask board;
     board.path = u"/api/atx"_s;
     board.urgent = true;
     board.vital = false;
+    board.on = line;
     const quint64 words = m_boardWords;
-    ask(board, [this, left, words, then](const base::Result<QJsonObject>& said) {
+    ask(board, [this, left, words, then, line](const base::Result<QJsonObject>& said) {
         // What its line says as this read is over, and not what it said as the read began: the computer may have come
         // on meanwhile, and its line said so (F2 of the outside code review of 0.4.0).
         std::optional<QJsonObject> heard = boardOnTheLine();
@@ -319,7 +342,7 @@ void KvmdDevice::askTheBoardAgain(int left, const std::function<void(std::option
         }
         if (said && left > 1) {
             // A Comet's board says "no board" to whoever asks while it answers somebody else: once more.
-            askTheBoardAgain(left - 1, then);
+            askTheBoardAgain(left - 1, then, line);
             return;
         }
         // (One that does not answer is not asked again: it says nothing.)
@@ -388,7 +411,7 @@ void KvmdDevice::afterTheHold(const QString& kind, std::optional<bool> before, q
     // What the card says may be out of date now: looked at again when it is next asked.
     m_statusAt = now() - m_pace.freshMs - 1;
     // A reset leaves the power as it was: answered once its screen is seen to change from what it was just before the
-    // press (kvmd_reset.cpp; C9l), and where that could not be read, now.
+    // press (kvmd_reset.cpp; C9l), and where that could not be read, now, saying that nobody saw what became of it.
     if (kind == "atx_reset"_L1) {
         if (screen && !screen->unjudged.isEmpty()) {
             // (Which computer is on its screen could not be read before the press: F4 of the outside code review of
@@ -397,7 +420,7 @@ void KvmdDevice::afterTheHold(const QString& kind, std::optional<bool> before, q
         } else if (screen) {
             watchTheRestart(*screen, over);
         } else {
-            over(Done{});
+            over(Done{kvmd::notLookedAt()});
         }
         return;
     }
@@ -425,7 +448,10 @@ void KvmdDevice::afterTheHold(const QString& kind, std::optional<bool> before, q
         if (!watch->said) {
             watch->settle(Done{pressed + u"; its board has not said since"_s});
         } else {
-            watch->settle(Done{watch->wanted ? u"pressed, but the computer is still off"_s
+            // (Its light, and not the computer: one that is not wired stays out while the computer starts, and whoever
+            // read "still off" pressed again, which shut it down in its start. In the web's words: the one reading of
+            // 0.6.1, L4. A light that is on is a computer that is on.)
+            watch->settle(Done{watch->wanted ? u"pressed, but its power light stays out"_s
                                              : u"held, but the computer is still on"_s});
         }
     });

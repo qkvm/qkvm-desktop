@@ -4,6 +4,7 @@
 #include <string>
 #include <utility>
 
+#include <QCryptographicHash>
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -378,6 +379,52 @@ private slots:
         QVERIFY2(took.elapsed() >= 600, std::to_string(took.elapsed()).c_str());
         QCOMPARE(kvm.did.count("fingerbot 400 2"_ba), 1);
         QCOMPARE(kvm.stand->live.lines, lines);
+    }
+
+    // Over HTTPS, a Comet slow to answer, with as many of its questions out as Qt has lines to it: the press waited in
+    // Qt until one of them was answered, and went then, however late (the last reading of 0.6.1, M1: as a press of its
+    // board). It goes on a line of its own.
+    void aPressWaitsBehindNoneOfTheOtherQuestionsToItsComet()
+    {
+        const QString folder = QStringLiteral(QKVM_TESTDATA "/tls/");
+        const core::testing::Tls first{folder + u"first.crt"_s, folder + u"first.key"_s};
+        MadeUpKvm kvm(first);
+        kvm.stand->keepsLines = true;
+        paired(kvm);
+        KvmdDevice::Where where = kvm.where();
+        where.knownByCertificate = true;
+        where.certificate =
+            core::testing::StandIn::certificateIn(first.certificateFile).digest(QCryptographicHash::Sha256);
+        KvmdDevice::Pace pace = quick();
+        // (No answer held here is given up on while the case lasts.)
+        pace.connectWithinMs = 60'000;
+        pace.quietMs = 60'000;
+        pace.transferMs = 60'000;
+        pace.fingerbotAnswerMs = 60'000;
+        pace.fingerbotAskWithinMs = 30'000;
+        KvmdDevice device(where, kvm.password, pace);
+        static_cast<void>(lookedAt(device));
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        qsizetype out = 0;
+        kvm.whenAsked = [&](const QByteArray& asked, Answered& said) {
+            if (asked == "/api/wol/list") {
+                said.held = held;
+                ++out;
+            }
+        };
+        // (Which computers it wakes, asked eight times over: six are out, and two wait in Qt behind them.)
+        for (int time = 0; time < 8; ++time) {
+            device.askWakeTargets([](const base::Result<QList<core::WakeTarget>>& /*computers*/) {});
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(out, 6, 30'000);
+        std::optional<base::Result<core::Done>> answer;
+        device.act(core::Action::plain(u"fingerbot_power"_s),
+                   [&answer](const base::Result<core::Done>& came) { answer = came; });
+        const bool came = QTest::qWaitFor([&kvm] { return clicks(kvm) == 1; }, 10'000);
+        held->store(false);
+        QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 60'000);
+        QVERIFY2(came, code(answer.value_or(base::Error{"never", ""})).c_str());
+        QCOMPARE(code(answer.value_or(base::Error{"never", ""})), std::string("(ok)"));
     }
 
     void aPressWithNoClearAnswerHoldsBothButtonsForAnyDriver()

@@ -18,6 +18,7 @@ param([string] $BuildDir = '', [string] $Config = '', [string] $Ctest = 'ctest')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $problems = [Collections.Generic.List[string]]::new()
+. "$PSScriptRoot/ctest_list.ps1"
 # (The review of 0.2.1: an empty -BuildDir is said here, not taken for the first form.)
 if ($PSBoundParameters.ContainsKey('BuildDir') -and
     (-not $BuildDir -or -not (Test-Path -LiteralPath (Join-Path $BuildDir 'CTestTestfile.cmake') -PathType Leaf))) {
@@ -455,7 +456,32 @@ function Find-AsGateLoose($tests) {
     return , $found
 }
 
+# CTest is asked for its list by tools/ctest_list.ps1 alone, which leaves the build folder's own log of the leg as it is.
+foreach ($script in Get-ChildItem -LiteralPath "$root/tools" -Filter '*.ps1' -File | Where-Object Name -cne 'ctest_list.ps1') {
+    if ((Get-Content -LiteralPath $script.FullName -Raw) -replace '(?m)^\s*#[^\n]*' -match ('--show' + '-only')) {
+        $problems.Add("tools/$($script.Name) asks CTest for its list itself, which begins the build's log anew: Get-CTestList (tools/ctest_list.ps1) does not.")
+    }
+}
+
 if ($BuildDir) {
+    # (Tried on a build folder of its own, with one test and the logs of a leg that is running.)
+    $tried = Join-Path ([IO.Path]::GetTempPath()) "qkvm-list-tried-$([guid]::NewGuid().ToString('N'))"
+    New-Item -ItemType Directory -Path "$tried/Testing/Temporary" | Out-Null
+    try {
+        Set-Content -LiteralPath "$tried/CTestTestfile.cmake" -Value 'add_test([=[the one]=] "nothing")'
+        foreach ($log in 'LastTest.log', 'LastTest.log.tmp', 'LastTestsFailed.log') {
+            Set-Content -LiteralPath "$tried/Testing/Temporary/$log" -Value 'what the programs said'
+        }
+        $asItIs = { @(Get-ChildItem -LiteralPath $tried -Recurse -File | Sort-Object FullName | ForEach-Object { "$($_.Name) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }) -join '; ' }
+        $before = & $asItIs
+        $names = @((Get-CTestList $tried $Ctest).tests | ForEach-Object { $_.name }) -join ', '
+        if ($names -cne 'the one') { $problems.Add("tools/ctest_list.ps1: of a build with one test, 'the one', it lists '$names'.") }
+        $after = & $asItIs
+        if ($after -cne $before) { $problems.Add("tools/ctest_list.ps1: asking for the list changes the build folder: $before before, $after after.") }
+    } finally {
+        Remove-Item -LiteralPath $tried -Recurse -Force
+    }
+
     # The screens programs' limits (ui/CMakeLists.txt says how each was come to): measured in Debug, and
     # Debug's borrowed for the address sanitizer (RelWithDebInfo) until they are measured there. The one
     # program they were is no more, and is not to come back unmeasured. test_engine_scene's, measured under the address
@@ -476,7 +502,7 @@ if ($BuildDir) {
     }
     # (The ones measured under the address sanitizer itself: not Debug's, borrowed.)
     $measuredUnderTheSanitizer = @('test_engine_scene')
-    $shown = & $Ctest --test-dir $BuildDir --show-only=json-v1 | ConvertFrom-Json
+    $shown = Get-CTestList $BuildDir $Ctest
     if (@($shown.tests | Where-Object name -eq 'test_ui_screens').Count -ne 0) {
         $problems.Add('T-2/L-1: CTest has test_ui_screens again, which has no measured limit.')
     }

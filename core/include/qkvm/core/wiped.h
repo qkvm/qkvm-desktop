@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
 #include <QByteArray>
 #include <QByteArrayView>
@@ -158,6 +159,27 @@ QByteArray secretJson(std::initializer_list<std::pair<QByteArrayView, QStringVie
 // QJsonDocument writes them compactly: what a qKVM server's sign-in, export and import send (the second security
 // review of 0.3.0, 1-C4).
 QByteArray secretJson(std::initializer_list<std::pair<QByteArrayView, QStringView>> members, const QJsonObject& plain);
+
+// A list of what is a secret in it, each a small part of it (a typed password's keys, one after the other): the memory
+// the list had is written over before it is given back, as the list grows, as it is given another and as it goes. (What
+// is erased from it may stand in that memory until then.)
+template <typename T>
+struct WipingAllocator {
+    using value_type = T;
+    WipingAllocator() = default;
+    template <typename Other>
+    WipingAllocator(const WipingAllocator<Other>&) noexcept // NOLINT(google-explicit-constructor): the rule of these
+    {}
+    T* allocate(std::size_t count) { return std::allocator<T>().allocate(count); }
+    void deallocate(T* at, std::size_t count) noexcept
+    {
+        wipe(at, count * sizeof(T));
+        std::allocator<T>().deallocate(at, count);
+    }
+    friend bool operator==(const WipingAllocator&, const WipingAllocator&) noexcept { return true; }
+};
+template <typename T>
+using WipedList = std::vector<T, WipingAllocator<T>>;
 
 // What somebody else's memory holds, copied out (what Windows hands over for an entry of its
 // store, which Windows frees); and all of it written over there, whatever came of the copy, so

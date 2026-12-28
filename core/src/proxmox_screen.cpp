@@ -239,6 +239,13 @@ void ProxmoxDevice::rfbWay(std::function<void(base::Result<RfbScreen::WayIn>)> d
     });
 }
 
+void ProxmoxDevice::keepWith(std::shared_ptr<LeftDown> left)
+{
+    if (left != nullptr) {
+        m_leftDown = std::move(left); // (before its console is made: screen)
+    }
+}
+
 ServerConsole& ProxmoxDevice::screen()
 {
     if (m_screen == nullptr) {
@@ -256,6 +263,7 @@ ServerConsole& ProxmoxDevice::screen()
                 shownOnTheScreen(picture, changed);
             },
             m_pace.console);
+        made->shareLeftDown(m_leftDown, m_where.knownByCertificate ? m_where.certificate : QByteArray());
         const RfbScreen* const console = made.get();
         m_screen = std::move(made);
         connect(m_screen.get(), &ServerConsole::ended, this,

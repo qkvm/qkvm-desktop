@@ -150,6 +150,23 @@ private slots:
         QCOMPARE(rows["for_file"_L1]["read"_L1].toString(), read.value().day());
     }
 
+    // The hole that says what comes before an update is known by the number it was given since.
+    void theHoleOfNovemberIsKnownByItsNumber()
+    {
+        const std::optional<FirmwareWarning> told =
+            FirmwareHoles::shipped().of(u"kvmd"_s, u"RM1"_s, u"V1.8.2 release1"_s);
+        QVERIFY(told.has_value());
+        const FirmwareWarning warning = told.value_or(FirmwareWarning{});
+        int found = 0;
+        for (const auto& hole : warning.holes) {
+            if (!hole.first.isEmpty()) {
+                QCOMPARE(hole.knownAs, QStringList{u"CVE-2026-156900"_s});
+                ++found;
+            }
+        }
+        QCOMPARE(found, 1);
+    }
+
     // The web's rows, every one: which holes are told of a device, in which order, and what it is to be updated to.
     void eachDeviceIsToldWhatTheWebTells_data()
     {

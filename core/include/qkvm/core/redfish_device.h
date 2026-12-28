@@ -24,6 +24,7 @@
 #include <qkvm/base/result.h>
 #include <qkvm/core/device_asker.h>
 #include <qkvm/core/kvm_times.h>
+#include <qkvm/core/left_down.h>
 #include <qkvm/core/own_device.h>
 #include <qkvm/core/redfish_answers.h>
 #include <qkvm/core/rfb_screen.h>
@@ -428,6 +429,11 @@ public:
     RedfishDevice& operator=(const RedfishDevice&) = delete;
     RedfishDevice(RedfishDevice&&) = delete;
     RedfishDevice& operator=(RedfishDevice&&) = delete;
+
+    // What its console's sessions may leave down on the server (OpenBMC's, over RFB), for the next driver of the same
+    // one, and what the one before left (LeftDown): handed by the wall as the driver is made. Without it, it goes with
+    // this driver.
+    void keepWith(std::shared_ptr<LeftDown> left);
 
     // A person has typed this password for the controller at this place just now: it is tried as for the
     // first time, whatever was refused before (SignInPacing::forget).
@@ -1047,6 +1053,7 @@ private:
     void typeOnTheScreen(const Action& what, std::function<void(base::Result<Done>)> done);
     std::unique_ptr<ServerConsole> m_screen;
     bool m_screenIsRfb = false;
+    std::shared_ptr<LeftDown> m_leftDown = std::make_shared<LeftDown>(); // (keepWith)
     QString m_rfbConsole;           // where OpenBMC's console is, as its manager announces it; empty: none
     bool m_controllerKnown = false; // its manager was read (or it lists none)
     bool m_isOpenBmc = false; // its manager says it runs OpenBMC (its console is RFB or none, never AMI's web page)

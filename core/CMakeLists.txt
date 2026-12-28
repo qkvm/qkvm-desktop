@@ -72,12 +72,15 @@ qt_add_library(qkvm_core STATIC
     include/qkvm/core/kvmd_codes.h src/kvmd_codes.cpp src/kvmd_two_factor.cpp
     include/qkvm/core/pacing_file.h
     include/qkvm/core/kvmd_stream.h
+    include/qkvm/core/left_down.h src/left_down.cpp
+    include/qkvm/core/power_light.h
     include/qkvm/core/live.h
     include/qkvm/core/live_link.h
     include/qkvm/core/local_wall.h
     include/qkvm/core/media_place.h
     include/qkvm/core/multipart_pictures.h
     include/qkvm/core/network_end.h
+    include/qkvm/core/networks.h
     include/qkvm/core/open_in.h
     include/qkvm/core/own_actions.h
     include/qkvm/core/screen_watch.h
@@ -128,6 +131,7 @@ qt_add_library(qkvm_core STATIC
     src/kvmd_console_line.cpp
     src/device_asker.cpp
     src/own_line_reply.h src/own_line_reply.cpp
+    src/timed_body.h
     src/sign_in_pacing.cpp
     src/pacing_file.cpp
     src/jetkvm_connection.cpp
@@ -166,6 +170,7 @@ qt_add_library(qkvm_core STATIC
     src/own_sign_in.cpp
     src/multipart_pictures.cpp
     src/network_end.cpp
+    src/networks.cpp
     src/open_in.cpp
     src/own_actions.cpp
     src/screen_watch.cpp
@@ -246,7 +251,7 @@ target_include_directories(qkvm_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
 # FFmpeg's JPEG decoder, the engine's own, for the JPEGs of OpenBMC's console. qkvm_amt: Intel AMT's redirection
 # handshake, before the remote screen's RFB.)
 target_link_libraries(qkvm_core PUBLIC Qt6::Core Qt6::Network qkvm_base qkvm_bmc qkvm_amt qkvm_rfb
-    PRIVATE qkvm_build qkvm_webrtc qkvm_ffmpeg ws2_32 bcrypt crypt32 windowsapp)
+    PRIVATE qkvm_build qkvm_webrtc qkvm_ffmpeg ws2_32 iphlpapi bcrypt crypt32 windowsapp)
 # What a server's console says beside its frames is read in server_screen.cpp: that file is built with the standard
 # library's own checks in every build, as bmc/ is (bmc/CMakeLists.txt), and refuses a build without them. (The file
 # alone: what the checks would cost the rest of qkvm_core is not measured.)
@@ -263,6 +268,8 @@ set_source_files_properties(src/rfb_reader.cpp src/rfb_screen.cpp src/jpeg_pixel
 # its boxes on the screen.
 add_library(qkvm_core_stand_in INTERFACE)
 target_sources(qkvm_core_stand_in INTERFACE
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/alone_on_ports.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/alone_on_ports.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/kvm_by_hand.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/live_stand_in.h"
     "${CMAKE_CURRENT_SOURCE_DIR}/tests/made_up_kvm.h"
@@ -300,6 +307,8 @@ target_include_directories(test_core_secrets_wiped PRIVATE "${CMAKE_SOURCE_DIR}/
 # (A qKVM server's client too, its answers made for its roads: more sections than an object file holds by default.)
 target_compile_options(test_core_secrets_wiped PRIVATE /bigobj)
 qkvm_add_test(test_core_server_details SOURCES tests/test_server_details.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+# Which networks a search may look through: of made-up interfaces, and one look at the PC's own, which sends nothing.
+qkvm_add_test(test_core_networks SOURCES tests/test_networks.cpp LIBRARIES qkvm_core)
 qkvm_add_test(test_core_discovery SOURCES tests/test_discovery.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 # The machines of a tailnet, asked of a made-up command: this test program itself, never the real one.
 qkvm_add_test(test_core_tailnet SOURCES tests/test_tailnet.cpp tests/rights_by_hand.h LIBRARIES qkvm_core advapi32)
@@ -403,7 +412,7 @@ target_compile_definitions(test_core_proxmox_power PRIVATE QKVM_TESTDATA="${CMAK
 # Its console: vncproxy's ticket, vncwebsocket on this program's own line, RFB with the ticket's one-time password.
 qkvm_add_test(test_core_proxmox_console
     SOURCES tests/test_proxmox_console.cpp tests/proxmox_device_tests.h tests/proxmox_by_hand.h
-    tests/proxmox_console_by_hand.h tests/rfb_console_by_hand.h tests/memory_secrets.h
+    tests/proxmox_console_by_hand.h tests/rfb_console_by_hand.h tests/live_on_the_wall.h tests/memory_secrets.h
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_include_directories(test_core_proxmox_console PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 # On this PC's own wall: a guest added from what a token lists, its card, its stored shape (and that the published
@@ -491,8 +500,10 @@ qkvm_add_test(test_core_screen_watch SOURCES tests/test_screen_watch.cpp LIBRARI
 # A Fingerbot paired with a Comet (rule 29): its presses in the board's hold, its word, its battery.
 qkvm_add_test(test_core_kvmd_fingerbot SOURCES tests/test_kvmd_fingerbot.cpp tests/holds_clock.h
     LIBRARIES qkvm_core qkvm_core_stand_in)
+target_compile_definitions(test_core_kvmd_fingerbot PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # A kvmd KVM's virtual media (A2): the state of its drive, kept as the web keeps it, and what is done to it.
 qkvm_add_test(test_core_kvmd_media SOURCES tests/test_kvmd_media.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
+target_compile_definitions(test_core_kvmd_media PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # And an image carried there from this PC (A2): streamed from its file, one at a time, and nothing left of a cut.
 # This PC's own wall as the place of its kvmd KVMs' virtual media (A2): what it holds to before a driver is asked.
 qkvm_add_test(test_core_local_wall_media SOURCES tests/test_local_wall_media.cpp tests/far_away_file.h
@@ -552,17 +563,17 @@ qkvm_add_test(test_core_server_live SOURCES tests/test_server_live.cpp tests/ami
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_include_directories(test_core_server_live PRIVATE "${CMAKE_SOURCE_DIR}/bmc/tests")
 # OpenBMC's console (RFB over /kvm/0) against a stand-in on this PC's loopback address; its JPEGs made with Qt's own.
-# (Its share and deadline tests wait out pauses, and its stream runs a minute. Measured on the slow cores through
-# CTest (2026-11-14): 156.9 s in Debug, 115.5 s in Release, 155.5 s under the address sanitizer. 400, some 2.5
-# times the most.)
+# (Its share and deadline tests wait out pauses, and its stream runs a minute. Measured on a builder VM with seven to
+# nine other programs beside it (2026-12-26, 83 cases): 259 s in Debug, 199 s in Release, 250 s under the address
+# sanitizer. 600, some 2.3 times the most.)
 qkvm_add_test(test_core_rfb_screen SOURCES tests/test_rfb_screen.cpp tests/rfb_console_by_hand.h tests/vnc_by_hand.h
-    LIBRARIES qkvm_core qkvm_core_stand_in Qt6::Gui TIMEOUT 400)
+    LIBRARIES qkvm_core qkvm_core_stand_in Qt6::Gui TIMEOUT 600)
 target_include_directories(test_core_rfb_screen PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 # The JPEG walk's exhaustive reading, and real JPEGs through the reader, a program of its own (round-5 review MEDIUM
-# 1). Measured as above: 30.4 s in Debug, 6.8 s in Release, 91.8 s under the address sanitizer (109.8 and 124.5 s
-# in earlier runs). 300, some 2.4 times the most.
+# 1). Measured as above: 77 s in Debug, 44 s in Release, 158 s under the address sanitizer. 400, some 2.5 times the
+# most.
 qkvm_add_test(test_core_rfb_screen_sweeps SOURCES tests/test_rfb_screen_sweeps.cpp tests/rfb_screen_sweep_inputs.h
-    LIBRARIES qkvm_core Qt6::Gui TIMEOUT 300)
+    LIBRARIES qkvm_core Qt6::Gui TIMEOUT 400)
 target_include_directories(test_core_rfb_screen_sweeps PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 qkvm_add_test(test_core_live_link SOURCES tests/test_live_link.cpp LIBRARIES qkvm_core qkvm_core_stand_in)
 target_compile_definitions(test_core_live_link PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
@@ -613,7 +624,8 @@ target_include_directories(test_core_vnc_device PRIVATE "${CMAKE_SOURCE_DIR}/rfb
 target_compile_definitions(test_core_vnc_device PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # Adding a VNC server, changing one and reviewing its certificate, against VNC servers by hand.
 qkvm_add_test(test_core_vnc_adding
-    SOURCES tests/test_vnc_adding.cpp tests/vnc_by_hand.h tests/signer_far_away.h tests/signer_far_away.cpp
+    SOURCES tests/test_vnc_adding.cpp tests/live_on_the_wall.h tests/vnc_by_hand.h tests/busy_far_end.h
+    tests/signer_far_away.h tests/signer_far_away.cpp
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_include_directories(test_core_vnc_adding PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 target_compile_definitions(test_core_vnc_adding PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
@@ -626,7 +638,8 @@ target_include_directories(test_core_amt_by_hand PRIVATE "${CMAKE_SOURCE_DIR}/rf
 target_compile_definitions(test_core_amt_by_hand PRIVATE QKVM_TESTDATA="${CMAKE_SOURCE_DIR}/.testdata")
 # A PC with Intel AMT on this PC's own wall: its card as the settings keep it, against a fixture of it as stored
 # (tests/data/amt), and what a version that does not read it makes of it.
-qkvm_add_test(test_core_local_wall_amt SOURCES tests/test_local_wall_amt.cpp tests/memory_secrets.h tests/amt_by_hand.h
+qkvm_add_test(test_core_local_wall_amt
+    SOURCES tests/test_local_wall_amt.cpp tests/live_on_the_wall.h tests/memory_secrets.h tests/amt_by_hand.h
     LIBRARIES qkvm_core qkvm_core_stand_in)
 target_include_directories(test_core_local_wall_amt PRIVATE "${CMAKE_SOURCE_DIR}/rfb/tests")
 target_compile_definitions(test_core_local_wall_amt PRIVATE QKVM_AMT_FIXTURE="${CMAKE_CURRENT_SOURCE_DIR}/tests/data/amt")

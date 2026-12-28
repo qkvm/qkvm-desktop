@@ -534,12 +534,13 @@ private slots:
         box.view.chooseRestart(true);
         box.view.mount();
         QCOMPARE(box.view.question().value(u"yes"_s).toString(), u"Mount and restart"_s);
-        // (A server's machine: its power button where it is off, as the server restarts it. 4-V1 in
+        // (A server's machine: its power button where it is known to be off, as the server restarts it. 4-V1 in
         // test_machine_actions.)
         const QString text = box.view.question().value(u"text"_s).toString();
-        QVERIFY2(text.contains(u", and is restarted now with its reset button (its power button where it is off): "
-                               "unsaved work on it is lost. Pick the KVM's drive in its boot menu."_s),
-                 qPrintable(text));
+        QVERIFY2(
+            text.contains(u", and is restarted now with its reset button (its power button where it is known to be "
+                          "off): unsaved work on it is lost. Pick the KVM's drive in its boot menu."_s),
+            qPrintable(text));
         box.view.answer(true);
         QVERIFY(QTest::qWaitFor([&] { return !box.view.busy() && media.listAsked == 2; }, 10000));
         QVERIFY(QTest::qWaitFor([&] { return box.view.said().startsWith(u"The confirmation named"_s); }, 10000));

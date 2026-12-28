@@ -135,7 +135,7 @@ private slots:
             tile.text = state == u"online"_s ? QString() : u"Device is unreachable"_s;
             tile.action = state == u"auth"_s ? u"Update login"_s : QString();
             tile.stream = 3;
-            tile.meta = u"1920×1080"_s;
+            tile.line.numbers = u"1920×1080"_s;
             tile.openable = true;
             return tile;
         };
@@ -160,7 +160,7 @@ private slots:
             QCOMPARE(tile.stream, 0U);
             // What it is, and where, stays.
             QCOMPARE(tile.name, u"NAS"_s);
-            QCOMPARE(tile.meta, u"1920×1080"_s);
+            QCOMPARE(tile.meta(), u"1920×1080"_s);
             QVERIFY(tile.openable);
         }
         QVERIFY(restart.wentDown);
@@ -233,7 +233,7 @@ private slots:
         QCOMPARE(card.state, u"online"_s);
         QCOMPARE(card.title, QString());
         QCOMPARE(card.text, QString());
-        QCOMPARE(card.meta, u"1920×1080 · Power on · 41°C"_s);
+        QCOMPARE(card.meta(), u"1920×1080 · Power on · 41°C"_s);
         QVERIFY(card.server.isEmpty());
     }
 
@@ -431,12 +431,12 @@ private slots:
         core::Status status = live();
         status.powerIsKnown = true;
         status.power = false;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"1920×1080"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"1920×1080"_s);
         // Without a picture it is believed.
         status.signal = false;
         status.width = 0;
         status.height = 0;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"Power off"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"Power off"_s);
     }
 
     void aPowerThatIsNoWitnessIsSaidToBeUnknownAndWhyInItsDetails()
@@ -452,7 +452,7 @@ private slots:
         status.powerNoteCode = u"power_led_unwired"_s;
         status.powerNote = unwired;
         WallTile card = ui::cardFor(kvm(), &status, 7, false);
-        QCOMPARE(card.meta, u"1920×1080 · Power unknown"_s);
+        QCOMPARE(card.meta(), u"1920×1080 · Power unknown"_s);
         QCOMPARE(card.powerNote, unwired);
         // Several inputs: unknown, with no why.
         status.powerNoteCode.clear();
@@ -460,7 +460,7 @@ private slots:
         status.ports = {core::Port{u"PC"_s, false}, core::Port{u"Server"_s, false}};
         status.shownPort = 0;
         card = ui::cardFor(kvm(), &status, 7, false);
-        QVERIFY2(card.meta.endsWith(u" · Power unknown"_s), qPrintable(card.meta));
+        QVERIFY2(card.meta().endsWith(u" · Power unknown"_s), qPrintable(card.meta()));
         QVERIFY(card.powerNote.isEmpty());
         // Its picture gone, the board is believed: off, and nothing more.
         status.ports.clear();
@@ -469,7 +469,7 @@ private slots:
         status.signal = false;
         status.width = 0;
         status.height = 0;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"Power off"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"Power off"_s);
         // A server's panel says its own power: no note of a KVM's wires there.
         core::Machine server = kvm();
         server.hasPicture = false;
@@ -493,35 +493,35 @@ private slots:
         status.shownPort = 1;
         status.videoUnsure = true;
         const WallTile unsure = ui::cardFor(kvm(), &status, 7, false);
-        QVERIFY2(unsure.meta.endsWith(u" · Power unknown"_s), qPrintable(unsure.meta));
-        QVERIFY2(!unsure.meta.contains(u"Power off"_s), qPrintable(unsure.meta));
+        QVERIFY2(unsure.meta().endsWith(u" · Power unknown"_s), qPrintable(unsure.meta()));
+        QVERIFY2(!unsure.meta().contains(u"Power off"_s), qPrintable(unsure.meta()));
         // Where its switch was not read it says nothing of the power, and still not that it is off.
         status.ports.clear();
         status.shownPort = -1;
-        QVERIFY2(!ui::cardFor(kvm(), &status, 7, false).meta.contains(u"Power off"_s), "off, with no input read");
+        QVERIFY2(!ui::cardFor(kvm(), &status, 7, false).meta().contains(u"Power off"_s), "off, with no input read");
         // A look that has said no picture since: believed.
         status.videoUnsure = false;
         status.signal = false;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"Power off"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"Power off"_s);
     }
 
     void aFingerbotIsSaidAndItsBatteryWhereThatIsLow()
     {
-        // As the page's footer says it (app.js, machineText), after the power light and before the USB: shown on the
-        // card, and with it in the machine's details.
+        // As the page's footer says it (app.js, machineParts), a low battery among what its line does not leave out: on
+        // the card, and with it in the machine's details.
         core::Status status = live();
         status.fingerbot = core::Fingerbot{80, false};
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"1920×1080 · Fingerbot"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"1920×1080 · Fingerbot"_s);
         status.fingerbot = core::Fingerbot{12, true};
         status.powerIsKnown = true;
         status.power = true;
         status.keyboard = false;
         status.temperature = 43.4;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta,
-                 u"1920×1080 · Power on · Fingerbot battery low (12%) · USB not connected · 43°C"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(),
+                 u"1920×1080 · Power on · 43°C · Fingerbot battery low (12%) · USB not connected"_s);
         // Its battery not asked yet: that it has one.
         status.fingerbot = core::Fingerbot{};
-        QVERIFY(ui::cardFor(kvm(), &status, 7, false).meta.contains(u" · Fingerbot · "_s));
+        QVERIFY(ui::cardFor(kvm(), &status, 7, false).meta().contains(u" · Fingerbot · "_s));
     }
 
     void whatIsInItsDriveIsSaidToEverybodyWhoSeesTheCard()
@@ -532,35 +532,35 @@ private slots:
         status.media = core::MountedMedia{};
         status.media->drive = u"cd"_s;
         status.media->name = u"debian-13.iso"_s;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"1920×1080 · CD: debian-13.iso"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"1920×1080 · CD: debian-13.iso"_s);
         status.media->drive = u"flash"_s;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"1920×1080 · Flash: debian-13.iso"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"1920×1080 · Flash: debian-13.iso"_s);
         status.media->drive = u"disk"_s;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"1920×1080 · Disk: debian-13.iso"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"1920×1080 · Disk: debian-13.iso"_s);
         status.media->drive = u"tape"_s;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"1920×1080 · Media: debian-13.iso"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"1920×1080 · Media: debian-13.iso"_s);
         // Where nothing else is said of the machine, that alone.
         status.media->drive = u"cd"_s;
         status.width = 0;
         status.height = 0;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"CD: debian-13.iso"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"CD: debian-13.iso"_s);
         // A server whose controller shows its panel: its model, and what is in its drive.
         core::Machine server = kvm();
         server.hasPicture = false;
         status.hasPicture = false;
         status.model = u"SRV-2200"_s;
         status.server = core::ServerReadings{};
-        QCOMPARE(ui::cardFor(server, &status, 0, false).meta, u"SRV-2200 · CD: debian-13.iso"_s);
+        QCOMPARE(ui::cardFor(server, &status, 0, false).meta(), u"SRV-2200 · CD: debian-13.iso"_s);
         // Nothing in it: nothing more is said.
         status.media.reset();
-        QCOMPARE(ui::cardFor(server, &status, 0, false).meta, u"SRV-2200"_s);
+        QCOMPARE(ui::cardFor(server, &status, 0, false).meta(), u"SRV-2200"_s);
     }
 
     void aKeyboardThatIsNotPluggedInIsSaid()
     {
         core::Status status = live();
         status.keyboard = false;
-        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta, u"1920×1080 · USB not connected"_s);
+        QCOMPARE(ui::cardFor(kvm(), &status, 7, false).meta(), u"1920×1080 · USB not connected"_s);
     }
 
     void aKvmWithSeveralComputersShowsItsPorts()
@@ -569,7 +569,7 @@ private slots:
         status.ports = {{u"Router"_s, false}, {QString(), false}, {QString(), true}};
         status.shownPort = 1;
         const WallTile card = ui::cardFor(kvm(), &status, 7, false);
-        QCOMPARE(card.meta, u"Port 2 · 1920×1080"_s);
+        QCOMPARE(card.meta(), u"Port 2 · 1920×1080"_s);
         QCOMPARE(card.ports.size(), 3);
         const QVariantMap first = card.ports[0].toMap();
         QCOMPARE(first[u"label"_s].toString(), u"1"_s);
@@ -635,7 +635,7 @@ private slots:
         // No picture of it has come: it names no stream, whatever stream is kept ready for it.
         const WallTile card = ui::cardFor(machine, &status, 7, false);
         QCOMPARE(card.stream, 0U);
-        QCOMPARE(card.meta, u"Example board"_s);
+        QCOMPARE(card.meta(), u"Example board"_s);
         QCOMPARE(card.server[u"power"_s].toString(), u"on"_s);
         QCOMPARE(card.server[u"tone"_s].toString(), u"warn"_s);
         QCOMPARE(card.server[u"locating"_s].toBool(), true);
@@ -737,24 +737,25 @@ private slots:
         status.model = u"Example Mini"_s;
         status.server = core::ServerReadings{};
         WallTile card = ui::cardFor(machine, &status, 0, false);
-        QCOMPARE(card.meta, u"Example Mini"_s);
+        QCOMPARE(card.meta(), u"Example Mini"_s);
         QCOMPARE(card.powerNote, QString());
         status.server->overPlainHttp = true;
         status.server->powerWord = u"Shutting down"_s;
         status.server->powerLate = u"It was asked to shut down more than 3 minutes ago and is still on."_s;
         card = ui::cardFor(machine, &status, 0, false);
-        QCOMPARE(card.meta, u"Example Mini · over plain HTTP"_s);
+        QCOMPARE(card.meta(), u"Example Mini · over plain HTTP"_s);
         QCOMPARE(card.powerNote, u"It was asked to shut down more than 3 minutes ago and is still on."_s);
         status.model.clear();
-        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta, u"over plain HTTP"_s);
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta(), u"over plain HTTP"_s);
         // Its screen on the card: what the panel would have said, then how it is reached.
         status.width = 1280;
         status.height = 1024;
         status.temperature = 41.4;
-        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta, u"1280×1024 · Shutting down · 41°C · over plain HTTP"_s);
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta(),
+                 u"1280×1024 · 41°C · Shutting down · over plain HTTP"_s);
         status.server->overPlainHttp = false;
         status.server->powerWord.clear();
-        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta, u"1280×1024 · 41°C"_s);
+        QCOMPARE(ui::cardFor(machine, &status, 0, false).meta(), u"1280×1024 · 41°C"_s);
     }
 
     // The outside reviews of 0.4.0's AMT tile: the power word of a PC with Intel AMT whose screen is on its card is on
@@ -779,25 +780,25 @@ private slots:
         WallTile card = ui::cardFor(machine, &status, 7, true);
         QCOMPARE(card.stream, quint32{7});
         QVERIFY(card.server.isEmpty());
-        QCOMPARE(card.meta, u"Shutting down"_s);
+        QCOMPARE(card.meta(), u"Shutting down"_s);
         // Its panel shown: the panel says it, the line says which machine it is.
         card = ui::cardFor(machine, &status, 0, false);
         QVERIFY(!card.server.isEmpty());
         QCOMPARE(card.server.value(u"powerWord"_s).toString(), u"Shutting down"_s);
-        QCOMPARE(card.meta, u"Example Mini"_s);
+        QCOMPARE(card.meta(), u"Example Mini"_s);
         // A status that says nothing of a picture (read as one that has a picture): over plain HTTP all the same.
         status.server->overPlainHttp = true;
         status.hasPicture = true;
-        QVERIFY2(ui::cardFor(machine, &status, 0, false).meta.endsWith(u"over plain HTTP"_s),
-                 qPrintable(ui::cardFor(machine, &status, 0, false).meta));
-        QVERIFY2(ui::cardFor(machine, &status, 7, true).meta.endsWith(u"over plain HTTP"_s),
-                 qPrintable(ui::cardFor(machine, &status, 7, true).meta));
+        QVERIFY2(ui::cardFor(machine, &status, 0, false).meta().endsWith(u"over plain HTTP"_s),
+                 qPrintable(ui::cardFor(machine, &status, 0, false).meta()));
+        QVERIFY2(ui::cardFor(machine, &status, 7, true).meta().endsWith(u"over plain HTTP"_s),
+                 qPrintable(ui::cardFor(machine, &status, 7, true).meta()));
         // "Off" said where the board says nothing: the panel's word, not left to "on"; never on the line.
         status.hasPicture = false;
         status.power.reset();
         status.server->powerWord = u"Off"_s;
         card = ui::cardFor(machine, &status, 7, true);
-        QCOMPARE(card.meta, u"over plain HTTP"_s);
+        QCOMPARE(card.meta(), u"over plain HTTP"_s);
         card = ui::cardFor(machine, &status, 0, false);
         QCOMPARE(card.server.value(u"powerWord"_s).toString(), u"Off"_s);
     }
@@ -835,7 +836,7 @@ private slots:
         WallTile card = ui::cardFor(machine, &status, 7, true);
         QCOMPARE(card.stream, quint32{7});
         QVERIFY(card.server.isEmpty());
-        QCOMPARE(card.meta, u"Shutting down · over plain HTTP"_s);
+        QCOMPARE(card.meta(), u"Shutting down · over plain HTTP"_s);
         QCOMPARE(card.powerNote, late);
         // Its panel on the card: the panel says both.
         card = ui::cardFor(machine, &status, 0, false);
@@ -852,7 +853,7 @@ private slots:
         QCOMPARE(status.server->powerWord, u"Off"_s);
         QCOMPARE(status.server->powerLate, QString());
         card = ui::cardFor(machine, &status, 7, true);
-        QCOMPARE(card.meta, u"over plain HTTP"_s);
+        QCOMPARE(card.meta(), u"over plain HTTP"_s);
         QCOMPARE(card.powerNote, QString());
         card = ui::cardFor(machine, &status, 0, false);
         QCOMPARE(card.server.value(u"powerWord"_s).toString(), u"Off"_s);
@@ -934,7 +935,7 @@ private slots:
         WallTile card = ui::cardFor(machine, &status, 7, false);
         QCOMPARE(card.stream, 0U);
         QVERIFY(!card.server.isEmpty());
-        QCOMPARE(card.meta, u"Example board"_s);
+        QCOMPARE(card.meta(), u"Example board"_s);
 
         // With one: its screen, as a KVM's card shows a screen, and nothing said over it.
         status.width = 1024;
@@ -946,7 +947,7 @@ private slots:
         QCOMPARE(card.text, QString());
         QCOMPARE(card.state, u"online"_s);
         // The line under it says what the panel would have. Good health is not news.
-        QCOMPARE(card.meta, u"1024×768 · 38°C"_s);
+        QCOMPARE(card.meta(), u"1024×768 · 38°C"_s);
 
         // A fault does not cover the screen of a server that runs: the card's edge says the rest,
         // and the line names the fault.
@@ -957,7 +958,7 @@ private slots:
         QVERIFY(card.server.isEmpty());
         QCOMPARE(card.title, QString());
         QCOMPARE(card.state, u"error"_s);
-        QCOMPARE(card.meta, u"1024×768 · Critical · 38°C"_s);
+        QCOMPARE(card.meta(), u"1024×768 · 38°C · Critical"_s);
 
         // Switched off, what its controller says of it is what there is to see: not a last picture.
         status.state = u"no_signal"_s;
@@ -972,6 +973,64 @@ private slots:
         card = ui::cardFor(machine, &status, 0, true);
         QCOMPARE(card.stream, 0U);
         QVERIFY(!card.server.isEmpty());
+    }
+
+    // What a card's line says besides its name and address, in the three parts that give way one after the other where
+    // the line is too short (app.js, metaParts): which machine it is, its numbers, and what stays whatever happens.
+    void whatALineSaysIsInThePartsThatGiveWay()
+    {
+        using qkvm::ui::LineWords;
+        // A PC with Intel AMT, reached over its plain port, by a still of three minutes ago.
+        core::Machine pc = kvm();
+        pc.kind = u"amt"_s;
+        pc.hasPicture = false;
+        core::Status status;
+        status.state = u"online"_s;
+        status.hasPicture = false;
+        status.hasScreen = true;
+        status.model = u"Example Mini"_s;
+        status.server = core::ServerReadings{};
+        status.server->overPlainHttp = true;
+        status.server->amtView = u"stills"_s;
+        QCOMPARE(ui::cardFor(pc, &status, 0, false, ui::StillCame{180}).line,
+                 (LineWords{u"Example Mini"_s, {}, u"over plain HTTP · Stills, 3 min ago"_s}));
+        // Its screen on its card, and something wrong with it.
+        status.width = 1280;
+        status.height = 1024;
+        status.temperature = 41.4;
+        status.server->powerWord = u"Shutting down"_s;
+        status.server->health = u"Warning"_s;
+        QCOMPARE(
+            ui::cardFor(pc, &status, 7, true, ui::StillCame{180}).line,
+            (LineWords{{}, u"1280×1024 · 41°C"_s, u"Shutting down · Warning · over plain HTTP · Stills, 3 min ago"_s}));
+        // A KVM: well, with everything it can say of itself in its numbers;
+        core::Status kvmStatus = live();
+        kvmStatus.powerIsKnown = true;
+        kvmStatus.power = true;
+        kvmStatus.fingerbot = core::Fingerbot{80, false};
+        kvmStatus.temperature = 41.2;
+        kvmStatus.media = core::MountedMedia{};
+        kvmStatus.media->drive = u"cd"_s;
+        kvmStatus.media->name = u"debian-13.iso"_s;
+        QCOMPARE(ui::cardFor(kvm(), &kvmStatus, 7, true).line,
+                 (LineWords{{}, u"1920×1080 · Power on · Fingerbot · 41°C · CD: debian-13.iso"_s, {}}));
+        // and with everything wrong that it can say.
+        kvmStatus.power = false;
+        kvmStatus.powerNote = u"Its power light is probably not wired."_s;
+        kvmStatus.fingerbot = core::Fingerbot{12, true};
+        kvmStatus.keyboard = false;
+        QCOMPARE(ui::cardFor(kvm(), &kvmStatus, 7, true).line,
+                 (LineWords{{},
+                            u"1920×1080 · 41°C · CD: debian-13.iso"_s,
+                            u"Power unknown · Fingerbot battery low (12%) · USB not connected"_s}));
+        // The card is handed the three as they are, and the whole for its note.
+        ui::WallModel model;
+        model.setTiles({ui::cardFor(kvm(), &kvmStatus, 7, true)});
+        QCOMPARE(model.index(0, 0).data(ui::WallModel::LinePartsRole).toStringList(),
+                 (QStringList{{},
+                              u"1920×1080 · 41°C · CD: debian-13.iso"_s,
+                              u"Power unknown · Fingerbot battery low (12%) · USB not connected"_s}));
+        QCOMPARE(model.roleNames().value(ui::WallModel::LinePartsRole), QByteArray("lineParts"));
     }
 
     // b5: a PC with Intel AMT says on its card which of its three views it is in, with the age of
@@ -993,13 +1052,28 @@ private slots:
         status.server->amtView = u"stills"_s;
         WallTile card = ui::cardFor(pc, &status, 7, true, ui::StillCame{137});
         QCOMPARE(card.stream, 7u);
-        QCOMPARE(card.meta, u"1920×1080 · Stills, 2 min ago"_s);
+        QCOMPARE(card.meta(), u"1920×1080 · Stills, 2 min ago"_s);
         QCOMPARE(card.largeMeta, u"1920×1080 · Stills, 2 min ago"_s);
         card = ui::cardFor(pc, &status, 7, true);
-        QCOMPARE(card.meta, u"1920×1080 · Stills"_s);
+        QCOMPARE(card.meta(), u"1920×1080 · Stills"_s);
         QCOMPARE(card.largeMeta, u"1920×1080 · Stills on the wall, live here"_s);
         QCOMPARE(ui::viewNoteOf(pc, &status, ui::StillCame{42}, false), u"Stills, 42 s ago"_s);
         QCOMPARE(ui::viewNoteOf(pc, &status, ui::StillCame{}, false), u"Stills"_s);
+        // Its status says why there is no newer one, also where a picture may be asked for again: the still from before
+        // is not shown as if all were well (until 0.6.0 it was, with its age, and the reason nowhere). A picture that
+        // is live is shown as it comes.
+        const QString reason = u"Its redirection port: certificate does not match the one saved for this device"_s;
+        status.server->noScreen = reason;
+        for (const bool mayBeAsked : {false, true}) {
+            status.hasScreen = mayBeAsked;
+            card = ui::cardFor(pc, &status, 7, true, ui::StillCame{137});
+            QCOMPARE(card.stream, 0u);
+            QCOMPARE(card.server.value(u"why"_s).toString(), u"Its screen is not shown: "_s + reason);
+            QCOMPARE(card.meta(), u"1920×1080 · Stills"_s);
+        }
+        card = ui::cardFor(pc, &status, 7, true);
+        QCOMPARE(card.stream, 7u);
+        status.server->noScreen.clear();
         status.server->amtView = u"live"_s;
         QCOMPARE(ui::viewNoteOf(pc, &status, ui::StillCame{4}, false), u"Live KVM · still, 4 s ago"_s);
         QCOMPARE(ui::viewNoteOf(pc, &status, std::nullopt, true), u"Live KVM"_s);
@@ -1009,11 +1083,11 @@ private slots:
         status.width = 0;
         card = ui::cardFor(pc, &status, 7, true);
         QCOMPARE(card.stream, 0u);
-        QCOMPARE(card.meta, u"Health only"_s);
+        QCOMPARE(card.meta(), u"Health only"_s);
         QCOMPARE(card.server.value(u"why"_s).toString(),
                  u"Its screen is not shown: This PC is set to health only: qKVM opens no KVM session to it."_s);
         // Before its status: the wall's word.
-        QCOMPARE(ui::cardFor(pc, nullptr, 0, false).meta, u"Health only"_s);
+        QCOMPARE(ui::cardFor(pc, nullptr, 0, false).meta(), u"Health only"_s);
         // A server that says no view of it (0.2.2): no view is said, only the age of a still it shows (b11).
         core::Machine older = pc;
         older.amtView.clear();
@@ -1024,13 +1098,13 @@ private slots:
         QCOMPARE(ui::viewNoteOf(older, &olderStatus, ui::StillCame{42}, false), u"still, 42 s ago"_s);
         QCOMPARE(ui::viewNoteOf(older, &olderStatus, std::nullopt, true), QString());
         card = ui::cardFor(older, &olderStatus, 7, true);
-        QCOMPARE(card.meta, u"1920×1080"_s);
+        QCOMPARE(card.meta(), u"1920×1080"_s);
         QVERIFY(card.amtView.isEmpty());
         // Any other machine.
         core::Status kvmStatus = live();
         QCOMPARE(ui::viewNoteOf(kvm(), &kvmStatus, ui::StillCame{12}, false), u"still, 12 s ago"_s);
         QCOMPARE(ui::viewNoteOf(kvm(), &kvmStatus, std::nullopt, true), QString());
-        QCOMPARE(ui::cardFor(kvm(), &kvmStatus, 7, true).meta, u"1920×1080"_s);
+        QCOMPARE(ui::cardFor(kvm(), &kvmStatus, 7, true).meta(), u"1920×1080"_s);
         QVERIFY(ui::cardFor(kvm(), &kvmStatus, 7, true).server.value(u"why"_s).toString().isEmpty());
     }
 

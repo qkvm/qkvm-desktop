@@ -12,6 +12,7 @@
 #include <QTest>
 #include <QThread>
 #include <QThreadPool>
+#include <qkvm/core/left_down.h>
 #include <qkvm/core/rfb_screen.h>
 #include <qkvm/core/server_live.h>
 #include <qkvm/rfb/rfb.h>
@@ -24,6 +25,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <qkvm/base/screen_still.h>
@@ -1860,6 +1862,41 @@ private slots:
         QVERIFY(cameOn(2, rig.server.wire, {"asks for a pixel"}).empty());
     }
 
+    void anAnswerToAnEarlierAskingIsNoWordThatALettingGoWasRead()
+    {
+        // A still screen: what changed is asked for, and behind it the heartbeat's pixel. The screen moves just then,
+        // so the server answers both, and the second answer is on its way as the program asks once more, after a key
+        // came up. That answer is the pixel's: the server read the letting go after it, or, where the line falls,
+        // never.
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = 300;
+        limits.messageWithinMs = 60'000;
+        limits.idleMs = 60'000;
+        Rig rig(limits);
+        rig.keepLooking();
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.shown >= 1, 5000);
+        rig.console.answersChanges = false;
+        rig.console.answersWhole = false;
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(1, rig.console.wire, {"asks"}).back() == "asks for a pixel",
+                                  listed(rig.console.wire), 5000);
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok()); // left Ctrl
+        QVERIFY(rig.screen->keyboard({}, first.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(1, rig.console.wire).size(), std::size_t{2}, 5000);
+        const rfbt::Bytes answer = rfbt::update({rfbt::rawRect(0, 0, rig.console.picture)});
+        const std::size_t asked = cameOn(1, rig.console.wire, {"asks"}).size();
+        const int shown = rig.shown;
+        rig.console.sendNow(answer);
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(1, rig.console.wire, {"asks"}).size(), asked + 1, 5000);
+        rig.console.sendNow(answer);
+        QTRY_VERIFY_WITH_TIMEOUT(rig.shown >= shown + 2, 5000);
+        rig.console.cutEveryLine();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        rig.console.answersWhole = true;
+        QTRY_VERIFY2_WITH_TIMEOUT(cameOn(2, rig.console.wire) == Said{"key ffe3 up"}, listed(rig.console.wire), 10000);
+    }
+
     void aSessionForAPictureAloneLetsGoOfItTooAndStaysUntilThatIsRead()
     {
         // obmc-ikvm, which takes keys a while after a client came: whoever only looked gives the session back before
@@ -1896,6 +1933,52 @@ private slots:
         QCOMPARE(rig.console.sessions, 3);
     }
 
+    void whatCameUpOnAStillScreenIsNotSaidAgainOnTheNextSession_data()
+    {
+        QTest::addColumn<bool>("atOnce");
+        QTest::addColumn<int>("beats");
+        QTest::newRow("given back at once") << true << 0;
+        QTest::newRow("given back at once, after many a heartbeat") << true << 8;
+        QTest::newRow("idle") << false << 0;
+        QTest::newRow("idle, after many a heartbeat") << false << 8;
+    }
+    void whatCameUpOnAStillScreenIsNotSaidAgainOnTheNextSession()
+    {
+        // A screen that stands still answers no asking for what changed, so nothing says that a key's and a button's
+        // letting go were read. A session that is given back for want of anybody looking asks for that before it goes;
+        // the next one would let go of them again, and move the pointer to where the button was.
+        QFETCH(bool, atOnce);
+        QFETCH(int, beats);
+        RfbScreen::Limits limits = quick();
+        limits.heartbeatMs = beats > 0 ? 100 : 60'000;
+        limits.messageWithinMs = 60'000;
+        limits.idleMs = atOnce ? 60'000 : 1000;
+        Rig rig(limits);
+        rig.console.answersChanges = false;
+        rig.keepLooking();
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(std::ranges::count(cameOn(1, rig.console.wire, {"asks"}), "asks for a pixel") >= beats,
+                                 20000);
+        QVERIFY(rig.screen->keyboard({0x01, {}}, first.value_or(-1)).ok()); // left Ctrl
+        QVERIFY(rig.screen->mouse(1, 16383, 16383, 0, first.value_or(-1)).ok());
+        QVERIFY(rig.screen->keyboard({}, first.value_or(-1)).ok());
+        QVERIFY(rig.screen->mouse(0, 16383, 16383, 0, first.value_or(-1)).ok());
+        rig.looks.stop();
+        if (atOnce) {
+            QVERIFY(!rig.screen->letGo()); // (held for the answer, a moment)
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        QCOMPARE(rig.ended.back().first, QString()); // (given back, no failure)
+        QTRY_COMPARE_WITH_TIMEOUT(rig.console.watching, 0, 5000);
+        QCOMPARE(cameOn(1, rig.console.wire).size(), std::size_t{4});
+        rig.keepLooking();
+        QVERIFY(turnOf(*rig.screen).has_value());
+        QTRY_VERIFY_WITH_TIMEOUT(!cameOn(2, rig.console.wire, {"asks"}).empty(), 5000);
+        QTest::qWait(300);
+        QVERIFY2(cameOn(2, rig.console.wire).empty(), listed(rig.console.wire));
+    }
+
     void aSessionIsNotHeldForItWithoutEnd()
     {
         // A server that answers nothing: whether it read the letting go stays unknown, the session is given back in its
@@ -1926,6 +2009,117 @@ private slots:
         QTRY_VERIFY2_WITH_TIMEOUT(
             (static_cast<void>(rig.screen->look()), cameOn(3, rig.console.wire) == Said{"key ffe3 up"}),
             listed(rig.console.wire), 10000);
+    }
+
+    // What is left down outlives the screen it was left by, where the machine's next one is given it (LeftDown, 0.6.1).
+
+    void anotherScreenOfTheSameServerLetsGoOfWhatTheOneBeforeLeftDown()
+    {
+        // The new one is made while the one before is still there, as the wall does it: what that one's line had down
+        // as it fell, a moment later, is let go of by the new one all the same.
+        const auto left = std::make_shared<LeftDown>();
+        VncRig rig;
+        rig.screen->shareLeftDown(left, "one");
+        const std::optional<ServerConsole::Turn> first = turnOf(*rig.screen);
+        QVERIFY(first.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {0x04}}, first.value_or(-1)).ok()); // left Ctrl and an "a"
+        QTRY_COMPARE_WITH_TIMEOUT(rig.server.keys.size(), std::size_t{2}, 5000);
+        const quint16 port = rig.server.port();
+        VncRig next;
+        next.port = port;
+        next.screen->shareLeftDown(left, "one");
+        rig.server.hangUp();
+        QTRY_COMPARE_WITH_TIMEOUT(rig.ended.size(), std::size_t{1}, 5000);
+        rig.screen.reset();
+        QVERIFY(turnOf(*next.screen).has_value());
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(2, rig.server.wire).size(), std::size_t{2}, 5000);
+        QVERIFY2(cameOn(2, rig.server.wire) == (Said{"key 61 up", "key ffe3 up"}), listed(rig.server.wire));
+        QVERIFY(!left->any());
+    }
+
+    void whatSomebodyHoldsStillIsNotLetGoOfForTheScreenBefore()
+    {
+        // The screen before notes what it left while somebody has the new one's keyboard and holds Ctrl and the
+        // pointer's button there: those are theirs. Only the "a", which nobody holds, is let go of.
+        const auto left = std::make_shared<LeftDown>();
+        VncRig rig;
+        rig.screen->shareLeftDown(left, "one");
+        const std::optional<ServerConsole::Turn> turn = turnOf(*rig.screen);
+        QVERIFY(turn.has_value());
+        QVERIFY(rig.screen->keyboard({0x01, {}}, turn.value_or(-1)).ok()); // left Ctrl
+        QVERIFY(rig.screen->mouse(1, 100, 100, 0, turn.value_or(-1)).ok());
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(1, rig.server.wire).size(), std::size_t{2}, 5000);
+        const std::vector<std::uint32_t> before{0xFFE3, 0x61};
+        left->add("one", before, std::pair(3, 4));
+        QTRY_COMPARE_WITH_TIMEOUT(cameOn(1, rig.server.wire).size(), std::size_t{3}, 5000);
+        QTest::qWait(300);
+        QCOMPARE(cameOn(1, rig.server.wire).size(), std::size_t{3});
+        QCOMPARE(cameOn(1, rig.server.wire).back(), std::string("key 61 up"));
+        QCOMPARE(rig.server.stillDown(), std::vector<std::uint32_t>{0xFFE3});
+        QVERIFY(!left->any());
+        // And theirs come up as they let go of them.
+        QVERIFY(rig.screen->keyboard({}, turn.value_or(-1)).ok());
+        QTRY_VERIFY_WITH_TIMEOUT(rig.server.stillDown().empty(), 5000);
+    }
+
+    void aServerKnownByAnotherCertificateIsToldNoCharacter()
+    {
+        // Every key this program can press, left down with a server known by one certificate: a server known by another
+        // is told of those that type nothing, and of no character, those of the keypad among them. (Characters are of
+        // Latin-1, or of Unicode as X has them.)
+        const auto isAmong = [](const std::vector<std::uint32_t>& these, std::uint32_t keysym) {
+            return std::ranges::find(these, keysym) != these.end();
+        };
+        const auto isACharacter = [&isAmong](std::uint32_t keysym) {
+            static const std::vector<std::uint32_t> ofTheKeypad{0xFF80, 0xFFAA, 0xFFAB, 0xFFAC, 0xFFAD, 0xFFAE,
+                                                                0xFFAF, 0xFFB0, 0xFFB1, 0xFFB2, 0xFFB3, 0xFFB4,
+                                                                0xFFB5, 0xFFB6, 0xFFB7, 0xFFB8, 0xFFB9, 0xFFBD};
+            return keysym < 0xFF00 || keysym >= 0x01000000 || isAmong(ofTheKeypad, keysym);
+        };
+        std::vector<std::uint32_t> pressed;
+        for (int usage = 0; usage < 0x100; ++usage) {
+            for (const bool shift : {false, true}) {
+                if (const std::optional<std::uint32_t> keysym = rfb::keysymFor(usage, shift);
+                    keysym && !isAmong(pressed, *keysym)) {
+                    pressed.push_back(*keysym);
+                }
+            }
+        }
+        for (const char32_t character : {U'\u00e9', U'\u20ac', U'\U0001f600'}) {
+            pressed.push_back(rfb::keysymOf(character).value_or(0));
+        }
+        QVERIFY(pressed.size() > 150);
+        std::vector<std::uint32_t> named = pressed;
+        std::erase_if(named, isACharacter);
+        QVERIFY(isAmong(named, 0xFFE3U)); // Ctrl
+        QVERIFY(isAmong(named, 0xFFE1U)); // Shift
+        QVERIFY(isAmong(named, 0xFF8DU)); // the keypad's Enter
+        for (const QByteArray& other : {QByteArray("another"), QByteArray()}) {
+            LeftDown left;
+            left.add("one", pressed, std::pair(3, 4));
+            QVERIFY(std::ranges::equal(left.of("one").keys, pressed));
+            const LeftDown::What told = left.take(other);
+            QVERIFY(std::ranges::equal(told.keys, named));
+            QVERIFY(told.pointer == std::optional(std::pair(3, 4)));
+            // And the characters are kept for nobody after it.
+            QVERIFY(!left.any());
+            QVERIFY(!left.of("one").any());
+        }
+        // Nor are they kept for the server before, once a session with the other one left anything down.
+        LeftDown left;
+        const std::vector<std::uint32_t> before{0x61, 0xFFE3};
+        const std::vector<std::uint32_t> since{0x62};
+        left.add("one", before, std::nullopt);
+        left.add("another", {}, std::nullopt);
+        QVERIFY(std::ranges::equal(left.of("one").keys, before));
+        left.add("another", since, std::nullopt);
+        QVERIFY(left.of("another").keys == (WipedList<std::uint32_t>{0xFFE3, 0x62}));
+        QVERIFY(left.of("one").keys == WipedList<std::uint32_t>{0xFFE3});
+        // (AltGr by X's own name, which this program never says: no character.)
+        LeftDown right;
+        const std::vector<std::uint32_t> altGr{0xFE03};
+        right.add("one", altGr, std::nullopt);
+        QVERIFY(std::ranges::equal(right.of("another").keys, altGr));
     }
 
     void noSessionIsOpenedForWhatWasLeftDown()

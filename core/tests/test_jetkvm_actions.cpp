@@ -128,6 +128,11 @@ private slots:
         const QList<QJsonObject> presses = paramsOf(rig.viewer, u"setATXPowerAction"_s);
         QCOMPARE(presses.size(), 1);
         QCOMPARE(presses.first().value(u"action"_s).toString(), press);
+        // Nobody looks at what a reset did, and its answer says so, as a note: a plain "done" until 0.6.1.
+        QCOMPARE(pressed.value().note,
+                 kind == "atx_reset"_L1
+                     ? u"pressed; qKVM did not see what became of it: look at the machine before pressing again"_s
+                     : QString());
     }
 
     void noAtxExtensionPressesNothing()

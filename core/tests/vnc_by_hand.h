@@ -99,6 +99,7 @@ public:
     rfb::tests::Picture picture = rfb::tests::pattern(160, 100, 1);
     bool answersChanges = true;
     bool tooMany = false;
+    bool oneViewer = false; // a connection beside one that is open is ended at once
     int endsAtRequest = 0;
     int stallsForMs = 0;
     std::vector<int> stallsAt;
@@ -120,6 +121,7 @@ public:
     int challenges = 0; // clients that asked to be let in by the password
     int passwordTries = 0;
     int rejected = 0;
+    int turnedAway = 0; // (oneViewer)
     int open = 0;
     std::vector<std::string> versions; // what each client said it speaks
     std::vector<int> shared;           // ClientInit's flag, each time
@@ -205,6 +207,12 @@ private:
 
     void serve(QTcpSocket* line)
     {
+        if (oneViewer && open > 0) {
+            ++turnedAway;
+            line->abort();
+            line->deleteLater();
+            return;
+        }
         ++connections;
         ++open;
         connectedAtMs.push_back(sinceMs());

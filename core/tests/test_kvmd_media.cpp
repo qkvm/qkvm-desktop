@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <atomic>
 #include <functional>
 #include <memory>
@@ -5,9 +6,12 @@
 #include <string>
 #include <utility>
 
+#include <QCryptographicHash>
+#include <QElapsedTimer>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QSignalSpy>
 #include <QTest>
 #include <QThread>
@@ -16,9 +20,11 @@
 #include <qkvm/core/board_holds.h>
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/kvmd_media.h>
+#include <qkvm/core/screen_watch.h>
 #include <qkvm/core/sign_in_pacing.h>
 
 #include "made_up_kvm.h"
+#include "slow_way.h"
 #include "stand_in.h"
 
 using namespace Qt::StringLiterals;
@@ -30,6 +36,7 @@ using core::MediaMount;
 using core::testing::Answered;
 using core::testing::MadeUpKvm;
 using core::testing::refusal;
+using core::testing::StandIn;
 
 namespace {
 
@@ -74,6 +81,21 @@ std::string codeOf(const base::Result<MediaDone>& done)
 std::string saidOf(const base::Result<MediaDone>& done)
 {
     return done ? done.value().note.toStdString() : done.error().message;
+}
+
+// What a restart after the mount says of a machine that was on and was reset, where nobody saw what became of it.
+QString resetUnseen()
+{
+    return u"Its reset button was pressed; qKVM did not see what became of it: look at the machine before pressing "
+           u"again; then pick the KVM's drive in its boot menu where it does not start from it by itself."_s;
+}
+
+// As it says of a reset where whether the machine was on was not known.
+QString resetNotKnowing()
+{
+    return u"Its reset button was pressed; qKVM did not see what became of it: look at the machine before pressing "
+           u"again (whether it was on was not known: if it was off, it is off still); then pick the KVM's drive in its "
+           u"boot menu where it does not start from it by itself."_s;
 }
 
 } // namespace
@@ -1014,6 +1036,50 @@ private slots:
         QCOMPARE(msdDone(kvm).constLast(), QByteArray("msd connected 1"));
     }
 
+    // Only a reset whose restart was seen on its screen is said to have restarted it (a dark one here, which a picture
+    // comes to). The other cases of this program read no picture: nobody saw what became of theirs, and each says so
+    // (until 0.6.1 "It was restarted", whatever became of it).
+    void aRestartAfterTheMountThatWasSeenIsSaidSo_data()
+    {
+        QTest::addColumn<bool>("seen");
+        QTest::addColumn<QString>("power"); // as its board says it before the press
+        QTest::newRow("a picture comes") << true << u"on"_s;
+        QTest::newRow("a picture comes, its power not known") << true << u"unknown"_s; // (it was on, then)
+        QTest::newRow("its screen stays dark") << false << u"on"_s;
+    }
+    void aRestartAfterTheMountThatWasSeenIsSaidSo()
+    {
+        QFETCH(bool, seen);
+        QFETCH(QString, power);
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerWord = power;
+        kvm.signal = false;
+        KvmdDevice::Pace pace = quick();
+        pace.shrinkBy = [] {
+            return std::function<std::optional<QByteArray>(const QByteArray&)>(
+                [](const QByteArray&) { return std::optional<QByteArray>(); });
+        };
+        pace.resetLookEveryMs = 100;
+        pace.seenWithinMs = 1500;
+        KvmdDevice device(kvm.where(), kvm.password, pace);
+        static_cast<void>(lookedAt(device));
+        QVERIFY(got(device.mediaOffer()).restart);
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.restart = true;
+        kvm.whenPressed = [&kvm, seen](const QByteArray&) { kvm.signal = seen; };
+        const base::Result<MediaDone> done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(kvm.did.contains("atx reset"));
+        QCOMPARE(done.value().note,
+                 seen ? u"It was restarted with its reset button: pick the KVM's drive in its boot menu where it does "
+                        "not start from it by itself."_s
+                      : u"Its reset button was pressed; its screen stayed dark, so a restart was not seen: look at it "
+                        "before pressing again; then pick the KVM's drive in its boot menu where it does not start "
+                        "from it by itself."_s);
+    }
+
     void aRestartAfterTheMountPressesTheBoard()
     {
         MadeUpKvm kvm;
@@ -1028,9 +1094,7 @@ private slots:
         base::Result<MediaDone> done = mounted(device, mount);
         QVERIFY2(done, saidOf(done).c_str());
         QVERIFY(kvm.did.contains("atx reset"));
-        QVERIFY2(done.value().note.startsWith("It was restarted with its reset button"_L1), saidOf(done).c_str());
-        QVERIFY(done.value().note.endsWith(
-            "pick the KVM's drive in its boot menu where it does not start from it by itself."_L1));
+        QCOMPARE(done.value().note, resetUnseen());
         // One that is off is switched on with its power button. (Off, it shows no picture: a board that says off beside
         // one is no witness, below.)
         kvm.msd.connected = false;
@@ -1043,8 +1107,9 @@ private slots:
         done = mounted(device, mount);
         QVERIFY2(done, saidOf(done).c_str());
         QVERIFY(kvm.did.contains("atx power"));
-        QVERIFY2(done.value().note.startsWith("It was off, and was switched on with its power button"_L1),
-                 saidOf(done).c_str());
+        QVERIFY2(
+            done.value().note.startsWith("Its power light was out, and came on after its power button was pressed"_L1),
+            saidOf(done).c_str());
         // A board that does not say whether it is on: reset, and that said, not that it was restarted (review cx4-1
         // L4).
         kvm.msd.connected = false;
@@ -1054,9 +1119,10 @@ private slots:
         done = mounted(device, mount);
         QVERIFY2(done, saidOf(done).c_str());
         QVERIFY(kvm.did.contains("atx reset"));
-        QCOMPARE(saidOf(done), std::string("It was reset with its reset button (whether it was on was not known: if it "
-                                           "was off, it is off still): pick the KVM's drive in its boot menu where it "
-                                           "does not start from it by itself."));
+        QCOMPARE(saidOf(done), std::string("Its reset button was pressed; qKVM did not see what became of it: look at "
+                                           "the machine before pressing again (whether it was on was not known: if it "
+                                           "was off, it is off still); then pick the KVM's drive in its boot menu "
+                                           "where it does not start from it by itself."));
         // (The owner's rule of 2026-11-19.) Stock kvmd's lights: a lit disk light beside a dark power light is a
         // machine that is on, and it is reset, never pressed to switch on.
         kvm.msd.connected = false;
@@ -1070,23 +1136,28 @@ private slots:
         done = mounted(device, mount);
         QVERIFY2(done, saidOf(done).c_str());
         QVERIFY(kvm.did.contains("atx reset") && !kvm.did.contains("atx power"));
-        QVERIFY2(done.value().note.startsWith("It was restarted with its reset button"_L1), saidOf(done).c_str());
+        QCOMPARE(done.value().note, resetUnseen());
         // Its disk light dark as well, beside the picture: its power light probably not wired, and whether it is on not
-        // known. Its power button is not pressed: the image is mounted, and it was not restarted, said why.
+        // known. Its power button is not pressed. It is reset, and that it was not known is said, as the web does and
+        // in its words (the owner's decision of 2026-12-27; red before: nothing was pressed, "The image is mounted, and
+        // Rack 4 was not restarted: ...").
         kvm.msd.connected = false;
         kvm.diskLight = false;
         kvm.did.clear();
         QTest::qWait(400);
         QCOMPARE(lookedAt(device).powerNoteCode, u"power_led_unwired"_s);
         done = mounted(device, mount);
-        QVERIFY(!done);
-        QCOMPARE(codeOf(done), std::string("power_unknown"));
-        QVERIFY2(QString::fromStdString(saidOf(done))
-                     .startsWith("The image is mounted, and Rack 4 was not restarted: Nothing was pressed: whether "
-                                 "this machine is on is not known."_L1),
-                 saidOf(done).c_str());
+        QVERIFY2(done, saidOf(done).c_str());
         QVERIFY(kvm.msd.connected);
-        QVERIFY(!kvm.did.contains("atx power") && !kvm.did.contains("atx reset"));
+        QVERIFY(!kvm.did.contains("atx power"));
+        QCOMPARE(kvm.did.count("atx reset"), 1);
+        QCOMPARE(done.value().note, resetNotKnowing());
+        // (Its power button by itself is refused there, as before: noWitnessOfThePower.)
+        const base::Result<core::Done> press =
+            waited<core::Done>([&](auto told) { device.act(core::Action::plain(u"atx_power"_s), std::move(told)); });
+        QVERIFY(!press);
+        QCOMPARE(press.error().code, std::string("power_unknown"));
+        QVERIFY(!kvm.did.contains("atx power"));
         kvm.powerLight.reset();
         kvm.powerWord = u"on"_s;
         // A board that refuses: the image is mounted, and that is said.
@@ -1103,11 +1174,305 @@ private slots:
         QVERIFY(kvm.msd.connected);
     }
 
+    // An image that is in the drive already, mounted again with "Restart it now" ticked (after a mount without it, or
+    // one whose restart was refused): the box asks whether the machine is to be restarted, and so it is, with both
+    // said. (The web does so; the one reading of 0.6.1, L6. Red before: "It was mounted so already.", and nothing
+    // pressed.) Nothing of the drive is touched; and a restart that is refused is said as after a mount.
+    void anImageThatIsMountedAlreadyHasItsMachineRestartedWhereThatIsAsked()
+    {
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerWord = u"on"_s;
+        KvmdDevice device(kvm.where(), kvm.password, quick());
+        static_cast<void>(lookedAt(device));
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        base::Result<MediaDone> done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(!kvm.did.contains("atx reset"));
+        kvm.did.clear();
+        mount.restart = true;
+        done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QCOMPARE(kvm.did.count("atx reset"), 1);
+        QCOMPARE(done.value().note, u"It was mounted so already. "_s + resetUnseen());
+        QCOMPARE(got(done.value().mounted).image, u"Alpine.iso"_s);
+        QVERIFY(msdDone(kvm).isEmpty());
+        // (Off beside a picture: whether it is on is not known, and it is reset, as after a mount.)
+        kvm.did.clear();
+        kvm.powerWord = u"off"_s;
+        QTest::qWait(400);
+        static_cast<void>(lookedAt(device));
+        done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(!kvm.did.contains("atx power"));
+        QCOMPARE(kvm.did.count("atx reset"), 1);
+        QCOMPARE(done.value().note, u"It was mounted so already. "_s + resetNotKnowing());
+        QVERIFY(msdDone(kvm).isEmpty());
+        // And one that is refused is said as after a mount.
+        kvm.did.clear();
+        kvm.instead.insert("/api/atx/click", refusal(400, u"BadRequestError"_s, u"ATX is not available"_s));
+        done = mounted(device, mount);
+        QVERIFY(!done);
+        QVERIFY2(
+            QString::fromStdString(saidOf(done)).startsWith("The image is mounted, and Rack 4 was not restarted: "_L1),
+            saidOf(done).c_str());
+        QVERIFY2(kvm.did.isEmpty(), kvm.did.join(", ").constData());
+    }
+
+    // Stock kvmd says nothing of its video while nobody watches: with the wall's pictures paused, this program does not
+    // know whether there is one. A board that says "off" then may be one whose power light is not wired, under a
+    // machine that runs. Its power button was pressed, which shuts that machine down, and it was said to have been
+    // switched on. It is reset, and that whether it was on was not known is said (the web's power_known, 0.6.0). And
+    // the button stays the one chosen: a reset's screen is read right before the press, and what it says then, or a
+    // look that comes in meanwhile, a picture or none, has neither the power button pressed nor the press called off.
+    void aRestartAfterTheMountPressesNoPowerButtonWhereWhetherThereIsAPictureIsNotKnown_data()
+    {
+        QTest::addColumn<QString>("screen"); // as it is read for the reset
+        QTest::newRow("not read") << QString();
+        QTest::newRow("read, and there is a picture") << u"a picture"_s;
+        QTest::newRow("read, and there is none") << u"none"_s;
+        QTest::newRow("read, and a look sees a picture meanwhile") << u"a look"_s;
+    }
+    void aRestartAfterTheMountPressesNoPowerButtonWhereWhetherThereIsAPictureIsNotKnown()
+    {
+        QFETCH(QString, screen);
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerLight = false;
+        kvm.instead.insert("/api/streamer"_ba, core::testing::good({{u"streamer"_s, QJsonValue::Null}}));
+        KvmdDevice::Pace pace = quick();
+        if (!screen.isEmpty()) {
+            // (Its video is woken from its own page as the press begins, after its board's first read. A picture that
+            // comes cannot be compared here, which is said as where none is read.)
+            kvm.signal = screen != u"none"_s;
+            kvm.pictureAfterMs = screen == u"a look"_s ? 500 : 0;
+            pace.shrinkBy = [] {
+                return std::function<std::optional<QByteArray>(const QByteArray&)>(
+                    [](const QByteArray&) { return std::optional<QByteArray>(); });
+            };
+        }
+        KvmdDevice device(kvm.where(), kvm.password, pace);
+        const core::Status status = lookedAt(device);
+        QVERIFY(!status.signal.has_value());
+        QCOMPARE(status.power, std::optional<bool>(false));
+        if (!screen.isEmpty()) {
+            kvm.whenBoardAsked = [&kvm, &device, screen] {
+                if (kvm.msd.connected && kvm.instead.remove("/api/streamer"_ba) && screen == u"a look"_s) {
+                    QTimer::singleShot(0, &device, [&device] { device.look(); });
+                }
+            };
+        }
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.restart = true;
+        const base::Result<MediaDone> done = mounted(device, mount);
+        QVERIFY2(!kvm.did.contains("atx power"), saidOf(done).c_str());
+        QVERIFY2(done, saidOf(done).c_str());
+        QVERIFY(kvm.did.contains("atx reset"));
+        QCOMPARE(kvm.asked("/api/streamer/snapshot") > 0, screen == u"a picture"_s || screen == u"a look"_s);
+        if (screen == u"a look"_s) {
+            QTRY_COMPARE_WITH_TIMEOUT(device.status().signal, std::optional<bool>(true), 10'000);
+        }
+        QCOMPARE(done.value().note,
+                 screen == u"none"_s
+                     ? u"Its reset button was pressed; its screen stayed dark, so a restart was not seen: look at it "
+                       u"before pressing again (whether it was on was not known: if it was off, it is off still); then "
+                       u"pick the KVM's drive in its boot menu where it does not start from it by itself."_s
+                     : resetNotKnowing());
+    }
+
+    // Whether there is a picture is asked of its streamer anew, after the mount and before the press: the last look is
+    // from before the mount, and where the streamer said nothing then, it had the word of the last still. Beside a
+    // power light that is not wired, a machine whose screen had come on since was pressed off by its power button. Only
+    // the streamer's plain "none", asked then, has "off" taken at its word. (The one reading of 0.6.1, L2. Red before:
+    // each row but the first.) Its light is waited for after that press, where the last look did not know of a picture
+    // too, and is said to stay out where it does, never to have come on. (Its recheck, D1. Red before: the two rows of
+    // a light that stays out.)
+    void aRestartAfterTheMountAsksAnewWhetherThereIsAPicture_data()
+    {
+        QTest::addColumn<QString>("then"); // what became of its picture since the last look
+        QTest::addColumn<bool>("reset");   // else its power button is pressed, as for a machine that is off
+        QTest::newRow("none still") << u"none"_s << false;
+        QTest::newRow("none, where the last look did not know") << u"known now"_s << false;
+        QTest::newRow("none, where the last look did not know, and its light stays out") << u"stays out"_s << false;
+        QTest::newRow("the same by GLKVM's word") << u"stays out by its word"_s << false;
+        QTest::newRow("it came on") << u"came on"_s << true;
+        QTest::newRow("there was one at the last look, and there is none now") << u"went dark"_s << true;
+        QTest::newRow("a look sees one between the choice of the button and the press") << u"seen since"_s << true;
+        QTest::newRow("no word of it but the last still's") << u"a still's"_s << true;
+        QTest::newRow("no answer to that") << u"no answer"_s << true;
+    }
+    void aRestartAfterTheMountAsksAnewWhetherThereIsAPicture()
+    {
+        QFETCH(QString, then);
+        QFETCH(bool, reset);
+        const Answered nothingOfIt = core::testing::good({{u"streamer"_s, QJsonValue::Null}});
+        const bool staysOut = then.startsWith("stays out"_L1);
+        const bool knownNow = then == u"known now"_s || staysOut;
+        const bool saysNothing = then == u"a still's"_s || knownNow;
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerLight = false;
+        if (then == u"stays out by its word"_s) {
+            kvm.powerWord = u"off"_s;
+        }
+        const bool wentDark = then == u"went dark"_s;
+        kvm.signal = wentDark;
+        if (saysNothing) {
+            kvm.instead.insert("/api/streamer"_ba, nothingOfIt);
+        }
+        KvmdDevice device(kvm.where(), kvm.password, quick());
+        core::Status status = lookedAt(device);
+        QCOMPARE(status.power, std::optional<bool>(false));
+        QCOMPARE(status.signal.has_value(), !saysNothing);
+        if (then == u"a still's"_s) {
+            const base::Result<core::Snapshot> still =
+                waited<core::Snapshot>([&](auto done) { device.askSnapshot(480, std::move(done)); });
+            QVERIFY(still && !still.value().signal);
+        } else if (knownNow) {
+            kvm.instead.remove("/api/streamer"_ba);
+        } else if (then == u"came on"_s) {
+            kvm.signal = true;
+        } else if (then == u"no answer"_s) {
+            kvm.instead.insert("/api/streamer"_ba, refusal(500, u"InternalError"_s));
+        } else if (wentDark) {
+            kvm.signal = false;
+        }
+        status = device.status();
+        QCOMPARE(status.signal, knownNow ? std::nullopt : std::optional<bool>(wentDark));
+        // (The look begins as the board is read for the choice, and the press's next question, of its switch, is not
+        // answered before that look is over: the board, read last after that, says "off" as it did.)
+        bool seenSince = false;
+        if (then == u"seen since"_s) {
+            kvm.whenBoardAsked = [&kvm, &device, &seenSince] {
+                if (!kvm.msd.connected || kvm.signal) {
+                    return;
+                }
+                kvm.signal = true;
+                Answered noSwitch = refusal(503, u"UnavailableError"_s);
+                const std::shared_ptr<std::atomic<bool>> held = noSwitch.hold();
+                kvm.first["/api/switch"_ba].append(noSwitch);
+                connect(&device, &KvmdDevice::looked, &device, [&device, &seenSince, held] {
+                    seenSince = seenSince || device.status().signal == std::optional<bool>(true);
+                    held->store(false);
+                });
+                QTimer::singleShot(0, &device, [&device] { device.look(); });
+            };
+        }
+        if (!staysOut) {
+            kvm.whenPressed = [&kvm](const QByteArray& button) { kvm.powerLight = button == "power"; };
+        }
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.restart = true;
+        const base::Result<MediaDone> done = mounted(device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QCOMPARE(kvm.did.contains("atx power"), !reset);
+        QCOMPARE(kvm.did.contains("atx reset"), reset);
+        QCOMPARE(seenSince, then == u"seen since"_s);
+        if (reset) {
+            QCOMPARE(done.value().note, resetNotKnowing());
+        } else if (staysOut) {
+            QCOMPARE(done.value().note,
+                     u"Its power light was out, and its power button was pressed, but its power light stays out; then "
+                     u"pick the KVM's drive in its boot menu where it does not start from it by itself."_s);
+        } else {
+            QVERIFY2(done.value().note.startsWith(
+                         "Its power light was out, and came on after its power button was pressed"_L1),
+                     saidOf(done).c_str());
+        }
+    }
+
+    // A power light that is not wired says "off" of a machine that runs. Beside its picture that shows; once its screen
+    // is dark (asleep, or its video cable out), it looked like a machine that is off, and its power button was pressed,
+    // which shuts it down. So a light found out beside a picture is remembered (PowerLight): at two looks in a row,
+    // some time apart, since a machine that is shut down shows both for a moment too; until a look finds it lit; and by
+    // the next driver of the same KVM, and by no other's. (The web's 0.6.1 has the rule; its reader's N1.)
+    void aPowerLightFoundNotWiredIsNoWordOfThePowerOnceTheScreenIsDark_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::addColumn<bool>("reset"); // else its power button is pressed, as for a machine that is off
+        QTest::newRow("out beside a picture, at two looks") << u"twice"_s << true;
+        QTest::newRow("as GLKVM's word says it") << u"glkvm"_s << true;
+        QTest::newRow("its disk light lit at one of them") << u"disk"_s << true;
+        QTest::newRow("found so by the driver before this one") << u"anew"_s << true;
+        QTest::newRow("at one look alone") << u"once"_s << false;
+        QTest::newRow("at two looks, too soon after one another") << u"too soon"_s << false;
+        QTest::newRow("a dark screen at a look between the two") << u"dark between"_s << false;
+        QTest::newRow("lit at a look since") << u"lit since"_s << false;
+        QTest::newRow("found so of another KVM") << u"another"_s << false;
+    }
+    void aPowerLightFoundNotWiredIsNoWordOfThePowerOnceTheScreenIsDark()
+    {
+        QFETCH(QString, how);
+        QFETCH(bool, reset);
+        MadeUpKvm kvm;
+        withADrive(kvm);
+        kvm.atx = true;
+        if (how == u"glkvm"_s) {
+            kvm.powerWord = u"off"_s;
+        } else {
+            kvm.powerLight = false;
+        }
+        kvm.signal = true;
+        KvmdDevice::Pace pace = quick();
+        // (Two looks are always further apart than the one, and never as far as the other, on a busy PC as well.)
+        pace.lightOutMs = how == u"too soon"_s ? 600'000 : 100;
+        const auto lookedALittleLater = [](KvmdDevice& at) {
+            QTest::qWait(150);
+            return lookedAt(at);
+        };
+        const auto kept = std::make_shared<core::KvmdKept>();
+        auto device = std::make_unique<KvmdDevice>(kvm.where(), kvm.password, pace);
+        device->keepWith(kept);
+        QCOMPARE(lookedALittleLater(*device).powerNoteCode, u"power_led_unwired"_s);
+        if (how == u"dark between"_s) {
+            kvm.signal = false;
+            QCOMPARE(lookedALittleLater(*device).signal, std::optional<bool>(false));
+            kvm.signal = true;
+        }
+        if (how != u"once"_s) {
+            kvm.diskLight = how == u"disk"_s;
+            QCOMPARE(lookedALittleLater(*device).signal, std::optional<bool>(true));
+            kvm.diskLight = false;
+        }
+        if (how == u"lit since"_s) {
+            kvm.powerLight = true;
+            QCOMPARE(lookedALittleLater(*device).power, std::optional<bool>(true));
+            kvm.powerLight = false;
+        }
+        if (how == u"anew"_s || how == u"another"_s) {
+            // (Another password, or another machine's card.)
+            KvmdDevice::Where where = kvm.where();
+            if (how == u"another"_s) {
+                where.keptAs = u"https://another.example"_s;
+            }
+            device->retire();
+            device = std::make_unique<KvmdDevice>(where, kvm.password, pace);
+            device->keepWith(kept);
+        }
+        kvm.signal = false;
+        const core::Status dark = lookedALittleLater(*device);
+        QCOMPARE(dark.signal, std::optional<bool>(false));
+        QCOMPARE(dark.power, std::optional<bool>(false));
+        MediaMount mount = asked(u"Alpine.iso"_s);
+        mount.restart = true;
+        const base::Result<MediaDone> done = mounted(*device, mount);
+        QVERIFY2(done, saidOf(done).c_str());
+        QCOMPARE(kvm.did.contains("atx power"), !reset);
+        QCOMPARE(kvm.did.contains("atx reset"), reset);
+        if (reset) {
+            QCOMPARE(done.value().note, resetNotKnowing());
+        }
+    }
+
     // 4-F2 of the outside security review of 0.3.0: the restart's button is the one its board calls for at the press's
     // own read, and its words say the same: a machine that came on before that read is reset, never pressed off by its
     // power button; one that went off before it is switched on. And F1 and F3 of the outside reviews of 0.4.0: one
-    // that came on or went off between that read and the board's last read, right before the click, is pressed by
-    // neither button, and that is said.
+    // that came on between that read and the board's last read, right before the click, is not pressed off by the power
+    // button chosen before. (Nothing was pressed then until 0.6.1, nor where it went off in between, and that was said.
+    // Now both are reset, as the web does: a restart was asked for. The owner's decision of 2026-12-27.)
     void aRestartAfterTheMountGoesByTheBoardsLastWordBeforeTheClick_data()
     {
         QTest::addColumn<QString>("first");
@@ -1153,29 +1518,29 @@ private slots:
         };
         const base::Result<MediaDone> done = mounted(device, mount);
         QVERIFY(reads >= 2);
-        if (from > 1) {
-            QVERIFY(!done);
-            QVERIFY(!pressed);
-            QVERIFY(!kvm.did.contains("atx power"));
-            QVERIFY(!kvm.did.contains("atx reset"));
-            QVERIFY2(QString::fromStdString(saidOf(done))
-                         .contains("changed between the choice of its button and the press"_L1),
-                     saidOf(done).c_str());
-            return;
-        }
         QVERIFY2(done, saidOf(done).c_str());
         QCOMPARE(saidAtTheClick, later);
+        if (from > 1) {
+            QVERIFY(!kvm.did.contains("atx power"));
+            QCOMPARE(kvm.did.count("atx reset"), 1);
+            QCOMPARE(kvm.asked("/api/atx/click"_ba), 1);
+            // (What is said is what its board said last: "off" is not known to be so, once it said "on".)
+            QCOMPARE(done.value().note, later == u"on"_s ? resetUnseen() : resetNotKnowing());
+            return;
+        }
         const bool off = later == u"off"_s;
         QCOMPARE(kvm.did.contains("atx power"), off);
         QCOMPARE(kvm.did.contains("atx reset"), !off);
-        QVERIFY2(done.value().note.startsWith(off ? "It was off, and was switched on with its power button"_L1
-                                                  : "It was restarted with its reset button"_L1),
+        QVERIFY2(done.value().note.startsWith(
+                     off ? "Its power light was out, and came on after its power button was pressed"_L1
+                         : "Its reset button was pressed; qKVM did not see"_L1),
                  saidOf(done).c_str());
     }
 
     // F1 of the outside code review of 0.4.0: a restart after the mount whose click finds its session gone goes
     // again, signed in anew, only as its board calls for after that: a machine that came on during the sign-in is not
-    // pressed off by the power button chosen while it was off. Nothing is pressed, and that is said.
+    // pressed off by the power button chosen while it was off. (Nothing was pressed then until 0.6.1, and that was
+    // said. Now it is reset, as the web does; the owner's decision of 2026-12-27.)
     void aRestartAfterTheMountSignedInAnewGoesByItsBoardAfterThat()
     {
         MadeUpKvm kvm;
@@ -1198,20 +1563,27 @@ private slots:
         QCOMPARE(kvm.signIns, signIns + 1);
         QVERIFY(kvm.first.value("/api/atx/click"_ba).isEmpty());
         QVERIFY2(!kvm.did.contains("atx power"), saidOf(done).c_str());
-        QVERIFY(!kvm.did.contains("atx reset"));
-        QVERIFY(!done);
-        QVERIFY2(QString::fromStdString(saidOf(done))
-                     .startsWith("The image is mounted, and Rack 4 was not restarted: Nothing was pressed: what its "
-                                 "board says of the computer's power changed"_L1),
-                 saidOf(done).c_str());
+        QVERIFY2(done, saidOf(done).c_str());
+        QCOMPARE(kvm.did.count("atx reset"), 1);
+        QCOMPARE(kvm.asked("/api/atx/click"_ba), 2); // (the power button's, refused with a 401, and the reset's)
+        QCOMPARE(done.value().note, resetUnseen());
         QVERIFY(kvm.msd.connected);
     }
 
     // F3 of the outside security review of 0.4.0 (with F1 and F2 of its code review): a restart after the mount
     // reads its board again after the read of its switch, the last read before the click: a machine that came on while
-    // its switch was read is not pressed off by the power button chosen before. Nothing is pressed, and that is said.
+    // its switch was read is not pressed off by the power button chosen before. (Nothing was pressed then until 0.6.1,
+    // and that was said. Now it is reset, as the web does; the owner's decision of 2026-12-27.) But a board that is
+    // pressing a button by then, somebody else's, gets nothing from here.
+    void aRestartAfterTheMountReadsItsBoardAgainAfterItsSwitch_data()
+    {
+        QTest::addColumn<bool>("busy");
+        QTest::newRow("it came on") << false;
+        QTest::newRow("it came on, and its board is pressing a button") << true;
+    }
     void aRestartAfterTheMountReadsItsBoardAgainAfterItsSwitch()
     {
+        QFETCH(bool, busy);
         MadeUpKvm kvm;
         withADrive(kvm);
         kvm.atx = true;
@@ -1224,22 +1596,26 @@ private slots:
         // (The computer comes on as its switch is read for the press, after its board was read for it.)
         bool boardRead = false;
         kvm.whenBoardAsked = [&kvm, &boardRead] { boardRead = boardRead || kvm.msd.connected; };
-        kvm.stand->beforeAnswer = [&kvm, &boardRead] {
+        kvm.stand->beforeAnswer = [&kvm, &boardRead, busy] {
             if (boardRead && kvm.stand->asked.constLast().path.startsWith("/api/switch")) {
                 kvm.powerWord = u"on"_s;
                 kvm.signal = true;
+                kvm.boardBusy = busy;
             }
         };
         const base::Result<MediaDone> done = mounted(device, mount);
         QVERIFY(boardRead);
-        QVERIFY2(!kvm.did.contains("atx power"), saidOf(done).c_str());
-        QVERIFY(!kvm.did.contains("atx reset"));
-        QVERIFY(!done);
-        QVERIFY2(QString::fromStdString(saidOf(done))
-                     .startsWith("The image is mounted, and Rack 4 was not restarted: Nothing was pressed: what its "
-                                 "board says of the computer's power changed"_L1),
-                 saidOf(done).c_str());
         QVERIFY(kvm.msd.connected);
+        QVERIFY2(!kvm.did.contains("atx power"), saidOf(done).c_str());
+        if (busy) {
+            QVERIFY(!done);
+            QCOMPARE(codeOf(done), std::string("busy"));
+            QVERIFY(!kvm.did.contains("atx reset"));
+            return;
+        }
+        QVERIFY2(done, saidOf(done).c_str());
+        QCOMPARE(kvm.did.count("atx reset"), 1);
+        QCOMPARE(done.value().note, resetUnseen());
     }
 
     // F2 of the outside code review of 0.4.0: what its line says of the board when the press's read of it is over
@@ -1289,7 +1665,7 @@ private slots:
         QVERIFY2(!kvm.did.contains("atx power"), saidOf(done).c_str());
         QVERIFY2(done, saidOf(done).c_str());
         QVERIFY(kvm.did.contains("atx reset"));
-        QVERIFY2(done.value().note.startsWith("It was restarted with its reset button"_L1), saidOf(done).c_str());
+        QCOMPARE(done.value().note, resetUnseen());
     }
 
     // F3 of the outside code review of 0.4.0: the words of a restart after the mount say what is known of the
@@ -1303,9 +1679,10 @@ private slots:
             << u"no answer"_s
             << u"The image is mounted, and whether Rack 4 was restarted is not known: The KVM did not say whether its "
                "board pressed the button"_s;
-        QTest::newRow("still off after the press")
-            << u"still off"_s
-            << u"It was off, and its power button was pressed (pressed, but the computer is still off)"_s;
+        QTest::newRow("its light stays out after the press")
+            << u"stays out"_s
+            << u"Its power light was out, and its power button was pressed, but its power light stays out; then "
+               u"pick the KVM's drive in its boot menu where it does not start from it by itself."_s;
     }
     void aRestartAfterTheMountSaysWhatIsKnownOfThePress()
     {
@@ -1331,17 +1708,28 @@ private slots:
         QVERIFY(kvm.msd.connected);
     }
 
-    void aRestartAfterTheMountPressesNoPowerButtonOfAKvmOfSeveralInputsBesideAPicture()
+    void aRestartAfterTheMountPressesNothingOfAKvmOfSeveralInputsWhoseBoardSaysOff_data()
+    {
+        QTest::addColumn<bool>("picture");
+        QTest::addColumn<bool>("onAtFirst"); // its board's word at the press's own read, and "off" at the last
+        QTest::newRow("beside a picture") << true << false;
+        QTest::newRow("beside none") << false << false;
+        QTest::newRow("only at the last read before the click") << true << true;
+    }
+    void aRestartAfterTheMountPressesNothingOfAKvmOfSeveralInputsWhoseBoardSaysOff()
     {
         // (The owner's rule of 2026-11-19: the merged review of 0.2.0, A-M1.) A KVM that has shown several inputs, its
         // board saying off beside a picture: its board may be another computer's, and its card says Power unknown. Its
         // power button is not pressed for the restart: the image is mounted, and the machine was not restarted, said
-        // why. Nothing of the board is pressed, its reset button neither.
+        // why. Nothing of the board is pressed, its reset button neither, as the picture may be another computer's; on
+        // a KVM of one input it is reset (above).
+        QFETCH(bool, picture);
+        QFETCH(bool, onAtFirst);
         MadeUpKvm kvm;
         withADrive(kvm);
         kvm.atx = true;
-        kvm.powerLight = false;
-        kvm.signal = true;
+        kvm.powerLight = onAtFirst;
+        kvm.signal = picture;
         kvm.ports = {true, true};
         KvmdDevice device(kvm.where(), kvm.password, quick());
         const core::Status status = lookedAt(device);
@@ -1356,14 +1744,26 @@ private slots:
         mount.restart = true;
         // (Named for the input on screen, as its box names it: 4-C2, below.)
         mount.input = 0;
+        int reads = 0;
+        kvm.whenBoardAsked = [&kvm, &reads, onAtFirst] {
+            kvm.powerLight = onAtFirst && (!kvm.msd.connected || ++reads == 1);
+        };
         const base::Result<MediaDone> done = mounted(device, mount);
         QVERIFY(!done);
-        QCOMPARE(codeOf(done), std::string("power_unknown"));
-        QVERIFY2(QString::fromStdString(saidOf(done))
-                     .startsWith("The image is mounted, and Rack 4 was not restarted: Nothing was pressed: whether "
-                                 "this machine is on is not known."_L1),
-                 saidOf(done).c_str());
-        QVERIFY2(QString::fromStdString(saidOf(done)).contains("several inputs"_L1), saidOf(done).c_str());
+        if (onAtFirst) {
+            QVERIFY(reads >= 2);
+            QVERIFY2(QString::fromStdString(saidOf(done))
+                         .startsWith("The image is mounted, and Rack 4 was not restarted: Nothing was pressed: what "
+                                     "its board says of the computer's power changed"_L1),
+                     saidOf(done).c_str());
+        } else {
+            QCOMPARE(codeOf(done), std::string("power_unknown"));
+            QVERIFY2(QString::fromStdString(saidOf(done))
+                         .startsWith("The image is mounted, and Rack 4 was not restarted: Nothing was pressed: whether "
+                                     "this machine is on is not known."_L1),
+                     saidOf(done).c_str());
+            QVERIFY2(QString::fromStdString(saidOf(done)).contains("several inputs"_L1), saidOf(done).c_str());
+        }
         QVERIFY(kvm.msd.connected);
         QVERIFY2(!kvm.did.contains("atx power") && !kvm.did.contains("atx reset"), kvm.did.join(", ").constData());
         QCOMPARE(kvm.asked("/api/atx/click"_ba), 0);
@@ -1552,7 +1952,7 @@ private slots:
         kvm.shown = 0;
         done = mounted(device, mount);
         QVERIFY2(done, saidOf(done).c_str());
-        QVERIFY2(done.value().note.startsWith("It was restarted with its reset button"_L1), saidOf(done).c_str());
+        QCOMPARE(done.value().note, resetUnseen());
         QVERIFY(kvm.did.contains("atx reset"));
     }
 
@@ -1998,6 +2398,405 @@ private slots:
         kvm.instead.insert("/api/msd/set_params", core::testing::Answered{502, "<html>"});
         done = mounted(device, asked(u"Alpine.iso"_s));
         QCOMPARE(saidOf(done), std::string("The KVM did not choose the image (HTTP 502)"));
+    }
+
+    // Over HTTPS, a KVM that answers slowly, with as many of its questions out as Qt has lines to it: a look at it and
+    // a picture, asked as the last read before a connect or a press was out. What was to go right after that read
+    // (within Pace::keysAfterReadMs) waited in Qt behind them, and went as one of them was answered, whatever had come
+    // about at the KVM meanwhile, told as done. It goes on the line that read was asked on now, made for the two before
+    // it (Ask::readFirst), in its time, or not at all: here no line made after the read would be let in by then. (Over
+    // plain HTTP it never waited there: what goes by a time had a line of this program's own. A press by itself had no
+    // time, and waited there too.)
+    // The image's drive goes to whichever computer is on screen as it is connected. A press goes to the one computer
+    // its board is wired to, whichever is on screen: there it is the computer that came on meanwhile, pressed off by
+    // its power button, or the board that is in the middle of somebody else's press.
+    void nothingGoesToAKvmPastItsTimeFromBehindItsOtherQuestions_data()
+    {
+        QTest::addColumn<QByteArray>("path");
+        QTest::addColumn<QByteArray>("does"); // (as MadeUpKvm::did notes it)
+        QTest::addColumn<bool>("overHttps");
+        for (const bool overHttps : {true, false}) {
+            const QByteArray way = overHttps ? "over HTTPS: "_ba : "over plain HTTP: "_ba;
+            QTest::newRow((way + "an image's connect, another computer put on screen meanwhile").constData())
+                << "/api/msd/set_connected"_ba << "msd connected 1"_ba << overHttps;
+            QTest::newRow((way + "the press of a restart after a mount, the computer on meanwhile").constData())
+                << "/api/atx/click"_ba << "atx power"_ba << overHttps;
+            QTest::newRow((way + "a reset, the board pressing for somebody else meanwhile").constData())
+                << "/api/atx/click"_ba << "atx reset"_ba << overHttps;
+            // (A press by itself: the last reading of 0.6.1, M1. The short one shut down the machine it was to switch
+            // on.)
+            QTest::newRow((way + "a short press of its power button, the computer on meanwhile").constData())
+                << "/api/atx/click"_ba << "atx power"_ba << overHttps;
+            QTest::newRow(
+                (way + "a hold of its power button, the board pressing for somebody else meanwhile").constData())
+                << "/api/atx/click"_ba << "atx power_long"_ba << overHttps;
+        }
+    }
+    void nothingGoesToAKvmPastItsTimeFromBehindItsOtherQuestions()
+    {
+        QFETCH(const QByteArray, path);
+        QFETCH(const QByteArray, does);
+        QFETCH(const bool, overHttps);
+        const bool byItself = QByteArray(QTest::currentDataTag()).contains("of its power button");
+        const bool resets = does == "atx reset";
+        const bool restarts = does == "atx power" && !byItself;
+        const bool connects = !resets && !restarts && !byItself;
+        const bool switchesOn = does == "atx power";
+        const QString folder = QStringLiteral(QKVM_TESTDATA "/tls/");
+        const core::testing::Tls first{folder + u"first.crt"_s, folder + u"first.key"_s};
+        MadeUpKvm kvm(overHttps ? std::optional(first) : std::nullopt);
+        withADrive(kvm);
+        kvm.stand->keepsLines = true;
+        kvm.atx = true;
+        kvm.powerWord = switchesOn ? u"off"_s : u"on"_s;
+        kvm.signal = !switchesOn;
+        if (connects) {
+            kvm.ports = {true, true};
+            kvm.portNames = {u"Build"_s, u"Web"_s};
+        }
+        KvmdDevice::Where where = kvm.where();
+        if (overHttps) {
+            where.knownByCertificate = true;
+            where.certificate = StandIn::certificateIn(first.certificateFile).digest(QCryptographicHash::Sha256);
+        }
+        KvmdDevice::Pace pace = quick();
+        // (No answer held here is given up on while the case lasts; and room for a line made on a busy PC.)
+        pace.connectWithinMs = 60'000;
+        pace.quietMs = 60'000;
+        pace.transferMs = 60'000;
+        pace.boardAnswerMs = 60'000;
+        pace.keysAfterReadMs = 4000;
+        pace.pressAfterReadMs = 4000;
+        // (Everything a look asks now and then is asked at every one.)
+        pace.aboutFreshMs = 0;
+        pace.msdEveryMs = 0;
+        // (A reset's screen is read before it.)
+        pace.shrinkBy = [] {
+            return [](const QByteArray& /*picture*/) {
+                return std::optional<QByteArray>(
+                    QByteArray(qsizetype{core::ScreenWatch::across} * core::ScreenWatch::down, 'd'));
+            };
+        };
+        pace.resetBeforeWithinMs = 30'000;
+        KvmdDevice device(where, kvm.password, pace);
+        static_cast<void>(lookedAt(device));
+        QVERIFY(lookedAt(device).state.size() > 0);
+
+        // The last read before it: its switch, once the image is chosen; its board, once its switch was read for the
+        // press; its board, once its screen was read for the reset; its board, the first thing a press by itself asks.
+        const QByteArray before = connects   ? "/api/msd/set_params"_ba
+                                  : restarts ? "/api/switch"_ba
+                                             : "/api/streamer/snapshot"_ba;
+        const QByteArray last = connects ? "/api/switch"_ba : "/api/atx"_ba;
+        const auto lastRead = std::make_shared<std::atomic<bool>>(true);
+        const auto theOthers = std::make_shared<std::atomic<bool>>(true);
+        bool beforeCame = byItself;
+        bool lastCame = false;
+        bool changed = false;
+        QStringList cameWhen;
+        QSet<QByteArray> held;
+        kvm.whenAsked = [&](const QByteArray& asked, Answered& said) {
+            if (asked == path) {
+                cameWhen.append(changed ? u"after the change"_s : u"before it"_s);
+                return;
+            }
+            if (!lastCame) {
+                if (asked == last && beforeCame) {
+                    lastCame = true;
+                    said.held = lastRead;
+                } else if (asked == before && (!restarts || kvm.msd.connected)) {
+                    beforeCame = true;
+                }
+                return;
+            }
+            if (asked == "/api/info" || asked == "/api/hid" || asked == "/api/atx" || asked == "/api/upgrade/version" ||
+                asked == "/api/streamer/snapshot" || asked == "/api/msd") {
+                said.held = theOthers;
+                held.insert(asked);
+            }
+        };
+        std::optional<std::string> answer;
+        if (resets || byItself) {
+            const QString kind = resets ? u"atx_reset"_s : switchesOn ? u"atx_power"_s : u"atx_power_long"_s;
+            device.act(core::Action::plain(kind), [&answer](const base::Result<core::Done>& done) {
+                answer = done ? std::string("(ok)") : done.error().code;
+            });
+        } else {
+            MediaMount mount = asked(u"Alpine.iso"_s);
+            if (connects) {
+                mount.input = 0;
+                mount.inputName = u"Build"_s;
+            }
+            mount.restart = restarts;
+            device.mountMedia(mount, [&answer](const base::Result<MediaDone>& done) { answer = codeOf(done); });
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(lastCame, 30'000);
+        // A look at it, and a picture for its tile: with them, as many are out as Qt has lines to one device (with that
+        // read, before it had a line of its own). And a line made from here on is not let in before that time is over
+        // (none can be held so over plain HTTP).
+        device.look();
+        device.askSnapshot(800, [](const base::Result<core::Snapshot>& /*picture*/) {});
+        QTRY_VERIFY_WITH_TIMEOUT(held.size() >= 5, 30'000);
+        QCOMPARE(kvm.stand->letInOnlyAfter(pace.keysAfterReadMs + 2000), overHttps);
+        lastRead->store(false);
+        // Past its time by then, where it did not go.
+        QElapsedTimer sinceThatRead;
+        sinceThatRead.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!cameWhen.isEmpty() || sinceThatRead.elapsed() > pace.keysAfterReadMs + 1500, 30'000);
+        const qint64 cameAfterMs = cameWhen.isEmpty() ? -1 : sinceThatRead.elapsed();
+        changed = true;
+        kvm.shown = connects ? 1 : 0;
+        kvm.powerWord = u"on"_s;
+        kvm.boardBusy = resets || does == "atx power_long";
+        kvm.whenAsked = [&](const QByteArray& asked, Answered& /*said*/) {
+            if (asked == path) {
+                cameWhen.append(u"after the change"_s);
+            }
+        };
+        theOthers->store(false);
+        QTRY_VERIFY_WITH_TIMEOUT(answer.has_value(), 60'000);
+        const QString came = u"it came %1; the KVM did: %2; whoever asked was told %3"_s.arg(
+            cameWhen.isEmpty() ? u"never"_s : cameWhen.join(u", "_s), QString::fromUtf8(kvm.did.join(", ")),
+            QString::fromStdString(answer.value_or(std::string())));
+        QVERIFY2(cameWhen == QStringList{u"before it"_s}, qPrintable(came));
+        QVERIFY2(kvm.did.contains(does), qPrintable(came));
+        QVERIFY(cameAfterMs <= pace.keysAfterReadMs + 1500);
+        // On the line of that read, right behind it, and nothing else was ever on that line.
+        QList<QByteArray> onItsLine;
+        const auto it = std::ranges::find_if(kvm.stand->asked,
+                                             [&path](const auto& one) { return one.path.startsWith(path + '?'); });
+        QVERIFY(it != kvm.stand->asked.cend());
+        for (const auto& one : std::as_const(kvm.stand->asked)) {
+            if (one.line == it->line) {
+                onItsLine.append(one.path.split('?').constFirst());
+            }
+        }
+        QCOMPARE(onItsLine, connects   ? (QList<QByteArray>{"/api/switch", path})
+                            : restarts ? (QList<QByteArray>{"/api/atx", "/api/switch", "/api/atx", path})
+                            : resets   ? (QList<QByteArray>{"/api/atx", "/api/atx", path})
+                                       : (QList<QByteArray>{"/api/atx", path}));
+    }
+
+    // A KVM far away, over HTTPS, that closes its line after each answer: a new one takes 700 ms to be let in. A press
+    // by itself goes there, within Pace::pressAfterReadMs of the last read of its board: its power button is what
+    // somebody needs when nothing else helps. What its switch was read for goes within half a second, or not at all: no
+    // image is connected there (a known limit, SECURITY.md).
+    void onAFarKvmThatClosesItsLineAPressGoesAndAMountDoesNot_data()
+    {
+        QTest::addColumn<QString>("kind"); // (none: a mount)
+        QTest::addColumn<bool>("busyByThen");
+        QTest::addColumn<QByteArray>("does");
+        QTest::newRow("a short press of its power button") << u"atx_power"_s << false << "atx power"_ba;
+        QTest::newRow("a hold of its power button") << u"atx_power_long"_s << false << "atx power_long"_ba;
+        QTest::newRow("a reset, its screen read first") << u"atx_reset"_s << false << "atx reset"_ba;
+        QTest::newRow("a reset, its board pressing for somebody else once its screen was read")
+            << u"atx_reset"_s << true << QByteArray();
+        QTest::newRow("a mount") << QString() << false << QByteArray();
+    }
+    void onAFarKvmThatClosesItsLineAPressGoesAndAMountDoesNot()
+    {
+        QFETCH(const QString, kind);
+        QFETCH(const bool, busyByThen);
+        QFETCH(const QByteArray, does);
+        const QString folder = QStringLiteral(QKVM_TESTDATA "/tls/");
+        const core::testing::Tls first{folder + u"first.crt"_s, folder + u"first.key"_s};
+        MadeUpKvm kvm(first);
+        withADrive(kvm);
+        kvm.atx = true;
+        kvm.powerWord = kind == u"atx_power" ? u"off"_s : u"on"_s;
+        kvm.signal = kind != u"atx_power";
+        KvmdDevice::Where where = kvm.where();
+        where.knownByCertificate = true;
+        where.certificate = StandIn::certificateIn(first.certificateFile).digest(QCryptographicHash::Sha256);
+        KvmdDevice::Pace pace = quick();
+        pace.connectWithinMs = 20'000;
+        pace.quietMs = 20'000;
+        pace.transferMs = 20'000;
+        pace.boardAnswerMs = 20'000;
+        pace.keysAfterReadMs = KvmdDevice::Pace{}.keysAfterReadMs;
+        QCOMPARE(pace.keysAfterReadMs, 500);
+        QCOMPARE(pace.pressAfterReadMs, 5000);
+        pace.shrinkBy = [] {
+            return [](const QByteArray& /*picture*/) {
+                return std::optional<QByteArray>(
+                    QByteArray(qsizetype{core::ScreenWatch::across} * core::ScreenWatch::down, 'd'));
+            };
+        };
+        pace.resetBeforeWithinMs = 20'000;
+        KvmdDevice device(where, kvm.password, pace);
+        static_cast<void>(lookedAt(device));
+        kvm.closesAfterEachAnswer(false);
+        QVERIFY(kvm.stand->letInOnlyAfter(700));
+        kvm.whenPressed = [&kvm](const QByteArray& /*button*/) { kvm.powerWord = u"on"_s; };
+        QElapsedTimer since;
+        since.start();
+        QStringList came;
+        kvm.whenAsked = [&](const QByteArray& asked, Answered& /*said*/) {
+            came.append(u"%1 at %2"_s.arg(QString::fromUtf8(asked)).arg(since.elapsed()));
+            if (busyByThen && asked == "/api/streamer/snapshot") {
+                kvm.boardBusy = true;
+            }
+        };
+        std::optional<base::Error> refused;
+        bool told = false;
+        if (kind.isEmpty()) {
+            device.mountMedia(asked(u"Alpine.iso"_s), [&](const base::Result<MediaDone>& done) {
+                told = true;
+                refused = done ? std::nullopt : std::optional(done.error());
+            });
+        } else {
+            device.act(core::Action::plain(kind), [&](const base::Result<core::Done>& done) {
+                told = true;
+                refused = done ? std::nullopt : std::optional(done.error());
+            });
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(told, 60'000);
+        const std::string why = refused ? refused->code + ": " + refused->message : std::string("(ok)");
+        if (!does.isEmpty()) {
+            QVERIFY2(!refused, why.c_str());
+            QCOMPARE(kvm.did.count(does), 1);
+            return;
+        }
+        QVERIFY2(refused, qPrintable(came.join(u", "_s)));
+        QCOMPARE(kvm.asked("/api/atx/click"), 0);
+        QCOMPARE(kvm.asked("/api/msd/set_connected"), 0);
+        if (busyByThen) {
+            QCOMPARE(why.substr(0, 5), std::string("busy:"));
+            return;
+        }
+        QVERIFY2(why.find("nothing could go to it within half a second of the read of its switch") != std::string::npos,
+                 why.c_str());
+        QVERIFY2(why.find("Nothing was connected") != std::string::npos, why.c_str());
+    }
+
+    // A KVM taken off the wall, or edited, while a command of its is on its way, on that line of its own: the driver
+    // goes at once, nothing more goes to the KVM, and nobody is told anything by a driver that is gone.
+    void aDriverLetGoOfWithACommandOnItsWayGoesAtOnce_data()
+    {
+        QTest::addColumn<QByteArray>("before");
+        QTest::addColumn<QByteArray>("last");
+        QTest::newRow("an image's connect") << "/api/msd/set_params"_ba << "/api/switch"_ba;
+        QTest::newRow("the press of a restart after a mount") << "/api/switch"_ba << "/api/atx"_ba;
+        QTest::newRow("a reset") << "/api/streamer/snapshot"_ba << "/api/atx"_ba;
+    }
+    void aDriverLetGoOfWithACommandOnItsWayGoesAtOnce()
+    {
+        QFETCH(const QByteArray, before);
+        QFETCH(const QByteArray, last);
+        const bool resets = before == "/api/streamer/snapshot";
+        const QString folder = QStringLiteral(QKVM_TESTDATA "/tls/");
+        const core::testing::Tls first{folder + u"first.crt"_s, folder + u"first.key"_s};
+        MadeUpKvm kvm(first);
+        withADrive(kvm);
+        kvm.stand->keepsLines = true;
+        kvm.atx = true;
+        kvm.powerWord = u"on"_s;
+        KvmdDevice::Where where = kvm.where();
+        where.knownByCertificate = true;
+        where.certificate = StandIn::certificateIn(first.certificateFile).digest(QCryptographicHash::Sha256);
+        KvmdDevice::Pace pace = quick();
+        pace.shrinkBy = [] {
+            return [](const QByteArray& /*picture*/) {
+                return std::optional<QByteArray>(
+                    QByteArray(qsizetype{core::ScreenWatch::across} * core::ScreenWatch::down, 'd'));
+            };
+        };
+        pace.resetBeforeWithinMs = 30'000;
+        auto device = std::make_unique<KvmdDevice>(where, kvm.password, pace);
+        static_cast<void>(lookedAt(*device));
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        bool beforeCame = false;
+        bool lastCame = false;
+        kvm.whenAsked = [&](const QByteArray& asked, Answered& said) {
+            if (asked == last && beforeCame) {
+                lastCame = true;
+                said.held = held;
+            } else if (asked == before && (resets || last == "/api/switch" || kvm.msd.connected)) {
+                beforeCame = true;
+            }
+        };
+        bool told = false;
+        if (resets) {
+            device->act(core::Action::plain(u"atx_reset"_s), [&told](const base::Result<core::Done>&) { told = true; });
+        } else {
+            MediaMount mount = asked(u"Alpine.iso"_s);
+            mount.restart = last == "/api/atx";
+            device->mountMedia(mount, [&told](const base::Result<MediaDone>&) { told = true; });
+        }
+        QTRY_VERIFY_WITH_TIMEOUT(lastCame, 30'000);
+        const qsizetype asked = kvm.stand->asked.size();
+        QElapsedTimer since;
+        since.start();
+        device.reset();
+        QVERIFY2(since.elapsed() < 5000, qPrintable(QString::number(since.elapsed())));
+        held->store(false);
+        QTest::qWait(500);
+        QCOMPARE(kvm.stand->asked.size(), asked);
+        QVERIFY(!told);
+    }
+
+    // Over HTTPS, a connect goes on the line its switch was read on, made for the two. Where no such line can be had,
+    // nothing was sent, and that is said; where that line ends as the connect goes, whether the KVM took it is not
+    // known, and that is said, never that nothing was connected. And one whose session is refused there goes again,
+    // signed in anew, behind another read of the switch.
+    void aConnectSaysWhatIsKnownOfItWhateverBecomesOfItsLine_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::newRow("no line can be had") << u"none"_s;
+        QTest::newRow("somebody else answers there by then, with another certificate") << u"another"_s;
+        QTest::newRow("its line ends as it goes") << u"ends"_s;
+        QTest::newRow("its session is refused there") << u"refused"_s;
+    }
+    void aConnectSaysWhatIsKnownOfItWhateverBecomesOfItsLine()
+    {
+        QFETCH(const QString, how);
+        const QString folder = QStringLiteral(QKVM_TESTDATA "/tls/");
+        const core::testing::Tls first{folder + u"first.crt"_s, folder + u"first.key"_s};
+        MadeUpKvm kvm(first);
+        withADrive(kvm);
+        kvm.stand->keepsLines = true;
+        StandIn another(
+            [](const core::testing::Asked& /*asked*/) { return Answered{200, R"({"ok": true, "result": {}})"}; },
+            core::testing::Tls{folder + u"second.crt"_s, folder + u"second.key"_s});
+        core::testing::SlowWay way;
+        way.to = kvm.stand->serverPort();
+        KvmdDevice::Where where = kvm.where();
+        where.address = QUrl(way.address());
+        where.knownByCertificate = true;
+        where.certificate = StandIn::certificateIn(first.certificateFile).digest(QCryptographicHash::Sha256);
+        KvmdDevice device(where, kvm.password, quick());
+        static_cast<void>(lookedAt(device));
+        QVERIFY(lookedAt(device).state.size() > 0);
+        if (how == u"none"_s) {
+            // (Its other lines stay as they are.)
+            QVERIFY(kvm.stand->letInOnlyAfter(60'000));
+        } else if (how == u"another"_s) {
+            way.to = another.serverPort();
+        } else if (how == u"ends"_s) {
+            Answered gone;
+            gone.hangUp = true;
+            kvm.first["/api/msd/set_connected"_ba].append(gone);
+        } else {
+            kvm.first["/api/msd/set_connected"_ba].append(refusal(401, u"UnauthorizedError"_s));
+        }
+        const int reads = kvm.asked("/api/switch"_ba);
+        const base::Result<MediaDone> done = mounted(device, asked(u"Alpine.iso"_s));
+        if (how == u"none"_s || how == u"another"_s) {
+            QCOMPARE(codeOf(done), std::string("input_changed"));
+            QVERIFY2(QString::fromStdString(saidOf(done)).endsWith("Nothing was connected: look at it again."_L1),
+                     saidOf(done).c_str());
+            QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 0);
+            QVERIFY(another.asked.isEmpty());
+        } else if (how == u"ends"_s) {
+            QCOMPARE(codeOf(done), std::string("dropped"));
+            QCOMPARE(saidOf(done), std::string("Whether Alpine.iso was connected is not known: The device closed the "
+                                               "connection. Look at its drive again."));
+            QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 1);
+        } else {
+            QVERIFY2(done, saidOf(done).c_str());
+            QCOMPARE(kvm.asked("/api/msd/set_connected"_ba), 2);
+            QCOMPARE(kvm.asked("/api/switch"_ba), reads + 2);
+        }
     }
 };
 

@@ -3199,19 +3199,23 @@ private slots:
         // each as the view is told, not looked at after it, which may be later; the fourth re-check of the outside
         // review of 0.2.1, of r3.7.)
         bool listenedAsGivenBack = true;
-        qint64 lineHeardAt = -1;
+        qint64 lineHeardAfterMs = -1;
+        core::testing::TurnsOfThisThread
+            sinceGivenBack; // (as sinceThatWord: a PC that stands still sends nothing late)
         // (Gone before what it writes to.)
         const QObject watching;
         QObject::connect(&view, &ui::ControlView::changed, &watching, [&] {
             if (givenBackAt < 0 && !view.isOn()) {
                 givenBackAt = clock.elapsed();
                 givenBackAfterMs = sinceThatWord.ms();
+                sinceGivenBack.again();
                 listenedAsGivenBack = keys.listens;
             }
         });
         desk.firstServer.live.heard = [&](const QJsonObject& word) {
-            if (lineHeardAt < 0 && word.value(u"t"_s) == u"control"_s && word.value(u"on"_s) == QJsonValue(false)) {
-                lineHeardAt = clock.elapsed();
+            if (lineHeardAfterMs < 0 && givenBackAt >= 0 && word.value(u"t"_s) == u"control"_s &&
+                word.value(u"on"_s) == QJsonValue(false)) {
+                lineHeardAfterMs = sinceGivenBack.ms();
             }
         };
         const auto heardNoMore = qScopeGuard([&desk] { desk.firstServer.live.heard = nullptr; });
@@ -3246,9 +3250,9 @@ private slots:
         QVERIFY2(lateLooks == 0, qPrintable(u"%1 looks asked after the word was older than allowed"_s.arg(lateLooks)));
         QVERIFY2(view.problem().contains(u"did not say which computer it shows"_s), qPrintable(view.problem()));
         QVERIFY(!listenedAsGivenBack);
-        QTRY_VERIFY(lineHeardAt >= 0);
-        QVERIFY2(lineHeardAt - givenBackAt < 250,
-                 qPrintable(u"heard on the line %1 ms after they were given back"_s.arg(lineHeardAt - givenBackAt)));
+        QTRY_VERIFY(lineHeardAfterMs >= 0);
+        QVERIFY2(lineHeardAfterMs < 250,
+                 qPrintable(u"heard on the line %1 ms after they were given back"_s.arg(lineHeardAfterMs)));
         QCOMPARE(desk.firstServer.live.saidOf(u"control"_s).size(), 2);
         QCOMPARE(desk.firstServer.live.saidOf(u"control"_s).constLast().value(u"on"_s), QJsonValue(false));
         QVERIFY(!keys.listens);
@@ -3326,19 +3330,23 @@ private slots:
         // each as the view is told, not looked at after it, which may be later; the fourth re-check of the outside
         // review of 0.2.1, of r3.7.)
         bool listenedAsGivenBack = true;
-        qint64 lineHeardAt = -1;
+        qint64 lineHeardAfterMs = -1;
+        core::testing::TurnsOfThisThread
+            sinceGivenBack; // (as sinceThatWord: a PC that stands still sends nothing late)
         // (Gone before what it writes to.)
         const QObject watching;
         QObject::connect(&view, &ui::ControlView::changed, &watching, [&] {
             if (givenBackAt < 0 && !view.isOn()) {
                 givenBackAt = clock.elapsed();
                 givenBackAfterMs = sinceThatWord.ms();
+                sinceGivenBack.again();
                 listenedAsGivenBack = keys.listens;
             }
         });
         desk.firstServer.live.heard = [&](const QJsonObject& word) {
-            if (lineHeardAt < 0 && word.value(u"t"_s) == u"control"_s && word.value(u"on"_s) == QJsonValue(false)) {
-                lineHeardAt = clock.elapsed();
+            if (lineHeardAfterMs < 0 && givenBackAt >= 0 && word.value(u"t"_s) == u"control"_s &&
+                word.value(u"on"_s) == QJsonValue(false)) {
+                lineHeardAfterMs = sinceGivenBack.ms();
             }
         };
         const auto heardNoMore = qScopeGuard([&desk] { desk.firstServer.live.heard = nullptr; });
@@ -3377,9 +3385,9 @@ private slots:
         QVERIFY2(lateLooks == 0, qPrintable(u"%1 looks asked after the word was older than allowed"_s.arg(lateLooks)));
         QVERIFY2(view.problem().contains(u"did not say which computer it shows"_s), qPrintable(view.problem()));
         QVERIFY(!listenedAsGivenBack);
-        QTRY_VERIFY(lineHeardAt >= 0);
-        QVERIFY2(lineHeardAt - givenBackAt < 250,
-                 qPrintable(u"heard on the line %1 ms after they were given back"_s.arg(lineHeardAt - givenBackAt)));
+        QTRY_VERIFY(lineHeardAfterMs >= 0);
+        QVERIFY2(lineHeardAfterMs < 250,
+                 qPrintable(u"heard on the line %1 ms after they were given back"_s.arg(lineHeardAfterMs)));
         QCOMPARE(desk.firstServer.live.saidOf(u"control"_s).size(), 2);
         QCOMPARE(desk.firstServer.live.saidOf(u"control"_s).constLast().value(u"on"_s), QJsonValue(false));
         QVERIFY(!keys.listens);
@@ -3457,19 +3465,23 @@ private slots:
         // each as the view is told, not looked at after it, which may be later; the fourth re-check of the outside
         // review of 0.2.1, of r3.7.)
         bool listenedAsGivenBack = true;
-        qint64 lineHeardAt = -1;
+        qint64 lineHeardAfterMs = -1;
+        core::testing::TurnsOfThisThread
+            sinceGivenBack; // (as sinceThatWord: a PC that stands still sends nothing late)
         // (Gone before what it writes to.)
         const QObject watching;
         QObject::connect(&view, &ui::ControlView::changed, &watching, [&] {
             if (givenBackAt < 0 && !view.isOn()) {
                 givenBackAt = clock.elapsed();
                 givenBackAfterMs = sinceThatWord.ms();
+                sinceGivenBack.again();
                 listenedAsGivenBack = keys.listens;
             }
         });
         desk.firstServer.live.heard = [&](const QJsonObject& word) {
-            if (lineHeardAt < 0 && word.value(u"t"_s) == u"control"_s && word.value(u"on"_s) == QJsonValue(false)) {
-                lineHeardAt = clock.elapsed();
+            if (lineHeardAfterMs < 0 && givenBackAt >= 0 && word.value(u"t"_s) == u"control"_s &&
+                word.value(u"on"_s) == QJsonValue(false)) {
+                lineHeardAfterMs = sinceGivenBack.ms();
             }
         };
         const auto heardNoMore = qScopeGuard([&desk] { desk.firstServer.live.heard = nullptr; });
@@ -3507,9 +3519,9 @@ private slots:
         QVERIFY2(lateLooks == 0, qPrintable(u"%1 looks asked after the word was older than allowed"_s.arg(lateLooks)));
         QVERIFY2(view.problem().contains(u"did not say which computer it shows"_s), qPrintable(view.problem()));
         QVERIFY(!listenedAsGivenBack);
-        QTRY_VERIFY(lineHeardAt >= 0);
-        QVERIFY2(lineHeardAt - givenBackAt < 250,
-                 qPrintable(u"heard on the line %1 ms after they were given back"_s.arg(lineHeardAt - givenBackAt)));
+        QTRY_VERIFY(lineHeardAfterMs >= 0);
+        QVERIFY2(lineHeardAfterMs < 250,
+                 qPrintable(u"heard on the line %1 ms after they were given back"_s.arg(lineHeardAfterMs)));
         QCOMPARE(desk.firstServer.live.saidOf(u"control"_s).size(), 2);
         QCOMPARE(desk.firstServer.live.saidOf(u"control"_s).constLast().value(u"on"_s), QJsonValue(false));
         QVERIFY(!keys.listens);

@@ -44,6 +44,7 @@
 #include "held_in_the_clear.h"
 #include "line_ends.h"
 #include "line_threads.h"
+#include "lost_with_its_line.h"
 #include "own_line_reply.h"
 #include "signer_far_away.h"
 #include "slow_way.h"
@@ -57,6 +58,7 @@ using qkvm::core::OwnLineReply;
 using qkvm::core::testing::Answered;
 using qkvm::core::testing::Asked;
 using qkvm::core::testing::heldInTheClear;
+using qkvm::core::testing::LostWithItsLine;
 using qkvm::core::testing::NobodyThere;
 using qkvm::core::testing::SlowWay;
 using qkvm::core::testing::StandIn;
@@ -591,7 +593,10 @@ private:
 class TestDeviceAsker : public QObject {
     Q_OBJECT
 
+    LostWithItsLine m_lost; // (a device that closes its lines without a word)
+
 private slots:
+    void init() { m_lost.rowBegins(); }
     void initTestCase()
     {
         // The asker chooses Windows' own TLS, which is refused once TLS is in use: so one is made before
@@ -1234,7 +1239,16 @@ private slots:
         QVERIFY(root);
         QCOMPARE(root.value().lineEnds, !silently);
         const int before = device.lines;
+        QElapsedTimer watch;
+        watch.start();
         const auto sent = answerTo(asker, post, {}, 90000);
+        const LostWithItsLine::Line line{.tls = true, .tookMs = watch.elapsed(), .itsTimeMs = times.quietMs};
+        // (Once above, where the line was kept.)
+        const int heard = device.count("/redfish/v1/SessionService") - 1;
+        if (silently && !sent && m_lost.beginsAnew("dropped", sent.error(), heard, line)) {
+            aQuestionThatGoesOnlyOnItsLineIsStoppedWhereANewOneIsMadeForIt();
+            return;
+        }
         QCOMPARE(codeOf(sent), std::string(DeviceAsker::lineMadeAnewCode));
         QTest::qWait(300);
         QVERIFY(device.lines <= before + 1); // (a new line made for it, and nothing came on it)
@@ -3556,6 +3570,7 @@ private slots:
         QFETCH(bool, https);
         QFETCH(QString, lines);
         const bool kept = lines == u"kept"_s;
+        const bool silently = lines == u"closed without a word"_s;
         const auto answer = [](const Asked& asked) {
             Answered said(200, "{}");
             said.afterMs = asked.method == "POST" ? 1500 : 0;
@@ -3563,7 +3578,7 @@ private slots:
         };
         const auto device = https ? std::make_unique<StandIn>(answer, tls("first")) : std::make_unique<StandIn>(answer);
         device->keepsLines = kept;
-        device->closesSilently = lines == u"closed without a word"_s;
+        device->closesSilently = silently;
         DeviceAsker asker(whereOf(*device, https), DeviceAsker::Times{20000, 20000, 20000}, "auth_token"_ba);
         if (!https) {
             // (As the keys' asker is over plain HTTP: the line the read came on is a line of this program's own, kept
@@ -3571,7 +3586,14 @@ private slots:
             asker.keepToOneConnection();
         }
         QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/switch"_s), {}, 90000));
+        QElapsedTimer watch;
+        watch.start();
         const auto sent = answerTo(asker, keysFor(QDeadlineTimer(kept ? 300 : 10'000, Qt::PreciseTimer)), {}, 90000);
+        const LostWithItsLine::Line line{.tls = https, .tookMs = watch.elapsed(), .itsTimeMs = 20000};
+        if (silently && !sent && m_lost.beginsAnew("dropped", sent.error(), device->count("/api/hid/"), line)) {
+            aQuestionForATimeGoesOnTheLineKeptOrOnOneMadeForItInTime();
+            return;
+        }
         QCOMPARE(codeOf(sent), std::string("ok"));
         QCOMPARE(device->count("/api/hid/"), 1);
         QCOMPARE(device->asked.size(), 2);
@@ -3746,6 +3768,299 @@ private slots:
         if (!held) {
             QCOMPARE(device.asked.at(1).line, device.asked.at(0).line);
         }
+    }
+
+    void overHttpsWhatGoesByATimeWaitsBehindNoOtherQuestion_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("sends nothing") << QByteArray();
+        QTest::newRow("sends a body") << "what is typed"_ba;
+    }
+
+    // Over HTTPS, six questions of this asker's held by the device, as many as Qt has out to one at a time. What goes
+    // by a time (what follows a read of a KVM's switch, say) goes all the same, on a line made for it alone. (Before
+    // 0.6.1 it waited behind the six in Qt, and went as one of them was answered, however long after its time, told as
+    // done: another computer may be on screen by then.)
+    void overHttpsWhatGoesByATimeWaitsBehindNoOtherQuestion()
+    {
+        QFETCH(const QByteArray, body);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        StandIn device(
+            [held](const Asked& asked) {
+                Answered said(200, "{}");
+                if (asked.path.startsWith("/api/streamer/snapshot")) {
+                    said.held = held;
+                }
+                return said;
+            },
+            tls("first"));
+        device.keepsLines = true;
+        DeviceAsker asker(whereOf(device, true), DeviceAsker::Times{20000, 60000, 60000}, "auth_token"_ba);
+        int pictures = 0;
+        for (int one = 0; one < 6; ++one) {
+            asker.send(asking("GET"_ba, u"/api/streamer/snapshot"_s), {},
+                       [&pictures](const base::Result<DeviceAsker::Reply>& reply) { pictures += reply ? 1 : 0; });
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(device.count("/api/streamer/snapshot"), 6, 60'000);
+        const auto within = [&body](int ms) {
+            DeviceAsker::Ask what = keysFor(QDeadlineTimer(ms, Qt::PreciseTimer));
+            what.body = body;
+            what.bodyIs = "text/plain"_ba;
+            return what;
+        };
+        QCOMPARE(codeOf(answerTo(asker, within(10'000), {}, 30'000)), std::string("ok"));
+        QCOMPARE(device.count("/api/hid/"), 1);
+        QCOMPARE(device.asked.constLast().body, body);
+        QCOMPARE(pictures, 0);
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(pictures, 6, 60'000);
+        QCOMPARE(device.count("/api/hid/"), 1);
+        // With fewer out it goes on a line that is there, and has no new one to wait for.
+        QCOMPARE(codeOf(answerTo(asker, within(10'000), {}, 90000)), std::string("ok"));
+        QCOMPARE(device.count("/api/hid/"), 2);
+        QCOMPARE(device.lines, 7);
+    }
+
+    void overHttpsWhatGoesByATimeIsLookedAtInTheLastWaitThereIs_data()
+    {
+        QTest::addColumn<bool>("oneConnection");
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("the line made for it does not come up in time, it sends nothing") << false << QByteArray();
+        QTest::newRow("the line made for it does not come up in time, it sends a body") << false << "a body"_ba;
+        QTest::newRow("behind a question on the asker's one line") << true << "a body"_ba;
+    }
+
+    // Over HTTPS, what goes by a time held past it in the last wait there is: the line made for it to come up, or, of
+    // an asker of one connection, the answer to the question before it on that one. It is let go of at its time, "too
+    // late", and nothing of it goes when that wait is over after all. (Before 0.6.1 each of the three went as a
+    // question before it was answered, and was told as done.)
+    void overHttpsWhatGoesByATimeIsLookedAtInTheLastWaitThereIs()
+    {
+        QFETCH(const bool, oneConnection);
+        QFETCH(const QByteArray, body);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        StandIn device(
+            [held](const Asked& asked) {
+                Answered said(200, "{}");
+                if (asked.path.startsWith("/api/streamer/snapshot")) {
+                    said.held = held;
+                }
+                return said;
+            },
+            tls("first"));
+        device.keepsLines = true;
+        SlowWay way;
+        way.to = device.serverPort();
+        DeviceAsker::Where where = whereOf(device, true);
+        where.address = QUrl(way.address());
+        DeviceAsker asker(where, DeviceAsker::Times{20000, 60000, 60000}, "auth_token"_ba);
+        if (oneConnection) {
+            asker.keepToOneConnection();
+        }
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/switch"_s), {}, 90000));
+        const int before = oneConnection ? 1 : 6;
+        int pictures = 0;
+        for (int one = 0; one < before; ++one) {
+            asker.send(asking("GET"_ba, u"/api/streamer/snapshot"_s), {},
+                       [&pictures](const base::Result<DeviceAsker::Reply>& reply) { pictures += reply ? 1 : 0; });
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(device.count("/api/streamer/snapshot"), before, 60'000);
+        way.holds = true; // (whoever calls from now on)
+        DeviceAsker::Ask what = keysFor(QDeadlineTimer(1500, Qt::PreciseTimer));
+        what.body = body;
+        what.bodyIs = "text/plain"_ba;
+        QList<base::Result<DeviceAsker::Reply>> answers;
+        asker.send(what, {}, [&answers](base::Result<DeviceAsker::Reply> reply) { answers.append(std::move(reply)); });
+        QElapsedTimer sinceAsked;
+        sinceAsked.start();
+        QTRY_VERIFY_WITH_TIMEOUT(!answers.isEmpty() || sinceAsked.elapsed() > 4000, 30'000);
+        const bool toldInTime = !answers.isEmpty(); // (at its time, not once that wait is over)
+        QCOMPARE(pictures, 0);
+        way.letThrough();
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(answers.size(), 1, 60'000);
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/switch"_s), {}, 90000));
+        QTest::qWait(500);
+        QCOMPARE(device.count("/api/hid/"), 0);
+        QCOMPARE(codeOf(answers.constFirst()), std::string(DeviceAsker::tooLateCode));
+        QVERIFY(toldInTime);
+        // One in its time goes, whole, and once.
+        what.outBy = QDeadlineTimer(30'000, Qt::PreciseTimer);
+        QCOMPARE(codeOf(answerTo(asker, what, {}, 90000)), std::string("ok"));
+        QCOMPARE(device.count("/api/hid/"), 1);
+        QCOMPARE(device.asked.constLast().body, body);
+    }
+
+    void overHttpsWhatSendsNothingAndGoesByATimeGoesOnNoLineThatComesFreeForIt_data()
+    {
+        QTest::addColumn<bool>("anotherWaits");
+        QTest::newRow("another question waits for a line before it, and one comes free after its time") << true;
+        QTest::newRow("a line comes free in its time, and the answer comes after it") << false;
+    }
+
+    // Over HTTPS, one question of this asker's held by the device, on the one line it has, and no other line comes up.
+    // What goes by a time and sends nothing (an image's connect, a press) has a line made for it alone all the same: Qt
+    // says neither which line it goes on nor whether it went. (Before, with fewer than six out: behind another question
+    // that waited for a line, it went as the first line came free, after its time, and was told as done; and where that
+    // line came free in its time, it went there, and was told as one that never went once its time was over. The one
+    // reading of 0.6.1's last part, M1 and M2.)
+    void overHttpsWhatSendsNothingAndGoesByATimeGoesOnNoLineThatComesFreeForIt()
+    {
+        QFETCH(const bool, anotherWaits);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        StandIn device(
+            [held](const Asked& asked) {
+                Answered said(200, "{}");
+                if (asked.path.startsWith("/api/streamer/snapshot")) {
+                    said.held = held;
+                }
+                said.afterMs = asked.method == "POST" ? 3000 : 0;
+                return said;
+            },
+            tls("first"));
+        device.keepsLines = true;
+        SlowWay way;
+        way.to = device.serverPort();
+        DeviceAsker::Where where = whereOf(device, true);
+        where.address = QUrl(way.address());
+        DeviceAsker asker(where, DeviceAsker::Times{20000, 60000, 60000}, "auth_token"_ba);
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/switch"_s), {}, 90000));
+        asker.send(asking("GET"_ba, u"/api/streamer/snapshot"_s), {}, [](const base::Result<DeviceAsker::Reply>&) {});
+        QTRY_COMPARE_WITH_TIMEOUT(device.count("/api/streamer/snapshot"), 1, 60'000);
+        QCOMPARE(device.lines, 1);
+        way.holds = true; // (whoever calls from now on)
+        if (anotherWaits) {
+            asker.send(asking("GET"_ba, u"/api/info"_s), {}, [](const base::Result<DeviceAsker::Reply>&) {});
+        }
+        QList<base::Result<DeviceAsker::Reply>> answers;
+        asker.send(keysFor(QDeadlineTimer(1500, Qt::PreciseTimer)), {},
+                   [&answers](base::Result<DeviceAsker::Reply> reply) { answers.append(std::move(reply)); });
+        QTest::qWait(anotherWaits ? 2500 : 200);
+        held->store(false);
+        QTRY_COMPARE_WITH_TIMEOUT(answers.size(), 1, 60'000);
+        way.letThrough();
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/api/switch"_s), {}, 90000));
+        QTest::qWait(500);
+        const QString what = u"it came to the device %1 times, and was told %2"_s.arg(
+            QString::number(device.count("/api/hid/")), QString::fromStdString(codeOf(answers.constFirst())));
+        QVERIFY2(device.count("/api/hid/") == 0, qPrintable(what));
+        QVERIFY2(codeOf(answers.constFirst()) == DeviceAsker::tooLateCode, qPrintable(what));
+        // With nothing out it goes on the line that is open.
+        const int lines = device.lines;
+        QCOMPARE(codeOf(answerTo(asker, keysFor(QDeadlineTimer(30'000, Qt::PreciseTimer)), {}, 90000)),
+                 std::string("ok"));
+        QCOMPARE(device.count("/api/hid/"), 1);
+        QCOMPARE(device.lines, lines);
+    }
+
+    void overHttpsWhatIsSeenNotToHaveGoneIsNotSaidToHaveGone_data()
+    {
+        QTest::addColumn<QByteArray>("body");
+        QTest::newRow("it sends nothing") << QByteArray();
+        QTest::newRow("it sends a body") << "a body"_ba;
+    }
+
+    // Over HTTPS, the line made for it alone ends before the two agreed on how to speak: nothing of it went, and that
+    // is what is said. (Before: "dropped", as of one that may have been done, and a power board was left alone for it.)
+    void overHttpsWhatIsSeenNotToHaveGoneIsNotSaidToHaveGone()
+    {
+        QFETCH(const QByteArray, body);
+        const auto held = std::make_shared<std::atomic<bool>>(true);
+        StandIn device(
+            [held](const Asked& asked) {
+                Answered said(200, "{}");
+                if (asked.path.startsWith("/api/streamer/snapshot")) {
+                    said.held = held;
+                }
+                return said;
+            },
+            tls("first"));
+        device.keepsLines = true;
+        SlowWay way;
+        way.to = device.serverPort();
+        DeviceAsker::Where where = whereOf(device, true);
+        where.address = QUrl(way.address());
+        DeviceAsker asker(where, DeviceAsker::Times{20000, 60000, 60000}, "auth_token"_ba);
+        for (int one = 0; one < 6; ++one) {
+            asker.send(asking("GET"_ba, u"/api/streamer/snapshot"_s), {},
+                       [](const base::Result<DeviceAsker::Reply>&) {});
+        }
+        QTRY_COMPARE_WITH_TIMEOUT(device.count("/api/streamer/snapshot"), 6, 60'000);
+        way.holds = true;
+        DeviceAsker::Ask what = keysFor(QDeadlineTimer(30'000, Qt::PreciseTimer));
+        what.body = body;
+        what.bodyIs = "text/plain"_ba;
+        QList<base::Result<DeviceAsker::Reply>> answers;
+        asker.send(what, {}, [&answers](base::Result<DeviceAsker::Reply> reply) { answers.append(std::move(reply)); });
+        QTRY_COMPARE_WITH_TIMEOUT(way.waiting(), 1, 20'000);
+        QTest::qWait(300); // (what it says first has come)
+        way.cutOff();
+        QTRY_COMPARE_WITH_TIMEOUT(answers.size(), 1, 20'000);
+        QCOMPARE(codeOf(answers.constFirst()), std::string("unreachable"));
+        QCOMPARE(device.count("/api/hid/"), 0);
+        held->store(false);
+    }
+
+    void overHttpsWhatGoesByATimeIsOnTheWireAsAnyOtherQuestionIs_data()
+    {
+        QTest::addColumn<QByteArray>("method");
+        QTest::newRow("POST") << "POST"_ba;
+        QTest::newRow("PATCH") << "PATCH"_ba;
+    }
+
+    // On one connection. Small servers, a controller's among them, read what comes in their own ways, so that what is
+    // held to a time is sent in the very pieces any other question is: the same head to the letter, and as many TLS
+    // records of the same lengths in the same order.
+    void overHttpsWhatGoesByATimeIsOnTheWireAsAnyOtherQuestionIs()
+    {
+        QFETCH(const QByteArray, method);
+        StandIn device([](const Asked&) { return Answered{200, "{}"}; }, tls("first"));
+        device.keepsLines = true;
+        QByteArray plain;
+        device.hearsTheHead = [&plain](const QByteArray& head) { plain = head; };
+        SlowWay way;
+        way.to = device.serverPort();
+        DeviceAsker::Where where = whereOf(device, true);
+        where.address = QUrl(way.address());
+        DeviceAsker asker(where, DeviceAsker::Times{20000, 60000, 60000}, "auth_token"_ba);
+        asker.keepToOneConnection();
+        QVERIFY(answerTo(asker, asking("GET"_ba, u"/redfish/v1"_s), {}, 90000));
+        QByteArray wire;
+        way.hears = [&wire](const QByteArray& piece) { wire += piece; };
+        // (Each TLS record says its length in the fourth and fifth of its first five bytes.)
+        const auto records = [&wire] {
+            QStringList lengths;
+            for (qsizetype at = 0; at + 5 <= wire.size();) {
+                const int length = static_cast<uchar>(wire.at(at + 3)) * 256 + static_cast<uchar>(wire.at(at + 4));
+                lengths.append(u"%1 of kind %2"_s.arg(length).arg(static_cast<uchar>(wire.at(at))));
+                at += 5 + length;
+            }
+            return lengths.join(u", "_s);
+        };
+        QHash<bool, QHash<QString, int>> shapes; // (of one by a time, and of any other)
+        QHash<bool, QByteArray> heads;
+        for (int one = 0; one < 40; ++one) {
+            const bool byATime = one % 2 == 1;
+            wire.clear();
+            DeviceAsker::Ask what = asking(method, u"/redfish/v1/Systems/1/Actions/ComputerSystem.Reset"_s);
+            what.body = R"({"ResetType":"ForceRestart"})"_ba;
+            what.bodyIs = "application/json"_ba;
+            what.doesSomething = true;
+            if (byATime) {
+                what.outBy = QDeadlineTimer(30'000, Qt::PreciseTimer);
+            }
+            QCOMPARE(codeOf(answerTo(asker, what, {}, 90000)), std::string("ok"));
+            QCOMPARE(device.asked.constLast().body, what.body);
+            ++shapes[byATime][records()];
+            heads[byATime] = plain;
+        }
+        QCOMPARE(device.lines, 1);
+        const QHash<QString, int> ofATime = shapes.value(true);
+        for (auto shape = ofATime.cbegin(); shape != ofATime.cend(); ++shape) {
+            qInfo().noquote() << "WIRE" << method << "by a time" << shape.value() << "of 20:" << shape.key();
+        }
+        QCOMPARE(heads.value(true), heads.value(false));
+        QCOMPARE(shapes.value(true), shapes.value(false));
     }
 
     // The forced order of the outside review of 0.2.1: over plain HTTP, this thread busy across a question's time

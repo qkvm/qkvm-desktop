@@ -212,7 +212,7 @@ QVariant WallModel::data(const QModelIndex& index, int role) const
     case ActionRole:
         return tile.action;
     case MetaRole:
-        return tile.meta;
+        return tile.meta();
     case PortsRole:
         return tile.ports;
     case ServerRole:
@@ -249,6 +249,8 @@ QVariant WallModel::data(const QModelIndex& index, int role) const
         return tile.setupLeft;
     case ToneRole:
         return tile.tone.isEmpty() ? tile.state : tile.tone;
+    case LinePartsRole:
+        return QStringList{tile.line.model, tile.line.numbers, tile.line.stays};
     default:
         return {};
     }
@@ -283,7 +285,14 @@ QHash<int, QByteArray> WallModel::roleNames() const
         {KeysUnnamedRole, "keysUnnamed"_ba},
         {SetupLeftRole, "setupLeft"_ba},
         {ToneRole, "tone"_ba},
+        {LinePartsRole, "lineParts"_ba},
     };
+}
+
+QString LineWords::joined(QStringList parts)
+{
+    parts.removeAll(QString());
+    return parts.join(u" · "_s);
 }
 
 WallFilter::WallFilter(QObject* parent) : QSortFilterProxyModel(parent), m_show(u"all"_s)

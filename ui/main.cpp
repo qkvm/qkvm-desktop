@@ -187,12 +187,13 @@ int main(int argc, char* argv[])
         return 1;
     }
     // One copy of this account writes its profile, in whatever Windows session it runs (outside review of 0.1.2, C3):
-    // the lock of a file beside the settings, kept until all of this copy's own is over. (Not until the process is: a
-    // file that is still being written then, on a slow disk, is one that a start in that half minute, ui::LastEnd's,
-    // reads as it was before. Kept for that long, such a start could only say that qKVM is running.) Held by a copy in
-    // another session: said, and the program ends; held by an uninstall at work: ended at once, without a word. Where
-    // it cannot be told: said.
-    const qkvm::ui::ProfileLock writes(qkvm::core::profile::runningFile(qkvm::core::Settings::usualFile()));
+    // the lock of a file beside the settings, kept until all of this copy's own is over, and until the process is where
+    // a file is still being written then, on a slow disk. Held by a copy that is ending so: waited for, a little longer
+    // than ui::LastEnd gives it (31 s), so that what it wrote is what this one reads. Held by a copy in another
+    // session: said, and the program ends; held by an uninstall at work: ended at once, without a word. Where it cannot
+    // be told: said.
+    const qkvm::ui::ProfileLock writes(qkvm::core::profile::runningFile(qkvm::core::Settings::usualFile()),
+                                       std::chrono::seconds(35));
     if (!writes.taken()) {
         if (writes.heldElsewhere() && setupAtWork()) {
             return 0;

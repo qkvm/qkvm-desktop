@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QPointer>
+#include <QUrl>
 #include <QtGlobal>
 
 namespace qkvm::core {
@@ -25,6 +26,9 @@ class JetKvmConnection;
 //   its keyboard as a connection ends, never of a mouse button. Where one ended with a key or a button of the
 //   program's down, or maybe down, the next begins with "nothing down" (JetKvmConnection), the absolute mouse let go
 //   of where it was last put, over any connection.
+// * Where the power light its ATX extension reads was found not to be wired to it (PowerLight): the address of the
+//   JetKVM it was found at, so that nothing of it is taken for another's after its address was changed; empty: none
+//   was. Written by its driver at each look over its connection.
 //
 // On the interface thread.
 struct JetKvmKept {
@@ -42,6 +46,7 @@ struct JetKvmKept {
         int y = 0;
     };
     Leftover leftover;
+    QUrl lightNotWiredAt;
 
     enum class Word { StepAside, OwnNewOne };
     // Whose another viewer's word is, heard over the connection of `serial` (design 3.4's table): over the

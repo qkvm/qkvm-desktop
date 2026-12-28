@@ -39,6 +39,7 @@
 
 #include <qkvm/core/tls.h>
 
+#include "alone_on_ports.h"
 #include "stand_in.h"
 #include "thread_held.h"
 
@@ -121,11 +122,12 @@ void forgetAskedAt(const std::shared_ptr<AskedAtAPlace>& place);
 
 class SignerFarAway : public QObject {
 public:
-    // At the first of the stalls' ports that is free (one is taken where a second run of the same program listens).
+    // At the first of the stalls' ports that is free. (A second run of the same program waits for this one to be over:
+    // AloneOnPorts.)
     // `toldFirst`: this program's first so many askings are refused at once, and only the ones after them are held (a
     // judgement after the handshake's, which asks anew).
     explicit SignerFarAway(const Stalls& stalls, int toldFirst = 0)
-        : m_name(stalls.name), m_place(std::make_shared<AskedAtAPlace>())
+        : m_alone(QString::fromLatin1(stalls.name)), m_name(stalls.name), m_place(std::make_shared<AskedAtAPlace>())
     {
         m_place->ports = stalls.ports;
         m_place->toldFirst = toldFirst;
@@ -144,7 +146,8 @@ public:
     // it fetches here, as it shows its certificate, and the place has to answer that meanwhile (seen: a question to a
     // StandIn never answered in 20 s, with the place on the test's thread).
     explicit SignerFarAway(const Fetches& fetches)
-        : m_name(fetches.name), m_place(std::make_shared<AskedAtAPlace>()), m_answersAll(true)
+        : m_alone(QString::fromLatin1(fetches.name)), m_name(fetches.name), m_place(std::make_shared<AskedAtAPlace>()),
+          m_answersAll(true)
     {
         m_place->ports = {fetches.http, fetches.ldap, 0};
         m_place->holds = false;
@@ -309,6 +312,8 @@ private:
         return fetch->program == QCoreApplication::applicationPid();
     }
 
+    // Before all that listens, and given back after it: a second copy of the same program waits for its ports.
+    AloneOnPorts m_alone;
     const char* m_name;
     std::shared_ptr<AskedAtAPlace> m_place;
     bool m_answersAll = false;

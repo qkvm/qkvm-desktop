@@ -136,8 +136,46 @@ private slots:
         QVERIFY(!deviceActivityFrom(R"({"entries":[],"more":false,"missing":0})"));
         QVERIFY(
             !deviceActivityFrom(R"({"entries":[],"more":false,"missing":{"count":-1,"since":100,"why":"disk full"}})"));
-        QVERIFY(
-            !deviceActivityFrom(R"({"entries":[{"time":"yesterday","event":"action"}],"more":false,"missing":null})"));
+        QVERIFY(!deviceActivityFrom(R"({"entries":{},"more":false,"missing":null})"));
+        QVERIFY(!deviceActivityFrom(R"({"entries":[],"more":0,"missing":null})"));
+    }
+
+    // One entry of another shape empties no list: a server writes a machine's links from before as an object in `was`
+    // ("open_in_changed", in every version until 0.6.1, and in the logs people have for good), and whoever had changed
+    // them twice saw nothing of that machine's activity at all. It is shown with less in it, and one that does not say
+    // when, or what, is left out.
+    void anEntryOfAnotherShapeEmptiesNoList()
+    {
+        const auto found = deviceActivityFrom(R"({"entries":[
+            {"time":400,"user":"admin","event":"action","name":"Restart","action":"reset"},
+            {"time":390,"user":"admin","event":"open_in_changed","open_in":{"web":"a.example"},
+             "was":{"web":"b.example"}},
+            {"time":380,"user":["admin"],"event":"live_control","on":"yes","name":7,"action":{},"state":[],"from":1,
+             "by":false,"why":{},"code":5,"error":{},"note":[]},
+            {"time":"yesterday","event":"action"},
+            {"event":"action"},
+            {"time":370,"event":17},
+            {"time":370,"event":""},
+            "a line",
+            {"time":360,"user":"operator","event":"alert","state":"offline","was":"online"}],
+            "more":true,"missing":null})");
+        QVERIFY(found);
+        QVERIFY(found.value().more);
+        const auto& entries = found.value().entries;
+        QCOMPARE(entries.size(), 4);
+        QCOMPARE(entries[0].name, u"Restart"_s);
+        QCOMPARE(entries[1].at, 390.0);
+        QCOMPARE(entries[1].user, u"admin"_s);
+        QCOMPARE(entries[1].event, u"open_in_changed"_s);
+        QVERIFY(entries[1].was.isEmpty());
+        QCOMPARE(entries[2].event, u"live_control"_s);
+        QVERIFY(!entries[2].on.has_value());
+        for (const QString& said : {entries[2].user, entries[2].name, entries[2].action, entries[2].state,
+                                    entries[2].from, entries[2].by, entries[2].why, entries[2].code, entries[2].said}) {
+            QVERIFY(said.isEmpty());
+        }
+        QCOMPARE(entries[3].at, 360.0);
+        QCOMPARE(entries[3].was, u"online"_s);
     }
 
     // (0.6.0) What the log is short of is either lost, or only not written yet, which the server says by the first
@@ -201,16 +239,21 @@ private slots:
         QCOMPARE(entries[3].said, u"The screen stood still, and the lights of its keyboard did not answer."_s);
         QVERIFY(entries[3].picture.isEmpty());
         QCOMPARE(entries[4].minutes, std::optional<int>(15));
-        // What is not of the server's shape is refused whole, as every other field is.
+        // What is not of the server's shape is as if it were not said, and the entry is shown without it. (Before 0.6.1
+        // the whole answer was refused for it, as for every other field.)
         for (const QByteArray& entry :
              {QByteArray(R"({"time":1,"event":"alert","minutes":"thirty"})"),
               QByteArray(R"({"time":1,"event":"alert","minutes":2.5})"),
+              QByteArray(R"({"time":1,"event":"alert","minutes":1000001})"),
               QByteArray(R"({"time":1,"event":"alert","back":"yes"})"),
               QByteArray(R"({"time":1,"event":"alert","watch":7})"),
-              QByteArray(R"({"time":1,"event":"alert","picture":17})"),
+              QByteArray(R"({"time":1,"event":"alert","picture":17,"picture_at":290.5})"),
               QByteArray(R"({"time":1,"event":"alert","picture":"17","picture_at":"then"})")}) {
-            QVERIFY2(!deviceActivityFrom(R"({"entries":[)" + entry + R"(],"more":false,"missing":null})"),
-                     entry.constData());
+            const auto one = deviceActivityFrom(R"({"entries":[)" + entry + R"(],"more":false,"missing":null})");
+            QVERIFY2(one && one.value().entries.size() == 1, entry.constData());
+            const auto& shown = one.value().entries[0];
+            QVERIFY2(!shown.minutes && !shown.back && shown.watch.isEmpty() && !shown.pictureAt, entry.constData());
+            QCOMPARE(shown.picture, entry.contains("\"17\"") ? u"17"_s : QString());
         }
     }
 };

@@ -1005,7 +1005,7 @@ private slots:
         QElapsedTimer took;
         took.start();
         auto done = doneBy(device, u"atx_power"_s);
-        QCOMPARE(note(done), u"pressed, but the computer is still off"_s);
+        QCOMPARE(note(done), u"pressed, but its power light stays out"_s);
         QVERIFY(took.elapsed() >= pace.pressHeldMs + pace.seenWithinMs);
         // The board that says nothing of the computer after the press.
         QCOMPARE(lookedAt(device).power, std::optional<bool>(false));
@@ -1056,14 +1056,15 @@ private slots:
     // done once the screen is seen to change from that after the button is let go (a tenth of its squares, its signal
     // going or coming, its size), else done all the same and said pressed and not seen to change, never "not carried
     // out". A pointer that moves is no change. Where the screen cannot be read before in a way a change can be told by
-    // (no picture that can be read, or none in time), it is done when the button is let go, as before.
+    // (no picture that can be read, or none in time), or no picture can be compared here, it is done when the button is
+    // let go, and says that qKVM did not see what became of it: a plain "done" until 0.6.1.
     void aResetIsJudgedByTheScreen_data()
     {
         QTest::addColumn<QByteArray>("after");   // the picture's last byte after the press ("" for the same)
         QTest::addColumn<bool>("signalAfter");   // whether the computer sends a picture after the press
         QTest::addColumn<bool>("darkBefore");    // ...and before it
         QTest::addColumn<int>("pictureAfterMs"); // how late the KVM answers a picture
-        QTest::addColumn<QString>("said");       // the press's note ("-": done when let go, nothing looked for)
+        QTest::addColumn<QString>("said");       // the press's note ("-": done when let go, nothing looked at)
         QTest::addColumn<bool>("reads");         // a picture can be read here (Pace::shrinkBy)
         const QString notSeen = u"pressed; its screen was not seen to change within 1.5 seconds, and some machines "
                                 u"keep their picture a while through a restart: look at it before pressing again"_s;
@@ -1076,7 +1077,7 @@ private slots:
         QTest::newRow("dark, and a signal comes") << QByteArray("a") << true << true << 0 << QString() << true;
         QTest::newRow("dark, and stays so") << QByteArray() << false << true << 0 << dark << true;
         QTest::newRow("a picture that cannot be read") << QByteArray("x") << true << false << 0 << u"-"_s << true;
-        QTest::newRow("a picture that comes too late") << QByteArray("z") << true << false << 1500 << u"-"_s << true;
+        QTest::newRow("a picture that comes too late") << QByteArray("z") << true << false << 4000 << u"-"_s << true;
         QTest::newRow("no picture can be read here") << QByteArray("z") << true << false << 0 << u"-"_s << false;
     }
     void aResetIsJudgedByTheScreen()
@@ -1098,7 +1099,9 @@ private slots:
         }
         pace.resetLookEveryMs = 100;
         pace.resetBeforeWithinMs = 1000;
-        pace.patienceMs = 3000; // (a picture that comes late is waited for: what holds it back is the reset's own time)
+        // (A picture that comes late is waited for: what holds it back is the reset's own time.)
+        pace.patienceMs = 6000;
+        pace.quietMs = 6000;
         KvmdDevice device(kvm.where(), u"secret"_s, pace);
         QVERIFY(lookedAt(device).state.size() > 0);
         kvm.pictureAfterMs = pictureAfterMs;
@@ -1124,8 +1127,10 @@ private slots:
             QCOMPARE(kvm.asked("/api/streamer"), looks); // (nothing read)
         }
         if (said == u"-"_s) {
-            QCOMPARE(note(done), QString());
-            QVERIFY2(took.elapsed() < pace.resetBeforeWithinMs + pace.pressHeldMs + 500,
+            QCOMPARE(note(done),
+                     u"pressed; qKVM did not see what became of it: look at the machine before pressing again"_s);
+            // (Not waited for: far from when the late picture would have come, on a busy PC too.)
+            QVERIFY2(took.elapsed() < pace.resetBeforeWithinMs + pace.pressHeldMs + (pictureAfterMs > 0 ? 2500 : 500),
                      qPrintable(QString::number(took.elapsed())));
         } else if (said.isEmpty()) {
             QCOMPARE(note(done), QString());

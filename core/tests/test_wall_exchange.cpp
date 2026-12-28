@@ -2623,8 +2623,9 @@ private slots:
             }
             QVERIFY(twice);
             QTest::qWait(holdMs);
-            static_cast<void>(statusOf(own.wall));
-            QTRY_VERIFY(heardOnlyTheQuestions(stand, 3));
+            // (Its time alone is counted from when the wall had the answers, which on a busy PC is a while after they
+            // were asked for: so the wall is asked until that is over, as a window's wall asks it, and not once.)
+            QTRY_VERIFY((static_cast<void>(statusOf(own.wall)), heardOnlyTheQuestions(stand, 3)));
             inTime = true;
         }
         QVERIFY2(inTime, "five times over, the time was over before it was looked at");

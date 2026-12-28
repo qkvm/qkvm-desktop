@@ -119,6 +119,9 @@ Status statusFrom(const Looked& looked);
 // power light (`leds.power`), as a JetKVM's two lights are read (the owner's decision of 2026-11-19, stricter than the
 // web's `power_said`, which reads the power light alone: review cx4-2 L5).
 std::optional<bool> powerSaid(const QJsonObject& atx);
+// What the board says of its power light alone, whatever its disk light does (PowerLight): GLKVM's word where there is
+// one, which it reads from its board, else `leds.power`; nothing where neither says it.
+std::optional<bool> powerLightSaid(const QJsonObject& atx);
 // Whether a power board's state says that the board is there: only a plain yes. (A Comet's board says "no board" to
 // whoever asks while it answers somebody else, on its line for events too: that says nothing of the board.)
 bool boardIsThere(const QJsonObject& atx);

@@ -930,6 +930,20 @@ LocalWall::Held* LocalWall::held(const QString& id)
     return found == m_held.end() ? nullptr : &*found;
 }
 
+std::shared_ptr<LeftDown> LocalWall::leftDownOf(Held& one, const OwnKvm& kvm)
+{
+    // The same machine: of the same family, at the same address (and of one Proxmox the same guest), and bound to the
+    // same server, PC or guest. Anything else is another, which is told nothing of what was pressed on this one.
+    const std::optional<OwnKvm>& was = one.leftDownOn;
+    const bool same = was && was->kind == kvm.kind && was->address == kvm.address && was->node == kvm.node &&
+                      was->vmid == kvm.vmid && was->machine == kvm.machine;
+    if (!same || one.leftDown == nullptr) {
+        one.leftDown = std::make_shared<LeftDown>();
+    }
+    one.leftDownOn = kvm;
+    return one.leftDown;
+}
+
 std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, const QString& password) const
 {
     // Of its family: a JetKVM's, a VNC server's, a server's controller's, a Proxmox guest's, a PC's with Intel AMT, or
@@ -953,13 +967,18 @@ std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, co
         // (A VNC server's: RFB on its own connection, a vncs:// one held to the certificate it is known by as a kvmd's
         // HTTPS line is; and none of its password where it is said to be known by what is no certificate.)
         VncDevice::Where where{kvm.address, kvm.knownByCertificate, kvm.certificate};
-        return std::make_unique<VncDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.vnc);
+        auto made = std::make_unique<VncDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.vnc);
+        made->keepWith(leftDownOf(one, kvm));
+        return made;
     }
     if (kvm.kind == "redfish"_L1) {
         // (Held to the server it is kept by: which server answers is asked by that before anything goes.)
         RedfishDevice::Where where{QUrl(kvm.address), kvm.user,    kvm.knownByCertificate,
                                    kvm.certificate,   kvm.machine, kvm.serverPlace};
-        return std::make_unique<RedfishDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.redfish);
+        auto made =
+            std::make_unique<RedfishDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.redfish);
+        made->keepWith(leftDownOf(one, kvm));
+        return made;
     }
     if (kvm.kind == "amt"_L1) {
         // (A PC with Intel AMT's: held to the PC it is kept by, which PC answers asked before every command; and none
@@ -970,8 +989,10 @@ std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, co
         // left armed, the one its card's removal forgets.)
         AmtDevice::Times times = m_paces.amtTimes;
         times.overrides = m_paces.redfish.overrides;
-        return std::make_unique<AmtDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.amt,
-                                           std::move(times));
+        auto made = std::make_unique<AmtDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.amt,
+                                                std::move(times));
+        made->keepWith(leftDownOf(one, kvm));
+        return made;
     }
     if (kvm.kind == "proxmox"_L1) {
         // (Held to the guest it was added for: which virtual machine has its number is asked by that before anything
@@ -979,7 +1000,10 @@ std::unique_ptr<OwnDevice> LocalWall::driverFor(Held& one, const OwnKvm& kvm, co
         // (And the boot order a driver of it replaced and has not put back yet, kept with it: keepsBootOrder.)
         ProxmoxDevice::Where where{QUrl(kvm.address),      kvm.node,        kvm.vmid,    kvm.user,
                                    kvm.knownByCertificate, kvm.certificate, kvm.machine, kvm.bootOrderWas};
-        return std::make_unique<ProxmoxDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.proxmox);
+        auto made =
+            std::make_unique<ProxmoxDevice>(std::move(where), savedFor(kvm) ? password : QString(), m_paces.proxmox);
+        made->keepWith(leftDownOf(one, kvm));
+        return made;
     }
     // (No password for a KVM that is said to be known by what is no certificate, whoever hands
     // one over: that is the wall's to keep, whatever a driver does with one.)
@@ -3212,6 +3236,9 @@ base::Result<void> LocalWall::alter(const QString& id, OwnKvm kvm, const std::op
         // Whoever waits for a picture of it asks again, and is answered by the new driver.
         OwnDevice* const driverBefore = one->device.get(); // (there until the next turn of the loop)
         letGo(*one, connecting());
+        // (What was left down on it was left on the machine it was bound to until now, which its driver may have learnt
+        // after it was made: leftDownOf.)
+        one->leftDownOn = was;
         // (Which has no password where the KVM was not asked yet what it is, or is to be asked
         // again under a certificate somebody said yes to: the one that is kept, or was given,
         // stays in the store until it was.)

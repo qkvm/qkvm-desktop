@@ -76,15 +76,14 @@ QString sentenceOf(const core::Status& status)
     return status.errorMessage;
 }
 
-// The right end of the line under a KVM's picture: whose picture it is, how large, whether the
-// computer is on, how warm the KVM is. `screenShown`: a server's screen is on its card in place of its panel.
-QString machineMetaOf(const core::Status& status, bool screenShown)
+// What else is known at the right end of the line under a machine's picture, by its three parts (LineWords): whose
+// picture it is, how large, whether the computer is on, how warm the KVM is; and what is wrong. `screenShown`: a
+// server's screen is on its card in place of its panel. (As app.js, machineParts and metaParts.)
+LineWords lineOf(const core::Status& status, bool screenShown)
 {
-    QStringList parts;
-    // A PC with Intel AMT reached over its plain port: said on its card, every time (app.js, machineText), whatever
-    // else its status says (a status of one with no `picture`, read as a picture's, hid it: the outside security
-    // review of 0.4.0's AMT tile, F2).
-    const QString plain = status.server && status.server->overPlainHttp ? words("over plain HTTP") : QString();
+    QString model;
+    QStringList numbers;
+    QStringList stays;
     // (A server's screen on its card in place of its panel: its line says what the panel would, whatever its status
     // says of a picture: the outside review of 0.4.0, F1, and its security review, F3.)
     if (!status.hasPicture || (status.server && screenShown)) {
@@ -93,84 +92,79 @@ QString machineMetaOf(const core::Status& status, bool screenShown)
         // how large the screen is (its power word was in none of them where it did not: the outside review of 0.4.0's
         // AMT tile, F2).
         if (status.width <= 0 && !screenShown) {
-            parts = QStringList{status.model, plain};
-            parts.removeAll(QString());
-            return parts.join(u" · "_s);
+            model = status.model;
+        } else {
+            if (status.width > 0) {
+                numbers.append(u"%1×%2"_s.arg(status.width).arg(status.height));
+            }
+            if (status.temperature) {
+                numbers.append(u"%1°C"_s.arg(std::lround(*status.temperature)));
+            }
+            // ("Off" is said by the panel alone, as app.js machineParts leaves it out.)
+            if (status.server && status.server->powerWord != "Off"_L1) {
+                stays.append(status.server->powerWord);
+            }
+            if (status.server && status.server->health != "OK"_L1) {
+                stays.append(status.server->health);
+            }
         }
-        if (status.width > 0) {
-            parts.append(u"%1×%2"_s.arg(status.width).arg(status.height));
+    } else {
+        if (status.shownPort >= 0) {
+            numbers.append(portName(status.ports[status.shownPort], status.shownPort));
         }
-        // ("Off" is said by the panel alone, as app.js machineText leaves it out.)
-        if (status.server && !status.server->powerWord.isEmpty() && status.server->powerWord != "Off"_L1) {
-            parts.append(status.server->powerWord);
+        if (status.width > 0 && status.height > 0) {
+            numbers.append(u"%1×%2"_s.arg(status.width).arg(status.height));
         }
-        if (status.server && !status.server->health.isEmpty() && status.server->health != "OK"_L1) {
-            parts.append(status.server->health);
+        if (status.powerIsKnown) {
+            // A computer that sends a picture is on. A power light that says otherwise is not wired up,
+            // and "Power off" under a running machine is worse than saying nothing.
+            if (status.power == std::optional<bool>(true)) {
+                numbers.append(words("Power on"));
+            } else if (status.power == std::optional<bool>(false) && status.signal != std::optional<bool>(true) &&
+                       !status.videoUnsure) {
+                // (Not while another computer has come onto the KVM's screen and no look has said its video: unknown is
+                // never "off". The third re-check of the outside review of 0.2.1, t2.1.)
+                stays.append(words("Power off"));
+            } else if (status.power == std::optional<bool>(false) &&
+                       (!status.powerNote.isEmpty() || !status.ports.isEmpty())) {
+                // Off beside a picture: no witness (app.js, machineParts, web 0.3.2). Why, where the wall can say (its
+                // Details say the note); on a KVM with several inputs it cannot, its board perhaps another computer's.
+                stays.append(words("Power unknown"));
+            }
+        }
+        // A Fingerbot paired with the KVM, and its battery where that is low.
+        if (status.fingerbot) {
+            const std::optional<int>& battery = status.fingerbot->battery;
+            if (status.fingerbot->low && battery) {
+                stays.append(words("Fingerbot battery low (%1%)").arg(*battery));
+            } else {
+                numbers.append(words("Fingerbot"));
+            }
+        }
+        if (status.keyboard == std::optional<bool>(false)) {
+            stays.append(words("USB not connected"));
         }
         if (status.temperature) {
-            parts.append(u"%1°C"_s.arg(std::lround(*status.temperature)));
-        }
-        if (!plain.isEmpty()) {
-            parts.append(plain);
-        }
-        return parts.join(u" · "_s);
-    }
-    if (status.shownPort >= 0) {
-        parts.append(portName(status.ports[status.shownPort], status.shownPort));
-    }
-    if (status.width > 0 && status.height > 0) {
-        parts.append(u"%1×%2"_s.arg(status.width).arg(status.height));
-    }
-    if (status.powerIsKnown) {
-        // A computer that sends a picture is on. A power light that says otherwise is not wired up,
-        // and "Power off" under a running machine is worse than saying nothing.
-        if (status.power == std::optional<bool>(true)) {
-            parts.append(words("Power on"));
-        } else if (status.power == std::optional<bool>(false) && status.signal != std::optional<bool>(true) &&
-                   !status.videoUnsure) {
-            // (Not while another computer has come onto the KVM's screen and no look has said its video: unknown is
-            // never "off". The third re-check of the outside review of 0.2.1, t2.1.)
-            parts.append(words("Power off"));
-        } else if (status.power == std::optional<bool>(false) &&
-                   (!status.powerNote.isEmpty() || !status.ports.isEmpty())) {
-            // Off beside a picture: no witness (app.js, machineText, web 0.3.2). Why, where the wall can say (its
-            // Details say the note); on a KVM with several inputs it cannot, its board perhaps another computer's.
-            parts.append(words("Power unknown"));
+            numbers.append(u"%1°C"_s.arg(std::lround(*status.temperature)));
         }
     }
-    // A Fingerbot paired with the KVM, and its battery where that is low.
-    if (status.fingerbot) {
-        const std::optional<int>& battery = status.fingerbot->battery;
-        parts.append(status.fingerbot->low && battery ? words("Fingerbot battery low (%1%)").arg(*battery)
-                                                      : words("Fingerbot"));
-    }
-    if (status.keyboard == std::optional<bool>(false)) {
-        parts.append(words("USB not connected"));
-    }
-    if (status.temperature) {
-        parts.append(u"%1°C"_s.arg(std::lround(*status.temperature)));
-    }
-    if (!plain.isEmpty()) {
-        parts.append(plain);
-    }
-    return parts.join(u" · "_s);
-}
-
-// And after it what is in the machine's virtual drive, said to everybody who sees the card, a server's too (app.js,
-// metaText): "CD: debian-13.iso".
-QString metaOf(const core::Status& status, bool screenShown)
-{
-    QStringList parts{machineMetaOf(status, screenShown)};
+    // And after it what is in the machine's virtual drive, said to everybody who sees the card, a server's too:
+    // "CD: debian-13.iso".
     if (status.media) {
         const QString& drive = status.media->drive;
         const QString kind = drive == "cd"_L1      ? words("CD")
                              : drive == "flash"_L1 ? words("Flash")
                              : drive == "disk"_L1  ? words("Disk")
                                                    : words("Media");
-        parts.append(words("%1: %2").arg(kind, status.media->name));
+        numbers.append(words("%1: %2").arg(kind, status.media->name));
     }
-    parts.removeAll(QString());
-    return parts.join(u" · "_s);
+    // A PC with Intel AMT reached over its plain port: said on its card, every time (app.js, machineParts), whatever
+    // else its status says (a status of one with no `picture`, read as a picture's, hid it: the outside security
+    // review of 0.4.0's AMT tile, F2).
+    if (status.server && status.server->overPlainHttp) {
+        stays.append(words("over plain HTTP"));
+    }
+    return {model, LineWords::joined(numbers), LineWords::joined(stays)};
 }
 
 QVariantList portsOf(const core::Machine& machine, const core::Status& status)
@@ -366,10 +360,22 @@ QString ago(int seconds)
     return words("%1 d ago").arg(std::lround(seconds / 86400.0));
 }
 
+namespace {
+
+// A still from before, of a server whose status says why there is no newer one: it is not shown, and what its card says
+// in its place is the reason. (Its picture may be asked for again meanwhile, and the next that comes is shown as it
+// comes, once its status has nothing against it: the page's `pictured`.)
+bool keptFromBefore(const core::Status* status, const std::optional<StillCame>& still)
+{
+    return still && status != nullptr && status->server && !status->server->noScreen.isEmpty();
+}
+
+} // namespace
+
 QString viewNoteOf(const core::Machine& machine, const core::Status* status, const std::optional<StillCame>& still,
                    bool large)
 {
-    const bool screen = core::hasAScreenToShow(machine, status);
+    const bool screen = core::hasAScreenToShow(machine, status) && !keptFromBefore(status, still);
     const QString which = core::amtViewOf(machine, status);
     if (which.isEmpty()) {
         return screen ? stillNote(still, words("still")) : QString();
@@ -394,9 +400,9 @@ WallTile cardFor(const core::Machine& machine, const core::Status* status, quint
                  const std::optional<StillCame>& still)
 {
     // The end of its line: what it says otherwise, and what it says of what it shows.
-    const auto withNote = [&](const QString& meta, bool large) {
-        const QString note = viewNoteOf(machine, status, still, large);
-        return meta.isEmpty() ? note : note.isEmpty() ? meta : meta + u" · "_s + note;
+    const auto withNote = [&](LineWords line, bool large) {
+        line.stays = LineWords::joined({line.stays, viewNoteOf(machine, status, still, large)});
+        return line;
     };
     WallTile tile;
     tile.key = machine.id;
@@ -422,8 +428,8 @@ WallTile cardFor(const core::Machine& machine, const core::Status* status, quint
         tile.label = labelOf(tile.state, nullptr);
         tile.title = titleOf(tile.state);
         // (A PC with Intel AMT says its view by the wall's word until then.)
-        tile.meta = withNote({}, false);
-        tile.largeMeta = withNote({}, true);
+        tile.line = withNote({}, false);
+        tile.largeMeta = withNote({}, true).whole();
         return tile;
     }
     tile.state = status->state;
@@ -432,10 +438,11 @@ WallTile cardFor(const core::Machine& machine, const core::Status* status, quint
     // (Whether a server's screen is on its card in place of its panel, below: its line says what the panel would.)
     const bool runs = status->state == "online"_L1 || status->state == "error"_L1;
     // (Never the picture of a PC with Intel AMT in health only, whatever was handed over.)
-    const bool screenShown =
-        status->server && stream != 0 && hasFrame && runs && core::hasAScreenToShow(machine, status);
-    tile.meta = withNote(metaOf(*status, screenShown), false);
-    tile.largeMeta = withNote(metaOf(*status, screenShown), true);
+    const bool screenShown = status->server && stream != 0 && hasFrame && runs &&
+                             core::hasAScreenToShow(machine, status) && !keptFromBefore(status, still);
+    const LineWords line = lineOf(*status, screenShown);
+    tile.line = withNote(line, false);
+    tile.largeMeta = withNote(line, true).whole();
     // Why its power is unknown, in the wall's words, for its Details (app.js, powerNote): of a machine with a picture.
     // And a shutdown that is late (a PC with Intel AMT), which the line under its screen has no room for: whether or
     // not its status says it has a picture (the outside review of 0.4.0, F1, and its security review, F3).

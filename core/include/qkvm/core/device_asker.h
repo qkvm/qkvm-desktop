@@ -152,21 +152,28 @@ public:
         // in by then. Past then before it is handed over: refused, nothing made (tooLate). Over HTTPS a line made for
         // it that the two agree on later is stopped then, before a byte of it goes (tooLate), and one not agreed on by
         // then is let go of then (tooLate: nothing goes over TLS before that); whether a line was made for it is Qt's
-        // word (socketStartedConnecting), and a question on a line kept is never let go of for its time, however late
-        // its answer. One with a body Qt starts a turn after it was made: past its time by then, it is not started, and
-        // nothing of it goes (tooLate; the outside review of 0.2.1, 1.1: this thread held across its time, it went
-        // later). Not held: Qt's own thread, held between that start and its write on a line kept, writes it later all
-        // the same; nothing of Qt's looks at its time there. Over plain HTTP, where nothing of Qt's tells when a line
-        // is let in or a question goes out, it
-        // goes on a line of this program's own (own_line_reply.h; kept from the answer before where this asker is held
-        // to one connection), whose own thread looks at the time the moment before its socket has the question, the one
-        // place it leaves this program: past it, none of it goes (tooLate); one not said to its line by then (the line
-        // not let in) is let go of then, and nothing went either. Nor does any of it go there where the device said
-        // something on the line made for it before it was asked: that is another word (spokeFirst). And one that went
-        // there is asked no second time where its line falls, a GET neither (told as a line that fell); over HTTPS Qt
-        // may ask a GET again, on a line agreed on in time. So it is never sent later than its time, and never answered
-        // "done" unsaid (the outside review of 0.2.1). Not with `endless`: such a question is not fit to be sent.
-        // Forever: no such time.
+        // word (socketStartedConnecting), and a question that went on a line kept is never let go of for its time,
+        // however late its answer. One with a body Qt starts a turn after it was made: past its time by then, it is not
+        // started, and nothing of it goes (tooLate; the outside review of 0.2.1, 1.1: this thread held across its time,
+        // it went later); and Qt comes for its body as it is about to write it, where it is looked at the last time
+        // (TimedBody). It waits behind no other question of this asker's: one with a body has a line made for it alone
+        // where as many are out as Qt has lines to one device, and one that sends nothing where any is, as nobody could
+        // look at its time on whichever line it went, nor say whether it went (before 0.6.1 either waited for one of
+        // them to be answered, and went then, told as "done": an image's drive went to whichever computer was on
+        // screen by then). A line made after the read costs a part of the time it gave: where both can go on one line,
+        // the read is asked on an asker of its own (KvmdDevice::lineOfItsOwn). An asker of one connection
+        // (keepToOneConnection) keeps to that one: what waits there behind another is held to its time by
+        // its body. Not held: one that sends nothing, on a line kept, where Qt's own thread is held between that start
+        // and its write; nothing of Qt's looks at its time there. Over plain HTTP, where nothing of Qt's tells when a
+        // line is let in or a question goes out, it goes on a line of this program's own (own_line_reply.h; kept from
+        // the answer before where this asker is held to one connection), whose own thread looks at the time the moment
+        // before its socket has the question, the one place it leaves this program: past it, none of it goes (tooLate);
+        // one not said to its line by then (the line not let in) is let go of then, and nothing went either. Nor does
+        // any of it go there where the device said something on the line made for it before it was asked: that is
+        // another word (spokeFirst). And one that went there is asked no second time where its line falls, a GET
+        // neither (told as a line that fell); over HTTPS Qt may ask a GET again, on a line agreed on in time. So it is
+        // never sent later than its time, and never answered "done" unsaid (the outside review of 0.2.1). Not with
+        // `endless`: such a question is not fit to be sent. Forever: no such time.
         QDeadlineTimer outBy{QDeadlineTimer::Forever};
         // Whom it is for, where whoever that is may go while it is out and its line stays (a sign-in, and a two-factor
         // code: what the device says to them is heard by their line where their driver was let go of meanwhile, as by
@@ -384,6 +391,9 @@ private:
     // Ended off the interface thread, its questions with it here (network_end.h): its end may wait five seconds.
     OwnNetwork m_network = ownNetwork();
     LinesOnWindowsWord m_onWindowsWord; // (m_network's, and the managers that take its place where they have to)
+    // What is out over HTTPS on the lines Qt shares among this asker's questions (those that are over among them until
+    // the next is asked): what goes by a time goes behind none of them (Ask::outBy).
+    QList<QPointer<QNetworkReply>> m_onQtsLines;
     QByteArray m_shownCertificate;
     bool m_toldItsCertificate = false; // showedItsCertificate was said
     bool m_oneConnection = false;      // keepToOneConnection

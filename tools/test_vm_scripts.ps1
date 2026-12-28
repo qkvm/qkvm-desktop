@@ -802,7 +802,7 @@ public static class QkvmVmWindows {
     Check 'Wait-Until and Invoke-Setup are timed by the monotonic clock' { Find-NotMonotonic $tree @('Get-Clock', 'Wait-Until', 'Invoke-Setup') }
 
     # --- the titles of a profile's own views (steps 04 and 06)
-    foreach ($version in '0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0', '0.6.0') {
+    foreach ($version in '0.1.0', '0.1.1', '0.1.2', '0.2.0', '0.2.1', '0.3.0', '0.4.0', '0.5.0', '0.6.0', '0.6.1') {
         Check "the titles of $version's views are the program's" {
             $titles = @(Get-ProfileTitles (Join-Path $Fixtures "$version\profile\settings.json"))
             $expected = @('Rack A - This PC - qKVM', '127.0.0.1:47391 - qKVM')

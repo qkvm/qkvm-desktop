@@ -286,7 +286,11 @@ void KvmdDevice::send(const Ask& question, const QByteArray& token, std::functio
     // (Where a redirect says to go is read of every answer: kvm::httpsInstead.)
     Ask asked = question;
     asked.headersAsSent.append("location"_ba);
-    m_asker.send(asked, token, [done = std::move(done)](base::Result<DeviceAsker::Reply> reply) {
+    DeviceAsker& line = question.on ? *question.on : m_asker;
+    line.send(asked, token, [this, on = question.on, done = std::move(done)](base::Result<DeviceAsker::Reply> reply) {
+        if (on) {
+            heardOn(*on, reply.ok());
+        }
         if (!reply) {
             done(reply.error());
             return;
@@ -321,13 +325,16 @@ void KvmdDevice::request(const Ask& question, std::function<void(base::Result<Re
     }
     // Its read first, where it has one (Ask::readFirst): it goes only on that, by the time that gives, or not at all.
     if (question.readFirst && !tries.read) {
-        question.readFirst([this, question, tries, done = std::move(done)](std::optional<base::Error> refused,
-                                                                           QDeadlineTimer by) mutable {
+        Ask going = question;
+        if (!going.on) {
+            going.on = lineOfItsOwn();
+        }
+        question.readFirst(going.on, [this, going, tries, done = std::move(done)](std::optional<base::Error> refused,
+                                                                                  QDeadlineTimer by) mutable {
             if (refused) {
                 done(std::move(*refused));
                 return;
             }
-            Ask going = question;
             going.outBy = by;
             tries.read = true;
             request(going, std::move(done), tries);
@@ -569,6 +576,18 @@ DeviceAsker* KvmdDevice::lineForASignIn()
     }
     connect(line, &DeviceAsker::showedItsCertificate, this, &KvmdDevice::showed);
     return line;
+}
+
+KvmdDevice::Ask::Line KvmdDevice::lineOfItsOwn()
+{
+    DeviceAsker* const line = lineForASignIn();
+    line->keepToOneConnection();
+    // (This driver's child: it goes with it, whoever holds it still. And never from inside an answer of its own.)
+    return {line, [its = QPointer(line)](DeviceAsker* /*gone or not*/) {
+                if (its != nullptr) {
+                    its->deleteLater();
+                }
+            }};
 }
 
 void KvmdDevice::signIn()
@@ -1185,6 +1204,7 @@ void KvmdDevice::lookFurther(const QJsonObject& streamer)
         if (videoForgotten) {
             forgetTheVideoOf(status);
         }
+        seeTheLight(gathered->looked.atx, status);
         keepTheBoard(status);
         lookOver(std::move(status), newerRead, videoForgotten);
     };
@@ -1370,6 +1390,12 @@ void KvmdDevice::keepWith(std::shared_ptr<KvmdKept> kept)
         m_looksNamingNoInput = 0;
     } else {
         m_kept->videoUnknownBy.clear();
+    }
+    // (And that its power light is not wired to its board, as the one before found it: seeTheLight.)
+    if (!m_kept->lightNotWiredBy.isEmpty() && m_kept->lightNotWiredBy == keptKey()) {
+        m_light.foundNotWired();
+    } else {
+        m_kept->lightNotWiredBy.clear();
     }
 }
 
@@ -1686,6 +1712,16 @@ void KvmdDevice::noteThePower(Status& status)
         status.powerNoteCode = u"power_led_unwired"_s;
         status.powerNote = u"The KVM's board says the power light is off while the screen shows a picture: its "
                            "power-LED wires are probably not connected."_s;
+    }
+}
+
+void KvmdDevice::seeTheLight(const std::optional<QJsonObject>& board, const Status& status)
+{
+    const bool several = !status.ports.isEmpty() || severalShown();
+    m_light.seen(board && kvmd::boardIsThere(*board) ? kvmd::powerLightSaid(*board) : std::nullopt,
+                 several ? std::nullopt : status.signal, now(), m_pace.lightOutMs);
+    if (m_kept) {
+        m_kept->lightNotWiredBy = m_light.notWired() ? keptKey() : QByteArray();
     }
 }
 
@@ -2229,6 +2265,11 @@ bool KvmdDevice::noWitnessOfThePower(std::optional<bool> boardSays) const
             (m_status && (m_status->signal == std::optional<bool>(true) || m_videoUnknownFrom.has_value())));
 }
 
+bool KvmdDevice::offIsNotKnown(bool saysNoPicture) const
+{
+    return !severalShown() && (!saysNoPicture || m_light.notWired() || noWitnessOfThePower(false));
+}
+
 base::Error KvmdDevice::powerUnknown() const
 {
     // Its video not known while its switch, looks in a row, names no input on screen (it fails, or says it has none):
@@ -2279,7 +2320,7 @@ void KvmdDevice::act(const Action& what, std::function<void(base::Result<Done>)>
     actAfterARead(what, {}, std::move(done));
 }
 
-void KvmdDevice::actAfterARead(const Action& what, std::function<void(const Ask::ReadThen&)> readFirst,
+void KvmdDevice::actAfterARead(const Action& what, Ask::ReadFirst readFirst,
                                std::function<void(base::Result<Done>)> done, ChosenByTheBoard chosen)
 {
     // (The owner's rule of 2026-11-19, stricter than the web.) Where its board is no witness of the power (the board

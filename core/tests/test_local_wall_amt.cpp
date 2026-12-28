@@ -3,6 +3,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <QCoreApplication>
 #include <QDateTime>
@@ -24,6 +25,7 @@
 #include <qkvm/core/amt_asker.h>
 #include <qkvm/core/amt_device.h>
 #include <qkvm/core/kvmd_device.h>
+#include <qkvm/core/live.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/own_sign_in.h>
 #include <qkvm/core/settings.h>
@@ -31,6 +33,7 @@
 #include <qkvm/core/sign_in_pacing.h>
 
 #include "amt_by_hand.h"
+#include "live_on_the_wall.h"
 #include "memory_secrets.h"
 
 using namespace Qt::StringLiterals;
@@ -38,6 +41,7 @@ namespace base = qkvm::base;
 namespace core = qkvm::core;
 using namespace qkvm::core::testing;
 using core::LocalWall;
+using qkvm::rfb::tests::cameOn;
 
 namespace {
 
@@ -149,7 +153,8 @@ QHash<QString, core::Status> statusOf(LocalWall& wall)
 // Its sign-ins counted on its own (DriverPaces), and its looks as often as the program's.
 class OnTheWall {
 public:
-    OnTheWall(const AmtByHand& engine, const QString& machine)
+    // `itsScreenToo`: its redirection port is where the stand-in has it (two above its own), its session's times short.
+    OnTheWall(const AmtByHand& engine, const QString& machine, bool itsScreenToo = false)
     {
         m_file = m_folder.filePath(u"settings.json"_s);
         QJsonObject pc = fixtureKvms().at(1).toObject();
@@ -166,6 +171,14 @@ public:
         paces.amt.signIns = std::make_shared<core::AmtSignIns>();
         paces.amtTimes.freshMs = 1000;
         paces.amtTimes.retryLookMs = 400;
+        if (itsScreenToo) {
+            core::AmtScreenTimes& screen = paces.amtTimes.screen;
+            screen.redirectionPorts = {{engine.port(), engine.port() + 2}};
+            screen.limits.livePaceMs = 50;
+            screen.limits.lookPaceMs = 100;
+            screen.limits.tickMs = 50;
+            screen.badHoldMs = 100;
+        }
         m_settings = std::make_unique<core::Settings>(m_file);
         m_wall = std::make_unique<LocalWall>(*m_settings, m_secrets, paces);
     }
@@ -296,6 +309,36 @@ private slots:
         QCOMPARE(engine.powerChanges.at(0).asked, 10);
         QVERIFY(wall.mayHaveBeenDone(u"0d0a0003"_s, core::AmtAsker::perhapsDone()));
         QVERIFY(!wall.mayHaveBeenDone(u"0d0a0003"_s, base::Error{"action_failed", "no"}));
+    }
+
+    // What a session the engine ended left down on the PC is let go of by the driver an edit of its card makes, before
+    // anything else goes, what went down last first (until 0.6.1 it went with the driver before, and stayed down).
+    void whatIsDownOnAPcIsLetGoOfAfterAnEditOfItsCard()
+    {
+        AmtByHand engine;
+        QVERIFY(engine.isListening());
+        OnTheWall on(engine, numberOf(engine), true);
+        LocalWall& wall = on.wall();
+        const QString id = u"0d0a0003"_s;
+        QTRY_VERIFY_WITH_TIMEOUT(statusOf(wall).value(id).capabilities.value_or(QStringList()).contains(u"control"_s),
+                                 20'000);
+        std::unique_ptr<core::Live> live = controlledOn(wall, id);
+        QVERIFY(live != nullptr);
+        live->key(0xE0, true); // left Ctrl
+        live->key(0x04, true); // a
+        const std::vector<std::string> down{"key ffe3 down", "key 61 down"};
+        QTRY_VERIFY_WITH_TIMEOUT(cameOn(engine.kvmSessions, engine.wire) == down, 10'000);
+        const int before = engine.kvmSessions;
+        engine.endsItsSessions();
+        QTRY_VERIFY_WITH_TIMEOUT(!live->hasControl(), 10'000);
+        live.reset();
+        // (Its password typed again, as somebody does who thinks that is why it went.)
+        const base::Result<void> saved = wall.change(id, wall.kvms().at(0), u"secret"_s);
+        QVERIFY2(saved.ok(), saved.ok() ? "" : saved.error().message.c_str());
+        live = controlledOn(wall, id);
+        QVERIFY(live != nullptr);
+        QTRY_VERIFY_WITH_TIMEOUT(cameOn(before + 1, engine.wire).size() >= 2, 10'000);
+        QVERIFY(cameOn(before + 1, engine.wire) == (std::vector<std::string>{"key 61 up", "key ffe3 up"}));
     }
 
     // Its view changed (its menu's View, the web's PUT .../view): kept with its card, in the file only where it is not

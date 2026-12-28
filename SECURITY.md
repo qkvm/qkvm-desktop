@@ -166,7 +166,9 @@ reproduce it helps most.
   half a second of the read of the KVM's switch, and its board is read again inside that half
   second, as the last read before the press. Where the KVM's board cannot be read within half a
   second of its switch, as over a slow line, the image is mounted and the restart is refused, said
-  so: nothing is pressed (C4 of the release review of 0.4.0).
+  so: nothing is pressed (C4 of the release review of 0.4.0). An image is connected within half a
+  second of that read too: a KVM, or a web server before it, that closes its connection after each
+  answer needs a new one in that time, and over a slow line every mount there is refused, said so.
 - Known limit: qKVM reads and compares the first 40 characters of a KVM input's label. Keys typed
   for an input whose label was changed only after its 40th character go where the KVM shows it now.
   Another computer put on an input under the same label is told by nothing the KVM says either
@@ -291,12 +293,21 @@ reproduce it helps most.
   Windows sign-in to an address a device chose. A device or server taken on Windows' word that
   does not send its whole chain is refused, and says so. Only Windows' own list of trusted roots
   may still come from `ctldl.windowsupdate.com`, with no sign-in.
-- While somebody searches for devices: the addresses of the private or link-local network
-  chosen for the search (at most a /20), on the ports KVMs answer on. Only when asked. Where
-  Tailscale or NetBird is chosen for the search too (0.5.0), its own command on this PC is run
-  for the list of its machines (`status --json`, nothing else), and at most 256 of them are
-  asked the same, only at addresses of the shared space (100.64.0.0/10). The command is run
-  only where no other account of this PC could have changed it, its folder or a folder above.
+- While somebody searches for devices: the addresses of the networks chosen for the search, on
+  the ports KVMs answer on, with no password and no sign-in. Only when asked, and at most
+  4,096 in one search. Several networks can be chosen (0.6.1). The one ticked at first is this
+  PC's main one: of a real network adapter with a way to the internet, or of the Hyper-V
+  switch such an adapter is under, never of a VPN or another virtual adapter, and at most the
+  254 addresses around this PC. (A VPN into a network of the same numbers has the same
+  addresses: Windows' routes say on which side they are asked, and the line names the VPN.)
+  More can be typed: networks, ranges and addresses, wholly in 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
+  100.64.0.0/10 or 169.254.0.0/16; nothing else is asked. Never asked, whatever they are in,
+  are this PC's own addresses, and 100.100.100.200 and 169.254.169.254, where clouds' metadata
+  services answer. Where Tailscale or NetBird is chosen for the search too (0.5.0), its own
+  command on this PC is run for the list of its machines (`status --json`, nothing else), and
+  at most 256 of them are asked the same, only at addresses of the shared space
+  (100.64.0.0/10). The command is run only where no other account of this PC could have
+  changed it, its folder or a folder above.
 - `download.qkvm.com`, to ask whether a newer release exists, and to fetch one when you ask
   for it (*Settings, Updates, Check automatically* switches the daily check off). Where the
   signed feed names a file of a GitHub release, the file comes from `github.com` and the one
@@ -348,7 +359,8 @@ network connection.
   mutex named with your account's SID, which only your account may use; which copy writes your
   settings, in whatever session of your account it runs (signed in at the PC and by Remote
   Desktop at once), is a lock on an empty file beside them, `settings.json.running`, which
-  Windows lets go of when the copy ends. A second copy of your account in another session says
+  Windows lets go of when the copy ends. A copy started while the one before it still writes its
+  last files, on a slow disk, waits for it (0.6.1). A second copy of your account in another session says
   so and ends; another account's copy in the same session (Run as different user) is that
   account's, with its own settings, and keeps nobody out. The mutex Setup and earlier versions
   look for, `Local\QKVM Desktop`, is still made while a copy runs, with a list that admits only
@@ -422,9 +434,9 @@ network connection.
 - Each release lists the SHA-256 of its files in `SHA256SUMS`, on its GitHub release page.
   Check the setup before you run it, or the ZIP before you unpack it:
 
-      Get-FileHash .\qKVM-Desktop-0.6.0-windows-setup.exe -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.6.0-windows-x64.zip -Algorithm SHA256
-      Get-FileHash .\qKVM-Desktop-0.6.0-windows-arm64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.6.1-windows-setup.exe -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.6.1-windows-x64.zip -Algorithm SHA256
+      Get-FileHash .\qKVM-Desktop-0.6.1-windows-arm64.zip -Algorithm SHA256
 
   A different value means: do not run it.
 - From 0.4.0 each release also lists what it ships, in `qKVM-Desktop-<version>-sbom.cdx.json` (an

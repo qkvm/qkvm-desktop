@@ -21,6 +21,7 @@
 #include <qkvm/core/kvmd_device.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/own_sign_in.h>
+#include <qkvm/core/rfb_screen.h>
 #include <qkvm/core/settings.h>
 #include <qkvm/core/sign_in_pacing.h>
 #include <qkvm/core/tls.h>
@@ -631,6 +632,46 @@ private slots:
         QCOMPARE(other.bytesHeard, qint64{0});
     }
 
+    // Asked again and again, a server that shows another certificate went from "error" to "connecting" and back at each
+    // try, and its card lost "Review certificate" for as long: the reason stays until a session is let in.
+    void anotherCertificateIsSaidWhileItIsAskedAgainToo()
+    {
+        SignInPacing pacing;
+        VncByHand server(tlsOf(u"second"_s));
+        VncDevice::Pace pace = quick(pacing);
+        pace.errorHoldMs = 50;
+        pace.backoffMostMs = 50;
+        VncDevice device({server.url(), true, sha256Of(u"first"_s)}, u"secret"_s, pace);
+        const auto isSaid = [](const Status& one) {
+            return one.errorCode == u"cert_mismatch"_s && one.state == u"error"_s;
+        };
+        QVERIFY(isSaid(lookUntil(device, isSaid)));
+        // Looked at at each step of the tries that follow: as one may be begun, and as it is under way.
+        int askedAgain = 0;
+        QStringList otherwise;
+        QElapsedTimer took;
+        took.start();
+        while (askedAgain < 3 && took.elapsed() < 20'000) {
+            if (!device.screen().standing()) {
+                ++askedAgain;
+                for (const bool underWay : {false, true}) {
+                    if (underWay) {
+                        device.look();
+                    }
+                    if (const Status now = device.status(); !isSaid(now)) {
+                        otherwise.append(now.state + u' ' + now.errorCode);
+                    }
+                }
+                static_cast<void>(
+                    QTest::qWaitFor([&device] { return device.screen().standing().has_value(); }, 10'000));
+            }
+            QTest::qWait(5);
+        }
+        QCOMPARE(askedAgain, 3);
+        QVERIFY2(otherwise.isEmpty(), qPrintable(otherwise.join(u" | "_s)));
+        QCOMPARE(server.passwordTries, 0);
+    }
+
     void aSessionRefusedBeforeItsLineIsNoHearingOfTheServer()
     {
         // The second reading's note on the builder's difference 2: only a session that opened its line has heard the
@@ -1031,6 +1072,68 @@ private slots:
         QCOMPARE(farEnd.read.count(BusyFarEnd::keyEvent(0x61, false)), 1);
         QTRY_COMPARE_WITH_TIMEOUT(server.open, 0, 10000);
         QCOMPARE(server.connections, 1);
+    }
+
+    // A screen that stands still answers no asking for what changed: as a session on it says its last, more than one
+    // asking is open. Its line still ends by the server's answers, and not only when its time is over.
+    void onAStillScreenTheLastWordsAreAnsweredToo()
+    {
+        SignInPacing pacing;
+        VncByHand server;
+        BusyFarEnd farEnd(server.port());
+        VncDevice::Pace pace = quick(pacing);
+        pace.screen.heartbeatMs = 200;
+        pace.screen.goodbyeWithinMs = 60'000;
+        auto device = std::make_unique<VncDevice>(at(u"vnc://127.0.0.1:%1"_s.arg(farEnd.port())), u"secret"_s, pace);
+        QCOMPARE(lookUntil(*device, [](const Status& one) { return one.state == u"online"_s; }).state, u"online"_s);
+        const std::unique_ptr<OwnLive> own = device->makeLive();
+        const std::unique_ptr<Live> live = own->open(Live::Need{});
+        const QSignalSpy pictures(live.get(), &Live::pictureCame);
+        QTRY_VERIFY_WITH_TIMEOUT(!pictures.isEmpty(), 5000);
+        server.answersChanges = false;
+        // (Some heartbeats: a pixel asked for outright behind each asking that got no answer.)
+        const QByteArray aPixel("\x03\0\0\0\0\0\0\1\0\1", 10);
+        const auto before = farEnd.read.count(aPixel);
+        QTRY_VERIFY_WITH_TIMEOUT(farEnd.read.count(aPixel) >= before + 3, 10000);
+        live->askControl(true);
+        QTRY_VERIFY_WITH_TIMEOUT(live->hasControl(), 5000);
+        live->key(0x04, true); // a
+        QTRY_COMPARE_WITH_TIMEOUT(server.stillDown().size(), std::size_t{1}, 5000);
+        device.release()->deleteLater();
+        own->end(base::Error{"removed", "The VNC server was taken off the wall"});
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 0, 10000);
+        QCOMPARE(farEnd.read.count(BusyFarEnd::keyEvent(0x61, false)), 1);
+        QCOMPARE(server.connections, 1);
+    }
+
+    // At the program's end nothing is waited for: a session whose server has not answered yet ends its line at once,
+    // behind the "up" it said.
+    void aSessionThatStillWaitsAtTheProgramsEndIsEndedAtOnce()
+    {
+        SignInPacing pacing;
+        VncByHand server;
+        BusyFarEnd farEnd(server.port());
+        VncDevice::Pace pace = quick(pacing);
+        pace.screen.goodbyeWithinMs = 60'000;
+        auto device = std::make_unique<VncDevice>(at(u"vnc://127.0.0.1:%1"_s.arg(farEnd.port())), u"secret"_s, pace);
+        QCOMPARE(lookUntil(*device, [](const Status& one) { return one.state == u"online"_s; }).state, u"online"_s);
+        const std::unique_ptr<OwnLive> own = device->makeLive();
+        const std::unique_ptr<Live> live = own->open(Live::Need{});
+        const QSignalSpy pictures(live.get(), &Live::pictureCame);
+        QTRY_VERIFY_WITH_TIMEOUT(!pictures.isEmpty(), 5000);
+        live->askControl(true);
+        QTRY_VERIFY_WITH_TIMEOUT(live->hasControl(), 5000);
+        live->key(0x04, true); // a
+        QTRY_COMPARE_WITH_TIMEOUT(server.stillDown().size(), std::size_t{1}, 5000);
+        farEnd.keepsTheAnswers = true;
+        device.release()->deleteLater();
+        own->end(base::Error{"removed", "The VNC server was taken off the wall"});
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.read.count(BusyFarEnd::keyEvent(0x61, false)), 1, 5000);
+        QTest::qWait(300);
+        QCOMPARE(farEnd.open, 1); // (it waits)
+        RfbScreen::endEveryLastWord();
+        QTRY_COMPARE_WITH_TIMEOUT(farEnd.open, 0, 10000);
+        QCOMPARE(farEnd.read.count(BusyFarEnd::keyEvent(0x61, false)), 1);
     }
 
     void aVncServerOfTheSettingsIsOnTheWallWithItsSavedPassword()

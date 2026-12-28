@@ -35,6 +35,7 @@
 #include <qkvm/core/kvm_editing.h>
 #include <qkvm/core/kvmd_codes.h>
 #include <qkvm/core/kvmd_device.h>
+#include <qkvm/core/left_down.h>
 #include <qkvm/core/local_wall.h>
 #include <qkvm/core/pacing_file.h>
 #include <qkvm/core/redfish_device.h>
@@ -1347,6 +1348,34 @@ private slots:
         QCOMPARE(found, 0);
         QCOMPARE(held, 1);
         QCOMPARE(secrets.held.all.value(QString::fromLatin1(core::PacingFile::keyName)).size(), 32);
+#endif
+    }
+
+    void theKeysOfATypingLeftDownAreWrittenOverAsTheyGo()
+    {
+#ifndef _DEBUG
+        QSKIP("Only a program built for debugging can look at what it gives back (the debug heap's hook).");
+#else
+        // A text whose line falls in the middle of it leaves the keys it had said, by their keysyms and in their order,
+        // for the next session to let go of (LeftDown): a saved password's among them. Nothing that held them is given
+        // back unwritten, as they are noted, asked for, taken and forgotten.
+        const std::vector<std::uint32_t> typed{'l', 'e', 'f', 't', '4', 'K', 'd', '!'};
+        const WhatIsGivenBack watching(QByteArrayView(reinterpret_cast<const char*>(typed.data()),
+                                                      static_cast<qsizetype>(typed.size() * sizeof(std::uint32_t))));
+        {
+            core::LeftDown left;
+            left.add("one", typed, std::nullopt);
+            QVERIFY(WhatIsGivenBack::heldStill() >= 1); // (the look finds them where they are)
+            QCOMPARE(left.of("one").keys.size(), typed.size());
+            QCOMPARE(left.take("one").keys.size(), typed.size());
+            QCOMPARE(WhatIsGivenBack::heldStill(), 0);
+            left.add("one", typed, std::nullopt);
+            left.forget();
+            QCOMPARE(WhatIsGivenBack::heldStill(), 0);
+            left.add("one", typed, std::nullopt); // (and as it goes itself)
+        }
+        QCOMPARE(WhatIsGivenBack::heldStill(), 0);
+        QCOMPARE(WhatIsGivenBack::holdingIt(), 0);
 #endif
     }
 

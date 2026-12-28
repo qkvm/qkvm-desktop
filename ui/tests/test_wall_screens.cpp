@@ -1,4 +1,7 @@
 #include <algorithm>
+#include <cmath>
+#include <tuple>
+#include <utility>
 
 #include <QScopeGuard>
 
@@ -71,7 +74,7 @@ private slots:
         faulty.name = u"Storage server"_s;
         faulty.state = u"error"_s;
         faulty.stream = 2;
-        faulty.meta = u"1024×768 · Critical"_s;
+        faulty.line = {{}, u"1024×768"_s, u"Critical"_s};
         qkvm::ui::WallTile gone;
         gone.key = u"b"_s;
         gone.name = u"Old server"_s;
@@ -1875,7 +1878,7 @@ private slots:
             tile.host = page;
             tile.group = page;
             tile.label = page;
-            tile.meta = page;
+            tile.line = {page, page, page};
             if (!tile.title.isEmpty()) {
                 tile.title = page;
                 tile.text = page;
@@ -2071,6 +2074,135 @@ private slots:
         QVERIFY(first != nullptr && second != nullptr);
         QCOMPARE(first->property("text").toString(), QString());
         QCOMPARE(second->property("text").toString(), u"192.168.1.22"_s);
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // A machine's name comes first in the line under its picture, whole up to two thirds of the line; what else is
+    // known gives way in its order. (It was down to one letter beside a long model.) The web has the same rule, and its
+    // test looks at the same machines at the same widths.
+    void aMachinesNameComesFirstInItsLine()
+    {
+        const QList<qkvm::ui::WallTile> tiles = machinesByTheirLines();
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        wall.machines()->setTiles(tiles);
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        QTRY_COMPARE(count<qkvm::ui::VideoTile>(window->contentItem()), static_cast<int>(tiles.size()));
+
+        QMap<QString, QMap<int, Line>> seen;
+        for (const int wide : {250, 320, 480, 240, 280, 366, 400, 440}) {
+            for (const qkvm::ui::WallTile& tile : tiles) {
+                QVERIFY2(makeWide(cardOf(window->contentItem(), tile.key), wide), qPrintable(tile.name));
+            }
+            letTheWallComeToRest(window); // (what stands in a row is put in its place as it is drawn)
+            for (const qkvm::ui::WallTile& tile : tiles) {
+                const Line line = lineOn(cardOf(window->contentItem(), tile.key));
+                QCOMPARE(line.whole.size(), 5);
+                seen[tile.name][wide] = line;
+                const QString wrong = wrongWith(line, wide - 2 - 20 - 16);
+                QVERIFY2(wrong.isEmpty(), qPrintable(u"%1 at %2: %3"_s.arg(tile.name).arg(wide).arg(wrong)));
+            }
+            for (const qsizetype number : {0, 1, 2, 3, 4}) {
+                const Line& line = seen[tiles[number].name][wide];
+                QCOMPARE(line.shown[u"cardName"_s], line.whole[u"cardName"_s]);
+            }
+            keepPictureOf(window, u"wall-lines-%1"_s.arg(wide));
+        }
+        // And what goes first where, as somebody sees it. (Widths at which any font is far from the edge.)
+        QCOMPARE(seen[u"office-pc"_s][250].shown[u"cardHost"_s], 0.0);
+        QCOMPARE(seen[u"office-pc"_s][250].shown[u"cardModel"_s], 0.0);
+        QVERIFY(seen[u"office-pc"_s][250].shown[u"cardStays"_s] > 36);
+        QCOMPARE(seen[u"web-01"_s][250].shown[u"cardHost"_s], 0.0);
+        QVERIFY(seen[u"web-01"_s][250].shown[u"cardModel"_s] > 36);
+        const Line& wider = seen[u"office-pc"_s][480];
+        QCOMPARE(wider.shown[u"cardStays"_s], wider.whole[u"cardStays"_s]);
+        QVERIFY(seen[u"works"_s][480].shown[u"cardHost"_s] > 36);
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // What is cut there is whole in the note that comes as the pointer rests on the line, one thing on each of its
+    // lines.
+    void whatIsCutInAMachinesLineIsWholeInItsNote()
+    {
+        QList<qkvm::ui::WallTile> tiles = machinesByTheirLines();
+        const QString why = u"The KVM's board says the power light is off while the screen shows a picture."_s;
+        const QString setup = u"Its next boot may land in the BIOS setup."_s;
+        tiles[3].powerNote = why;
+        tiles[4].setupLeft = setup;
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        wall.machines()->setTiles(tiles);
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        QTRY_COMPARE(count<qkvm::ui::VideoTile>(window->contentItem()), static_cast<int>(tiles.size()));
+        letTheWallComeToRest(window);
+
+        const QList<std::pair<int, QStringList>> notes{
+            {0,
+             {u"office-pc"_s, u"10.1.2.37"_s,
+              u"Example Computers Office Desk 7 · over plain HTTP · Stills, 3 min ago"_s}},
+            {3, {u"bench"_s, u"10.1.2.5"_s, u"1920×1080 · 38°C · Power unknown · USB not connected"_s, why}},
+            {4, {u"installer"_s, u"10.1.2.6"_s, setup, u"1920×1080 · CD: example-linux-13.2-amd64-netinst.iso"_s}},
+            {7, {u"10.1.2.9"_s, u"1920×1080"_s}},
+        };
+        for (const auto& [number, lines] : notes) {
+            const QString whole = lines.join(u'\n');
+            const QQuickItem* line = inCard(cardOf(window->contentItem(), tiles[number].key), u"cardLine"_s);
+            QVERIFY2(line != nullptr, qPrintable(whole));
+            QVERIFY(!says(window->contentItem(), whole));
+            QTest::mouseMove(window, line->mapToScene(QPointF(line->width() / 2, line->height() / 2)).toPoint());
+            QTRY_VERIFY2(says(window->contentItem(), whole), qPrintable(whole));
+            // It goes with the pointer.
+            QTest::mouseMove(window, line->mapToScene(QPointF(line->width() / 2, -20)).toPoint());
+            QTRY_VERIFY2(!says(window->contentItem(), whole), qPrintable(whole));
+        }
+        QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+    // That a machine's next boot may land in the BIOS setup stands in the place of what else is known: it stays, and
+    // its words give way before the name does.
+    void aNextBootIntoTheSetupIsSaidBesideTheWholeName()
+    {
+        QList<qkvm::ui::WallTile> tiles = machinesByTheirLines();
+        tiles[1].setupLeft = u"Its next boot may land in the BIOS setup."_s;
+        qkvm::ui::AboutModel about;
+        qkvm::ui::WallView wall;
+        wall.machines()->setTiles(tiles);
+        qkvm::ui::SessionView session;
+        session.show(signedIn());
+        QQmlApplicationEngine engine;
+        QQuickWindow* window = load(engine, about, session, wall);
+        QVERIFY(window != nullptr);
+        QVERIFY(bringUp(window));
+        QTRY_COMPARE(count<qkvm::ui::VideoTile>(window->contentItem()), static_cast<int>(tiles.size()));
+        const QQuickItem* card = cardOf(window->contentItem(), tiles[1].key);
+        for (const int wide : {240, 250, 260, 320, 480}) {
+            QVERIFY(makeWide(card, wide));
+            letTheWallComeToRest(window);
+            const Line line = lineOn(card);
+            const QQuickItem* mark = inCard(card, u"cardSetupLeft"_s);
+            const QQuickItem* name = inCard(card, u"cardName"_s);
+            QVERIFY(mark != nullptr && name != nullptr);
+            QVERIFY(isSeen(mark));
+            QCOMPARE(line.shown[u"cardName"_s], line.whole[u"cardName"_s]);
+            for (const QString& part : {u"cardModel"_s, u"cardNumbers"_s, u"cardStays"_s}) {
+                QCOMPARE(line.shown[part], 0.0);
+            }
+            const qreal ends = name->mapToItem(card, QPointF(name->width(), 0)).x();
+            const qreal begins = mark->mapToItem(card, QPointF(0, 0)).x();
+            QVERIFY2(begins >= ends + 13, qPrintable(u"%1: %2 behind %3"_s.arg(wide).arg(begins).arg(ends)));
+            // (The words are there from a card on that is not a small one.)
+            QCOMPARE(mark->width() > 13, wide > 252);
+        }
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
     }
 
@@ -3724,6 +3856,121 @@ private slots:
         QTRY_VERIFY(theOne(window, u"enlargedScreen"_s) == nullptr);
         QCOMPARE(seenNamed(window, u"oldVeil"_s), 0);
         QVERIFY2(m_complaints.isEmpty(), qPrintable(m_complaints.join(u'\n')));
+    }
+
+private:
+    // The machines both apps' tests of the line under a picture look at.
+    static QList<qkvm::ui::WallTile> machinesByTheirLines()
+    {
+        const auto machine = [](const QString& name, const QString& host, const qkvm::ui::LineWords& line) {
+            qkvm::ui::WallTile tile;
+            tile.key = name;
+            tile.name = name;
+            tile.host = host;
+            tile.state = u"online"_s;
+            tile.label = u"Online"_s;
+            tile.line = line;
+            return tile;
+        };
+        const QString desk = u"Example Computers Office Desk 7"_s;
+        return {
+            machine(u"office-pc"_s, u"10.1.2.37"_s, {desk, {}, u"over plain HTTP · Stills, 3 min ago"_s}),
+            machine(u"works"_s, u"192.168.100.120"_s, {{}, u"1920×1080 · Power on · 41°C"_s, {}}),
+            machine(u"web-01"_s, u"10.1.2.4"_s, {u"Example Systems Rack Server 1U Gen 10 Plus"_s, {}, {}}),
+            machine(u"bench"_s, u"10.1.2.5"_s, {{}, u"1920×1080 · 38°C"_s, u"Power unknown · USB not connected"_s}),
+            machine(u"installer"_s, u"10.1.2.6"_s, {{}, u"1920×1080 · CD: example-linux-13.2-amd64-netinst.iso"_s, {}}),
+            machine(u"the backup server in the basement, behind the boiler, left"_s, u"10.1.2.7"_s,
+                    {{}, u"1920×1080 · 52°C"_s, {}}),
+            machine(u"the other backup server, in the attic, over the plain port"_s, u"10.1.2.8"_s,
+                    {desk, {}, u"over plain HTTP · Health only"_s}),
+            // (Called by its address, which is not said twice.)
+            machine(u"10.1.2.9"_s, u"10.1.2.9"_s, {{}, u"1920×1080"_s, {}}),
+        };
+    }
+
+    // The line under a card's picture as it is drawn, its parts by their names.
+    struct Line {
+        QMap<QString, qreal> whole; // how wide each of them would be with nothing cut
+        QMap<QString, qreal> shown; // how wide it is; 0: it is not there
+        QMap<QString, qreal> left;  // where it begins, of those that are there
+        QStringList cut;            // which of them end in "..."
+        qreal over = 0;             // how far any of them is out at the side
+    };
+    static Line lineOn(const QQuickItem* card)
+    {
+        Line line;
+        const QQuickItem* all = inCard(card, u"cardLine"_s);
+        for (const QString& name : {u"cardName"_s, u"cardHost"_s, u"cardModel"_s, u"cardNumbers"_s, u"cardStays"_s}) {
+            const QQuickItem* part = inCard(card, name);
+            if (all == nullptr || part == nullptr) {
+                continue;
+            }
+            line.whole[name] = part->implicitWidth();
+            line.shown[name] = isSeen(part) ? part->width() : 0.0;
+            if (line.shown[name] > 0) {
+                line.left[name] = part->mapToItem(all, QPointF(0, 0)).x();
+                line.over = std::max(line.over, line.left[name] + part->width() - (all->width() - 10));
+                if (part->property("truncated").toBool()) {
+                    line.cut.append(name);
+                }
+            }
+        }
+        return line;
+    }
+
+    // What is not as the rule has it, `room` being what the line has beside its dot; empty: nothing.
+    static QString wrongWith(const Line& line, qreal room)
+    {
+        // The rule in its numbers, as the web's test has it.
+        QMap<QString, qreal> due{{u"cardName"_s, std::min(line.whole[u"cardName"_s], room * 2 / 3)}};
+        qreal rest = room - 8 - 6 - due[u"cardName"_s];
+        for (const auto& [part, least, before] :
+             {std::tuple(u"cardStays"_s, 0.0, 0.0), std::tuple(u"cardNumbers"_s, 36.0, 0.0),
+              std::tuple(u"cardModel"_s, 36.0, 0.0), std::tuple(u"cardHost"_s, 36.0, 8.0)}) {
+            const qreal wants = line.whole[part] > 0 ? before + line.whole[part] : 0.0;
+            const qreal gets = std::min(wants, std::max(rest, 0.0));
+            const bool there = gets > 0 && (gets == wants || gets >= before + least);
+            due[part] = there ? gets - before : 0.0;
+            rest -= there ? gets : 0.0;
+        }
+        due[u"cardName"_s] = std::min(line.whole[u"cardName"_s], due[u"cardName"_s] + std::max(rest, 0.0));
+
+        QStringList wrong;
+        for (const auto& [part, wide] : due.asKeyValueRange()) {
+            if (std::abs(line.shown[part] - wide) > 1) {
+                wrong.append(
+                    u"%1 is %2 of %3 px, and not %4"_s.arg(part).arg(line.shown[part]).arg(line.whole[part]).arg(wide));
+            }
+            if (line.shown[part] > 0 && line.cut.contains(part) != (line.shown[part] < line.whole[part])) {
+                wrong.append(u"%1 is cut where it has its room, or the other way about"_s.arg(part));
+            }
+        }
+        if (line.over > 1) {
+            wrong.append(u"%1 px out at the side"_s.arg(line.over));
+        }
+        qreal before = 0;
+        for (const QString& part : {u"cardName"_s, u"cardHost"_s, u"cardModel"_s, u"cardNumbers"_s, u"cardStays"_s}) {
+            if (line.left.contains(part)) {
+                if (line.left[part] < before) {
+                    wrong.append(u"%1 is over what is before it"_s.arg(part));
+                }
+                before = line.left[part] + line.shown[part] - 1;
+            }
+        }
+        return wrong.join(u"; "_s);
+    }
+
+    // The card as wide as this, whatever the wall makes of it.
+    static bool makeWide(const QQuickItem* card, int wide)
+    {
+        const QList<QQuickItem*> cards = card != nullptr ? card->parentItem()->childItems() : QList<QQuickItem*>();
+        for (QQuickItem* one : cards) {
+            if (one == card) {
+                one->setWidth(wide);
+                return true;
+            }
+        }
+        return false;
     }
 };
 

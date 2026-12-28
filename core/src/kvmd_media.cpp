@@ -102,13 +102,6 @@ base::Error driveOfSeveralInputs(const QString& nothing)
                                  .toStdString()};
 }
 
-// What a restart for an image says where the machine's board did not say whether it was on: it was reset, which did
-// nothing to it if it was off. (A JetKVM's says the same.)
-QString restartedNotKnowingWhetherOn()
-{
-    return u"It was reset with its reset button (whether it was on was not known: if it was off, it is off still)"_s;
-}
-
 // An image's name as kvmd gives it, said in a sentence: as one line of 200 at the most, "An image" where it is none.
 QString nameSaid(const QString& name)
 {
@@ -230,8 +223,7 @@ void KvmdDevice::askMedia(std::function<void(base::Result<MediaList>)> done)
 }
 
 void KvmdDevice::changeTheDrive(const QString& path, const QUrlQuery& query, const QString& what,
-                                std::function<void(std::optional<base::Error>)> then,
-                                std::function<void(const Ask::ReadThen&)> readFirst)
+                                std::function<void(std::optional<base::Error>)> then, Ask::ReadFirst readFirst)
 {
     Ask change;
     change.method = "POST"_ba;
@@ -371,7 +363,13 @@ void KvmdDevice::mountMedia(const MediaMount& mount, std::function<void(base::Re
                 return;
             }
             if (asAsked(*now)) {
-                done(MediaDone{u"It was mounted so already."_s, now});
+                // (Restarted where that is asked, as the web does: its question said so. The one reading of 0.6.1, L6.)
+                const QString already = u"It was mounted so already."_s;
+                if (restart) {
+                    restartMounted(mount, already + u' ', done);
+                } else {
+                    done(MediaDone{already, now});
+                }
                 return;
             }
             done(changedMeanwhile(u"%1 is mounted on it now: unmount it first."_s.arg(kvmd::opensASentence(*now))));
@@ -445,6 +443,14 @@ void KvmdDevice::connectChosen(const MediaMount& mount, bool restart,
     changeTheDrive(
         u"/api/msd/set_connected"_s, in, u"connect its drive"_s,
         [this, mount, restart, asAsked, done](const std::optional<base::Error>& refused) {
+            if (refused && mayHaveBeenDone(*refused)) {
+                // (Its line ended, or nothing more came on it, once the connect was handed to it: it may be in.)
+                base::Error unknown = *refused;
+                unknown.message = u"Whether %1 was connected is not known: "_s.arg(mount.image).toStdString() +
+                                  unknown.message + ". Look at its drive again.";
+                done(unknown);
+                return;
+            }
             if (refused) {
                 done(neverWentAfterTheRead(*refused, u"Nothing was connected"_s).value_or(*refused));
                 return;
@@ -468,18 +474,26 @@ void KvmdDevice::connectChosen(const MediaMount& mount, bool restart,
                     done(MediaDone{{}, now});
                     return;
                 }
-                restartForMedia(mount, [this, done](const base::Result<QString>& said) {
-                    const std::optional<MountedMedia> mounted =
-                        m_msd ? kvmd::mountedOf(*m_msd, kvmd::MediaNotes::program(), mediaKey()) : std::nullopt;
-                    if (!said) {
-                        done(said.error());
-                        return;
-                    }
-                    done(MediaDone{said.value(), mounted});
-                });
+                restartMounted(mount, {}, done);
             });
         },
-        [this, mount](const Ask::ReadThen& then) { mediaInputStill(mount, u"Nothing was connected"_s, then); });
+        [this, mount](const Ask::Line& line, const Ask::ReadThen& then) {
+            mediaInputStill(mount, u"Nothing was connected"_s, line, then);
+        });
+}
+
+void KvmdDevice::restartMounted(const MediaMount& mount, const QString& before,
+                                const std::function<void(base::Result<MediaDone>)>& done)
+{
+    restartForMedia(mount, [this, before, done](const base::Result<QString>& said) {
+        const std::optional<MountedMedia> mounted =
+            m_msd ? kvmd::mountedOf(*m_msd, kvmd::MediaNotes::program(), mediaKey()) : std::nullopt;
+        if (!said) {
+            done(said.error());
+            return;
+        }
+        done(MediaDone{before + said.value(), mounted});
+    });
 }
 
 void KvmdDevice::mountedOtherwise(const std::optional<MountedMedia>& now, const QString& image, bool thisOne,
@@ -554,26 +568,55 @@ void KvmdDevice::mountedOtherwise(const std::optional<MountedMedia>& now, const 
 
 void KvmdDevice::restartForMedia(const MediaMount& mount, std::function<void(base::Result<QString>)> then)
 {
+    // Whether there is a picture, asked of its streamer anew: the last look is from before the mount, and where the
+    // streamer said nothing then (stock kvmd's at rest) it had the word of the last still, up to Pace::restAfterMs old.
+    // A machine whose power light is not wired, and whose screen had come on since, was taken for one that is off. (As
+    // a JetKVM is asked, and as the web asks; the one reading of 0.6.1, L2.) Only its plain "none" is one: where it
+    // says nothing, or gives no answer, it is not known.
+    streamerNow([] { return true; },
+                [this, mount, then = std::move(then)](const std::optional<ScreenThen>& said) {
+                    pressForMedia(mount, said && said->signal == std::optional<bool>(false), then);
+                });
+}
+
+void KvmdDevice::pressForMedia(const MediaMount& mount, bool saysNoPicture,
+                               const std::function<void(base::Result<QString>)>& then)
+{
     // A machine that cannot be told to start from it, restarted for its firmware to find it: a power button's press,
     // by every rule of one (act). Switched on where it is off, else reset; where its board does not say whether it is
     // on, reset, and said so (a reset does nothing to a machine that is off: review cx4-1 L4). (The web's
-    // `media_restart`.) Which, by what its board says at the press's own read (4-F2 of the outside security review of
-    // 0.3.0: a machine come on since an earlier read is not pressed off by its power button); and only where its
-    // switch shows the input the mount named still, read right before the press, and read again before it goes again
-    // signed in anew; and within half a second of that read, or not at all (actAfterARead, Ask::readFirst): the image
-    // went to the computer on screen (the second security review of 0.3.0, 4-C2). After the read of its switch its
-    // board is read once more, the last read before the click and within that same half second, and nothing is
-    // pressed where the button it calls for then is not the one chosen (sendTheClick; F1 and F2 of the outside code
-    // review of 0.4.0, F3 of its security review).
+    // `media_restart`.) Reset, too, and said so, where its board says "off" and that is not to be taken at its word
+    // (offIsNotKnown), beside a picture among it. Which, by what its board says at the press's own read (4-F2 of the
+    // outside security review of 0.3.0: a machine come on since an earlier read is not pressed off by its power
+    // button); and only where its switch shows the input the mount named still, read right before the press, and read
+    // again before it goes again signed in anew; and within half a second of that read, or not at all (actAfterARead,
+    // Ask::readFirst): the image went to the computer on screen (the second security review of 0.3.0, 4-C2). After the
+    // read of its switch its board is read once more, the last read before the click and within that same half second,
+    // and the button chosen is not pressed where it calls for another (sendTheClick; F1 and F2 of the outside code
+    // review of 0.4.0, F3 of its security review). On a KVM of one input that is said of the power button alone, and
+    // the machine is reset then: a restart was asked for, and no word of its board's makes a reset the wrong one (the
+    // web's NotOff; the owner's decision of 2026-12-27). On one of several inputs nothing is pressed then, and nothing
+    // where its board says "off".
     const auto notRestarted = [named = mount.machine](base::Error why) {
         why.message = u"The image is mounted, and %1 was not restarted: "_s.arg(named).toStdString() + why.message;
         return why;
     };
     const auto saw = std::make_shared<std::optional<bool>>();
+    // On a KVM of one input: its power button only as long as each read of its board for this press, the choice's and
+    // the last before the click, says "off", with nothing against that (offIsNotKnown). Once its reset button is
+    // chosen it stays chosen: a reset's screen is read between the two, which may take a second and more, and what a
+    // look says meanwhile, a picture or none, does not change the button.
+    struct Button {
+        std::optional<bool> power; // which was chosen last (none yet)
+        bool cameOn = false;       // its power button was chosen, and is not to be pressed any more
+    };
+    const auto button = std::make_shared<Button>();
     actAfterARead(
         Action::plain(u"atx_reset"_s),
-        [this, mount](const Ask::ReadThen& read) { mediaInputStill(mount, u"Nothing was pressed"_s, read); },
-        [saw, notRestarted, named = mount.machine, then = std::move(then)](const base::Result<Done>& pressed) {
+        [this, mount](const Ask::Line& line, const Ask::ReadThen& read) {
+            mediaInputStill(mount, u"Nothing was pressed"_s, line, read);
+        },
+        [this, mount, saw, button, notRestarted, named = mount.machine, then](const base::Result<Done>& pressed) {
             if (!pressed && mayHaveBeenDone(pressed.error())) {
                 // A press that went out and got no clear answer may have restarted it: not said not to have been (F3 of
                 // the outside code review of 0.4.0).
@@ -584,42 +627,53 @@ void KvmdDevice::restartForMedia(const MediaMount& mount, std::function<void(bas
                 then(unknown);
                 return;
             }
+            if (!pressed && button->cameOn) {
+                // (Nothing was pressed: right before the click its board no longer said "off", or a look had seen a
+                // picture. From here its "off" is not known, whatever it says next, so this comes once.)
+                pressForMedia(mount, false, then);
+                return;
+            }
             if (!pressed) {
                 then(notRestarted(
                     neverWentAfterTheRead(pressed.error(), u"Nothing was pressed"_s).value_or(pressed.error())));
                 return;
             }
             // (A press whose change was not seen, which its note says, was pressed: not said to have restarted it.)
-            const bool seen = pressed.value().note.isEmpty();
+            const QString& note = pressed.value().note;
             const std::optional<bool> on = *saw;
-            QString said = u"It was off, and was switched on with its power button"_s;
-            if (!on && seen) {
-                said = restartedNotKnowingWhetherOn();
-            } else if (!on) {
-                said = u"Its reset button was pressed (whether it was on was not known: if it was off, it is off "
-                       u"still)"_s;
-            } else if (*on) {
-                said = seen ? u"It was restarted with its reset button"_s : u"Its reset button was pressed"_s;
-            } else if (!seen) {
-                said = u"It was off, and its power button was pressed"_s;
+            if (!note.isEmpty()) {
+                then(kvmd::pressForAnImage(on, note, u"KVM"_s));
+                return;
             }
-            if (!pressed.value().note.isEmpty()) {
-                said += u" (%1)"_s.arg(pressed.value().note);
-            }
+            // (Where its board did not say whether it was on: a computer whose screen was seen to change was.)
+            const QString said = on == std::optional<bool>(false)
+                                     ? u"Its power light was out, and came on after its power button was pressed"_s
+                                     : u"It was restarted with its reset button"_s;
             then(said + u": pick the KVM's drive in its boot menu where it does not start from it by itself."_s);
         },
-        [saw](std::optional<bool> on) {
+        [this, saw, saysNoPicture, button](std::optional<bool> on) {
+            if (!severalShown()) {
+                const bool wasPower = button->power.value_or(false);
+                button->power =
+                    button->power.value_or(true) && on == std::optional<bool>(false) && !offIsNotKnown(saysNoPicture);
+                button->cameOn = button->cameOn || (wasPower && !*button->power);
+                if (on == std::optional<bool>(false) && !*button->power) {
+                    on.reset();
+                }
+            }
             *saw = on;
             return on == std::optional<bool>(false) ? u"atx_power"_s : u"atx_reset"_s;
         });
 }
 
-void KvmdDevice::mediaInputStill(const MediaMount& mount, const QString& nothing, const Ask::ReadThen& then)
+void KvmdDevice::mediaInputStill(const MediaMount& mount, const QString& nothing, const Ask::Line& line,
+                                 const Ask::ReadThen& then)
 {
     Ask read;
     read.path = u"/api/switch"_s;
     read.urgent = true;
     read.vital = false;
+    read.on = line;
     const quint64 readNumber = ++m_switchAsked;
     request(read, [this, input = mount.input, name = mount.inputName, nothing, readNumber,
                    then](const base::Result<Reply>& reply) {

@@ -1045,6 +1045,7 @@ private slots:
     {
         // The server names four a second.
         StandIn server(ordinary);
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1169,33 +1170,42 @@ private slots:
         clock.start();
         QList<qint64> arrived;
         QStringList whose;
+        int out = 0;     // pictures that are on their way: asked for, and not answered yet
+        int heldOut = 0; // and those of them that this test holds
         int besideFour = 0;
+        int besideTheAction = 0;
+        const auto held = std::make_shared<std::atomic<bool>>(false);
         StandIn server([&](const Asked& asked) {
             if (asked.path == "/api/v1/wall") {
                 return Answered{200, wallSaid};
             }
             if (asked.path == "/api/v1/status") {
-                // (A picture is answered 300 ms after it was asked for: one of the last 250 is still on its way.)
-                const qint64 now = clock.elapsed();
-                if (std::ranges::count_if(arrived, [now](qint64 at) { return now - at < 250; }) == 4) {
-                    ++besideFour;
-                }
+                besideFour += out == 4 ? 1 : 0;
                 return Answered{200, statusSaid};
             }
             // (What is done to a machine is done at once.)
             if (asked.method == "POST") {
+                besideTheAction = heldOut;
                 return Answered{200, R"({"ok": true, "note": null})"};
             }
             arrived.append(clock.elapsed());
             whose.append(QString::fromLatin1(asked.path.split('/').value(4)));
             Answered picture{200, core::testing::aPicture(), "image/jpeg"};
             picture.afterMs = 300;
+            ++out;
+            picture.whenOver = [&out] { --out; };
+            if (held->load()) {
+                ++heldOut;
+                picture.held = held;
+            }
             return picture;
         });
+        server.keepsLines = true;
         // (What it is, as a qKVM 0.4.0 says it: asked right before what is done to a machine, which goes only there.)
         server.saysItIs = core::testing::aQkvm040;
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
+        client.setPictureWithinMs(120'000); // (none is given up while it is held)
         core::WallFeed feed(client, 100);
         feed.setShown(shown);
         feed.start();
@@ -1224,22 +1234,21 @@ private slots:
         // questions a program has out to one server stay free for it, and for what somebody does.
         QTRY_VERIFY_WITH_TIMEOUT(besideFour >= 4, 10000);
 
-        // What somebody does to a machine while the pictures flow does not wait behind them: it is
-        // answered in less time than one picture takes, the server's word of what it is asked first among it. (The
-        // quickest of three: the PC may be busy.)
+        // What somebody does to a machine while the pictures flow does not wait behind them: it comes to the server,
+        // and is answered, while four of them are on their way that are held here until it is: behind one of them it
+        // would wait for good. (No clock says so: on a busy PC a new connection alone took longer than a picture.)
+        held->store(true);
+        QTRY_COMPARE_WITH_TIMEOUT(heldOut, 4, 20'000);
         core::Action jiggler = core::Action::plain(u"jiggler_on"_s);
         jiggler.target = markOf(1);
-        qint64 quickest = 10'000;
-        for (int time = 0; time < 3; ++time) {
-            QElapsedTimer waited;
-            waited.start();
+        for (int time = 1; time <= 3; ++time) {
             bool done = false;
+            besideTheAction = 0;
             client.act(u"m1"_s, jiggler, [&done](const base::Result<core::Done>& took) { done = took.ok(); });
-            QTRY_VERIFY(done);
-            quickest = std::min(quickest, waited.elapsed());
-            QTest::qWait(130);
+            QTRY_VERIFY_WITH_TIMEOUT(done, 20'000);
+            QCOMPARE(besideTheAction, 4);
+            QCOMPARE(heldOut, 4); // (a fifth would have been asked for as one was answered)
         }
-        QVERIFY2(quickest < 200, qPrintable(u"%1 ms"_s.arg(quickest)));
         QCOMPARE(server.count("/api/v1/wall"), 1);
         QCOMPARE(feed.status().size(), 12);
     }
@@ -1264,6 +1273,7 @@ private slots:
             picture.afterMs = 300;
             return picture;
         });
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1302,7 +1312,29 @@ private slots:
             picture.afterMs = slow ? 400 : 0;
             return picture;
         });
-        core::ServerClient client;
+        server.keepsLines = true;
+        // How long each answer took, from the wall's question until the wall has it. (Shared: an answer may come as the
+        // client goes.) And how soon after its last question a machine was asked again.
+        struct Timed final : core::ServerClient {
+            const std::shared_ptr<QList<qint64>> took = std::make_shared<QList<qint64>>();
+            QHash<QString, QElapsedTimer> asked;
+            qint64 soonest = 10'000;
+            void askSnapshot(const QString& machine, int width, double mayBeOldSeconds, const QString& target,
+                             std::function<void(base::Result<core::Snapshot>)> done) override
+            {
+                QElapsedTimer& since = asked[machine];
+                if (since.isValid()) {
+                    soonest = std::min(soonest, since.elapsed());
+                }
+                since.start();
+                core::ServerClient::askSnapshot(
+                    machine, width, mayBeOldSeconds, target,
+                    [took = took, since, done = std::move(done)](const base::Result<core::Snapshot>& answer) {
+                        took->append(since.elapsed());
+                        done(answer);
+                    });
+            }
+        } client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
         feed.setShown(allOf(12));
@@ -1310,14 +1342,31 @@ private slots:
         QTest::qWait(2500);
         slow = false;
         // What was on its way comes in; and from then on each machine is asked at the wall's pace,
-        // four times a second, and not once for every look it had waited through.
+        // four times a second, and not once for every look it had waited through: those would go out one behind the
+        // other now that the answers are quick. (Half a look, 125 ms, is the soonest one is asked again.)
         core::testing::TurnsOfThisThread turns;
         turns.wait(600);
+        client.took->clear();
         const qint64 from = clock.elapsed();
-        turns.wait(1000);
-        const qsizetype within = std::ranges::count_if(arrived, [&](qint64 at) { return at >= from; });
-        QVERIFY2(within >= 30 && within <= 60 * turns.pcMs() / 1000,
-                 qPrintable(u"%1 pictures were asked for in %2 ms"_s.arg(within).arg(turns.pcMs())));
+        turns.wait(3000);
+        const auto within = static_cast<double>(std::ranges::count_if(arrived, [&](qint64 at) { return at >= from; }));
+        // Never more than the pace; and five eighths of it at the least, or of what four questions at a time can bring
+        // in where the answers take long. (They do on a busy PC, up to half a second: this thread sleeps between its
+        // turns, and each answer needs several.)
+        QList<qint64> took = *client.took;
+        QVERIFY(!took.isEmpty());
+        std::ranges::sort(took);
+        const qint64 anAnswer = std::max<qint64>(took.at(took.size() / 2), 1);
+        const double aSecond = std::min(48.0, 4000.0 / static_cast<double>(anAnswer));
+        const QByteArray said =
+            u"%1 pictures were asked for in %2 ms, an answer took %3; a machine again after %4"_s.arg(within)
+                .arg(turns.pcMs())
+                .arg(anAnswer)
+                .arg(client.soonest)
+                .toUtf8();
+        QVERIFY2(within <= 60 * static_cast<double>(turns.pcMs()) / 1000, said.constData());
+        QVERIFY2(within >= 0.625 * aSecond * 3, said.constData());
+        QVERIFY2(client.soonest >= 100, said.constData());
     }
 
     void aMachineThatWentOutOfSightWhileItWaitedIsNotAskedAfterAll()
@@ -1357,6 +1406,7 @@ private slots:
     {
         // A picture of each every five seconds: the feed looks whose turn it is once a second.
         StandIn server(ordinary);
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1413,6 +1463,7 @@ private slots:
     void onlyAMachineThatIsLookedAtCloselyIsAskedMoreOften()
     {
         StandIn server(ordinary);
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1472,6 +1523,7 @@ private slots:
     void aNewPaceAndALookFromCloseHoldFromThatMoment()
     {
         StandIn server(ordinary);
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1523,6 +1575,7 @@ private slots:
             }
             return answer;
         });
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1553,6 +1606,7 @@ private slots:
             }
             return answer;
         });
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1582,6 +1636,7 @@ private slots:
             }
             return ordinary(asked);
         });
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
@@ -1604,7 +1659,7 @@ private slots:
 
     void aStreamThatIsBeingWokenIsAskedAgainSoon()
     {
-        // A wall whose pictures are asked for every five seconds. The first KVM's stream was idle:
+        // A wall whose pictures are asked for every twenty seconds. The first KVM's stream was idle:
         // the server wakes it, and has no picture for the first three questions.
         int withoutOne = 3;
         StandIn server([&](const Asked& asked) {
@@ -1614,15 +1669,19 @@ private slots:
             }
             return ordinary(asked);
         });
+        server.keepsLines = true; // (as a qKVM does: the times here are the wall's, not new connections')
         core::ServerClient client;
         QVERIFY(client.setAddress(server.address()).ok());
         core::WallFeed feed(client, 100);
         QSignalSpy came(&feed, &core::WallFeed::pictureCame);
-        feed.setPictureEvery(5000);
+        feed.setPictureEvery(20'000);
         feed.setShown({{u"a"_s, 480}, {u"b"_s, 480}});
         feed.start();
-        // Asked again a second later each time, and not five: its picture is there after three.
-        QTRY_VERIFY_WITH_TIMEOUT(server.count("/api/v1/devices/a/snapshot") >= 4, 4500);
+        // Asked again a second later each time, and not twenty: its picture is there after three.
+        core::testing::TurnsOfThisThread turns;
+        QTRY_VERIFY_WITH_TIMEOUT(server.count("/api/v1/devices/a/snapshot") >= 4, 12'000);
+        QVERIFY2(turns.ms() < 4500, qPrintable(QString::number(turns.ms())));
+        // (The second KVM's next turn is far off, also where this PC stands still for a while.)
         QCOMPARE(server.count("/api/v1/devices/b/snapshot"), 1);
         // From then on at the wall's pace.
         QTest::qWait(1500);

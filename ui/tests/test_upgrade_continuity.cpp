@@ -61,7 +61,7 @@ namespace {
 
 // Every version that was published: a fixture of each, of a person at the PC and of a wall screen, and none may go.
 const QStringList published{u"0.1.0"_s, u"0.1.1"_s, u"0.1.2"_s, u"0.2.0"_s, u"0.2.1"_s,
-                            u"0.3.0"_s, u"0.4.0"_s, u"0.5.0"_s, u"0.6.0"_s};
+                            u"0.3.0"_s, u"0.4.0"_s, u"0.5.0"_s, u"0.6.0"_s, u"0.6.1"_s};
 const QString wallScreen = u"-wall-screen"_s;
 
 QJsonObject jsonIn(const QString& file)

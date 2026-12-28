@@ -513,6 +513,8 @@ public:
     }
     // Told how much of a question's body has come so far, each time more of it comes (an upload's, as it is sent).
     std::function<void(qint64 bodySoFar)> hearing;
+    // Told the head of each question whose whole has come, as it stood on the wire.
+    std::function<void(const QByteArray& head)> hearsTheHead;
     // How many writes of an answer's bytes this program's socket refused (it gives back fewer bytes than it was given).
     int writesFailed = 0;
     // Whether a caller's line is kept for its next question, as a real server keeps it; else it
@@ -680,6 +682,9 @@ private:
             return; // the body is still on its way
         }
         one.body = soFar.mid(end + 4, length);
+        if (hearsTheHead) {
+            hearsTheHead(soFar.left(end));
+        }
         one.line = m_lineNumbers.value(line);
         one.at = line->localAddress();
         m_reading.remove(line);

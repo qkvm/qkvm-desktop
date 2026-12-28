@@ -5,12 +5,12 @@
 #include <optional>
 #include <utility>
 
-#include <QHostAddress>
-#include <QNetworkInterface>
+#include <QJsonValue>
 #include <QPointer>
 #include <QSet>
 #include <QTimer>
 
+#include <qkvm/core/kvmd_answers.h>
 #include <qkvm/core/tls.h>
 
 using namespace Qt::StringLiterals;
@@ -33,60 +33,95 @@ base::Error invalid(const QString& message)
     return {"invalid", message.toStdString()};
 }
 
-// QHostAddress accepts shortened, octal and hexadecimal IPv4. Discovery does not: a scope must
-// mean precisely the dotted-decimal address the person saw in its preview.
-std::optional<quint32> ipv4(const QString& text)
+// Whether an address is never asked: this PC's own, and a cloud's metadata service's.
+bool neverAsked(quint32 address, const QSet<quint32>& own)
 {
-    const QStringList parts = text.split(u'.');
-    if (parts.size() != 4) {
-        return std::nullopt;
-    }
-    quint32 result = 0;
-    for (const QString& part : parts) {
-        if (part.isEmpty() || part.size() > 3 || (part.size() > 1 && part.front() == u'0')) {
-            return std::nullopt;
-        }
-        int number = 0;
-        for (const QChar digit : part) {
-            if (digit < u'0' || digit > u'9') {
-                return std::nullopt;
-            }
-            number = number * 10 + digit.unicode() - u'0';
-        }
-        if (number > 255) {
-            return std::nullopt;
-        }
-        result = (result << 8) | static_cast<quint32>(number);
-    }
-    return result;
+    return std::ranges::find(networks::metadataAddresses, address) != networks::metadataAddresses.end() ||
+           own.contains(address);
 }
 
-int privateBlock(quint32 address)
+// Where an address of a range is asked: over HTTPS, at the port that has anyway.
+QUrl httpsAt(const QString& host)
 {
-    if ((address & 0xff000000U) == 0x0a000000U) {
-        return 1;
-    }
-    if ((address & 0xfff00000U) == 0xac100000U) {
-        return 2;
-    }
-    if ((address & 0xffff0000U) == 0xc0a80000U) {
-        return 3;
-    }
-    if ((address & 0xffff0000U) == 0xa9fe0000U) {
-        return 4;
-    }
-    return 0;
+    QUrl address;
+    address.setScheme(u"https"_s);
+    address.setHost(host);
+    return address;
 }
 
-quint32 maskFor(int prefix)
-{
-    return prefix == 0 ? 0U : 0xffffffffU << (32 - prefix);
-}
+// One scope as it was read: every address from `first` to `last`; or, where its way or its port was typed too, that one
+// place (`typed`).
+struct Scope {
+    QString name; // as it is said again
+    quint32 first = 0;
+    quint32 last = 0;
+    QUrl typed;
+    bool tryHttp = true;
+    bool portTyped = false;
 
-quint64 hostCountFor(int prefix)
+    // Whether it is asked at the place any address of a range is asked at: typed or not, it is one of the range's then.
+    bool atTheUsualPlace() const { return typed.isEmpty() || (typed.scheme() == "https"_L1 && typed.port() < 0); }
+    bool isWithin(const Scope& other) const { return first >= other.first && last <= other.last; }
+    bool operator==(const Scope&) const = default;
+};
+
+base::Result<Scope> scopeFrom(const QString& text)
 {
-    const quint64 all = quint64{1} << (32 - prefix);
-    return prefix < 31 ? all - 2 : all;
+    if (text.size() > kvm::longestTypedAddress) {
+        return invalid(u"A search address is too long."_s);
+    }
+    const bool schemeTyped = kvm::schemeWasTyped(text);
+    if (!schemeTyped && text.contains(u'/')) {
+        const auto network = networks::read(text);
+        if (!network) {
+            return network.error();
+        }
+        const networks::Range& range = network.value();
+        return Scope{range.text(), range.firstMachine(), range.lastMachine(), {}, true, false};
+    }
+    if (!schemeTyped && text.contains(u'-')) {
+        const QStringList parts = text.split(u'-');
+        const auto first = parts.size() == 2 ? networks::addressFrom(parts.at(0).trimmed()) : std::nullopt;
+        const auto last = parts.size() == 2 ? networks::addressFrom(parts.at(1).trimmed()) : std::nullopt;
+        if (!first || !last) {
+            return invalid(u"Enter two complete IPv4 addresses, for example 192.168.1.20-192.168.1.40."_s);
+        }
+        if (*first > *last) {
+            return invalid(u"The first address must come before the last address."_s);
+        }
+        const QString name = networks::textOf(*first) + u'-' + networks::textOf(*last);
+        if (!networks::inOneSpace(*first, *last)) {
+            return networks::notPrivate(name, u"range"_s);
+        }
+        return Scope{name, *first, *last, {}, true, false};
+    }
+    const auto noAddress = [&text] {
+        return invalid(
+            u'"' + kvmd::plain(QJsonValue(text), 40) +
+            u"\" is no network, range or address: write it as 10.0.5.0/24, 10.0.5.10-10.0.5.40 or 10.0.5.20."_s);
+    };
+    const std::optional<quint32> alone = networks::addressFrom(text);
+    const auto place = kvm::addressFrom(text);
+    if (!alone && !place) {
+        // (What is wrong with an address that has a way or a port, its reader says better.)
+        return text.contains(u':') ? place.error() : noAddress();
+    }
+    const std::optional<quint32> address = alone ? alone : networks::addressFrom(place.value().host());
+    if (!address) {
+        return noAddress(); // (a name, or IPv6)
+    }
+    if (networks::spaceOf(*address) == networks::Space::None) {
+        return networks::notPrivate(networks::textOf(*address), u"address"_s);
+    }
+    if (alone) {
+        return Scope{text, *address, *address, {}, true, false};
+    }
+    return Scope{place.value().toString(QUrl::FullyEncoded),
+                 *address,
+                 *address,
+                 place.value(),
+                 !schemeTyped,
+                 kvm::portWasTyped(text)};
 }
 
 bool recognized(KvmProbe::Kind kind)
@@ -148,47 +183,115 @@ qsizetype tlsToAskAgain(const QList<QUrl>& places, const QList<std::optional<Kvm
 
 } // namespace
 
-QList<Discovery::Network> Discovery::networks()
+// What a search was given: its scopes, without those inside another, and how many addresses that is.
+struct Discovery::Wanted {
+    QList<Scope> scopes;
+    quint64 size = 0;  // each address once, whoever's it is
+    quint64 asked = 0; // ...without those that are never asked
+    QStringList of;
+};
+
+base::Result<Discovery::Wanted> Discovery::wantedOf(const QStringList& scopes, qsizetype tailnets,
+                                                    const QSet<quint32>& own)
 {
-    QList<Network> result;
-    QSet<QString> seen;
-    for (const QNetworkInterface& interface : QNetworkInterface::allInterfaces()) {
-        const auto flags = interface.flags();
-        if (!flags.testFlag(QNetworkInterface::IsUp) || !flags.testFlag(QNetworkInterface::IsRunning) ||
-            flags.testFlag(QNetworkInterface::IsLoopBack)) {
+    QList<Scope> read;
+    for (const QString& input : scopes) {
+        const QString text = input.trimmed();
+        if (text.isEmpty()) {
             continue;
         }
-        for (const QNetworkAddressEntry& entry : interface.addressEntries()) {
-            const int prefix = entry.prefixLength();
-            if (entry.ip().protocol() != QAbstractSocket::IPv4Protocol || prefix < 0 || prefix > 32 ||
-                privateBlock(entry.ip().toIPv4Address()) == 0) {
-                continue;
-            }
-            const QString address = entry.ip().toString();
-            const QString cidr =
-                QHostAddress(entry.ip().toIPv4Address() & maskFor(prefix)).toString() + u'/' + QString::number(prefix);
-            const QString key = interface.name() + u'\n' + cidr;
-            if (seen.contains(key)) {
-                continue;
-            }
-            seen.insert(key);
-            const QString label =
-                interface.humanReadableName().isEmpty() ? interface.name() : interface.humanReadableName();
-            result.append({interface.name(), label, address, cidr, prefix, hostCountFor(prefix)});
+        const auto scope = scopeFrom(text);
+        if (!scope) {
+            return scope.error();
+        }
+        if (!read.contains(scope.value())) {
+            read.append(scope.value());
+        }
+        if (read.size() > maxScopes) {
+            return invalid(
+                u"That is more than %1 networks and addresses, and one search takes no more."_s.arg(maxScopes));
         }
     }
-    std::sort(result.begin(), result.end(), [](const Network& left, const Network& right) {
-        if (left.label != right.label) {
-            return left.label < right.label;
+    if (read.isEmpty() && tailnets == 0) {
+        return invalid(u"Nothing is ticked. Tick a network, or type one."_s);
+    }
+    Wanted wanted;
+    // The parts of the address space it is, apart from one another: counted by their ends, so that a /8 is refused as
+    // fast as a /19.
+    QList<std::pair<quint32, quint32>> parts;
+    QSet<QString> places; // ...and each place that is none of a range's
+    const auto isNamed = [&wanted](const Scope& one) {
+        if (!wanted.of.contains(one.name)) {
+            wanted.of.append(one.name);
         }
-        return left.cidr < right.cidr;
-    });
-    return result;
+    };
+    // Whether another scope asks it as well: one it lies in, or of two that are as large, the first (and a range rather
+    // than an address typed with its way).
+    const auto isInAnother = [&read](qsizetype at) {
+        const Scope& one = read.at(at);
+        for (qsizetype place = 0; place < read.size(); ++place) {
+            const Scope& other = read.at(place);
+            if (place != at && other.typed.isEmpty() && one.isWithin(other) &&
+                (!other.isWithin(one) || place < at || !one.typed.isEmpty())) {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (qsizetype at = 0; at < read.size(); ++at) {
+        const Scope& one = read.at(at);
+        if (!one.atTheUsualPlace()) {
+            wanted.scopes.append(one);
+            const QString place = one.typed.toString(QUrl::FullyEncoded);
+            if (!places.contains(place)) {
+                places.insert(place);
+                ++wanted.size;
+                if (!neverAsked(one.first, own)) {
+                    ++wanted.asked;
+                    isNamed(one);
+                }
+            }
+        } else if (!isInAnother(at)) {
+            wanted.scopes.append(one);
+            parts.append({one.first, one.last});
+            if (one.first != one.last || !neverAsked(one.first, own)) {
+                isNamed(one);
+            }
+        } else if (!one.typed.isEmpty()) {
+            wanted.scopes.append(one); // (how it was typed holds for the range's address)
+        }
+    }
+    std::ranges::sort(parts);
+    QSet<quint32> never = own;
+    never.unite(QSet<quint32>(networks::metadataAddresses.cbegin(), networks::metadataAddresses.cend()));
+    std::optional<quint32> counted; // the last address that is counted already
+    for (const auto& [first, last] : std::as_const(parts)) {
+        const quint64 from = counted ? std::max(quint64{first}, quint64{*counted} + 1) : quint64{first};
+        if (from > last) {
+            continue;
+        }
+        counted = last;
+        const auto ours = std::count_if(never.cbegin(), never.cend(),
+                                        [from, to = quint64{last}](quint32 one) { return one >= from && one <= to; });
+        wanted.size += quint64{last} - from + 1;
+        wanted.asked += quint64{last} - from + 1 - static_cast<quint64>(ours);
+    }
+    if (wanted.size > quint64{maxTargets}) {
+        return invalid(
+            u"That is %1, and one search asks %2 at the most: untick a network, or type a smaller one (a /24 "
+            "is 254)."_s.arg(networks::counted(wanted.size), networks::numberOf(maxTargets)));
+    }
+    if (wanted.asked == 0 && tailnets == 0) {
+        return invalid(u"There is nothing to ask there: this PC's own addresses are never asked, nor are "
+                       "100.100.100.200 and 169.254.169.254 (clouds' metadata addresses)."_s);
+    }
+    return wanted;
 }
 
-base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& scopes, qsizetype tailnets)
+QList<Discovery::Target> Discovery::targetsFor(const Wanted& wanted, const QSet<quint32>& own)
 {
     QList<Target> targets;
+    targets.reserve(static_cast<qsizetype>(wanted.asked));
     QHash<QString, int> positions;
     // Where a target's engine is asked, by its scopes: an HTTPS target typed so (no fallback to plain HTTP) asks it
     // over TLS alone (T35); and where its engine's own ports are asked, its families' address is not asked as an
@@ -201,14 +304,14 @@ base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& 
             target.engines.removeAll(target.address);
         }
     };
-    const auto append = [&](const QUrl& address, bool tryHttp, bool portTyped) -> base::Result<void> {
+    const auto append = [&](const Scope& scope, const QUrl& address) {
         const QString key = address.toString(QUrl::FullyEncoded);
-        const QList<QUrl> engines = kvm::enginePlacesOf(address, portTyped);
+        const QList<QUrl> engines = kvm::enginePlacesOf(address, scope.portTyped);
         const auto existing = positions.constFind(key);
         if (existing != positions.cend()) {
             // An explicit HTTPS entry always wins over the anonymous fallback of an overlapping
             // range. No spelling of a second scope can quietly undo that choice.
-            targets[*existing].tryHttp = targets[*existing].tryHttp && tryHttp;
+            targets[*existing].tryHttp = targets[*existing].tryHttp && scope.tryHttp;
             // (And an engine is asked wherever either scope has it asked, by that rule as well.)
             for (const QUrl& place : engines) {
                 if (!targets[*existing].engines.contains(place)) {
@@ -216,113 +319,49 @@ base::Result<QList<Discovery::Target>> Discovery::targetsFor(const QStringList& 
                 }
             }
             keptToItsScopes(targets[*existing]);
-            return {};
-        }
-        if (targets.size() >= maxTargets) {
-            return invalid(u"A search can include at most %1 addresses. Choose a smaller range."_s.arg(maxTargets));
+            if (!wanted.of.contains(targets[*existing].of)) {
+                targets[*existing].of = scope.name; // (typed with its way before the network it is in)
+            }
+            return;
         }
         positions.insert(key, static_cast<int>(targets.size()));
-        targets.append({address, tryHttp, engines, {}});
+        targets.append({address, scope.tryHttp, engines, {}, scope.name});
         keptToItsScopes(targets.last());
-        return {};
     };
-    const auto appendRange = [&](quint32 first, quint32 last) -> base::Result<void> {
-        if (first > last) {
-            return invalid(u"The first address must come before the last address."_s);
-        }
-        if (privateBlock(first) == 0 || privateBlock(first) != privateBlock(last)) {
-            return invalid(u"Search only private IPv4 or link-local addresses on networks you can access."_s);
-        }
-        // Widen before subtraction, and check before allocating or iterating. A /0 or an
-        // inverted range must never wrap into a small-looking search.
-        const quint64 count = quint64{last} - first + 1;
-        if (count > maxTargets) {
-            return invalid(u"A search can include at most %1 addresses. Choose a smaller range."_s.arg(maxTargets));
-        }
-        for (quint64 number = first; number <= last; ++number) {
-            QUrl address;
-            address.setScheme(u"https"_s);
-            address.setHost(QHostAddress(static_cast<quint32>(number)).toString());
-            auto added = append(address, true, false);
-            if (!added) {
-                return added;
+    for (const Scope& scope : wanted.scopes) {
+        // (Widened, so that a range that ends at the last address there is would end too.)
+        for (quint64 number = scope.first; number <= scope.last; ++number) {
+            const auto host = static_cast<quint32>(number);
+            if (!neverAsked(host, own)) {
+                append(scope, scope.typed.isEmpty() ? httpsAt(networks::textOf(host)) : scope.typed);
             }
         }
-        return {};
-    };
-
-    for (const QString& input : scopes) {
-        const QString scope = input.trimmed();
-        if (scope.isEmpty()) {
-            continue;
-        }
-        if (scope.size() > kvm::longestTypedAddress) {
-            return invalid(u"A search address is too long."_s);
-        }
-        const bool schemeTyped = kvm::schemeWasTyped(scope);
-        if (!schemeTyped && scope.contains(u'/')) {
-            const QStringList parts = scope.split(u'/');
-            if (parts.size() != 2 || parts[1].isEmpty() || parts[1].size() > 2 ||
-                !std::all_of(parts[1].cbegin(), parts[1].cend(),
-                             [](QChar digit) { return digit >= u'0' && digit <= u'9'; })) {
-                return invalid(u"Enter a network as an IPv4 address and prefix, for example 192.168.1.0/24."_s);
-            }
-            const auto host = ipv4(parts[0]);
-            const int prefix = parts[1].toInt();
-            if (!host || prefix > 32) {
-                return invalid(u"Enter a valid IPv4 address and a prefix from 20 to 32."_s);
-            }
-            if (prefix < 20) {
-                return invalid(u"Choose a /20 or smaller network, with at most 4096 addresses."_s);
-            }
-            const quint32 mask = maskFor(prefix);
-            const quint32 network = *host & mask;
-            const quint32 last = network | ~mask;
-            auto added = appendRange(prefix < 31 ? network + 1 : network, prefix < 31 ? last - 1 : last);
-            if (!added) {
-                return added.error();
-            }
-        } else if (!schemeTyped && scope.contains(u'-')) {
-            const QStringList parts = scope.split(u'-');
-            const auto first = parts.size() == 2 ? ipv4(parts[0].trimmed()) : std::nullopt;
-            const auto last = parts.size() == 2 ? ipv4(parts[1].trimmed()) : std::nullopt;
-            if (!first || !last) {
-                return invalid(u"Enter two complete IPv4 addresses, for example 192.168.1.20-192.168.1.40."_s);
-            }
-            auto added = appendRange(*first, *last);
-            if (!added) {
-                return added.error();
-            }
-        } else {
-            auto parsed = kvm::addressFrom(scope);
-            if (!parsed) {
-                return parsed.error();
-            }
-            const auto host = ipv4(parsed.value().host());
-            if (!host || privateBlock(*host) == 0) {
-                return invalid(
-                    u"Enter a numeric private IPv4 or link-local address. Host names and IPv6 are not supported yet."_s);
-            }
-            auto added = append(parsed.value(), !schemeTyped, kvm::portWasTyped(scope));
-            if (!added) {
-                return added.error();
-            }
-        }
-    }
-    if (targets.isEmpty() && tailnets == 0) {
-        return invalid(u"Choose a network or enter an address range to search."_s);
     }
     return targets;
 }
 
-base::Result<Discovery::Plan> Discovery::planFor(const QStringList& scopes, qsizetype tailnets)
+base::Result<Discovery::Plan> Discovery::planFor(const QStringList& scopes, qsizetype tailnets,
+                                                 const QSet<quint32>& own)
 {
-    auto targets = targetsFor(scopes, tailnets);
-    if (!targets) {
-        return targets.error();
+    const auto wanted = wantedOf(scopes, tailnets, own);
+    if (!wanted) {
+        return wanted.error();
     }
-    const int total = static_cast<int>(targets.value().size());
-    return Plan{total, total > confirmationThreshold};
+    const auto total = static_cast<int>(wanted.value().asked);
+    return Plan{total, total > confirmationThreshold, wanted.value().of};
+}
+
+int Discovery::secondsFor(int addresses)
+{
+    // An address that answers nothing is waited for over HTTPS, and then over plain HTTP.
+    const int turns = (addresses + maxConcurrent - 1) / maxConcurrent;
+    return (turns * 2 * searchPace().connectWithinMs + 999) / 1000;
+}
+
+int Discovery::longestSeconds(int addresses)
+{
+    constexpr int each = 150;
+    return each * std::max(1, (addresses + confirmationThreshold - 1) / confirmationThreshold);
 }
 
 KvmProbe::Pace Discovery::searchPace()
@@ -369,11 +408,17 @@ Discovery::Discovery(QObject* parent)
     };
 }
 
-Discovery::Discovery(Probe probe, QObject* parent) : QObject(parent), m_probe(std::move(probe)) {}
+Discovery::Discovery(Probe probe, QObject* parent) : Discovery(std::move(probe), Probe{}, Probe{}, parent) {}
 
 Discovery::Discovery(Probe probe, Probe engines, Probe tlsAgain, QObject* parent)
     : QObject(parent), m_probe(std::move(probe)), m_engines(std::move(engines)), m_tlsAgain(std::move(tlsAgain))
-{}
+{
+    m_apart.setSingleShot(true);
+    m_apart.setTimerType(Qt::PreciseTimer);
+    connect(&m_apart, &QTimer::timeout, this, [this] { pump(m_generation); });
+    m_end.setSingleShot(true);
+    connect(&m_end, &QTimer::timeout, this, &Discovery::endOfItsTime);
+}
 
 Discovery::~Discovery()
 {
@@ -385,31 +430,35 @@ Discovery::~Discovery()
 }
 
 base::Result<void> Discovery::start(const QStringList& scopes, bool confirmedLarge,
-                                    const QList<tailnet::Program>& tailnets)
+                                    const QList<tailnet::Program>& tailnets, const QSet<quint32>& own)
 {
     if (m_running) {
         return base::Error{"busy", "A search is already running. Stop it before starting another."};
     }
-    auto targets = targetsFor(scopes, tailnets.size());
-    if (!targets) {
-        return targets.error();
+    const auto wanted = wantedOf(scopes, tailnets.size(), own);
+    if (!wanted) {
+        return wanted.error();
     }
-    if (targets.value().size() > confirmationThreshold && !confirmedLarge) {
+    if (wanted.value().asked > quint64{confirmationThreshold} && !confirmedLarge) {
         return base::Error{"confirmation_required",
-                           "This search includes more than 256 addresses. Confirm the range to continue."};
+                           "This search includes more than 1,024 addresses. Confirm it to continue."};
     }
     Discovery* expected = nullptr;
     if (!activeSearch.compare_exchange_strong(expected, this)) {
         return base::Error{"busy",
                            "A search is already running in another window. Stop it there before starting another."};
     }
-    m_targets = std::move(targets).value();
+    m_targets = targetsFor(wanted.value(), own);
+    m_own = own;
     m_tailnets = m_askTailnet ? tailnets : QList<tailnet::Program>{};
     m_next = 0;
     m_completed = 0;
     m_listed.clear();
     m_run = std::make_unique<QObject>();
     m_running = true;
+    // (From now on: the tailnets' commands are waited for in it too.)
+    m_end.start(m_going.endsAfterMs > 0 ? m_going.endsAfterMs
+                                        : longestSeconds(static_cast<int>(m_targets.size())) * 1000);
     const quint64 generation = ++m_generation;
     // No request, result or progress signal arrives until start() has returned.
     QTimer::singleShot(0, this, [this, generation] {
@@ -460,19 +509,31 @@ void Discovery::tailnetAnswered(quint64 generation, qsizetype index, const tailn
         all.append(*one);
     }
     m_tailnetsSaid.clear();
-    // Asked after this PC's own networks, each once, and only at an address of the shared space: whatever a tailnet's
-    // command says, nothing else is asked for it.
-    QSet<QString> listed;
-    for (const tailnet::Said& one : std::as_const(all)) {
-        for (const tailnet::Peer& peer : one.peers) {
-            if (!tailnet::inSharedSpace(peer.address) || listed.contains(peer.address)) {
+    // Asked after the networks, each once, and only at an address of the shared space: whatever a tailnet's command
+    // says, nothing else is asked for it. One that is asked already, as an address of a network somebody typed, is not
+    // asked again: it is given the name it has on its tailnet.
+    QHash<QString, qsizetype> asked;
+    for (qsizetype at = 0; at < m_targets.size(); ++at) {
+        if (m_targets.at(at).address.scheme() == "https"_L1 && m_targets.at(at).address.port() < 0) {
+            asked.insert(m_targets.at(at).address.host(), at);
+        }
+    }
+    for (qsizetype which = 0; which < all.size(); ++which) {
+        for (const tailnet::Peer& peer : all.at(which).peers) {
+            const std::optional<quint32> number = networks::addressFrom(peer.address);
+            if (!tailnet::inSharedSpace(peer.address) || !number || neverAsked(*number, m_own)) {
                 continue;
             }
-            listed.insert(peer.address);
-            QUrl address;
-            address.setScheme(u"https"_s);
-            address.setHost(peer.address);
-            m_targets.append({address, true, kvm::enginePlacesOf(address, false), peer.name});
+            if (const auto already = asked.constFind(peer.address); already != asked.cend()) {
+                if (m_targets.at(*already).name.isEmpty()) {
+                    m_targets[*already].name = peer.name;
+                }
+                continue;
+            }
+            asked.insert(peer.address, m_targets.size());
+            const QUrl address = httpsAt(peer.address);
+            m_targets.append({address, true, kvm::enginePlacesOf(address, false), peer.name,
+                              tailnet::nameOf(m_tailnets.at(which).network)});
         }
     }
     const QPointer<Discovery> alive(this);
@@ -490,7 +551,7 @@ void Discovery::tailnetAnswered(quint64 generation, qsizetype index, const tailn
 void Discovery::begin(quint64 generation)
 {
     const QPointer<Discovery> alive(this);
-    emit progress(0, static_cast<int>(m_targets.size()));
+    tellProgress();
     if (!alive || !m_running || generation != m_generation) {
         return;
     }
@@ -498,6 +559,26 @@ void Discovery::begin(quint64 generation)
         stop(false); // (tailnets alone were searched, and none has a machine to ask)
     } else {
         pump(generation);
+    }
+}
+
+void Discovery::tellProgress()
+{
+    const qsizetype last = std::max(m_next, 1) - 1;
+    emit progress(m_completed, static_cast<int>(m_targets.size()),
+                  last < m_targets.size() ? m_targets.at(last).of : QString());
+}
+
+void Discovery::endOfItsTime()
+{
+    if (!m_running) {
+        return;
+    }
+    const QPointer<Discovery> alive(this);
+    const quint64 generation = m_generation;
+    emit tookTooLong(m_end.interval() / 1000);
+    if (alive && m_running && generation == m_generation) {
+        stop(true);
     }
 }
 
@@ -512,6 +593,8 @@ void Discovery::stop(bool cancelled)
 {
     m_running = false;
     ++m_generation;
+    m_apart.stop();
+    m_end.stop();
     m_active.clear();
     m_enginesActive.clear();
     m_pending.clear();
@@ -523,14 +606,24 @@ void Discovery::stop(bool cancelled)
 
 void Discovery::pump(quint64 generation)
 {
-    while (m_running && generation == m_generation && m_pending.size() < maxConcurrent && m_next < m_targets.size()) {
-        const int index = m_next++;
-        Pending& pending = m_pending[index];
-        pending.engines = QList<std::optional<KvmProbe::Found>>(m_engines ? m_targets[index].engines.size() : 0);
-        ask(index, m_targets[index].address);
-        if (m_running && generation == m_generation) {
-            askTheEngines(index);
+    // (One, and the next once its time has come: each address that ends would begin another at once otherwise.)
+    while (m_running && generation == m_generation && !m_apart.isActive() && m_pending.size() < m_going.atOnce &&
+           m_next < m_targets.size()) {
+        if (m_going.apartMs > 0) {
+            m_apart.start(m_going.apartMs);
         }
+        beginOne(m_next++);
+    }
+}
+
+void Discovery::beginOne(int index)
+{
+    const quint64 generation = m_generation;
+    Pending& pending = m_pending[index];
+    pending.engines = QList<std::optional<KvmProbe::Found>>(m_engines ? m_targets[index].engines.size() : 0);
+    ask(index, m_targets[index].address);
+    if (m_running && generation == m_generation) {
+        askTheEngines(index);
     }
 }
 
@@ -629,6 +722,8 @@ void Discovery::answered(quint64 generation, int index, QObject* attempt, const 
         // End all traffic before informing the UI, preserving a clear failure explanation.
         m_running = false;
         ++m_generation;
+        m_apart.stop();
+        m_end.stop();
         m_active.clear();
         m_enginesActive.clear();
         m_pending.clear();
@@ -703,7 +798,7 @@ void Discovery::over(quint64 generation, int index)
     // another target that ends meanwhile, counted with this one, ended the search before this one's engine was said
     // (F5 of the outside code review of 0.4.0).
     ++m_completed;
-    emit progress(m_completed, static_cast<int>(m_targets.size()));
+    tellProgress();
     if (!alive || !m_running || generation != m_generation) {
         return;
     }

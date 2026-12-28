@@ -18,12 +18,14 @@
 
 #include <qkvm/base/write_under_way.h>
 #include <qkvm/core/pacing_file.h>
+#include <qkvm/core/profile.h>
 #include <qkvm/core/screen_watch.h>
 #include <qkvm/core/sign_in_pacing.h>
 
 #include "../program_end.h"
 #include "../win/hand_over_end.h"
 #include "../win/last_end.h"
+#include "../win/profile_lock.h"
 #include "../win/single_instance.h"
 #include "memory_secrets.h"
 
@@ -56,6 +58,10 @@ QString pictureIn(const QString& folder)
 QString countsIn(const QString& folder)
 {
     return QDir(folder).filePath(u"settings.json.sign-ins"_s);
+}
+QString lockIn(const QString& folder)
+{
+    return core::profile::runningFile(QDir(folder).filePath(u"settings.json"_s));
 }
 
 // What the program started by a case is known by as its one running copy: no other's.
@@ -136,6 +142,14 @@ int goesAtTheCounts(const QString& folder)
     return QTest::qWaitFor([] { return base::WriteUnderWay::any(); }, 20'000) ? 0 : 5;
 }
 
+// The same as main() has it: the name of the one running copy and the profile's lock go after the counts.
+int goesAtTheCountsAsTheOneCopy(const QString& folder)
+{
+    const ui::SingleInstance only(nameIn(folder));
+    const ui::ProfileLock writes(lockIn(folder));
+    return only.isFirst() && writes.taken() ? goesAtTheCounts(folder) : 6;
+}
+
 // As main() ends: Qt's application goes last, right before it LastEnd, and before those all of the program's own.
 int endsAsTheProgramDoes(const QString& with, const QString& folder)
 {
@@ -148,7 +162,9 @@ int endsAsTheProgramDoes(const QString& with, const QString& folder)
     const bool handedOver = with == u"handed over to Setup"_s;
     const int amiss = handedOver || with == u"a plain quit"_s ? goesAsTheOneCopy(folder, handedOver)
                       : with == u"the counts"_s               ? goesAtTheCounts(folder)
-                                                : goesAtTheWatches(folder, hangs ? 0 : 3000, with == u"the pictures"_s);
+                      : with == u"the counts, started again"_s
+                          ? goesAtTheCountsAsTheOneCopy(folder)
+                          : goesAtTheWatches(folder, hangs ? 0 : 3000, with == u"the pictures"_s);
     return last.with(amiss != 0 ? amiss : endsWithCode);
 }
 
@@ -243,6 +259,36 @@ private slots:
         QCOMPARE(program.exitStatus(), QProcess::NormalExit);
         QCOMPARE(program.exitCode(), endsWithCode);
         QVERIFY(QFile::exists(historyIn(folder.path())));
+    }
+
+    // Started again in the next moment, while the copy that was quit still writes the wrong passwords it counted last:
+    // the new one waits for that, and reads them. It had read the file from before, and one try more than the counts
+    // allow went to the KVM. (The recheck of last-changes, N1.) It never says that qKVM runs in another session.
+    void aStartInTheNextMomentReadsWhatTheCopyBeforeItWroteLast()
+    {
+        const QTemporaryDir folder;
+        const QString name = nameIn(folder.path());
+        QProcess program;
+        startsItself(program, u"the counts, started again"_s, folder.path());
+        QVERIFY(program.waitForStarted(20'000));
+        const auto isNamed = [mutex = (u"Local\\"_s + name).toStdWString()] {
+            const HANDLE opened = OpenMutexW(SYNCHRONIZE, FALSE, mutex.c_str());
+            if (opened != nullptr) {
+                CloseHandle(opened);
+            }
+            return opened != nullptr;
+        };
+        QVERIFY(QTest::qWaitFor([&] { return isNamed() || program.state() == QProcess::NotRunning; }, 20'000));
+        QVERIFY(QTest::qWaitFor([&] { return !isNamed(); }, 60'000));
+        QVERIFY(!QFile::exists(countsIn(folder.path()))); // (its write has not begun)
+        const ui::ProfileLock atOnce(lockIn(folder.path()));
+        QVERIFY(!atOnce.taken());
+        QVERIFY2(atOnce.whyNot().contains(u"still writing its files"_s), qPrintable(atOnce.whyNot()));
+        const ui::ProfileLock next(lockIn(folder.path()), std::chrono::seconds(35));
+        QVERIFY2(next.taken(), qPrintable(next.whyNot()));
+        QVERIFY(QFile::exists(countsIn(folder.path())));
+        QVERIFY(program.state() == QProcess::NotRunning || program.waitForFinished(60'000));
+        QCOMPARE(program.exitCode(), endsWithCode);
     }
 
 private:

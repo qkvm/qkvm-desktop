@@ -75,39 +75,30 @@ bool text(const QJsonValue& value, QString& into, qsizetype most, bool required 
     return into.size() <= most && (!required || !into.isEmpty());
 }
 
-// What an entry says of a screen watch's alert (b7), where it says anything of it: false where what it
-// says is not of the server's shape. A watch this program does not know is one added since, kept as the
-// server said it (README, "Clients and versions"); a stamp that is not one of the server's (only digits)
-// names no picture: it would go into an address.
-bool screenWatchOf(const QJsonObject& entry, ActivityEntry& parsed)
+// One word or sentence of an entry of the activity log, of `most` characters; nothing where it says none, or says
+// something else there (deviceActivityFrom).
+QString saidIn(const QJsonObject& entry, QLatin1StringView field, qsizetype most)
 {
-    QString watch;
-    QString stamp;
-    if (!text(entry["watch"_L1], watch, 32) || !text(entry["picture"_L1], stamp, 32)) {
-        return false;
-    }
-    parsed.watch = watch;
+    QString said;
+    return text(entry[field], said, most) ? said : QString();
+}
+
+// What an entry says of a screen watch's alert (b7), where it says anything of it. A watch this program does not know
+// is one added since, kept as the server said it (README, "Clients and versions"); a stamp that is not one of the
+// server's (only digits) names no picture: it would go into an address.
+void readTheScreenWatch(const QJsonObject& entry, ActivityEntry& parsed)
+{
+    parsed.watch = saidIn(entry, "watch"_L1, 32);
     static const QRegularExpression isStamp(u"\\A[0-9]{1,16}\\z"_s);
+    const QString stamp = saidIn(entry, "picture"_L1, 32);
     parsed.picture = isStamp.match(stamp).hasMatch() ? stamp : QString();
-    if (const QJsonValue minutes = entry["minutes"_L1]; !minutes.isUndefined() && !minutes.isNull()) {
-        int counted = 0;
-        if (!count(minutes, counted) || counted > 1'000'000) {
-            return false;
-        }
+    if (int counted = 0; count(entry["minutes"_L1], counted) && counted <= 1'000'000) {
         parsed.minutes = counted;
     }
-    if (const QJsonValue back = entry["back"_L1]; !back.isUndefined() && !back.isNull()) {
-        if (!back.isBool()) {
-            return false;
-        }
-        parsed.back = back.toBool();
+    parsed.back = entry["back"_L1].toBool(false);
+    if (double at = 0; !parsed.picture.isEmpty() && number(entry["picture_at"_L1], at, 0, 1e11)) {
+        parsed.pictureAt = at;
     }
-    std::optional<double> at;
-    if (!optionalNumber(entry["picture_at"_L1].isUndefined() ? QJsonValue() : entry["picture_at"_L1], at, 1e11)) {
-        return false;
-    }
-    parsed.pictureAt = parsed.picture.isEmpty() ? std::nullopt : at;
-    return true;
 }
 
 bool window(const QJsonObject& object, double& since, double& until)
@@ -229,28 +220,29 @@ base::Result<DeviceActivity> deviceActivityFrom(const QByteArray& bytes)
     if (entries.size() > 100) {
         return badDetails();
     }
+    // Each entry by itself: a machine's log goes back years, over whatever its servers wrote, and one entry of another
+    // shape is no reason to show none of the others. One that does not say when, or what, is left out; whatever else it
+    // says in another shape is as if it said nothing there. (Before 0.6.1 the whole answer was refused: a server writes
+    // a machine's links from before as an object in `was`, and once they had been changed twice, its box said that the
+    // server answered in a way this program does not understand.)
     for (const auto& item : entries) {
-        if (!item.isObject()) {
-            return badDetails();
-        }
         const auto entry = item.toObject();
         ActivityEntry parsed;
-        if (!number(entry["time"_L1], parsed.at, 0, 1e11) || !text(entry["user"_L1], parsed.user, 256) ||
-            !text(entry["event"_L1], parsed.event, 100, true) || !text(entry["name"_L1], parsed.name, 1024) ||
-            !text(entry["action"_L1], parsed.action, 256) || !text(entry["state"_L1], parsed.state, 100) ||
-            !text(entry["was"_L1], parsed.was, 100) || !text(entry["from"_L1], parsed.from, 256) ||
-            !text(entry["by"_L1], parsed.by, 256) || !text(entry["why"_L1], parsed.why, 100)) {
-            return badDetails();
+        if (!number(entry["time"_L1], parsed.at, 0, 1e11) || !text(entry["event"_L1], parsed.event, 100, true)) {
+            continue;
         }
-        if (entry.contains("on"_L1)) {
-            if (!entry["on"_L1].isBool()) {
-                return badDetails();
-            }
-            parsed.on = entry["on"_L1].toBool();
+        parsed.user = saidIn(entry, "user"_L1, 256);
+        parsed.name = saidIn(entry, "name"_L1, 1024);
+        parsed.action = saidIn(entry, "action"_L1, 256);
+        parsed.state = saidIn(entry, "state"_L1, 100);
+        parsed.was = saidIn(entry, "was"_L1, 100);
+        parsed.from = saidIn(entry, "from"_L1, 256);
+        parsed.by = saidIn(entry, "by"_L1, 256);
+        parsed.why = saidIn(entry, "why"_L1, 100);
+        if (const QJsonValue on = entry["on"_L1]; on.isBool()) {
+            parsed.on = on.toBool();
         }
-        if (!screenWatchOf(entry, parsed)) {
-            return badDetails();
-        }
+        readTheScreenWatch(entry, parsed);
         if (const QJsonValue code = entry["code"_L1]; code.isString()) {
             parsed.code = code.toString().left(100);
         }

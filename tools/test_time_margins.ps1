@@ -5,7 +5,7 @@
 # Reads the first run's results that tools/check.ps1 keeps (build\<preset>\Testing\first-attempt.xml,
 # CTest's JUnit output of the run before any program is run again, deleted before each run; CTest's own
 # LastTest.log was seen with its first blocks written over, so it is not read) and the limits CTest
-# applies (ctest --show-only=json-v1). Results older than -Since are refused (an earlier run's would pass
+# applies (tools/ctest_list.ps1). Results older than -Since are refused (an earlier run's would pass
 # for this one's). Every program CTest knows must be in the results, with a limit and a time, and the
 # review guards, and the guards as the gate runs them, must be among them, run and passed (they are tests
 # of every build: CMakeLists.txt). A program that used
@@ -15,6 +15,7 @@
 param([Parameter(Mandatory)] [string] $Preset, [Nullable[datetime]] $Since = $null)
 $ErrorActionPreference = 'Stop'
 try {
+    . "$PSScriptRoot/ctest_list.ps1"
     $root = Split-Path -Parent $PSScriptRoot
     $build = Join-Path $root "build\$Preset"
     $results = Join-Path $build 'Testing\first-attempt.xml'
@@ -30,7 +31,7 @@ try {
     # (Names as CTest writes them, letter case included.)
     $limits = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::Ordinal)
     $guard = $null
-    foreach ($test in (ctest --test-dir $build --show-only=json-v1 | ConvertFrom-Json).tests) {
+    foreach ($test in (Get-CTestList $build).tests) {
         $limit = @($test.properties | Where-Object name -eq 'TIMEOUT' | ForEach-Object value)
         $limits[$test.name] = if ($limit.Count -eq 1) { [double] $limit[0] } else { $null }
         if ($test.name -ceq 'test_review_guards') { $guard = $test }

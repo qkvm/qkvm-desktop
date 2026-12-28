@@ -328,7 +328,7 @@ std::optional<Ports> portsFrom(const QJsonObject& switchState)
     return all;
 }
 
-std::optional<bool> powerSaid(const QJsonObject& atx)
+std::optional<bool> powerLightSaid(const QJsonObject& atx)
 {
     // (GLKVM's word, as its own page shows it; on a Comet with its board, 2026-10-14: "power": "on" and a light that
     // was off, under a running PC.)
@@ -343,13 +343,18 @@ std::optional<bool> powerSaid(const QJsonObject& atx)
         }
         return std::nullopt;
     }
+    return flag(at(atx, {"leds"_L1, "power"_L1}));
+}
+
+std::optional<bool> powerSaid(const QJsonObject& atx)
+{
     // Stock kvmd's two lights (a PiKVM's ATX board), the same two a JetKVM's extension has: a lit disk light is a
     // machine that is on, whatever its power light says, as a JetKVM's restart has it (a power light whose lead is not
     // connected always reads off; the owner's decision of 2026-11-19, review cx4-2 L5). A dark disk light says nothing.
-    if (flag(at(atx, {"leds"_L1, "hdd"_L1})) == std::optional<bool>(true)) {
+    if (!atx.contains("power"_L1) && flag(at(atx, {"leds"_L1, "hdd"_L1})) == std::optional<bool>(true)) {
         return true;
     }
-    return flag(at(atx, {"leds"_L1, "power"_L1}));
+    return powerLightSaid(atx);
 }
 
 bool boardIsThere(const QJsonObject& atx)
